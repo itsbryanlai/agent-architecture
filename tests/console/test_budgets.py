@@ -798,6 +798,7 @@ async def test_the_audit_page_shows_a_budget_event_without_a_version(h):
 
 
 def index_world(clock=None, ttl=60):
+    clock = clock or Clock()
     cfg = parse_agents_config(_page_agents())
     notion = make_fake_notion()
     notion.add_page_tree(ROOT_A, a_tree())
@@ -810,7 +811,7 @@ def index_world(clock=None, ttl=60):
         store,
         embedder,
         seeded_agent_store(cfg),
-        usage=UsageRecorder(usage, Prices([])),
+        usage=UsageRecorder(usage, Prices([]), clock=clock),
         budgets=guard,
     )
     return acts, embedder, store, budgets, usage

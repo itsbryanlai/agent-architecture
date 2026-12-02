@@ -47,6 +47,11 @@ from agentos.config import (
     load_settings,
     validate_worker_capacity,
 )
+from agentos.connector_health import (
+    ConnectorHealthChecker,
+    PostgresConnectorHealthStore,
+    run_connector_health_refresh,
+)
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
 from agentos.connectors.notion import NotionAPI, RealNotionAPI
@@ -344,6 +349,26 @@ async def main() -> None:
             uow=PostgresUnitOfWork(pool),
             creator_access=creator_access,
         )
+        # The tenant's connector health (D-55): a broken connection pauses its writes and
+        # tells its admins once. Real calls mark a break; the background refresh below
+        # re-checks broken connectors only. The gate reads the same store.
+        connector_health = PostgresConnectorHealthStore(pool)
+
+        async def connector_slack_for(tenant_id: str):
+            return registry.get(tenant_id).slack
+
+        async def connector_admins_for(tenant_id: str):
+            return registry.get(tenant_id).config.admins
+
+        connector_checker = ConnectorHealthChecker(
+            connector_health,
+            audit_store,
+            idempotency,
+            members,
+            slack_for=connector_slack_for,
+            admins_for=connector_admins_for,
+            uow=PostgresUnitOfWork(pool),
+        )
         # A broken grant disables its agent with the reason; the worker starts and
         # serves every other agent and tenant. Platform-wide problems above still exit.
         # One tenant's check failing never skips the rest: it is logged, and the worker
@@ -401,6 +426,8 @@ async def main() -> None:
             test_sets=PostgresTestSetStore(pool),
             google=google,
             drive_connections=drive_connections,
+            connector_health=connector_health,
+            connector_checker=connector_checker,
         )
         watch = AudienceWatchActivities(
             registry,
@@ -495,6 +522,13 @@ async def main() -> None:
         health_refresher = asyncio.create_task(
             run_health_refresh(health_checker, registry, agent_store, health, TENANT_SYNC_SECONDS)
         )
+        # Broken connectors are re-checked on the same cadence, bounded per connector; a
+        # healthy one is never polled (real calls find a break): recovery needs no restart.
+        connector_health_refresher = asyncio.create_task(
+            run_connector_health_refresh(
+                connector_checker, registry, google, drive_connections, TENANT_SYNC_SECONDS
+            )
+        )
         # A newly admitted tenant, a reinstall or a changed page grant gets its schedules
         # on this cadence too; an unchanged tenant causes no schedule call (fingerprint).
         schedule_refresher = asyncio.create_task(
@@ -507,8 +541,9 @@ async def main() -> None:
         finally:
             refresher.cancel()
             health_refresher.cancel()
+            connector_health_refresher.cancel()
             schedule_refresher.cancel()
-            stopped = [health_refresher, schedule_refresher]
+            stopped = [health_refresher, connector_health_refresher, schedule_refresher]
             if key_refresh is not None:
                 key_refresh.cancel()
                 stopped.append(key_refresh)

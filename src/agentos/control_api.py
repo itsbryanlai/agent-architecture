@@ -698,6 +698,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.audit import PostgresAuditStore
     from agentos.budgets import PostgresBudgetStore
     from agentos.config import KEY_SOURCE_DB
+    from agentos.connector_health import ConnectorHealthChecker, PostgresConnectorHealthStore
     from agentos.connectors.google_iam import GoogleError, accounts_from_settings
     from agentos.connectors.notion import RealNotionAPI
     from agentos.creator_access import PostgresCreatorAccessStore
@@ -717,6 +718,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.schema_version import require_current_schema
     from agentos.sessions import PostgresSessionStore
     from agentos.slack_client import RealSlackPoster
+    from agentos.stores import PostgresIdempotencyStore
     from agentos.switches import PostgresSwitchStore
     from agentos.temporal_client import build_temporal_client
     from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
@@ -793,6 +795,21 @@ async def _real_lifespan(app: FastAPI):
         def team_for(tenant_id: str) -> str:
             return directory.latest().get(tenant_id).slack_team_id
 
+        async def connector_admins_for(tenant_id: str):
+            return directory.latest().get(tenant_id).admins
+
+        # Connector health (D-55): the settings page reads it; a reconnect marks a broken
+        # connector healthy and tells the admins once, like the worker's checks.
+        connector_checker = ConnectorHealthChecker(
+            PostgresConnectorHealthStore(pool),
+            PostgresAuditStore(pool),
+            PostgresIdempotencyStore(pool),
+            PostgresMemberStore(pool),
+            slack_for=slack_for,
+            admins_for=connector_admins_for,
+            uow=PostgresUnitOfWork(pool),
+        )
+
         # Test runs start on Temporal's own queue. The client connects on the first run,
         # so the console starts and serves every other page with Temporal down; a run
         # started then fails with a message, and its row is closed as failed.
@@ -846,6 +863,7 @@ async def _real_lifespan(app: FastAPI):
             start_test_run=start_test_run,
             drive=drive,
             google=google,
+            connector_health=connector_checker,
         )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:

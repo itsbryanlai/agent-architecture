@@ -34,6 +34,14 @@ from agentos.audience_pauses import InMemoryPauseStore, PostgresPauseStore
 from agentos.audit import InMemoryAuditStore, PostgresAuditStore
 from agentos.budgets import BudgetNotFound, InMemoryBudgetStore, PostgresBudgetStore
 from agentos.config import Settings, TenantsConfig, parse_agents_config
+from agentos.connector_health import (
+    BROKEN,
+    HEALTHY,
+    SIGN_IN_LOST,
+    ConnectorHealth,
+    InMemoryConnectorHealthStore,
+    PostgresConnectorHealthStore,
+)
 from agentos.creator_access import (
     CANNOT_VERIFY,
     LOST,
@@ -502,6 +510,41 @@ async def test_agent_health_reports_a_transition_once_and_reads_the_last_check_b
     assert (await health.get(tenant, "bb")).status == AVAILABLE
     assert await health.get(other_tenant, "aa") is None
     assert await health.list(other_tenant) == []
+
+
+# --- connector health ------------------------------------------------------------------
+
+
+@pytest.fixture
+def connector_health(store_pool):
+    return twin(store_pool, InMemoryConnectorHealthStore, PostgresConnectorHealthStore)
+
+
+async def test_connector_health_reports_a_transition_once_and_reads_the_last_check_back(
+    connector_health, tenant: str, other_tenant: str
+):
+    """Fails if a repeated status or a first healthy check reports a transition, or the row read back is not the last check."""
+    broken = ConnectorHealth(tenant, "notion", BROKEN, SIGN_IN_LOST, NOW, NOW)
+    assert await connector_health.record(broken) is True
+    assert await connector_health.get(tenant, "notion") == broken
+
+    later = dataclasses.replace(broken, checked_at=NOW + timedelta(minutes=5))
+    assert await connector_health.record(later) is False
+    assert await connector_health.get(tenant, "notion") == later
+
+    recovered = dataclasses.replace(
+        broken, status=HEALTHY, cause=None, since=None, checked_at=NOW + timedelta(minutes=10)
+    )
+    assert await connector_health.record(recovered) is True
+    assert await connector_health.list(tenant) == [recovered]
+
+    assert (
+        await connector_health.record(ConnectorHealth(tenant, "drive", HEALTHY, None, None, NOW))
+        is False
+    )
+    assert (await connector_health.get(tenant, "drive")).status == HEALTHY
+    assert await connector_health.get(other_tenant, "notion") is None
+    assert await connector_health.list(other_tenant) == []
 
 
 # --- tasks ---------------------------------------------------------------------------

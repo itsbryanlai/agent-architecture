@@ -108,6 +108,16 @@ from agentos.config import (
     effective_actions,
     embed_max_distance,
 )
+from agentos.connector_health import (
+    BROKEN as CONNECTOR_BROKEN,
+)
+from agentos.connector_health import (
+    ConnectorBroken,
+    ConnectorHealthChecker,
+    ConnectorHealthStore,
+    InMemoryConnectorHealthStore,
+    broken_refusal_text,
+)
 from agentos.connectors.base import Connector, ConnectorError, Entry
 from agentos.connectors.drive import (
     SECTION_SHAPE_CHANGED_TEXT,
@@ -458,10 +468,16 @@ class AgentActivities:
         test_sets: TestSetStore | None = None,
         google: GoogleAccounts | None = None,
         drive_connections: DriveConnectionStore | None = None,
+        connector_health: ConnectorHealthStore | None = None,
+        connector_checker: ConnectorHealthChecker | None = None,
     ):
         self.settings = settings
         self.google = google
         self.drive_connections = drive_connections
+        # The connector's own health (D-55): the gate reads the store; the checker records
+        # a break a real call found. None leaves every connector healthy and records none.
+        self.connector_health = connector_health or InMemoryConnectorHealthStore()
+        self._connector_checker = connector_checker
         self.test_sets = test_sets or InMemoryTestSetStore()
         self.content = content or InMemoryContentStore()
         self.threads = threads or InMemoryThreadStore()
@@ -673,7 +689,8 @@ class AgentActivities:
         Every activity that acts for an agent calls this (or ``_gate``) first, so one read
         of the switches applies the agent, writes and connector scopes that matter to the
         effect, and one read of the agent's health stops an agent whose grant check failed.
-        An admin's switch is checked first; health covers every effect. The connector scope
+        A write also answers to the connector's own health: a broken connector refuses its
+        writes (its reads still run). An admin's switch is checked first; health covers every effect. The connector scope
         covers the tool's own connector (``_tool_connector``), Notion by default. Read from
         the stores now, never cached. An unreadable switch or health row raises, so the step
         fails and is retried rather than let through.
@@ -685,6 +702,13 @@ class AgentActivities:
             if row is not None and row.status == HEALTH_UNAVAILABLE:
                 agent = await self._agent(tenant_id, agent_id)
                 refusal = AgentUnavailable(agent.name)
+        if refusal is None and effect == Effect.WRITE:
+            # A broken connector refuses its writes (D-55); its reads still run, so a
+            # recovery is noticed. The switch is the admin's intent, read above; this is
+            # the connection's own health, and the gate reads both.
+            connection = await self.connector_health.get(tenant_id, connector)
+            if connection is not None and connection.status == CONNECTOR_BROKEN:
+                refusal = ConnectorBroken(connector, connection.cause)
         if refusal is not None:
             log.info(
                 "%s refused tenant_id=%s agent_id=%s reason=%s",
@@ -707,6 +731,15 @@ class AgentActivities:
         refusal = await self._gate_refusal(tenant_id, agent_id, effect, connector)
         if refusal is not None:
             raise _non_retryable(refusal)
+
+    async def _note_connector_error(
+        self, tenant_id: str, connector: str, err: BaseException
+    ) -> None:
+        """Let a real call's error mark its connector broken (D-55), where the activity
+        already classifies it. A transient or item error changes no health; a failure to
+        record never escapes into the call. No checker wired records nothing."""
+        if self._connector_checker is not None:
+            await self._connector_checker.note_error(tenant_id, connector, err)
 
     async def _spec_payload(self, spec: TaskSpec) -> dict:
         """The task's payload: the revision its ``draft_ref`` names, else what it carries.
@@ -1993,6 +2026,7 @@ class AgentActivities:
         except ConnectorError as err:
             return str(err), True
         except Exception as err:  # noqa: BLE001 - final connector errors become a result, the rest re-raise
+            await self._note_connector_error(ctx.tenant_id, DRIVE, err)
             entry = _final_entry(err)
             if entry is not None:
                 return entry.text, True
@@ -2022,6 +2056,7 @@ class AgentActivities:
             # The connector answered that it will not do this, now or on a retry (a revoked
             # database, a refused key): the model gets an error result it can pass on and
             # the turn goes on. Anything retryable is raised for Temporal.
+            await self._note_connector_error(ctx.tenant_id, _tool_connector(call.name), err)
             entry = _final_entry(err)
             if entry is not None:
                 log.warning(
@@ -2426,6 +2461,7 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
+            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -2467,6 +2503,7 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
+            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -2506,6 +2543,7 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
+            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -2553,6 +2591,7 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
+            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -2629,6 +2668,12 @@ class AgentActivities:
             if isinstance(refusal, AgentUnavailable):
                 return DraftOutcome(error=agent_unavailable_text(agent.name))
             raise _non_retryable(refusal)
+        # A broken connector refuses the draft too (D-55): the model gets the cause and the
+        # fix and can tell the user, before any card. Its reads still run.
+        connector_name = _tool_connector(call.name)
+        connection = await self.connector_health.get(ctx.tenant_id, connector_name)
+        if connection is not None and connection.status == CONNECTOR_BROKEN:
+            return DraftOutcome(error=broken_refusal_text(connector_name, connection.cause))
         found, raw = await self.content.get_tool_input(ctx.tenant_id, conversation_id, call.id)
         if not found:
             raise ApplicationError(
@@ -2693,6 +2738,7 @@ class AgentActivities:
             except ConnectorError as err:
                 return DraftOutcome(error=str(err))
             except Exception as err:
+                await self._note_connector_error(ctx.tenant_id, DRIVE, err)
                 if _is_client_error(err):
                     return DraftOutcome(error=str(err))
                 raise
@@ -2786,6 +2832,7 @@ class AgentActivities:
             except ConnectorError as err:
                 return DraftOutcome(error=str(err))
             except Exception as err:  # noqa: BLE001 - a client error answers the model, the rest retries
+                await self._note_connector_error(ctx.tenant_id, DRIVE, err)
                 if _is_client_error(err):
                     return DraftOutcome(error=str(err))
                 _reraise(err)
@@ -2979,6 +3026,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err
@@ -3032,6 +3082,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err
@@ -3086,6 +3139,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err
@@ -3156,6 +3212,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err
@@ -3209,6 +3268,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, database_id, "error")
                 raise _non_retryable(err) from err
@@ -3602,6 +3664,9 @@ class AgentActivities:
                 ),
             )
         except Exception as err:
+            await self._note_connector_error(
+                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
+            )
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(
                     spec, payload, task_id, idem_key, page_id, "error", tool="nudge_comment"
@@ -3926,14 +3991,17 @@ class AgentActivities:
 
         None means go on. Otherwise the line the card shows, and nothing is to be written:
         the agent was turned off, the agent is unavailable (its grant check failed), the
-        agent's channel was paused, or the requester is no longer in the audience of the
-        agent's current published version. A switch that covers the write itself (writes,
-        the connector) is left to the write activity, which says so in its own words. A
+        connector is broken (its own access is gone, D-55), the agent's channel was paused,
+        or the requester is no longer in the audience of the agent's current published
+        version. A switch that covers the write itself (writes, the connector) is left to
+        the write activity, which says so in its own words. A
         lookup that fails for good fails the activity. A write under the policy (D-43)
         had no approval, so only the refusal is audited.
         """
         ctx = spec.ctx
-        refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.WRITE)
+        refusal = await self._gate_refusal(
+            ctx.tenant_id, ctx.agent_id, Effect.WRITE, _tool_connector(_spec_tool(spec))
+        )
         self._log("check_before_write", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
@@ -3941,6 +4009,8 @@ class AgentActivities:
             line = agent_off_card_text(agent.name)
         elif isinstance(refusal, AgentUnavailable):
             line = agent_unavailable_text(agent.name)
+        elif isinstance(refusal, ConnectorBroken):
+            line = str(refusal)
         elif not (await self._audience_decision(ctx, agent)).allowed:
             line = no_longer_act_text(agent.name)
         elif _spec_action(spec) in SELECTABLE and _spec_action(spec) not in effective_actions(

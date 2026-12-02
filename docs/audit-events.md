@@ -8,6 +8,7 @@ Contents: [Columns](#columns) · [Conversation and tools](#conversation-and-tool
 [Feedback](#feedback) ·
 [Writes](#writes) · [Agent lifecycle](#agent-lifecycle) · [Test sets](#test-sets) · [Members](#members) ·
 [Audiences](#audiences) · [Budgets and usage](#budgets-and-usage) · [Switches](#switches) ·
+[Agent health](#agent-health) · [Connector health](#connector-health) ·
 [Retention](#retention) · [Webhook token](#webhook-token) · [Install](#install) ·
 [Uninstall](#uninstall) · [Connector](#connector) · [Tenant settings](#tenant-settings) · [Access review](#access-review) · [What the log never holds](#what-the-log-never-holds) ·
 [How to read it](#how-to-read-it) · [What you see in a live run](#what-you-see-in-a-live-run)
@@ -173,6 +174,19 @@ transition (see Switches).
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
 | `agent_health` | The worker's health check flips an agent's health: unavailable (a grant problem, or a granted object its creator can no longer see) or available again (both sources pass). | `system:agent-health` for both | The agent and the version checked | the new status: `unavailable` or `available` | - | `ok` | `<tenant>:audit:agent-health:<agent id>:<checked at>` (once per transition); `output_sha256` is the hash of the reason when unavailable |
+
+## Connector health
+
+Written by the worker's connector checks and the console's reconnect (D-55), only on a
+transition: a connector becoming broken (its own access is gone — a lost sign-in or a
+deployment fault), or healthy again (a passing re-check or a reconnect). A repeated check
+that finds the same status records nothing. The cause itself (`sign_in_lost` or
+`deployment_setup`) lives in `connector_health`, never in the audit row; the row carries its
+hash. A connector switch an admin turns off or on is not a health transition (see Switches).
+
+| Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
+|---|---|---|---|---|---|---|---|
+| `connector_health` | A connector's health flips: broken (a lost sign-in or a deployment fault) or healthy again (a passing re-check or a reconnect on Settings). | `system:connector-health` for both | none (a tenant-wide event) | the new status: `broken` or `healthy` | the connector name: `notion` or `drive` | `ok` | `<tenant>:audit:connector-health:<connector>:<status>:<when the break began>` (once per transition); `output_sha256` is the hash of the cause when broken |
 
 ## Retention
 

@@ -153,8 +153,8 @@ INSERT INTO audit_kinds (kind) VALUES
   ('audience_pause'), ('audience_resume'),
   ('switch_off'), ('switch_on'), ('usage_repriced'), ('retention_set'),
   ('grant_pick'), ('widening_confirm'), ('webhook_token'), ('payload_key'), ('install'),
-  ('uninstall'), ('agent_health'), ('connector'), ('tenant_settings'), ('feedback'),
-  ('policy_change')
+  ('uninstall'), ('agent_health'), ('connector'), ('connector_health'), ('tenant_settings'),
+  ('feedback'), ('policy_change')
 ON CONFLICT DO NOTHING;
 
 -- Audit log: append-only, one row per thing an agent did. Holds IDs and hashes,
@@ -185,7 +185,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     kind IN ('member_add', 'member_remove', 'member_role', 'budget_set',
              'switch_off', 'switch_on', 'usage_repriced', 'retention_set', 'webhook_token',
              'payload_key', 'install', 'uninstall', 'connector', 'tenant_settings',
-             'policy_change')
+             'policy_change', 'connector_health')
     OR (kind = 'audience_resume' AND agent_id IS NOT NULL)
     OR (agent_id IS NOT NULL AND agent_version IS NOT NULL))
 );
@@ -1278,6 +1278,34 @@ ALTER FUNCTION drive_user_tenant(text) OWNER TO agentos_directory;
 REVOKE ALL ON FUNCTION drive_user_tenant(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION drive_user_tenant(text) TO agentos_app;
 
+-- Connector health (D-55): the worker's checks and the console's reconnect, one row per
+-- tenant and connector. Same as migration 044.
+CREATE TABLE IF NOT EXISTS connector_health (
+  tenant_id  text        NOT NULL,
+  connector  text        NOT NULL CHECK (connector IN ('notion', 'drive')),
+  status     text        NOT NULL CHECK (status IN ('healthy', 'broken')),
+  cause      text,
+  since      timestamptz,
+  checked_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, connector),
+  CONSTRAINT connector_health_cause_matches_status CHECK (
+    (status = 'broken') = (cause IS NOT NULL)),
+  CONSTRAINT connector_health_since_matches_status CHECK (
+    (status = 'broken') = (since IS NOT NULL)),
+  CONSTRAINT connector_health_cause_known CHECK (
+    cause IS NULL OR cause IN ('sign_in_lost', 'deployment_setup'))
+);
+
+REVOKE ALL ON connector_health FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE ON connector_health TO agentos_app;
+
+ALTER TABLE connector_health ENABLE ROW LEVEL SECURITY;
+ALTER TABLE connector_health FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON connector_health;
+CREATE POLICY tenant_isolation ON connector_health
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1289,5 +1317,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044')
 ON CONFLICT DO NOTHING;

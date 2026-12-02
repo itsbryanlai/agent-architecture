@@ -117,6 +117,8 @@ PROBLEM_TEXT = {
     "try Connect again in a few minutes.",
     "reconnect_needed": "The agent's Google account needs to sign in again: an admin can do it "
     "on Settings.",
+    "oauth_client_rejected": "Google does not accept this deployment's sign-in client: "
+    "ask whoever runs it to check the Google sign-in setup.",
     "not_configured": "Signing in as the agent's Google account is not set up on this "
     "deployment: ask whoever runs it to set the Google sign-in.",
 }
@@ -712,6 +714,10 @@ class RealGoogleAccounts:
         try:
             return session.request(method, url, timeout=timeout, **kwargs)
         except RefreshError as err:
+            if getattr(err, "retryable", False):
+                # google-auth marks a server fault (5xx, temporarily_unavailable) retryable:
+                # Google's side, not a rejected key.
+                raise GoogleError("unavailable") from err
             raise GoogleError("invalid_key") from err
         except (TransportError, requests.RequestException) as err:
             raise GoogleError("unavailable") from err
@@ -867,6 +873,10 @@ class RealGoogleAccounts:
                 # Revoked, expired or the user removed: only a new sign-in helps, so the
                 # error is final (a 401 is never retried).
                 raise GoogleError("reconnect_needed", status=401)
+            if reason in ("invalid_client", "unauthorized_client"):
+                # The deployment's OAuth client is wrong or disabled: not this tenant's
+                # sign-in, so a reconnect cannot help.
+                raise GoogleError("oauth_client_rejected", status=401, reason=reason)
             raise GoogleError(_code_for(response.status_code))
         try:
             body = _json_object(response)

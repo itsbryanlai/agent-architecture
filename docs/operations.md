@@ -1244,6 +1244,44 @@ agent's or tenant's failed check never skips the rest. An admin's kill switch
 is separate: it is checked first, and turning an agent off is not a health
 transition.
 
+A broken **connection** is tracked separately from a broken grant (D-55): the
+tenant's own Notion token or Drive account, not one agent's access. One
+`connector_health` row per tenant and connector (`notion`, `drive`) is `healthy`
+or `broken` with a cause; no row means healthy. A real call that fails with a
+lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a deleted
+Drive service account) marks the connector broken; the worker also re-checks
+**broken** connectors only, at most once every five minutes, with one cheap
+authenticated read (Notion's bot user, Drive's first shared-items page), and a
+pass marks it healthy. A healthy connector is never polled. While broken, the
+connector's writes are refused in plain words with the cause and the one fix —
+at draft, at Submit and just before the write — and its reads still run, so a
+recovery is noticed. The tenant's admins get one Slack DM per transition (to
+broken: the cause and the fix; recovered: one line), and each transition is
+audited as `connector_health`. The settings page's **Connections** section shows
+each connector healthy, or broken with the cause text, the fix and since when.
+An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
+reconnect marks the connector healthy at once. A transient failure (rate limit,
+server error, timeout) and a single missing or unshared page or file change no
+connector health.
+
+Two causes are the **operator's** to fix, not the customer admin's:
+`deployment_setup` — the deployment's Google service-account key is not accepted
+(`invalid_key`), the deployment's service account lacks a role on the project (an
+IAM 403 when minting), the Google sign-in is not configured (`not_configured`), or
+Google rejects the deployment's sign-in client (`invalid_client`,
+`unauthorized_client`). The
+customer admin sees "This deployment's Google setup is not working. Ask whoever
+runs this deployment to fix its Google setup." and cannot fix it themselves. The
+worker logs it at **error** level with the tenant ID, for example:
+
+    connector health tenant_id=acme connector=drive cause=deployment_setup
+
+Fix the deployment's `GOOGLE_SERVICE_ACCOUNT_KEY` / `GOOGLE_PROJECT_ID` (service
+account) or `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` (agent-user
+sign-in); the next re-check or real call marks the connector healthy again. A
+connector switch an admin turns off is separate: it is the admin's intent,
+checked first, and is not a health transition.
+
 ## Railway (hosted)
 
 The whole project runs on Railway from code. One app image (the root

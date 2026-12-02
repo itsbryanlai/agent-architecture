@@ -189,6 +189,17 @@ from agentos.config import (
     effective_actions,
     read_secret,
 )
+from agentos.connector_health import (
+    BROKEN as CONNECTOR_BROKEN,
+)
+from agentos.connector_health import (
+    HEALTHY as CONNECTOR_HEALTHY,
+)
+from agentos.connector_health import (
+    ConnectorHealthChecker,
+    cause_fix,
+    cause_text,
+)
 from agentos.connectors.drive import (
     SHARED_DRIVE_FOLDER_TEXT,
     DriveReader,
@@ -252,6 +263,8 @@ from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.switches import (
+    CONNECTORS,
+    DRIVE,
     InMemorySwitchStore,
     SwitchesView,
     SwitchStore,
@@ -353,6 +366,23 @@ class ApprovalEntry:
     policy: str
 
 
+NOT_CONNECTED = "not_connected"
+
+
+@dataclass(frozen=True)
+class ConnectionStatus:
+    """One connector on the Connections list (D-55): healthy, broken with the cause's
+    plain words, the one fix and when it broke, or not connected at all. ``cause``,
+    ``text``, ``fix`` and ``since`` are None unless broken."""
+
+    connector: str
+    status: str
+    cause: str | None = None
+    text: str | None = None
+    fix: str | None = None
+    since: datetime | None = None
+
+
 @dataclass
 class TenantSettingsView:
     """What the admin settings page shows: routing, the Notion connection, the webhook token.
@@ -369,8 +399,9 @@ class TenantSettingsView:
     is the tenant's connection row as stored (None when never connected), ``drive_items``
     what its account can see now (None when the live list failed or was not run),
     ``drive_more`` when more than the first 100 items are shared, and ``drive_problem``
-    the plain words for the failed live check or the row's last error. The GET writes
-    nothing (D-45).
+    the plain words for the failed live check or the row's last error. ``connections``
+    holds each connector's own health (D-55): healthy, or broken with the cause's words,
+    the fix and when it broke. The GET writes nothing (D-45).
     """
 
     default_agent: str | None
@@ -395,6 +426,9 @@ class TenantSettingsView:
     drive_more: bool = False
     drive_problem: str | None = None
     drive_reconnect: bool = False
+    # Each connector's own health (D-55), by connector name: healthy, or broken with the
+    # cause's words, the fix and when it broke. Empty when no checker is wired.
+    connections: list[ConnectionStatus] = field(default_factory=list)
 
 
 def _slack_problem(err: Exception) -> str:
@@ -501,6 +535,7 @@ class ControlPlane:
         start_test_run: Callable[[str, str], Awaitable[None]] | None = None,
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
+        connector_health: ConnectorHealthChecker | None = None,
     ):
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
         self._policies = InMemoryApprovalPolicyStore() if policies is None else policies
@@ -530,6 +565,9 @@ class ControlPlane:
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
+        # Connector health (D-55): the settings page reads it; a reconnect marks a broken
+        # connector healthy. None leaves the page without connection status.
+        self._connector_health = connector_health
         # Agent health is read-only here: the worker's checks write it. None leaves the
         # console without health to show.
         self._health = health
@@ -2115,6 +2153,26 @@ class ControlPlane:
                 drive_more = listing.more
         elif drive_row is not None and drive_row.status == ERROR:
             drive_problem = problem_text(drive_row.last_error)
+        connections: list[ConnectionStatus] = []
+        if self._connector_health is not None:
+            is_connected = {NOTION: connected, DRIVE: drive_row is not None}
+            for connector in CONNECTORS:
+                row = await self._connector_health.store.get(tenant_id, connector)
+                if not is_connected[connector]:
+                    connections.append(ConnectionStatus(connector, NOT_CONNECTED))
+                elif row is not None and row.status == CONNECTOR_BROKEN:
+                    connections.append(
+                        ConnectionStatus(
+                            connector,
+                            row.status,
+                            row.cause,
+                            cause_text(connector, row.cause),
+                            cause_fix(connector, row.cause),
+                            row.since,
+                        )
+                    )
+                else:
+                    connections.append(ConnectionStatus(connector, CONNECTOR_HEALTHY))
         return TenantSettingsView(
             default_agent=config.default_agent,
             channels=dict(config.channels),
@@ -2136,6 +2194,7 @@ class ControlPlane:
             drive_more=drive_more,
             drive_problem=drive_problem,
             drive_reconnect=drive_reconnect,
+            connections=connections,
         )
 
     async def _fresh_config(self, tenant_id: str) -> AgentsConfig | None:
@@ -2266,6 +2325,9 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
+        # A reconnect fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, NOTION)
 
     async def disconnect_notion(
         self, tenant_id: str, actor: str, request_id: str | None = None
@@ -2290,6 +2352,9 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
+        # The connection is gone, so its health goes with it (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, NOTION)
         return True
 
     async def _release_user_credential(self, tenant_id: str, conn: Any) -> str | None:
@@ -2342,30 +2407,33 @@ class ControlPlane:
             # Under the tenant lock: an overlapping attempt that committed first makes
             # this one a no-op, so two clicks record one event.
             existing = await self._drive.get(tenant_id, conn=conn)
-            if (
+            already = (
                 existing is not None
                 and existing.status == CONNECTED
                 and existing.kind == SERVICE_ACCOUNT
                 and existing.service_account_email == email
-            ):
-                return
-            if existing is not None and existing.kind == USER:
-                released = (
-                    existing.service_account_email,
-                    await self._release_user_credential(tenant_id, conn),
-                )
-            await self._drive.connect(tenant_id, email, self._clock(), conn=conn)
-            await self._record(
-                "connector",
-                tenant_id,
-                actor,
-                tool="drive_connect",
-                target=email,
-                request_id=request_id,
-                conn=conn,
             )
+            if not already:
+                if existing is not None and existing.kind == USER:
+                    released = (
+                        existing.service_account_email,
+                        await self._release_user_credential(tenant_id, conn),
+                    )
+                await self._drive.connect(tenant_id, email, self._clock(), conn=conn)
+                await self._record(
+                    "connector",
+                    tenant_id,
+                    actor,
+                    tool="drive_connect",
+                    target=email,
+                    request_id=request_id,
+                    conn=conn,
+                )
         if released is not None:
             await self._revoke_user_token(*released)
+        # A reconnect fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, DRIVE)
 
     async def connect_drive_user(
         self,
@@ -2408,25 +2476,26 @@ class ControlPlane:
                     and existing.kind == USER
                     and existing.service_account_email.lower() == grant.email.lower()
                 )
-                if same and existing.status == CONNECTED and old == grant.refresh_token:
-                    return  # the same sign-in again: a retry or an overlapping callback
-                await self._credentials.store_with_current_key(
-                    tenant_id, GOOGLE_USER, grant.refresh_token, conn=conn
-                )
-                await self._drive.connect(
-                    tenant_id, grant.email, self._clock(), conn=conn, kind=USER
-                )
-                await self._record(
-                    "connector",
-                    tenant_id,
-                    actor,
-                    tool="drive_connect",
-                    target=grant.email,
-                    request_id=request_id,
-                    conn=conn,
-                )
-                if old is not None and old != grant.refresh_token:
-                    replaced = (existing.service_account_email, old)
+                # The same sign-in again (a retry or an overlapping callback) stores one
+                # credential and records nothing again.
+                if not (same and existing.status == CONNECTED and old == grant.refresh_token):
+                    await self._credentials.store_with_current_key(
+                        tenant_id, GOOGLE_USER, grant.refresh_token, conn=conn
+                    )
+                    await self._drive.connect(
+                        tenant_id, grant.email, self._clock(), conn=conn, kind=USER
+                    )
+                    await self._record(
+                        "connector",
+                        tenant_id,
+                        actor,
+                        tool="drive_connect",
+                        target=grant.email,
+                        request_id=request_id,
+                        conn=conn,
+                    )
+                    if old is not None and old != grant.refresh_token:
+                        replaced = (existing.service_account_email, old)
         except (_AddressTaken, UniqueViolation):
             # Another organisation's address (also when it won an overlapping callback):
             # the sign-in just obtained is not kept, so it is not left valid at Google.
@@ -2436,6 +2505,9 @@ class ControlPlane:
             ) from None
         if replaced is not None:
             await self._revoke_user_token(*replaced)
+        # A new sign-in fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, DRIVE)
 
     async def disconnect_drive(
         self, tenant_id: str, actor: str, request_id: str | None = None
@@ -2489,6 +2561,9 @@ class ControlPlane:
             )
         if released is not None:
             await self._revoke_user_token(*released)
+        # The connection is gone, so its health goes with it (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, DRIVE)
         return True
 
     # --- Drive grants (the picker) ----------------------------------------------------

@@ -6,23 +6,37 @@ its ON CONFLICT and paging clauses, and asserts what a caller would see.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
+from notion_client.errors import APIResponseError
 from psycopg import errors
 
 from agentos.audience_pauses import PostgresPauseStore
+from agentos.audit import PostgresAuditStore
+from agentos.connector_health import (
+    BROKEN,
+    ConnectorHealth,
+    ConnectorHealthChecker,
+    PostgresConnectorHealthStore,
+)
 from agentos.credentials import PostgresCredentialStore
 from agentos.drive_connections import SERVICE_ACCOUNT, USER, PostgresDriveConnectionStore
 from agentos.knowledge.store import PostgresKnowledgeStore
+from agentos.members import PostgresMemberStore
 from agentos.models import AuditEvent
 from agentos.sessions import PostgresSessionStore
+from agentos.slack_client import FakeSlack
 from agentos.stores import (
     PostgresExternalWriteStore,
+    PostgresIdempotencyStore,
     tenant_transaction,
 )
 from agentos.switches import PostgresSwitchStore
+from agentos.unit_of_work import PostgresUnitOfWork
 from tests.pg.conftest import TestDatabase
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -180,3 +194,57 @@ async def test_the_database_refuses_a_credential_kind_the_code_does_not_store(
     """Fails if migration 043 widened the credential kind check beyond the one new kind."""
     with pytest.raises(errors.CheckViolation):
         await PostgresCredentialStore(pool).put(tenant, kind, b"\x01x", 1)
+
+
+async def test_overlapping_connector_breaks_make_one_transition_in_postgres(pool, tenant: str):
+    """Fails if the connector_health audit kind is refused by the audit table (the whole
+    transition rolls back), or two checks that find the same break overlap and write two
+    audit rows or tell the admin twice."""
+    ticks = iter(range(1, 100))
+    slack = FakeSlack()
+
+    async def slack_for(tenant_id):
+        return slack
+
+    async def admins_for(tenant_id):
+        return ("U_ADMIN",)
+
+    checker = ConnectorHealthChecker(
+        PostgresConnectorHealthStore(pool),
+        PostgresAuditStore(pool),
+        PostgresIdempotencyStore(pool),
+        PostgresMemberStore(pool),
+        slack_for=slack_for,
+        admins_for=admins_for,
+        uow=PostgresUnitOfWork(pool),
+        clock=lambda: NOW + timedelta(seconds=next(ticks)),
+    )
+    lost = APIResponseError("unauthorized", 401, "unauthorized", httpx.Headers(), "", None, None)
+
+    await asyncio.gather(*(checker.note_error(tenant, "notion", lost) for _ in range(4)))
+    await checker.mark_healthy(tenant, "notion")  # settle: a later observable transition
+
+    events = [
+        e for e in await PostgresAuditStore(pool).list(tenant) if e.kind == "connector_health"
+    ]
+    assert sorted((e.tool, e.target) for e in events) == [
+        ("broken", "notion"),
+        ("healthy", "notion"),
+    ]
+    texts = [kw["text"] for name, kw in slack.calls if name == "post_message"]
+    assert sum("no longer accepts" in t for t in texts) == 1
+    assert sum("connected again" in t for t in texts) == 1
+
+
+async def test_two_overlapping_connector_health_records_report_one_transition(pool, tenant: str):
+    """Fails if two checks that record the same break at once both report a transition (two
+    audit rows and two notices follow)."""
+    store = PostgresConnectorHealthStore(pool)
+    rows = [
+        ConnectorHealth(tenant, "drive", BROKEN, "sign_in_lost", NOW + timedelta(seconds=n), NOW)
+        for n in range(1, 5)
+    ]
+
+    changed = await asyncio.gather(*(store.record(row) for row in rows))
+
+    assert sorted(changed) == [False, False, False, True]

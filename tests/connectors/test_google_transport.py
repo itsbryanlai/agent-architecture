@@ -150,6 +150,7 @@ def client_with(handler, deployment_key, clock=None, token_status: int = 200):
         ("bad request", "refused"),
         ("connection lost", "unavailable"),
         ("key refused", "invalid_key"),
+        ("token server down", "unavailable"),
     ],
     ids=[
         "created",
@@ -159,13 +160,15 @@ def client_with(handler, deployment_key, clock=None, token_status: int = 200):
         "bad-request",
         "connection-lost",
         "key-refused",
+        "token-server-down",
     ],
 )
 async def test_create_account_sends_the_id_and_maps_googles_answers(case, code, deployment_key):
     """Fails if create does not POST the account ID to the project, a 409 does not find
     the existing account, a 409 whose get answers 404 does not read as recently deleted,
-    or a refusal, a bad request, a lost connection or a refused deployment key comes
-    back as anything but a GoogleError with its code."""
+    or a refusal, a bad request, a lost connection, a refused deployment key or a token
+    server fault (a retryable refresh failure) comes back as anything but a GoogleError
+    with its code."""
 
     def handler(request):
         if request.method == "POST" and request.path_url == CREATE_PATH:
@@ -185,7 +188,9 @@ async def test_create_account_sends_the_id_and_maps_googles_answers(case, code, 
         return reply(request, 404, {"error": {"status": "NOT_FOUND"}})
 
     client, sent = client_with(
-        handler, deployment_key, token_status=400 if case == "key refused" else 200
+        handler,
+        deployment_key,
+        token_status={"key refused": 400, "token server down": 503}.get(case, 200),
     )
     if code is None:
         assert await client.ensure_account(ACCOUNT_ID) == EMAIL
@@ -1771,15 +1776,18 @@ def user_client_with(handler, deployment_key, clock, *, oauth=True, stored=None)
 
 
 @pytest.mark.parametrize(
-    "case", ["mints and caches", "sign-in lost", "no oauth client"], ids=["caches", "lost", "unset"]
+    "case",
+    ["mints and caches", "sign-in lost", "no oauth client", "client rejected"],
+    ids=["caches", "lost", "unset", "client-rejected"],
 )
 async def test_an_agent_users_token_is_traded_from_its_refresh_token_until_google_refuses_it(
     case, deployment_key
 ):
     """Fails if the user's access token is not traded at Google's token endpoint with its
     refresh token and the OAuth client, is traded again before it expires or not again after,
-    a revoked sign-in (invalid_grant) is not a final reconnect_needed error, or a process with
-    no OAuth client asks the admin to sign in again instead of naming the deployment."""
+    a revoked sign-in (invalid_grant) is not a final reconnect_needed error, a rejected OAuth
+    client (invalid_client) asks the admin to sign in again, or a process with no OAuth client
+    asks the admin to sign in again instead of naming the deployment."""
     clock = Clock()
     clock.now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
 
@@ -1787,6 +1795,8 @@ async def test_an_agent_users_token_is_traded_from_its_refresh_token_until_googl
         if request.url.startswith(TOKEN_URI):
             if case == "sign-in lost":
                 return reply(request, 400, {"error": "invalid_grant"})
+            if case == "client rejected":
+                return reply(request, 401, {"error": "invalid_client"})
             return reply(request, 200, {"access_token": "user-access", "expires_in": 3600})
         return reply(request, 200, {"files": [], "drives": []})
 
@@ -1798,6 +1808,13 @@ async def test_an_agent_users_token_is_traded_from_its_refresh_token_until_googl
                 (
                     "The agent's Google account needs to sign in again: an admin can do it on "
                     "Settings."
+                ),
+            ),
+            "client rejected": (
+                "oauth_client_rejected",
+                (
+                    "Google does not accept this deployment's sign-in client: ask whoever "
+                    "runs it to check the Google sign-in setup."
                 ),
             ),
             "no oauth client": (

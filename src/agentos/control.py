@@ -85,7 +85,11 @@ requester filed may then run without a card (D-43). An admin connects the tenant
 Google Drive (``connect_drive``): the deployment's Google service account creates one
 service account per tenant, and the connection row and its ``connector`` event commit
 together (``drive_connect``); ``disconnect_drive`` deletes the account at Google and the
-row (D-45). No key is stored per tenant.
+row (D-45). No key is stored per tenant. Where the customer wants the agent to be a real
+user in their Workspace, an admin signs in once as that user (``connect_drive_user``): the
+refresh token is stored encrypted as the ``google_user`` credential with the connection row
+(kind ``user``) and the same ``drive_connect`` event; switching back is ``connect_drive``,
+which removes and revokes the token and keeps the service account (D-53).
 
 Grants. The grant check (``check_version_grants``) gives an admin the full report: the live
 title and parent of each granted object, the creator's label and any mismatch, and the
@@ -114,6 +118,7 @@ decide a change (the count of admins before a demotion) are made inside the unit
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -122,6 +127,7 @@ from decimal import Decimal
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
+from psycopg.errors import UniqueViolation
 
 from agentos import ids
 from agentos.access_diff import AccessDiff, WideningNotAcknowledged, diff_access
@@ -180,38 +186,54 @@ from agentos.config import (
     TenantsConfig,
     agent_definition,
     channel_audience_problems,
+    effective_actions,
     read_secret,
+)
+from agentos.connector_health import (
+    BROKEN as CONNECTOR_BROKEN,
+)
+from agentos.connector_health import (
+    HEALTHY as CONNECTOR_HEALTHY,
+)
+from agentos.connector_health import (
+    ConnectorHealthChecker,
+    cause_fix,
+    cause_text,
 )
 from agentos.connectors.drive import (
     SHARED_DRIVE_FOLDER_TEXT,
     DriveReader,
     heading_duplicated_text,
-    heading_level,
     heading_matches,
     heading_missing_text,
+    marker_signature,
     section_plain_error,
     template_blank_names,
 )
 from agentos.connectors.google_iam import (
     MIME_DOC,
     MIME_FOLDER,
+    DriveFile,
     DriveItem,
     DriveListing,
     GoogleAccounts,
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import low_risk_actions
+from agentos.connectors.manifest import TOOLS, low_risk_actions
 from agentos.connectors.notion import normalize_id
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
-from agentos.credentials import CREATOR_USER_ID_PATTERN, NOTION, TenantCredentials
+from agentos.credentials import CREATOR_USER_ID_PATTERN, GOOGLE_USER, NOTION, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
+    SERVICE_ACCOUNT,
+    USER,
     DriveConnection,
     DriveConnectionStore,
 )
+from agentos.google_signin import GoogleUserGrant
 from agentos.grant_checker import (
     GrantChecker,
     GrantCheckUnavailable,
@@ -241,6 +263,8 @@ from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.switches import (
+    CONNECTORS,
+    DRIVE,
     InMemorySwitchStore,
     SwitchesView,
     SwitchStore,
@@ -274,6 +298,12 @@ from agentos.usage import (
     month_bounds,
     utcnow,
 )
+
+log = logging.getLogger("agentos.control")
+
+
+class _AddressTaken(Exception):
+    """The agent user's address belongs to another tenant's connection."""
 
 
 class Forbidden(Exception):
@@ -328,6 +358,31 @@ class PausedChannel:
     problem: str | None = None
 
 
+@dataclass(frozen=True)
+class ApprovalEntry:
+    """One low-risk action on the Approvals list: the manifest's label and the tenant's policy."""
+
+    label: str
+    policy: str
+
+
+NOT_CONNECTED = "not_connected"
+
+
+@dataclass(frozen=True)
+class ConnectionStatus:
+    """One connector on the Connections list (D-55): healthy, broken with the cause's
+    plain words, the one fix and when it broke, or not connected at all. ``cause``,
+    ``text``, ``fix`` and ``since`` are None unless broken."""
+
+    connector: str
+    status: str
+    cause: str | None = None
+    text: str | None = None
+    fix: str | None = None
+    since: datetime | None = None
+
+
 @dataclass
 class TenantSettingsView:
     """What the admin settings page shows: routing, the Notion connection, the webhook token.
@@ -338,13 +393,15 @@ class TenantSettingsView:
     event. ``notion_env_var`` names the environment variable in use when no credential
     is connected; None when Notion is connected or the tenant has no token at all.
     ``health`` holds the worker's last check of each published agent, by agent ID.
-    ``approvals`` holds the tenant's approval policy for each low-risk action (D-43).
+    ``approvals`` holds, for each low-risk action by name, its manifest label and the tenant's
+    approval policy (D-43).
     ``drive_configured`` is False on a deployment without the Google settings; ``drive``
     is the tenant's connection row as stored (None when never connected), ``drive_items``
     what its account can see now (None when the live list failed or was not run),
     ``drive_more`` when more than the first 100 items are shared, and ``drive_problem``
-    the plain words for the failed live check or the row's last error. The GET writes
-    nothing (D-45).
+    the plain words for the failed live check or the row's last error. ``connections``
+    holds each connector's own health (D-55): healthy, or broken with the cause's words,
+    the fix and when it broke. The GET writes nothing (D-45).
     """
 
     default_agent: str | None
@@ -362,12 +419,16 @@ class TenantSettingsView:
     # The tenant's health rows by agent ID; an agent with no row was never checked.
     health: dict[str, AgentHealth] = field(default_factory=dict)
     # The approval policy of each low-risk action, by action name.
-    approvals: dict[str, str] = field(default_factory=dict)
+    approvals: dict[str, ApprovalEntry] = field(default_factory=dict)
     drive_configured: bool = False
     drive: DriveConnection | None = None
     drive_items: list[DriveItem] | None = None
     drive_more: bool = False
     drive_problem: str | None = None
+    drive_reconnect: bool = False
+    # Each connector's own health (D-55), by connector name: healthy, or broken with the
+    # cause's words, the fix and when it broke. Empty when no checker is wired.
+    connections: list[ConnectionStatus] = field(default_factory=list)
 
 
 def _slack_problem(err: Exception) -> str:
@@ -430,6 +491,21 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     return ids_
 
 
+@dataclass(frozen=True)
+class DriveLocation:
+    """Where the Drive picker is: a file or folder, or a shared drive's root (a drive is
+    read with ``drives.get``, so it carries no parents and no ``drive_id``)."""
+
+    file: DriveFile
+    shared_drive: bool
+
+    @property
+    def up(self) -> str:
+        """The ID of the folder this one sits in (its first parent), empty at a shared
+        drive's root: the picker's Up link, with no further walk."""
+        return "" if self.shared_drive or not self.file.parents else self.file.parents[0]
+
+
 class ControlPlane:
     def __init__(
         self,
@@ -459,6 +535,7 @@ class ControlPlane:
         start_test_run: Callable[[str, str], Awaitable[None]] | None = None,
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
+        connector_health: ConnectorHealthChecker | None = None,
     ):
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
         self._policies = InMemoryApprovalPolicyStore() if policies is None else policies
@@ -488,6 +565,9 @@ class ControlPlane:
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
+        # Connector health (D-55): the settings page reads it; a reconnect marks a broken
+        # connector healthy. None leaves the page without connection status.
+        self._connector_health = connector_health
         # Agent health is read-only here: the worker's checks write it. None leaves the
         # console without health to show.
         self._health = health
@@ -994,8 +1074,14 @@ class ControlPlane:
         definition: dict[str, Any],
         request_id: str | None = None,
     ) -> AgentVersionRecord:
-        """Create an agent as version 1, a draft, with the actor as its creator."""
+        """Create an agent as version 1, a draft, with the actor as its creator.
+
+        A definition with no ``actions``, or a null one, starts with none: nothing is on until
+        the creator chooses it (D-52).
+        """
         await self._require_role(tenant_id, actor, ADMIN, CREATOR)
+        if definition.get("actions") is None:
+            definition = {**definition, "actions": []}
         async with self._uow.begin(tenant_id) as conn:
             record = await self._agents.create_agent(
                 tenant_id, agent_id, definition, actor, conn=conn
@@ -1047,6 +1133,19 @@ class ControlPlane:
                 await self._test_sets.copy_cases(
                     tenant_id, agent_id, source, record.version, conn=conn
                 )
+            if record.agent().actions is None:
+                # A copy of a version that predates actions: it gets the explicit list of what
+                # that version offers, so editing never drops an ability silently (D-52).
+                record = await self._agents.replace_draft(
+                    tenant_id,
+                    agent_id,
+                    record.version,
+                    {
+                        **record.definition,
+                        "actions": sorted(effective_actions(record.agent())),
+                    },
+                    conn=conn,
+                )
             await self._record(
                 "agent_draft", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -1062,9 +1161,40 @@ class ControlPlane:
         request_id: str | None = None,
     ) -> AgentVersionRecord:
         await self._require_editor(tenant_id, actor, agent_id)
+        if definition.get("actions") is None:
+            # Only the YAML tenant file and stored versions may leave it out (D-52): an edit
+            # that drops the line would turn a chosen list into "everything the grants allow".
+            raise ConfigError(
+                "Keep the actions line: list what this agent may do, or [] for nothing."
+            )
         async with self._uow.begin(tenant_id) as conn:
             record = await self._agents.replace_draft(
                 tenant_id, agent_id, version, definition, conn=conn
+            )
+            await self._record(
+                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
+            )
+        return record
+
+    async def set_draft_actions(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        actions: list[str],
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Set which actions a draft may use, leaving the rest of its definition as it is."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        async with self._uow.begin(tenant_id) as conn:
+            # Read and replaced under the store's lock, so an edit made meanwhile is kept.
+            record = await self._agents.update_draft(
+                tenant_id,
+                agent_id,
+                version,
+                lambda current: {**current, "actions": sorted(set(actions))},
+                conn=conn,
             )
             await self._record(
                 "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
@@ -1090,19 +1220,22 @@ class ControlPlane:
         # together — the hash the admin reviews covers them.
         columns = await self._sheet_columns(tenant_id, agent_id, version)
         template_reads = await self._template_reads(tenant_id, agent_id, version)
-        await self._section_reads(tenant_id, agent_id, version)
+        markers = await self._section_reads(tenant_id, agent_id, version)
         async with self._uow.begin(tenant_id) as conn:
-            if columns is not None or template_reads is not None:
+            if columns is not None or template_reads is not None or markers is not None:
                 fresh = await self._agents.get_version(tenant_id, agent_id, version, conn=conn)
                 if fresh is not None and fresh.status == "draft":
                     definition = agent_definition(fresh.agent())
                     drive_block = definition.get("grants", {}).get("drive", {})
                     for entry in drive_block.get("sheets", []):
                         if columns is not None and entry["id"] in columns:
-                            entry["columns"] = columns[entry["id"]]
+                            entry.update(columns[entry["id"]])
                     for entry in drive_block.get("templates", []):
                         if template_reads is not None and entry["id"] in template_reads:
                             entry.update(template_reads[entry["id"]])
+                    for entry in drive_block.get("sections", []):
+                        if markers is not None and entry["id"] in markers:
+                            entry["marker"] = markers[entry["id"]]
                     await self._agents.replace_draft(
                         tenant_id, agent_id, version, definition, conn=conn
                     )
@@ -1114,9 +1247,11 @@ class ControlPlane:
 
     async def _sheet_columns(
         self, tenant_id: str, agent_id: str, version: int
-    ) -> dict[str, list[str]] | None:
-        """Each granted sheet's live header row by sheet ID, or None when there is nothing
-        to read (no sheet grant, or not a draft).
+    ) -> dict[str, dict[str, Any]] | None:
+        """Each granted sheet's live header by sheet ID — its columns and where they start
+        (``header_row``, ``first_column``) — or None when there is nothing to read (no sheet
+        grant, or not a draft). The header is the first row in the tab's first 20 rows with
+        two or more non-empty cells, wherever it starts (D-48).
 
         Refuses when Drive is not set up or connected, or a sheet's header cannot be read,
         does not fit the card and the Edit form, or repeats a column name (D-48). The write
@@ -1135,7 +1270,7 @@ class ControlPlane:
         if row is None:
             raise ConfigError("Google Drive is not connected for this organisation")
         reader = DriveReader(self._google, row.service_account_email)
-        columns: dict[str, list[str]] = {}
+        columns: dict[str, dict[str, Any]] = {}
         for grant in sheets:
             try:
                 tab = await reader.read_sheet(grant.id, grant.tab, header_only=True)
@@ -1150,7 +1285,8 @@ class ControlPlane:
                 )
             if any(not name.strip() for name in header):
                 raise ConfigError(
-                    f"the header row of sheet '{grant.name}' has an empty column name"
+                    f"The header row of '{grant.tab}' in '{grant.name}' has an empty column; "
+                    "give every column a name"
                 )
             duplicates = [name for i, name in enumerate(header) if name in header[:i]]
             if duplicates:
@@ -1165,7 +1301,11 @@ class ControlPlane:
                     f"a column name of sheet '{grant.name}' is longer than "
                     f"{MAX_COLUMN_NAME} characters"
                 )
-            columns[grant.id] = header
+            columns[grant.id] = {
+                "columns": header,
+                "header_row": tab.header_row,
+                "first_column": tab.first_column,
+            }
         return columns
 
     async def _template_reads(
@@ -1203,10 +1343,10 @@ class ControlPlane:
             if file.mime_type != MIME_DOC or file.trashed:
                 raise ConfigError(f"template '{grant.name}' must be a Google Doc")
             try:
-                sections = await reader.export_file(grant.id, MIME_DOC)
+                text = await reader.read_template_text(grant.id)
             except GoogleError as err:
                 raise ConfigError(f"could not read the template '{grant.name}': {err}") from err
-            names = list(template_blank_names("\n".join(s.text for s in sections)))
+            names = list(template_blank_names(text))
             if len(names) > MAX_TEMPLATE_BLANKS:
                 raise ConfigError(
                     f"template '{grant.name}' has more than {MAX_TEMPLATE_BLANKS} blanks"
@@ -1225,26 +1365,32 @@ class ControlPlane:
             reads[grant.id] = {"blanks": names, "drive_id": folder.drive_id}
         return reads
 
-    async def _section_reads(self, tenant_id: str, agent_id: str, version: int) -> None:
+    async def _section_reads(
+        self, tenant_id: str, agent_id: str, version: int
+    ) -> dict[str, str] | None:
         """Check each granted section's heading exists exactly once in its Doc and the section
-        is plain paragraphs (D-50), reading the Doc's metadata (``files.get``) and its body
-        (``documents.get``). The creator names the heading; submit verifies it so the admin
-        reviews a section the agent can actually replace. Refuses when Drive is not set up or
-        connected, the Doc is not an untrashed Google Doc, the heading is missing or appears more
-        than once, or the section holds a table or image. Nothing is merged: the heading is the
-        creator's, frozen as typed (stripped of surrounding whitespace at parse)."""
+        holds only text, horizontal lines and tables (D-50), reading the Doc's metadata
+        (``files.get``) and its body (``documents.get``). The creator names the heading; submit
+        verifies it so the admin reviews a section the agent can actually replace, and records
+        the style signature of the line that carries it (a heading style, or a normal line
+        wholly bold, underlined or in capitals) by section ID, so a line that later changes
+        style no longer marks the section. Refuses when Drive is not set up or connected, the
+        Doc is not an untrashed Google Doc, the heading is missing or appears more than once, or
+        the section holds an image. The heading is the creator's, frozen as typed (stripped of
+        surrounding whitespace at parse). None when there is nothing to read."""
         record = await self._agents.get_version(tenant_id, agent_id, version)
         if record is None or record.status != "draft":
-            return
+            return None
         sections = [g for g in record.agent().grants.drive if g.kind == "section"]
         if not sections:
-            return
+            return None
         if self._drive is None or self._google is None:
             raise ConfigError("Google Drive is not set up on this deployment")
         row = await self._drive.get(tenant_id)
         if row is None:
             raise ConfigError("Google Drive is not connected for this organisation")
         reader = DriveReader(self._google, row.service_account_email)
+        markers: dict[str, str] = {}
         for grant in sections:
             try:
                 file = await reader.get_file(grant.doc_id)
@@ -1263,6 +1409,8 @@ class ControlPlane:
                 raise ConfigError(heading_duplicated_text(grant.heading, grant.name))
             if error := section_plain_error(doc, grant.heading, matches[0]):
                 raise ConfigError(error)
+            markers[grant.id] = marker_signature(doc.paragraphs[matches[0]]) or ""
+        return markers
 
     async def _check_template_folders(self, tenant_id: str, agent: AgentVersion) -> None:
         """Refuse a publish whose template destination folder is not in a shared drive (D-49).
@@ -1980,13 +2128,17 @@ class ControlPlane:
             else {h.agent_id: h for h in await self._health.list(tenant_id)}
         )
         approvals = {
-            action: await self._policies.get(tenant_id, action) for action in low_risk_actions()
+            action: ApprovalEntry(
+                TOOLS[action].label or action, await self._policies.get(tenant_id, action)
+            )
+            for action in low_risk_actions()
         }
         drive_configured = self._drive is not None and self._google is not None
         drive_row = None if self._drive is None else await self._drive.get(tenant_id)
         drive_items: list[DriveItem] | None = None
         drive_more = False
         drive_problem: str | None = None
+        drive_reconnect = False
         if drive_row is not None and self._google is not None:
             # A read of Google for this view only: its outcome is shown, never stored.
             # The row's status is written by connect and disconnect; a later check
@@ -1995,11 +2147,32 @@ class ControlPlane:
                 listing = await self._google.list_shared(drive_row.service_account_email)
             except GoogleError as err:
                 drive_problem = str(err)
+                drive_reconnect = err.code == "reconnect_needed"
             else:
                 drive_items = listing.items
                 drive_more = listing.more
         elif drive_row is not None and drive_row.status == ERROR:
             drive_problem = problem_text(drive_row.last_error)
+        connections: list[ConnectionStatus] = []
+        if self._connector_health is not None:
+            is_connected = {NOTION: connected, DRIVE: drive_row is not None}
+            for connector in CONNECTORS:
+                row = await self._connector_health.store.get(tenant_id, connector)
+                if not is_connected[connector]:
+                    connections.append(ConnectionStatus(connector, NOT_CONNECTED))
+                elif row is not None and row.status == CONNECTOR_BROKEN:
+                    connections.append(
+                        ConnectionStatus(
+                            connector,
+                            row.status,
+                            row.cause,
+                            cause_text(connector, row.cause),
+                            cause_fix(connector, row.cause),
+                            row.since,
+                        )
+                    )
+                else:
+                    connections.append(ConnectionStatus(connector, CONNECTOR_HEALTHY))
         return TenantSettingsView(
             default_agent=config.default_agent,
             channels=dict(config.channels),
@@ -2020,6 +2193,8 @@ class ControlPlane:
             drive_items=drive_items,
             drive_more=drive_more,
             drive_problem=drive_problem,
+            drive_reconnect=drive_reconnect,
+            connections=connections,
         )
 
     async def _fresh_config(self, tenant_id: str) -> AgentsConfig | None:
@@ -2094,7 +2269,7 @@ class ControlPlane:
     ) -> None:
         """Set the tenant's approval policy for one low-risk action. Only an admin.
 
-        The action must be one the manifests mark low-risk (a comment action), and
+        The action must be one the manifests mark low-risk (a comment or a suggested edit), and
         the policy one of the two the store holds. Setting what is already in force
         changes nothing and records nothing; a real change and its ``policy_change``
         event commit in one unit of work, with the admin's identity.
@@ -2150,6 +2325,9 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
+        # A reconnect fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, NOTION)
 
     async def disconnect_notion(
         self, tenant_id: str, actor: str, request_id: str | None = None
@@ -2174,7 +2352,32 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
+        # The connection is gone, so its health goes with it (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, NOTION)
         return True
+
+    async def _release_user_credential(self, tenant_id: str, conn: Any) -> str | None:
+        """Delete the tenant's stored agent-user token in the caller's unit of work and
+        return it, so the caller can revoke it at Google once the change has committed.
+        None when there was none or it cannot be read."""
+        if self._credentials is None:
+            return None
+        try:
+            token = await self._credentials.google_user_token(tenant_id)
+        except ConfigError:
+            token = None
+        await self._credentials.delete(tenant_id, GOOGLE_USER, conn=conn)
+        return token
+
+    async def _revoke_user_token(self, email: str, token: str | None) -> None:
+        """Best effort: a failed revoke never blocks the change that already committed."""
+        if token is None or self._google is None:
+            return
+        try:
+            await self._google.revoke_user(email, token)
+        except Exception as err:  # noqa: BLE001 - the change stands even if Google refuses
+            log.warning("google user token not revoked error_type=%s", type(err).__name__)
 
     async def connect_drive(
         self, tenant_id: str, actor: str, request_id: str | None = None
@@ -2190,31 +2393,121 @@ class ControlPlane:
         commit in one unit of work after the call succeeds. A tenant already connected to
         the same account changes nothing and records nothing; a reconnect after an error
         records again. No key is created or stored for the tenant.
+
+        Switching back from the agent's own Google user replaces the row, deletes the
+        stored user token and revokes it at Google (best effort, after the commit); the
+        service account was kept at Google, so it is found, not created anew (D-53).
         """
         await self._require_role(tenant_id, actor, ADMIN)
         if self._drive is None or self._google is None:
             raise ConfigError("Google Drive is not set up on this deployment")
+        released: tuple[str, str | None] | None = None
         async with self._uow.begin(tenant_id) as conn:
             email = await self._google.ensure_account(ids.drive_account_id(tenant_id))
             # Under the tenant lock: an overlapping attempt that committed first makes
             # this one a no-op, so two clicks record one event.
             existing = await self._drive.get(tenant_id, conn=conn)
-            if (
+            already = (
                 existing is not None
                 and existing.status == CONNECTED
+                and existing.kind == SERVICE_ACCOUNT
                 and existing.service_account_email == email
-            ):
-                return
-            await self._drive.connect(tenant_id, email, self._clock(), conn=conn)
-            await self._record(
-                "connector",
-                tenant_id,
-                actor,
-                tool="drive_connect",
-                target=email,
-                request_id=request_id,
-                conn=conn,
             )
+            if not already:
+                if existing is not None and existing.kind == USER:
+                    released = (
+                        existing.service_account_email,
+                        await self._release_user_credential(tenant_id, conn),
+                    )
+                await self._drive.connect(tenant_id, email, self._clock(), conn=conn)
+                await self._record(
+                    "connector",
+                    tenant_id,
+                    actor,
+                    tool="drive_connect",
+                    target=email,
+                    request_id=request_id,
+                    conn=conn,
+                )
+        if released is not None:
+            await self._revoke_user_token(*released)
+        # A reconnect fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, DRIVE)
+
+    async def connect_drive_user(
+        self,
+        tenant_id: str,
+        actor: str,
+        grant: GoogleUserGrant,
+        request_id: str | None = None,
+    ) -> None:
+        """Connect Drive as the agent's own Google user (D-53). Only an admin.
+
+        The refresh token (stored encrypted as the ``google_user`` credential), the
+        connection row (kind ``user``, the user's address) and the ``connector`` event
+        (``drive_connect``, the address as target) commit in one unit of work under the
+        tenant lock. The same sign-in again (a retry after a lost response, or an
+        overlapping callback) leaves one credential and one row and records nothing again;
+        a new sign-in for the same address replaces the token and records again (it is a
+        credential change), as does a reconnect after an error. An address another tenant
+        uses is refused, also when that tenant wins a race for it, and the sign-in just
+        obtained is revoked. The service account, if one was connected, is kept at Google.
+        A replaced token is revoked after the commit, best effort.
+        """
+        await self._require_role(tenant_id, actor, ADMIN)
+        if self._drive is None or self._google is None or self._credentials is None:
+            raise ConfigError("Signing in as the agent's Google account is not set up")
+        replaced: tuple[str, str] | None = None
+        try:
+            async with self._uow.begin(tenant_id) as conn:
+                owner = await self._drive.tenant_for_user_email(grant.email)
+                if owner is not None and owner != tenant_id:
+                    raise _AddressTaken
+                existing = await self._drive.get(tenant_id, conn=conn)
+                old = None
+                if existing is not None and existing.kind == USER:
+                    try:
+                        old = await self._credentials.google_user_token(tenant_id)
+                    except ConfigError:
+                        old = None
+                same = (
+                    existing is not None
+                    and existing.kind == USER
+                    and existing.service_account_email.lower() == grant.email.lower()
+                )
+                # The same sign-in again (a retry or an overlapping callback) stores one
+                # credential and records nothing again.
+                if not (same and existing.status == CONNECTED and old == grant.refresh_token):
+                    await self._credentials.store_with_current_key(
+                        tenant_id, GOOGLE_USER, grant.refresh_token, conn=conn
+                    )
+                    await self._drive.connect(
+                        tenant_id, grant.email, self._clock(), conn=conn, kind=USER
+                    )
+                    await self._record(
+                        "connector",
+                        tenant_id,
+                        actor,
+                        tool="drive_connect",
+                        target=grant.email,
+                        request_id=request_id,
+                        conn=conn,
+                    )
+                    if old is not None and old != grant.refresh_token:
+                        replaced = (existing.service_account_email, old)
+        except (_AddressTaken, UniqueViolation):
+            # Another organisation's address (also when it won an overlapping callback):
+            # the sign-in just obtained is not kept, so it is not left valid at Google.
+            await self._revoke_user_token(grant.email, grant.refresh_token)
+            raise ConfigError(
+                "That Google account is already the agent's account of another organisation."
+            ) from None
+        if replaced is not None:
+            await self._revoke_user_token(*replaced)
+        # A new sign-in fixes a broken connection: mark it healthy at once (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, DRIVE)
 
     async def disconnect_drive(
         self, tenant_id: str, actor: str, request_id: str | None = None
@@ -2229,17 +2522,30 @@ class ControlPlane:
         Google call and the row write, so a connect and a disconnect never interleave; the
         row's deletion and the ``connector`` event (``drive_disconnect``, the account email
         as target) commit in one unit of work.
+
+        A connection to the agent's own Google user (D-53) also removes the stored token
+        and revokes it at Google (best effort, after the commit), and deletes the service
+        account kept from before, if there is one: the row's email is the user's address,
+        never an account to delete.
         """
         await self._require_role(tenant_id, actor, ADMIN)
         if self._drive is None or self._google is None:
             raise ConfigError("Google Drive is not set up on this deployment")
+        released: tuple[str, str | None] | None = None
         async with self._uow.begin(tenant_id) as conn:
             row = await self._drive.get(tenant_id, conn=conn)
-            email = (
-                row.service_account_email
-                if row is not None
-                else self._google.account_email(ids.drive_account_id(tenant_id))
-            )
+            if row is not None and row.kind == USER:
+                email = self._google.account_email(ids.drive_account_id(tenant_id))
+                released = (
+                    row.service_account_email,
+                    await self._release_user_credential(tenant_id, conn),
+                )
+            else:
+                email = (
+                    row.service_account_email
+                    if row is not None
+                    else self._google.account_email(ids.drive_account_id(tenant_id))
+                )
             await self._google.delete_account(email)
             if row is None:
                 return False
@@ -2253,6 +2559,11 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
+        if released is not None:
+            await self._revoke_user_token(*released)
+        # The connection is gone, so its health goes with it (D-55).
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, DRIVE)
         return True
 
     # --- Drive grants (the picker) ----------------------------------------------------
@@ -2268,17 +2579,51 @@ class ControlPlane:
         row = None if self._drive is None else await self._drive.get(tenant_id)
         return configured, row is not None
 
-    async def drive_picker_listing(self, tenant_id: str, actor: Actor) -> DriveListing:
-        """What the workspace's Drive account can see, for the grant picker (the capped D-2
-        list). A read of Google; nothing is stored. Refused when Drive is not set up or not
-        connected."""
+    async def drive_connection_kind(self, tenant_id: str, actor: Actor) -> str | None:
+        """The tenant's Drive connection kind (``service_account`` or ``user``), or None
+        when not connected. Only an admin: Settings words a disconnect by it."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        row = None if self._drive is None else await self._drive.get(tenant_id)
+        return None if row is None else row.kind
+
+    async def _drive_account(self, tenant_id: str, actor: Actor) -> str:
+        """The tenant's Drive account email, for a picker read."""
         await self._require(tenant_id, actor, ADMIN, CREATOR)
         if self._drive is None or self._google is None:
             raise ConfigError("Google Drive is not set up on this deployment")
         row = await self._drive.get(tenant_id)
         if row is None:
             raise ConfigError("Google Drive is not connected for this organisation")
-        return await self._google.list_shared(row.service_account_email)
+        return row.service_account_email
+
+    async def drive_picker_listing(
+        self, tenant_id: str, actor: Actor, folder: str = ""
+    ) -> DriveListing:
+        """What the workspace's Drive account can see, for the grant picker (the capped D-2
+        list): the top level, or one level of ``folder`` (a folder or a shared drive's
+        root). Google refuses a folder the account cannot see. A read of Google; nothing is
+        stored. Refused when Drive is not set up or not connected."""
+        email = await self._drive_account(tenant_id, actor)
+        assert self._google is not None
+        if folder:
+            return await self._google.list_folder(email, folder)
+        return await self._google.list_shared(email)
+
+    async def drive_picker_location(
+        self, tenant_id: str, actor: Actor, folder: str
+    ) -> DriveLocation:
+        """One file, folder or shared drive the account can see, by ID: the picker's
+        current location, and a template re-read before its grant is added. The same two
+        reads the indexer makes: ``drives.get`` first, and a 404 means a file or folder
+        (``files.get``)."""
+        email = await self._drive_account(tenant_id, actor)
+        assert self._google is not None
+        try:
+            return DriveLocation(await self._google.get_drive(email, folder), shared_drive=True)
+        except GoogleError as err:
+            if err.status != 404:
+                raise
+        return DriveLocation(await self._google.get_file(email, folder), shared_drive=False)
 
     async def drive_sheet_tabs(self, tenant_id: str, actor: Actor, file_id: str) -> list[str]:
         """The tab titles of a Sheet shared with the workspace's account, for the picker's
@@ -2306,7 +2651,7 @@ class ControlPlane:
         doc = await self._google.read_doc(row.service_account_email, file_id)
         names: list[str] = []
         for p in doc.paragraphs:
-            if heading_level(p.style) is not None:
+            if marker_signature(p) is not None:
                 name = p.text.strip()
                 if name and name not in names:
                     names.append(name)

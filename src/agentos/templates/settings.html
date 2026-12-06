@@ -71,20 +71,20 @@
 </form>
 
 <h2>Approvals</h2>
-<p class="muted">Every write asks the requester to approve before it runs. Here you can turn approval off for a low-risk action — a comment on an item the requester filed. It then runs without a card, and the thread line says no approval was needed; a comment on anyone else's item, and every other write, still shows its card. The default is requester approval, and each change is recorded in the audit log.</p>
+<p class="muted">Every write asks the requester to approve before it runs. Here you can turn approval off for a low-risk action — a comment on an item the requester filed, or a suggested edit to a section of a Doc, which the Doc's owner still accepts or rejects. It then runs without a card, and the thread line says no approval was needed; a comment on anyone else's item, and every other write, still shows its card. The default is requester approval, and each change is recorded in the audit log.</p>
 <table>
   <tr><th>Action</th><th>Approval</th></tr>
-  {% for action, policy in view.approvals.items() %}
+  {% for action, entry in view.approvals.items() %}
   <tr>
-    <td><code>{{ action }}</code></td>
+    <td>{{ entry.label }}</td>
     <td>
       <form method="post" action="{{ base }}/settings/approvals">
         <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
         <input type="hidden" name="request_id" value="{{ new_token() }}">
         <input type="hidden" name="action" value="{{ action }}">
         <select name="policy">
-          <option value="requester_approval"{% if policy == "requester_approval" %} selected{% endif %}>Requester approval</option>
-          <option value="none"{% if policy == "none" %} selected{% endif %}>No approval</option>
+          <option value="requester_approval"{% if entry.policy == "requester_approval" %} selected{% endif %}>Requester approval</option>
+          <option value="none"{% if entry.policy == "none" %} selected{% endif %}>No approval</option>
         </select>
         <button type="submit">Save</button>
       </form>
@@ -117,6 +117,32 @@
   <tr><td colspan="4" class="muted">No published agents yet.</td></tr>
   {% endfor %}
 </table>
+
+{% if view.connections %}
+<h2>Connections</h2>
+<p class="muted">Each connector's own access, as the worker's last check found it. A broken connection refuses its writes in plain words until a check passes or an admin reconnects below; its reads still run. Read-only here: the cause says what broke and the one thing to do.</p>
+<table>
+  <tr><th>Connector</th><th>Status</th><th>Problem and fix</th><th>Since</th></tr>
+  {% for c in view.connections %}
+  <tr>
+    <td>{{ c.connector | capitalize }}</td>
+    {% if c.status == "broken" %}
+    <td><span class="error">broken</span></td>
+    <td>{{ c.text }} {{ c.fix }}</td>
+    <td>{{ c.since | stamp }}</td>
+    {% elif c.status == "not_connected" %}
+    <td>not connected</td>
+    <td></td>
+    <td></td>
+    {% else %}
+    <td>healthy</td>
+    <td></td>
+    <td></td>
+    {% endif %}
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
 
 <h2>Notion</h2>
 {% if not picker_enabled %}
@@ -168,12 +194,33 @@
 {% elif view.drive is none %}
 <p class="muted">Not connected. Connecting creates this organisation's own Google account in the deployment's project. Share the folders and files your agents should use with its address — that is the whole setup.</p>
 {{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Connect Google Drive", {"request_id": new_token()}) }}
+{% if google_signin_enabled %}
+<p class="muted">Or have the agent be a user in your own Google Workspace (for example <code>it-helper@yourcompany.com</code>). Your Workspace admin creates that user and allows this app first.</p>
+{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in as the agent's Google account") }}
+<p class="muted">Sign in as the agent's account, not as yourself.</p>
+{% endif %}
+{% else %}
+{% if view.drive.kind == "user" %}
+<p>The agent signs in to Google as the Workspace user: <code id="drive-address">{{ view.drive.service_account_email }}</code></p>
 {% else %}
 <p>Share the folders and files your agents should use with: <code id="drive-address">{{ view.drive.service_account_email }}</code></p>
+{% endif %}
 <div class="actions"><button type="button" data-copy="drive-address">Copy address</button></div>
 <p class="muted">Anything shared with this address is available to every agent creator in this workspace; an admin approves each agent before it reads it.</p>
 <p class="muted">Connected {{ view.drive.connected_at | stamp }}. Status: {{ view.drive.status }}{% if view.drive.checked_at %} (last checked {{ view.drive.checked_at | stamp }}){% endif %}.</p>
 {% if view.drive_problem %}<p class="error">{{ view.drive_problem }}</p>{% endif %}
+{% if view.drive.kind == "user" %}
+{% if google_signin_enabled %}
+{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in again as the agent's Google account" if view.drive_reconnect else "Sign in as a different Google account") }}
+<p class="muted">Sign in as the agent's account, not as yourself.</p>
+{% endif %}
+{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Switch back to the built-in address", {"request_id": new_token()}) }}
+<p class="muted">Switching back signs the agent out of this Google account and uses the built-in address again. Share the same files with the new address: the grants stay.</p>
+{% elif google_signin_enabled %}
+<p class="muted">To have the agent be a user in your own Google Workspace instead, create that user (for example <code>it-helper@yourcompany.com</code>), allow this app in your Workspace admin console, then sign in once as that user. Share the same files with the new address: the grants stay.</p>
+{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in as the agent's Google account") }}
+<p class="muted">Sign in as the agent's account, not as yourself.</p>
+{% endif %}
 {% if view.drive_items is not none %}
 {% if view.drive_items %}
 <table>
@@ -188,7 +235,11 @@
 {% if view.drive_more %}<p class="muted">Showing the first 100 items shared with this address.</p>{% endif %}
 {% endif %}
 {{ post_button(base ~ "/settings/drive/disconnect", ctx.csrf, "Disconnect", {"request_id": new_token()}) }}
+{% if view.drive.kind == "user" %}
+<p class="muted">Disconnect signs the agent out of its Google account and removes this connection. Files shared with the address keep their sharing until their owners remove it.</p>
+{% else %}
 <p class="muted">Disconnect deletes the account at Google and removes this connection. Files shared with the address keep their sharing until their owners remove it.</p>
+{% endif %}
 {% endif %}
 <script src="/static/console.js" defer></script>
 {% endblock %}

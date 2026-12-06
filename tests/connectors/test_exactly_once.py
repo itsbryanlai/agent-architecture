@@ -2,6 +2,7 @@
 a Notion item or comment, a nudge's two effects, a Drive comment."""
 
 import asyncio
+import copy
 import dataclasses
 import json
 import uuid
@@ -39,7 +40,6 @@ from tests.helpers.drive import (
     DRIVE_TEMPLATE,
     SECTION_BEFORE,
     SECTION_HEADING,
-    SECTION_PARAGRAPHS,
     SHEET_COLUMNS,
     SHEET_TAB,
     TEMPLATE_BLANKS,
@@ -543,14 +543,27 @@ async def test_a_second_drive_comment_attempt_beside_a_running_one_writes_nothin
 # --- a Drive sheet append (D-48) -------------------------------------------------------
 
 
-async def grant_append_sheet(h):
-    """Publish it-helper with the Roster sheet grant and serve its Q1 tab from the fake."""
+async def grant_append_sheet(h, at_c3: bool = False) -> list[str]:
+    """Publish it-helper with the Roster sheet grant and serve its Q1 tab from the fake:
+    the header in row 1 from column A, or (``at_c3``) under a title from column C. Returns
+    the row a bob append writes, as the new row of the tab."""
+    grant = sheet_grant_block()
+    if at_c3:
+        grant = {**grant, "header_row": 3, "first_column": "C"}
     await republish(
         h.agent_store,
         "it-helper",
-        lambda d: d["grants"].setdefault("drive", {}).update(sheets=[sheet_grant_block()]),
+        lambda d: d["grants"].setdefault("drive", {}).update(sheets=[grant]),
     )
     add_roster_sheet(h.google)
+    if not at_c3:
+        return ["bob", "people"]
+    h.google.set_sheet_rows(
+        DRIVE_SHEET,
+        SHEET_TAB,
+        [["Q1 roster"], [], ["", "", *SHEET_COLUMNS], ["", "", "alice", "engineer"]],
+    )
+    return ["", "", "bob", "people"]
 
 
 def append_spec() -> TaskSpec:
@@ -567,10 +580,12 @@ def append_spec() -> TaskSpec:
     return TaskSpec(ctx, "append_row", payload, NONCE, tool="append_row")
 
 
-async def test_a_drive_append_whose_response_was_lost_is_found_by_the_retry(dharness):
-    """Fails if the retry of a Drive append whose response was lost appends the row a second time."""
+@pytest.mark.parametrize("at_c3", [False, True], ids=["header-at-a1", "header-at-c3"])
+async def test_a_drive_append_whose_response_was_lost_is_found_by_the_retry(dharness, at_c3):
+    """Fails if the retry of a Drive append whose response was lost appends the row a second
+    time, or a header that starts at column C gets its values in the wrong columns."""
     h = dharness
-    await grant_append_sheet(h)
+    landed = await grant_append_sheet(h, at_c3)
     task_id = ids.task_id(TENANT, "drive-append-lost")
     h.google.fail_after_write("append")
     with pytest.raises(GoogleError):
@@ -579,14 +594,15 @@ async def test_a_drive_append_whose_response_was_lost_is_found_by_the_retry(dhar
     await run(h.acts.append_sheet_row, append_spec(), task_id)
 
     rows = h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"]
-    assert len(rows) == 3 and rows[-1] == ["bob", "people"]
+    assert len(rows) == (5 if at_c3 else 3) and rows[-1] == landed
     assert len(h.google.sheet_metadata[DRIVE_SHEET]) == 1
 
 
-async def test_a_second_drive_append_attempt_beside_a_running_one_writes_nothing(dharness):
+@pytest.mark.parametrize("at_c3", [False, True], ids=["header-at-a1", "header-at-c3"])
+async def test_a_second_drive_append_attempt_beside_a_running_one_writes_nothing(dharness, at_c3):
     """Fails if a Drive append attempt starting while another is mid-write appends a second row."""
     h = dharness
-    await grant_append_sheet(h)
+    await grant_append_sheet(h, at_c3)
     task_id = ids.task_id(TENANT, "drive-append-overlap")
     hang = h.google.hang_after_write("append")
     first = asyncio.create_task(run(h.acts.append_sheet_row, append_spec(), task_id))
@@ -600,7 +616,7 @@ async def test_a_second_drive_append_attempt_beside_a_running_one_writes_nothing
 
     assert await run(h.acts.append_sheet_row, append_spec(), task_id) == metadata_id
     rows = h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"]
-    assert len(rows) == 3
+    assert len(rows) == (5 if at_c3 else 3)
     assert len(h.google.sheet_metadata[DRIVE_SHEET]) == 1
 
 
@@ -736,6 +752,43 @@ async def test_a_drive_create_whose_fill_response_was_lost_is_found_filled_by_th
     assert len(h.google.fill_calls) == 1
 
 
+async def test_a_blank_in_a_header_is_filled_and_a_lost_fill_response_still_makes_one_doc(
+    dharness,
+):
+    """Fails if a header blank is left in the new Doc, or the retry of a create whose fill
+    response was lost copies a second Doc or fills again."""
+    h = dharness
+    await grant_create_template(h)
+    h.google.set_drive_segments(DRIVE_TEMPLATE, ["Offer for {{name}}"])
+    task_id = ids.task_id(TENANT, "drive-create-header")
+    h.google.fail_after_write("fill")
+    with pytest.raises(GoogleError):
+        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+
+    await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+
+    [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
+    assert h.google.drive_segments[new_id] == ["Offer for Bob"]
+    assert len(h.google.copy_calls) == 1
+    assert len(h.google.fill_calls) == 1
+
+
+async def test_a_create_whose_fill_leaves_a_header_blank_is_not_reported_done(dharness):
+    """Fails if a create whose fill did not reach a header blank returns the Doc as done."""
+    h = dharness
+    await grant_create_template(h)
+    h.google.set_drive_segments(DRIVE_TEMPLATE, ["Offer for {{name}}"])
+    h.google.fill_reaches_segments = False
+    task_id = ids.task_id(TENANT, "drive-create-header-left")
+
+    with pytest.raises(ApplicationError, match="still has a blank"):
+        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+
+    [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
+    assert h.google.drive_segments[new_id] == ["Offer for {{name}}"]
+    assert len(h.google.copy_calls) == 1
+
+
 # --- a Drive section replace (D-50) ------------------------------------------------------
 
 
@@ -749,30 +802,16 @@ async def grant_section_doc(h):
     add_section_doc(h.google)
 
 
-def replace_spec() -> TaskSpec:
-    from agentos.connectors.drive import heading_matches, section_bounds
-    from agentos.connectors.google_iam import DocParagraph, utf16_len
-
-    paragraphs = []
-    idx = 0
-    for p in SECTION_PARAGRAPHS:
-        end = idx + utf16_len(p["text"])
-        paragraphs.append(DocParagraph(p["text"], p["style"], idx, end))
-        idx = end
-    start, end, _ = section_bounds(
-        tuple(paragraphs), heading_matches(tuple(paragraphs), SECTION_HEADING)[0]
-    )
+def replace_spec(text: str = "The VPN is back up.") -> TaskSpec:
     ctx = TurnContext(TENANT, "it-helper", 1, ALICE, "C_GENERAL", "1700000000.000100", "channel")
     payload = {
         "page_id": DRIVE_SECTION,
         "section_id": DRIVE_SECTION,
         "doc_id": DRIVE_SECTION,
         "heading": SECTION_HEADING,
-        "text": "The VPN is back up.",
+        "text": text,
         "before": SECTION_BEFORE,
         "revision_id": "1",
-        "content_start": start,
-        "content_end": end,
         "item_title": "VPN guide",
         "item_url": f"https://drive.google.com/file/d/{DRIVE_SECTION}",
     }
@@ -817,3 +856,214 @@ async def test_a_second_drive_replace_attempt_beside_a_running_one_writes_nothin
     paras = h.google.docs[DRIVE_SECTION]["paragraphs"]
     assert paras[1]["text"] == "The VPN is back up.\n"
     assert len(h.google.doc_replace_calls) == 1
+
+
+async def test_a_lost_response_after_replacing_a_section_with_a_line_and_a_table_writes_once(
+    dharness,
+):
+    """Fails if the retry of a section replace holding a horizontal line and a table, whose
+    response was lost, writes a second time, or the Doc does not read as approved: the line
+    kept, the table's cells changed in place, the text between them replaced."""
+    h = dharness
+    await grant_section_doc(h)
+    h.google.docs[DRIVE_SECTION]["paragraphs"] = [
+        {"text": "Status\n", "style": "HEADING_1"},
+        {"text": "Intro.\n", "style": "NORMAL_TEXT"},
+        {"text": "\n", "style": "NORMAL_TEXT", "rule": True},
+        {"kind": "table", "rows": [["Item", "Qty"], ["Pens", "2"]]},
+        {"text": "After.\n", "style": "NORMAL_TEXT"},
+        {"text": "Other\n", "style": "HEADING_1"},
+        {"text": "Keep this.\n", "style": "NORMAL_TEXT"},
+    ]
+    text = "New intro.\n---\n| Item | Qty |\n| Pencils | 12 |\nDone."
+    task_id = ids.task_id(TENANT, "drive-replace-shapes")
+    h.google.fail_after_write("replace")
+    with pytest.raises(GoogleError):
+        await run(h.acts.replace_doc_section, replace_spec(text), task_id)
+
+    await run(h.acts.replace_doc_section, replace_spec(text), task_id)
+
+    body = [
+        p["rows"] if p.get("kind") == "table" else "---" if p.get("rule") else p["text"]
+        for p in h.google.docs[DRIVE_SECTION]["paragraphs"]
+    ]
+    assert body == [
+        "Status\n",
+        "New intro.\n",
+        "---",
+        [["Item", "Qty"], ["Pencils", "12"]],
+        "Done.\n",
+        "Other\n",
+        "Keep this.\n",
+    ]
+    assert len(h.google.doc_replace_calls) == 1
+
+
+# --- a suggested edit (D-54) ---------------------------------------------------------------
+
+
+def suggest_spec(text: str = "The VPN is back up.") -> TaskSpec:
+    return dataclasses.replace(replace_spec(text), tool="suggest_edit")
+
+
+async def pending_suggestions(h):
+    """The text the fake Doc shows pending, inserted and deleted, as the inline view lists it."""
+    read = await h.google.read_doc(
+        "agent@x.iam.gserviceaccount.com", DRIVE_SECTION, suggestions=True
+    )
+    return [*read.insertions, *read.deletions]
+
+
+def pending_ids(runs) -> set[str]:
+    return {i for run in runs for i in run.ids}
+
+
+def status_doc(*body: dict) -> list[dict]:
+    """The VPN guide's Status section holding ``body`` and the heading after it."""
+    return [
+        {"text": "Status\n", "style": "HEADING_1"},
+        *body,
+        {"text": "Other\n", "style": "HEADING_1"},
+        {"text": "Keep this.\n", "style": "NORMAL_TEXT"},
+    ]
+
+
+LINE = {"text": "\n", "style": "NORMAL_TEXT", "rule": True}
+SUGGEST_DOCS = [
+    pytest.param(None, "The VPN is back up.", id="plain text"),
+    pytest.param(
+        status_doc(
+            {"text": "Intro.\n", "style": "NORMAL_TEXT"},
+            LINE,
+            {"kind": "table", "rows": [["Item", "Qty"], ["Pens", "2"]]},
+            {"text": "After.\n", "style": "NORMAL_TEXT"},
+        ),
+        "New intro.\n---\n| Item | Qty |\n| Pencils | 12 |\nDone.",
+        id="a line and a table",
+    ),
+    pytest.param(
+        [{"text": "Status\n", "style": "HEADING_1"}],
+        "Hello",
+        id="an empty section at the Doc's end",
+    ),
+    pytest.param(
+        status_doc(
+            {"text": "Intro.\n", "style": "NORMAL_TEXT"},
+            LINE,
+            {"text": "After.\n", "style": "NORMAL_TEXT"},
+        ),
+        "---\nAfter.",
+        id="a deletion only",
+    ),
+]
+
+
+@pytest.mark.parametrize(("paragraphs", "text"), SUGGEST_DOCS)
+async def test_a_suggestion_whose_response_was_lost_is_found_by_the_retry(
+    dharness, paragraphs, text
+):
+    """Fails if the retry of a suggested edit whose response was lost, for a section with a
+    line and a table, an empty section at the Doc's end or a deletion only, makes a second
+    suggestion, does not return the ID of the first, or the Doc's text changes."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+    await grant_section_doc(h)
+    if paragraphs is not None:
+        h.google.docs[DRIVE_SECTION]["paragraphs"] = copy.deepcopy(paragraphs)
+    text_before = copy.deepcopy(h.google.docs[DRIVE_SECTION]["paragraphs"])
+    task_id = ids.task_id(TENANT, "drive-suggest-lost")
+    h.google.fail_after_write("suggest")
+    with pytest.raises(GoogleError):
+        await run(h.acts.replace_doc_section, suggest_spec(text), task_id)
+
+    ref = await run(h.acts.replace_doc_section, suggest_spec(text), task_id)
+
+    assert pending_ids(await pending_suggestions(h)) == {ref}
+    assert h.google.docs[DRIVE_SECTION]["paragraphs"] == text_before
+    assert len(h.google.doc_suggest_calls) == 1
+
+
+async def test_a_retry_after_the_owner_accepted_the_suggestion_is_done_with_no_suggestion(
+    dharness,
+):
+    """Fails if the retry of a suggested edit whose suggestion the owner already accepted makes
+    a second suggestion or names a suggestion that is not there."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+    await grant_section_doc(h)
+    task_id = ids.task_id(TENANT, "drive-suggest-accepted")
+    h.google.fail_after_write("suggest")
+    with pytest.raises(GoogleError):
+        await run(h.acts.replace_doc_section, suggest_spec(), task_id)
+    h.google.accept_suggestions(DRIVE_SECTION)
+
+    ref = await run(h.acts.replace_doc_section, suggest_spec(), task_id)
+
+    assert ref == ""
+    assert h.google.docs[DRIVE_SECTION]["paragraphs"][1]["text"] == "The VPN is back up.\n"
+    assert await pending_suggestions(h) == []
+    assert len(h.google.doc_suggest_calls) == 1
+
+
+PENDING_REFUSAL = (
+    "'Status' in 'VPN guide' already has a suggestion waiting for its owner. "
+    "Ask them to accept or reject it first."
+)
+
+
+@pytest.mark.parametrize(
+    ("paragraphs", "first", "second", "second_spec"),
+    [
+        (SUGGEST_DOCS[2].values[0], "Hello", "Bye", suggest_spec),
+        (SUGGEST_DOCS[3].values[0], "---\nAfter.", "---\nMore.", suggest_spec),
+        (SUGGEST_DOCS[2].values[0], "Hello", "Bye", replace_spec),
+    ],
+    ids=["suggest over an insertion", "suggest over a deletion", "replace over an insertion"],
+)
+async def test_a_write_over_a_section_holding_a_suggestion_is_refused(
+    dharness, paragraphs, first, second, second_spec
+):
+    """Fails if a suggested edit or a replace goes over a section that already holds a pending
+    suggestion, an insertion or a deletion, instead of refusing in plain words with nothing
+    sent."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+    await grant_section_doc(h)
+    h.google.docs[DRIVE_SECTION]["paragraphs"] = copy.deepcopy(paragraphs)
+    await run(
+        h.acts.replace_doc_section,
+        suggest_spec(first),
+        ids.task_id(TENANT, "drive-suggest-first"),
+    )
+
+    with pytest.raises(ApplicationError) as refused:
+        await run(
+            h.acts.replace_doc_section,
+            second_spec(second),
+            ids.task_id(TENANT, "drive-suggest-second"),
+        )
+
+    assert (refused.value.message, refused.value.non_retryable) == (PENDING_REFUSAL, True)
+    assert len(h.google.doc_suggest_calls) == 1 and h.google.doc_replace_calls == []
+
+
+async def test_a_second_suggestion_attempt_beside_a_running_one_suggests_nothing(dharness):
+    """Fails if a suggested edit attempt starting while another is mid-write makes a second
+    suggestion."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+    await grant_section_doc(h)
+    task_id = ids.task_id(TENANT, "drive-suggest-overlap")
+    hang = h.google.hang_after_write("suggest")
+    first = asyncio.create_task(run(h.acts.replace_doc_section, suggest_spec(), task_id))
+    await hang.reached.wait()
+
+    with pytest.raises(ApplicationError) as busy:
+        await run(h.acts.replace_doc_section, suggest_spec(), task_id)
+    assert busy.value.type == "WriteInProgress" and not busy.value.non_retryable
+    hang.release()
+    ref = await first
+
+    assert await run(h.acts.replace_doc_section, suggest_spec(), task_id) == ref
+    assert pending_ids(await pending_suggestions(h)) == {ref}
+    assert len(h.google.doc_suggest_calls) == 1

@@ -511,7 +511,7 @@ INSTALL_AUDIT_KINDS = ("install", "uninstall")
 # An agent's grant check flipping its health: the agent and the version checked.
 HEALTH_AUDIT_KINDS = ("agent_health",)
 # A tenant's Notion workspace connected or disconnected in the console; never the token.
-CONNECTOR_AUDIT_KINDS = ("connector",)
+CONNECTOR_AUDIT_KINDS = ("connector", "connector_health")
 # A tenant's default agent and channel routing, set by an admin in the console.
 TENANT_SETTINGS_AUDIT_KINDS = ("tenant_settings",)
 # A tenant's approval policy for a low-risk action, changed by an admin in the console.

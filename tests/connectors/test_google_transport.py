@@ -4,9 +4,11 @@ error types: one adapter answers the deployment credential refresh and the API c
 from __future__ import annotations
 
 import json
+import secrets
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 import requests
 from cryptography.hazmat.primitives import serialization
@@ -20,18 +22,27 @@ from agentos.connectors.drive import DriveConnector, DriveReader
 from agentos.connectors.google_iam import (
     CLOUD_PLATFORM,
     DRIVE_SCOPES,
+    LIST_CAP,
     MIME_DOC,
     MIME_FOLDER,
     MIME_SHEET,
     MIME_SLIDES,
+    DocEdit,
     DriveFile,
     DriveSection,
     GoogleError,
+    HeaderAt,
     RealGoogleAccounts,
     SheetMetadata,
     SheetTab,
 )
+from agentos.credentials import GOOGLE_USER, InMemoryCredentialStore, TenantCredentials
+from agentos.drive_connections import USER, InMemoryDriveConnectionStore, user_refresh_tokens
+from agentos.google_signin import GoogleSignInConfig, HttpGoogleOAuth
+from tests.conftest import GLOBEX, TENANT
 from tests.helpers.console_harness import Clock
+from tests.helpers.google_oauth import CLIENT_ID
+from tests.helpers.keys import RefreshableKeyStore
 
 PROJECT = "test-project"
 ACCOUNT_ID = "ag-abcdefghijklmnopqrstuvwx"
@@ -139,6 +150,7 @@ def client_with(handler, deployment_key, clock=None, token_status: int = 200):
         ("bad request", "refused"),
         ("connection lost", "unavailable"),
         ("key refused", "invalid_key"),
+        ("token server down", "unavailable"),
     ],
     ids=[
         "created",
@@ -148,13 +160,15 @@ def client_with(handler, deployment_key, clock=None, token_status: int = 200):
         "bad-request",
         "connection-lost",
         "key-refused",
+        "token-server-down",
     ],
 )
 async def test_create_account_sends_the_id_and_maps_googles_answers(case, code, deployment_key):
     """Fails if create does not POST the account ID to the project, a 409 does not find
     the existing account, a 409 whose get answers 404 does not read as recently deleted,
-    or a refusal, a bad request, a lost connection or a refused deployment key comes
-    back as anything but a GoogleError with its code."""
+    or a refusal, a bad request, a lost connection, a refused deployment key or a token
+    server fault (a retryable refresh failure) comes back as anything but a GoogleError
+    with its code."""
 
     def handler(request):
         if request.method == "POST" and request.path_url == CREATE_PATH:
@@ -174,7 +188,9 @@ async def test_create_account_sends_the_id_and_maps_googles_answers(case, code, 
         return reply(request, 404, {"error": {"status": "NOT_FOUND"}})
 
     client, sent = client_with(
-        handler, deployment_key, token_status=400 if case == "key refused" else 200
+        handler,
+        deployment_key,
+        token_status={"key refused": 400, "token server down": 503}.get(case, 200),
     )
     if code is None:
         assert await client.ensure_account(ACCOUNT_ID) == EMAIL
@@ -320,6 +336,47 @@ async def test_listing_mints_a_drive_token_once_and_reuses_it_until_it_expires(d
     clock.advance(minutes=2)  # 13:00, expired
     await client.list_shared(EMAIL)
     assert len([r for r in sent if r.path_url == MINT_PATH]) == 2
+
+
+@pytest.mark.parametrize("is_drive_root", [True, False], ids=["shared-drive-root", "folder"])
+async def test_listing_one_folder_reads_drives_get_first_and_lists_a_drive_root_drive_scoped(
+    is_drive_root, deployment_key
+):
+    """Fails if a shared drive's root is listed without the drive-scoped query, a plain folder
+    (drives.get 404, then files.get) is listed drive-scoped, the level is not ordered folders
+    first, or a full page does not stop at the cap and say there is more."""
+    children = [
+        {"id": f"c{i}", "name": f"n{i}", "mimeType": MIME_DOC, "driveId": "node-1"}
+        for i in range(LIST_CAP)
+    ]
+
+    def handler(request):
+        if request.path_url == MINT_PATH:
+            return reply(request, 200, {"accessToken": "tenant-token", "expireTime": EXPIRES})
+        if request.path_url.startswith("/drive/v3/drives/node-1"):
+            if is_drive_root:
+                return reply(request, 200, {"id": "node-1", "name": "Team drive"})
+            return reply(request, 404, {"error": {"code": 404}})
+        if request.path_url.startswith("/drive/v3/files/node-1"):
+            return reply(request, 200, {"id": "node-1"})
+        return reply(request, 200, {"files": children, "nextPageToken": "more"})
+
+    client, sent = client_with(handler, deployment_key)
+    listing = await client.list_folder(EMAIL, "node-1")
+    assert len(listing.items) == LIST_CAP and listing.more is True
+    assert listing.items[0].drive_id == "node-1"
+    reads = [p for p in (urlsplit(r.url).path for r in sent) if p.startswith("/drive/")]
+    expected = ["/drive/v3/drives/node-1"]
+    expected += [] if is_drive_root else ["/drive/v3/files/node-1"]
+    assert reads == [*expected, "/drive/v3/files"]
+    query = parse_qs(urlsplit(sent[-1].url).query)
+    assert query["q"] == ["'node-1' in parents and trashed=false"]
+    assert query["orderBy"] == ["folder,name"]
+    assert query["pageSize"] == [str(LIST_CAP)]
+    if is_drive_root:
+        assert (query["corpora"], query["driveId"]) == (["drive"], ["node-1"])
+    else:
+        assert "corpora" not in query and "driveId" not in query
 
 
 async def test_a_recreated_account_mints_a_fresh_token(deployment_key):
@@ -825,10 +882,14 @@ async def test_comments_create_and_list_page_with_the_tenant_token_and_map_refus
 # --- the Sheet append write surface (D-48) -----------------------------------------------
 
 
-async def test_append_sends_one_atomic_batchupdate_with_the_row_and_its_metadata(deployment_key):
+@pytest.mark.parametrize(("first_column", "padding"), [("A", 0), ("C", 2)], ids=["a", "c"])
+async def test_append_sends_one_atomic_batchupdate_with_the_row_and_its_metadata(
+    deployment_key, first_column, padding
+):
     """Fails if the append is not one batchUpdate carrying appendCells and
     createDeveloperMetadata on the appended row, with the tenant's token, or the created
-    metadata's ID is not returned."""
+    metadata's ID is not returned, or a header starting in column C gets no empty cells
+    before the row's values."""
 
     def handler(request):
         minted = _mint(request)
@@ -849,7 +910,7 @@ async def test_append_sends_one_atomic_batchupdate_with_the_row_and_its_metadata
 
     client, sent = client_with(handler, deployment_key)
     made = await client.append_sheet_row(
-        EMAIL, "f1", 42, ["bob", "people"], 2, "agentos-write", "hash"
+        EMAIL, "f1", 42, ["bob", "people"], 2, "agentos-write", "hash", first_column
     )
 
     assert made == "7"
@@ -864,7 +925,8 @@ async def test_append_sends_one_atomic_batchupdate_with_the_row_and_its_metadata
             "sheetId": 42,
             "rows": [
                 {
-                    "values": [
+                    "values": [{}] * padding
+                    + [
                         {"userEnteredValue": {"stringValue": "bob"}},
                         {"userEnteredValue": {"stringValue": "people"}},
                     ]
@@ -937,12 +999,15 @@ async def test_metadata_search_posts_the_key_and_value_and_maps_matches(deployme
 
 
 @pytest.mark.parametrize(
-    "case", ["tab", "header only", "missing tab"], ids=["tab", "header-only", "missing-tab"]
+    "case",
+    ["tab", "header only", "recorded place", "missing tab"],
+    ids=["tab", "header-only", "recorded-place", "missing-tab"],
 )
 async def test_read_sheet_returns_the_tabs_id_header_and_data_row_count(deployment_key, case):
     """Fails if the header read asks for every tab instead of the granted one (ranges), asks
-    for more than row 1 on a header check, drops the tab's ID, header or data-row count, or a
-    missing tab reads as anything but a refusal."""
+    for more than the first 20 rows on a scan or more than the recorded span on a check,
+    drops the tab's ID, header or data-row count, or a missing tab reads as anything but a
+    refusal."""
     header_row = {"values": [{"formattedValue": "name"}, {"formattedValue": "role"}]}
     data_row = {"values": [{"formattedValue": "alice"}, {"formattedValue": "eng"}]}
 
@@ -953,7 +1018,7 @@ async def test_read_sheet_returns_the_tabs_id_header_and_data_row_count(deployme
         if request.path_url.startswith("/v4/spreadsheets/f1"):
             query = parse_qs(urlsplit(request.path_url).query)
             # Google answers a ranges read with the asked rows alone.
-            rows = [header_row] if query.get("ranges") == ["'Q1'!1:1"] else [header_row, data_row]
+            rows = [header_row] if query.get("ranges") == ["'Q1'!C3:D3"] else [header_row, data_row]
             return reply(
                 request,
                 200,
@@ -973,8 +1038,13 @@ async def test_read_sheet_returns_the_tabs_id_header_and_data_row_count(deployme
         assert await client.read_sheet(EMAIL, "f1", "Q1") == SheetTab(42, ("name", "role"), 2)
     elif case == "header only":
         assert await client.read_sheet(EMAIL, "f1", "Q1", header_only=True) == SheetTab(
-            42, ("name", "role"), 1
+            42, ("name", "role"), 2
         )
+    elif case == "recorded place":
+        at = HeaderAt(3, "C", 2)
+        assert await client.read_sheet(
+            EMAIL, "f1", "Q1", header_only=True, header_at=at
+        ) == SheetTab(42, ("name", "role"), 1, 3, "C")
     else:
         with pytest.raises(GoogleError) as err:
             await client.read_sheet(EMAIL, "f1", "Q9")
@@ -986,7 +1056,9 @@ async def test_read_sheet_returns_the_tabs_id_header_and_data_row_count(deployme
     if case == "tab":
         assert query["ranges"] == ["'Q1'"]
     elif case == "header only":
-        assert query["ranges"] == ["'Q1'!1:1"]
+        assert query["ranges"] == ["'Q1'!1:20"]
+    elif case == "recorded place":
+        assert query["ranges"] == ["'Q1'!C3:D3"]
     else:
         assert query["ranges"] == ["'Q9'"]
 
@@ -1215,6 +1287,65 @@ async def test_fill_sends_one_batchupdate_of_ordered_literal_replacements(deploy
     }
 
 
+async def test_read_template_text_returns_every_tab_segment_with_the_tenants_token(
+    deployment_key,
+):
+    """Fails if the structural read leaves out a header, a footer, a footnote, a table cell
+    or a child tab, or reads the Doc without the tenant's token and the tabs flag."""
+
+    def para(text):
+        return {"paragraph": {"elements": [{"textRun": {"content": text}}]}}
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        if request.path_url.startswith("/v1/documents/f1"):
+            return reply(
+                request,
+                200,
+                {
+                    "tabs": [
+                        {
+                            "documentTab": {
+                                "body": {
+                                    "content": [
+                                        para("Dear {{na"),
+                                        {
+                                            "table": {
+                                                "tableRows": [
+                                                    {
+                                                        "tableCells": [
+                                                            {"content": [para("{{role}}\n")]}
+                                                        ]
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                    ]
+                                },
+                                "headers": {"h1": {"content": [para("Client {{client}}\n")]}},
+                                "footers": {"f1": {"content": [para("Ref {{ref}}\n")]}},
+                                "footnotes": {"n1": {"content": [para("See {{note}}\n")]}},
+                            },
+                            "childTabs": [
+                                {"documentTab": {"body": {"content": [para("{{child}}\n")]}}}
+                            ],
+                        }
+                    ]
+                },
+            )
+        return reply(request, 404, {})
+
+    client, sent = client_with(handler, deployment_key)
+    text = await client.read_template_text(EMAIL, "f1")
+
+    assert text == "Dear {{na\n{{role}}\nClient {{client}}\nRef {{ref}}\nSee {{note}}\n{{child}}"
+    [get] = [r for r in sent if r.path_url.startswith("/v1/documents/f1")]
+    assert get.headers["Authorization"] == "Bearer tenant-token"
+    assert parse_qs(urlsplit(get.path_url).query)["includeTabsContent"] == ["true"]
+
+
 async def test_read_doc_returns_the_revision_title_and_paragraphs(deployment_key):
     """Fails if documents.get does not return the revisionId, title and body paragraphs (each
     with its text, named style and UTF-16 indices) with the tenant's token, asking for the
@@ -1269,31 +1400,119 @@ async def test_read_doc_returns_the_revision_title_and_paragraphs(deployment_key
     assert "revisionId" in get.path_url
 
 
+async def test_read_doc_parses_marker_styles_horizontal_lines_and_tables(deployment_key):
+    """Fails if documents.get is not read into bold and underlined lines (a link is not
+    underline), a horizontal line (its own paragraph), a table's cells with their text ranges
+    (a cell holding an image says so), and a non-text element as foreign — the shapes a section
+    write locates its marker, lines and cells by (D-50)."""
+
+    def run(text: str, **style) -> dict:
+        return {"textRun": {"content": text, "textStyle": style}}
+
+    def paragraph(start: int, end: int, *elements: dict) -> dict:
+        return {"startIndex": start, "endIndex": end, "paragraph": {"elements": list(elements)}}
+
+    cell = {
+        "startIndex": 29,
+        "endIndex": 33,
+        "content": [paragraph(30, 33, run("Ab\n"))],
+    }
+    image_cell = {
+        "startIndex": 33,
+        "endIndex": 37,
+        "content": [
+            paragraph(
+                34,
+                37,
+                {"startIndex": 34, "endIndex": 35, "inlineObjectElement": {}},
+                run("\n"),
+            )
+        ],
+    }
+    content = [
+        {"endIndex": 1, "sectionBreak": {}},
+        paragraph(1, 8, run("Status", bold=True), run("\n")),
+        paragraph(8, 12, run("Due\n", underline=True, bold=False)),
+        paragraph(12, 20, run("See docs\n", underline=True, link={"url": "https://x.example"})),
+        paragraph(20, 22, {"startIndex": 20, "endIndex": 21, "horizontalRule": {}}, run("\n")),
+        {
+            "startIndex": 22,
+            "endIndex": 37,
+            "table": {"tableRows": [{"tableCells": [cell, image_cell]}]},
+        },
+    ]
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        if request.path_url.startswith("/v1/documents/f1"):
+            return reply(
+                request,
+                200,
+                {"title": "Guide", "revisionId": "rev-1", "body": {"content": content}},
+            )
+        return reply(request, 404, {})
+
+    client, _ = client_with(handler, deployment_key)
+    doc = await client.read_doc(EMAIL, "f1")
+
+    assert [(p.text, p.bold, p.underline, p.rule) for p in doc.paragraphs] == [
+        ("Status\n", True, False, False),
+        ("Due\n", False, True, False),
+        ("See docs\n", False, False, False),
+        ("\n", False, False, True),
+    ]
+    assert doc.foreign == ((0, 1),)
+    [table] = doc.tables
+    assert [[(c.text, c.start_index, c.end_index, c.why) for c in row] for row in table.rows] == [
+        [("Ab", 30, 32, ""), ("", 34, 36, "an image")]
+    ]
+
+
 @pytest.mark.parametrize(
     "case",
-    ["writes", "insert-only", "normalize", "status mismatch", "reason-only mismatch"],
-    ids=["writes", "insert-only", "normalize", "status-mismatch", "reason-only"],
+    ["writes", "insert-only", "normalize", "two edits", "status mismatch", "reason-only mismatch"],
+    ids=["writes", "insert-only", "normalize", "two-edits", "status-mismatch", "reason-only"],
 )
 async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deployment_key, case):
     """Fails if the section replace is not one Docs batchUpdate carrying writeControl with the
     read revision and the tenant's token, inserting the new text first then deleting the
-    shifted old range (insert-only when nothing is deleted, NORMAL_TEXT style and bullets
-    cleared over the inserted range for an empty section), or a 400 failedPrecondition — by
+    shifted old range for each edit in the order given (insert-only when nothing is deleted,
+    NORMAL_TEXT style, bullets, bold and underline cleared over the inserted range for an
+    empty part), or a 400 failedPrecondition — by
     status or by reason alone — is not a revision_mismatch GoogleError (D-50)."""
-    # insert_index, insert_text, delete_start, delete_end, style_start, style_end
     plans = {
-        "writes": (7, "new line\n", 16, 25, 0, 0),
-        "insert-only": (7, "new line\n", 7, 7, 0, 0),
-        "normalize": (7, "new line\n", 0, 0, 7, 16),
-        "status mismatch": (7, "new line\n", 16, 25, 0, 0),
-        "reason-only mismatch": (7, "new line\n", 16, 25, 0, 0),
+        # A part: inserted text has bold and underline switched off, paragraph style kept.
+        "writes": [DocEdit(7, "new line\n", 16, 25, 7, 16)],
+        "insert-only": [DocEdit(7, "new line\n", 7, 7)],
+        # An empty part: also NORMAL_TEXT with bullets cleared.
+        "normalize": [DocEdit(7, "new line\n", 0, 0, 7, 16, True)],
+        "status mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        "reason-only mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        # A part after a table cell edit, last in the Doc first (a cell's text is replaced in
+        # place: insert, then delete the shifted range).
+        "two edits": [DocEdit(40, "Done.\n", 46, 52), DocEdit(20, "Pencils", 27, 31)],
     }
     expected_requests = {
         "writes": [
             {"insertText": {"location": {"index": 7}, "text": "new line\n"}},
             {"deleteContentRange": {"range": {"startIndex": 16, "endIndex": 25}}},
+            {
+                "updateTextStyle": {
+                    "range": {"startIndex": 7, "endIndex": 16},
+                    "textStyle": {"bold": False, "underline": False},
+                    "fields": "bold,underline",
+                }
+            },
         ],
         "insert-only": [{"insertText": {"location": {"index": 7}, "text": "new line\n"}}],
+        "two edits": [
+            {"insertText": {"location": {"index": 40}, "text": "Done.\n"}},
+            {"deleteContentRange": {"range": {"startIndex": 46, "endIndex": 52}}},
+            {"insertText": {"location": {"index": 20}, "text": "Pencils"}},
+            {"deleteContentRange": {"range": {"startIndex": 27, "endIndex": 31}}},
+        ],
         "normalize": [
             {"insertText": {"location": {"index": 7}, "text": "new line\n"}},
             {
@@ -1304,6 +1523,13 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
                 }
             },
             {"deleteParagraphBullets": {"range": {"startIndex": 7, "endIndex": 16}}},
+            {
+                "updateTextStyle": {
+                    "range": {"startIndex": 7, "endIndex": 16},
+                    "textStyle": {"bold": False, "underline": False},
+                    "fields": "bold,underline",
+                }
+            },
         ],
     }
     mismatch = case in ("status mismatch", "reason-only mismatch")
@@ -1334,10 +1560,10 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
     client, sent = client_with(handler, deployment_key)
     if mismatch:
         with pytest.raises(GoogleError) as err:
-            await client.replace_doc_section(EMAIL, "f1", "rev-1", *plans[case])
+            await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case])
         assert err.value.code == "revision_mismatch"
     else:
-        assert await client.replace_doc_section(EMAIL, "f1", "rev-1", *plans[case]) == "f1"
+        assert await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case]) == "f1"
 
     [post] = [
         r for r in sent if r.method == "POST" and r.path_url == "/v1/documents/f1:batchUpdate"
@@ -1347,3 +1573,394 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
     assert body["writeControl"] == {"requiredRevisionId": "rev-1"}
     if not mismatch:
         assert body["requests"] == expected_requests[case]
+
+
+SAVED = {"createdSuggestionIds": ["suggest.a"], "commentUpdateState": "ALL_SAVED"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "ids_or_none"),
+    [
+        ({"suggestionResponses": [SAVED]}, ("suggest.a",)),
+        (
+            {
+                "suggestionResponses": [
+                    {"createdSuggestionIds": ["suggest.a"]},
+                    {"updatedSummarySuggestionIds": ["suggest.a", "suggest.b"]},
+                ]
+            },
+            ("suggest.a", "suggest.b"),
+        ),
+        (
+            {
+                "suggestionResponses": [
+                    {
+                        "createdSuggestionIds": ["suggest.a"],
+                        "commentUpdateState": "ALL_FAILED_UNKNOWN_REASON",
+                    }
+                ]
+            },
+            None,
+        ),
+        ({"suggestionResponses": [{"commentUpdateState": "ALL_SAVED"}]}, None),
+        ({"replies": [{}]}, None),
+    ],
+    ids=["saved", "created and updated", "comment failed", "no suggestion id", "no response"],
+)
+async def test_a_suggestion_is_done_only_when_google_saved_one(deployment_key, answer, ids_or_none):
+    """Fails if a suggest batch counts as done when Google created no suggestion or did not save
+    its comment (the text may commit while the suggestion fails), or a saved suggestion's IDs
+    are not returned (D-54)."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, {"documentId": "f1", **answer})
+
+    client, _ = client_with(handler, deployment_key)
+    if ids_or_none is None:
+        with pytest.raises(GoogleError) as err:
+            await client.suggest_doc_section(EMAIL, "f1", "rev-1", [DocEdit(7, "new\n", 16, 20)])
+        assert (err.value.code, str(err.value)) == (
+            "refused",
+            "Google did not save the suggestion.",
+        )
+    else:
+        got = await client.suggest_doc_section(EMAIL, "f1", "rev-1", [DocEdit(7, "new\n", 16, 20)])
+        assert got == ids_or_none
+
+
+async def test_a_suggestion_is_sent_in_suggest_mode_locked_to_the_read_revision(deployment_key):
+    """Fails if the suggest batchUpdate is not locked to the read revision with writeMode
+    SUGGEST (D-54)."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, {"suggestionResponses": [SAVED]})
+
+    client, sent = client_with(handler, deployment_key)
+
+    await client.suggest_doc_section(EMAIL, "f1", "rev-1", [DocEdit(8, "new line\n", 17, 26)])
+
+    [post] = [r for r in sent if r.method == "POST" and r.path_url.endswith(":batchUpdate")]
+    assert json.loads(post.body)["writeControl"] == {
+        "requiredRevisionId": "rev-1",
+        "writeMode": "SUGGEST",
+    }
+
+
+def _text_run(start, text, **ids):
+    return {"startIndex": start, "endIndex": start + len(text), "textRun": {"content": text, **ids}}
+
+
+def _paragraph(start, runs, style="NORMAL_TEXT"):
+    return {
+        "startIndex": start,
+        "endIndex": runs[-1]["endIndex"],
+        "paragraph": {"paragraphStyle": {"namedStyleType": style}, "elements": runs},
+    }
+
+
+# The Doc "Status / old text / Other" with "old text" replaced by "new line", as Google's inline
+# view shows the suggestion: the suggested text is in the body, so every index after it shifts.
+REPLACED_VIEW = [
+    _paragraph(1, [_text_run(1, "Status\n")], "HEADING_1"),
+    _paragraph(8, [_text_run(8, "new line\n", suggestedInsertionIds=["s.1"])]),
+    _paragraph(17, [_text_run(17, "old text\n", suggestedDeletionIds=["s.1"])]),
+    _paragraph(26, [_text_run(26, "Other\n")], "HEADING_1"),
+]
+# The Doc "Status" (its last paragraph) after a suggestion inserted "\nHello" before its newline:
+# the suggested newline ends the heading's paragraph and the original one ends the new one.
+SPLIT_VIEW = [
+    _paragraph(
+        1,
+        [_text_run(1, "Status"), _text_run(7, "\n", suggestedInsertionIds=["s.2"])],
+        "HEADING_1",
+    ),
+    _paragraph(
+        8,
+        [_text_run(8, "Hello", suggestedInsertionIds=["s.2", "s.3"]), _text_run(13, "\n")],
+        "HEADING_1",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("content", "suggestions", "view", "paragraphs", "insertions", "deletions"),
+    [
+        (
+            REPLACED_VIEW,
+            True,
+            ["SUGGESTIONS_INLINE"],
+            [("Status\n", 1, 8), ("old text\n", 8, 17), ("Other\n", 17, 23)],
+            [(("s.1",), "new line\n", 8)],
+            [(("s.1",), "old text\n", 8)],
+        ),
+        (
+            SPLIT_VIEW,
+            True,
+            ["SUGGESTIONS_INLINE"],
+            [("Status\n", 1, 8)],
+            [(("s.2",), "\n", 7), (("s.2", "s.3"), "Hello", 7)],
+            [],
+        ),
+        (
+            REPLACED_VIEW,
+            False,
+            None,
+            [("Status\n", 1, 8), ("old text\n", 8, 17), ("Other\n", 17, 23)],
+            [(("s.1",), "new line\n", 8)],
+            [(("s.1",), "old text\n", 8)],
+        ),
+    ],
+    ids=["replaced text", "split by a suggested newline", "the replace read's default request"],
+)
+async def test_a_read_shows_the_doc_as_it_was_before_its_pending_suggestions(
+    deployment_key, content, suggestions, view, paragraphs, insertions, deletions
+):
+    """Fails if the Doc read for a suggestion asks for the inline view only by default, shows
+    suggested text as the Doc's own or shifts the indexes by it, loses a suggested newline's
+    paragraph split, drops deleted text, lists a run with two suggestion IDs twice, or the
+    replace read's request changes (D-54)."""
+    doc = {"revisionId": "rev-2", "title": "Guide", "body": {"content": content}}
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, doc)
+
+    client, sent = client_with(handler, deployment_key)
+
+    read = await client.read_doc(EMAIL, "f1", suggestions=suggestions)
+
+    [get] = [r for r in sent if r.method == "GET" and "/v1/documents/f1" in r.path_url]
+    assert parse_qs(urlsplit(get.url).query).get("suggestionsViewMode") == view
+    assert [(p.text, p.start_index, p.end_index) for p in read.paragraphs] == paragraphs
+    assert [(i.ids, i.text, i.start_index) for i in read.insertions] == insertions
+    assert [(d.ids, d.text, d.start_index) for d in read.deletions] == deletions
+
+
+# --- the agent's own Google user (D-53) ------------------------------------------------
+
+USER_EMAIL = "it-helper@acme.test"
+USER_REFRESH = "1//refresh-token"
+
+
+def user_client_with(handler, deployment_key, clock, *, oauth=True, stored=None):
+    """A client whose Drive calls and the OAuth token endpoint share one mocked adapter.
+    ``stored`` maps an agent user's address to its stored refresh token (a dict the test may
+    change, as a disconnect does); any address missing from it has no connection."""
+    adapter = MockAdapter(handler)
+    drive_session = requests.Session()
+    drive_session.mount("https://", adapter)
+    client = RealGoogleAccounts(
+        PROJECT,
+        deployment_key,
+        session=requests.Session(),  # never used: a user's token is not minted through IAM
+        drive_session=drive_session,
+        clock=clock,
+        oauth_client_id="oauth-client" if oauth else None,
+        oauth_client_secret="oauth-secret" if oauth else None,
+    )
+    tokens = {USER_EMAIL: USER_REFRESH} if stored is None else stored
+
+    async def refresh_token_for(email: str) -> str | None:
+        return tokens.get(email)
+
+    client.use_user_tokens(refresh_token_for)
+    return client, adapter.sent
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["mints and caches", "sign-in lost", "no oauth client", "client rejected"],
+    ids=["caches", "lost", "unset", "client-rejected"],
+)
+async def test_an_agent_users_token_is_traded_from_its_refresh_token_until_google_refuses_it(
+    case, deployment_key
+):
+    """Fails if the user's access token is not traded at Google's token endpoint with its
+    refresh token and the OAuth client, is traded again before it expires or not again after,
+    a revoked sign-in (invalid_grant) is not a final reconnect_needed error, a rejected OAuth
+    client (invalid_client) asks the admin to sign in again, or a process with no OAuth client
+    asks the admin to sign in again instead of naming the deployment."""
+    clock = Clock()
+    clock.now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+
+    def handler(request):
+        if request.url.startswith(TOKEN_URI):
+            if case == "sign-in lost":
+                return reply(request, 400, {"error": "invalid_grant"})
+            if case == "client rejected":
+                return reply(request, 401, {"error": "invalid_client"})
+            return reply(request, 200, {"access_token": "user-access", "expires_in": 3600})
+        return reply(request, 200, {"files": [], "drives": []})
+
+    client, sent = user_client_with(handler, deployment_key, clock, oauth=case != "no oauth client")
+    if case != "mints and caches":
+        code, text = {
+            "sign-in lost": (
+                "reconnect_needed",
+                (
+                    "The agent's Google account needs to sign in again: an admin can do it on "
+                    "Settings."
+                ),
+            ),
+            "client rejected": (
+                "oauth_client_rejected",
+                (
+                    "Google does not accept this deployment's sign-in client: ask whoever "
+                    "runs it to check the Google sign-in setup."
+                ),
+            ),
+            "no oauth client": (
+                "not_configured",
+                (
+                    "Signing in as the agent's Google account is not set up on this deployment: "
+                    "ask whoever runs it to set the Google sign-in."
+                ),
+            ),
+        }[case]
+        with pytest.raises(GoogleError) as err:
+            await client.list_shared(USER_EMAIL)
+        assert err.value.code == code and str(err.value) == text
+        assert drive_errors.is_final(err.value) and not drive_errors.is_gone(err.value)
+        return
+    await client.list_shared(USER_EMAIL)
+    clock.advance(minutes=58)
+    await client.list_shared(USER_EMAIL)
+    mints = [r for r in sent if r.url.startswith(TOKEN_URI)]
+    assert len(mints) == 1
+    assert parse_qs(mints[0].body) == {
+        "grant_type": ["refresh_token"],
+        "refresh_token": [USER_REFRESH],
+        "client_id": ["oauth-client"],
+        "client_secret": ["oauth-secret"],
+    }
+    clock.advance(minutes=2)
+    await client.list_shared(USER_EMAIL)
+    assert len([r for r in sent if r.url.startswith(TOKEN_URI)]) == 2
+
+
+async def test_a_drive_read_for_an_agent_user_carries_the_users_token_not_an_iam_one(
+    deployment_key,
+):
+    """Fails if a Drive read for an agent user sends a token minted through IAM instead of
+    the one traded from the user's refresh token."""
+
+    def handler(request):
+        if request.url.startswith(TOKEN_URI):
+            return reply(request, 200, {"access_token": "user-access", "expires_in": 3600})
+        if request.path_url == MINT_PATH:
+            return reply(request, 200, {"accessToken": "tenant-token", "expireTime": EXPIRES})
+        return reply(request, 200, {"id": "f1", "name": "Doc", "mimeType": MIME_DOC, "parents": []})
+
+    clock = Clock()
+    clock.now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    client, sent = user_client_with(handler, deployment_key, clock)
+    await DriveReader(client, USER_EMAIL).get_file("f1")
+    gets = [r for r in sent if r.path_url.startswith("/drive/v3/files/f1")]
+    assert [r.headers["Authorization"] for r in gets] == ["Bearer user-access"]
+    assert [r for r in sent if r.path_url == MINT_PATH] == []
+
+
+@pytest.mark.parametrize("change", ["disconnect", "new sign-in"], ids=["disconnect", "new-sign-in"])
+async def test_a_reader_built_before_a_change_of_connection_follows_it_on_its_next_call(
+    change, deployment_key
+):
+    """Fails if a reader built before a disconnect still reads with the access token cached
+    from the old sign-in (or falls through to impersonating a service account), or after a
+    new sign-in still sends the token minted from the old refresh token."""
+
+    def handler(request):
+        if request.url.startswith(TOKEN_URI):
+            refresh = parse_qs(request.body)["refresh_token"][0]
+            return reply(request, 200, {"access_token": f"access-{refresh}", "expires_in": 3600})
+        if request.path_url == MINT_PATH:
+            return reply(request, 200, {"accessToken": "tenant-token", "expireTime": EXPIRES})
+        return reply(request, 200, {"id": "f1", "name": "Doc", "mimeType": MIME_DOC, "parents": []})
+
+    clock = Clock()
+    clock.now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    stored = {USER_EMAIL: USER_REFRESH}
+    client, sent = user_client_with(handler, deployment_key, clock, stored=stored)
+    reader = DriveReader(client, USER_EMAIL)
+    await reader.get_file("f1")  # the access token is now cached
+    if change == "disconnect":
+        del stored[USER_EMAIL]
+        with pytest.raises(GoogleError) as err:
+            await reader.get_file("f1")
+        assert err.value.code == "reconnect_needed"
+    else:
+        stored[USER_EMAIL] = "1//renewed"
+        await reader.get_file("f1")
+    gets = [r for r in sent if r.path_url.startswith("/drive/v3/files/f1")]
+    expected = [f"Bearer access-{USER_REFRESH}"] + (
+        [] if change == "disconnect" else ["Bearer access-1//renewed"]
+    )
+    assert [r.headers["Authorization"] for r in gets] == expected
+    assert [r for r in sent if r.path_url == MINT_PATH] == []
+
+
+async def test_two_tenants_agent_users_each_read_with_their_own_stored_token(deployment_key):
+    """Fails if an address resolves to another tenant's refresh token, so one tenant's agent
+    user reads Drive with the other's sign-in, through the real store, credentials and client."""
+    keys = RefreshableKeyStore(
+        {(TENANT, 1): secrets.token_bytes(32), (GLOBEX, 1): secrets.token_bytes(32)}
+    )
+    await keys.refresh()
+    credentials = TenantCredentials(InMemoryCredentialStore(), keys)
+    drive = InMemoryDriveConnectionStore()
+    at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    people = {TENANT: ("it-helper@acme.test", "1//acme"), GLOBEX: ("bot@globex.test", "1//globex")}
+    for tenant, (email, refresh) in people.items():
+        await drive.connect(tenant, email, at, kind=USER)
+        await credentials.store_with_current_key(tenant, GOOGLE_USER, refresh)
+
+    def handler(request):
+        if request.url.startswith(TOKEN_URI):
+            refresh = parse_qs(request.body)["refresh_token"][0]
+            return reply(request, 200, {"access_token": f"access-{refresh}", "expires_in": 3600})
+        return reply(request, 200, {"id": "f1", "name": "Doc", "mimeType": MIME_DOC, "parents": []})
+
+    clock = Clock()
+    clock.now = at
+    client, sent = user_client_with(handler, deployment_key, clock)
+    client.use_user_tokens(user_refresh_tokens(drive, credentials))
+    for email, _ in people.values():
+        await DriveReader(client, email).get_file("f1")
+    gets = [r for r in sent if r.path_url.startswith("/drive/v3/files/f1")]
+    assert [r.headers["Authorization"] for r in gets] == [
+        "Bearer access-1//acme",
+        "Bearer access-1//globex",
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["revoked", "refused", "unreachable"])
+async def test_a_refresh_token_is_revoked_at_googles_endpoint_and_a_failure_never_raises(
+    outcome, caplog
+):
+    """Fails if revoking a sign-in does not post the token to Google's revoke endpoint, a
+    refusal or a lost connection raises into the caller, or the token reaches the log."""
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        if outcome == "unreachable":
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200 if outcome == "revoked" else 400, json={})
+
+    oauth = HttpGoogleOAuth(
+        GoogleSignInConfig(CLIENT_ID, "google-secret"), httpx.MockTransport(handler)
+    )
+    with caplog.at_level("WARNING"):
+        await oauth.revoke_user("1//secret-refresh")
+    assert [(r.url.path, parse_qs(r.content.decode())) for r in seen] == [
+        ("/revoke", {"token": ["1//secret-refresh"]})
+    ]
+    assert "1//secret-refresh" not in caplog.text
+    assert bool(caplog.text) == (outcome != "revoked")

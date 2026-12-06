@@ -27,6 +27,8 @@ from typing import Any
 
 import yaml
 
+from agentos.connectors.manifest import selectable_action_names
+
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
 DEFAULT_TEMPORAL_ADDRESS = "localhost:7233"
@@ -169,6 +171,11 @@ class Settings:
     # where either setting is unset.
     google_project_id: str | None = None
     google_service_account_key: str | None = field(default=None, repr=False)
+    # The OAuth client behind "Sign in as the agent's Google account" (D-53): one client for
+    # every tenant, so an admin signs in once as a user in the customer's Workspace. The
+    # secret is never logged. Unset, the console offers only the built-in service account.
+    google_oauth_client_id: str | None = None
+    google_oauth_client_secret: str | None = field(default=None, repr=False)
     # The pilot allowlist for the Slack OAuth install: the Slack team IDs that may
     # install. Empty (the default) refuses every install.
     install_allowed_teams: tuple[str, ...] = ()
@@ -301,6 +308,8 @@ def load_settings() -> Settings:
         require_grant_picker=_parse_flag(env.get("AGENTOS_REQUIRE_GRANT_PICKER")),
         google_project_id=env.get("GOOGLE_PROJECT_ID") or None,
         google_service_account_key=env.get("GOOGLE_SERVICE_ACCOUNT_KEY") or None,
+        google_oauth_client_id=env.get("GOOGLE_OAUTH_CLIENT_ID") or None,
+        google_oauth_client_secret=env.get("GOOGLE_OAUTH_CLIENT_SECRET") or None,
         install_allowed_teams=_parse_install_teams(env.get("AGENTOS_INSTALL_ALLOWED_TEAMS")),
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
@@ -414,7 +423,9 @@ class DriveGrant:
 
     A ``sheet`` is a file the agent may also append a row to: ``tab`` names the tab and
     ``columns`` is its header row, read once when the version is submitted and frozen
-    into the definition. The write refuses when the live header no longer matches.
+    into the definition, with ``header_row`` (1-based) and ``first_column`` (A1 letter)
+    where that header starts; a legacy grant without them means row 1, column A. The
+    write refuses when the live header at that place no longer matches.
 
     A ``template`` is a granted Doc the agent may copy into a new Doc: ``id`` is the
     template's file ID, ``folder_id`` the shared-drive folder new Docs land in,
@@ -431,9 +442,13 @@ class DriveGrant:
     heading the creator names, stripped of surrounding whitespace. The section is
     everything under that heading up to the next heading of the same or higher level
     (``TITLE`` and ``SUBTITLE`` are the highest level). Submit checks the heading exists
-    exactly once and the section is plain paragraphs only. The write refuses when the
-    live grant's heading no longer matches the draft's, the heading is gone or duplicated,
-    the section holds a table or image, or the Doc moved since the read revision.
+    exactly once and the section holds text, horizontal lines and tables only. ``marker``
+    is the style signature of that line, read once when the version is submitted and frozen
+    into the definition (a heading style, or ``NORMAL_TEXT:`` with the bold and underline the
+    whole line carries, and caps when it is also all capitals); empty on a grant published
+    before, which marks the section by heading style only. The write refuses when the live grant's heading or marker no longer
+    matches the draft's, the line is gone, duplicated or restyled, the section holds an
+    image, or the Doc moved since the read revision.
     """
 
     id: str
@@ -441,11 +456,14 @@ class DriveGrant:
     kind: str = "folder"
     tab: str = ""
     columns: tuple[str, ...] = ()
+    header_row: int = 0
+    first_column: str = ""
     folder_id: str = ""
     blanks: tuple[str, ...] = ()
     drive_id: str = ""
     doc_id: str = ""
     heading: str = ""
+    marker: str = ""
 
 
 @dataclass
@@ -528,6 +546,34 @@ class AgentVersion:
     # How many writes (each an approval card) one model reply may start; the rest of its
     # write calls get an error result.
     max_writes_per_turn: int = DEFAULT_MAX_WRITES_PER_TURN
+    # The actions (manifest tools of a service) the agent may use (D-52). None means the
+    # definition has no ``actions`` key: a version written before actions were a choice,
+    # which offers every action its grants allow. Published versions never change, so such
+    # a version keeps this. ``effective_actions`` is the one reading of it.
+    actions: frozenset[str] | None = None
+
+
+# What a version with no ``actions`` list may use: the eight actions that existed when actions
+# became a choice (D-52). Frozen, so an action a later connector adds never reaches a legacy
+# agent without a publish.
+LEGACY_ACTIONS = frozenset(
+    {
+        "search_items",
+        "my_items",
+        "create_item",
+        "add_comment",
+        "comment_on_file",
+        "append_row",
+        "create_doc_from_template",
+        "replace_section",
+    }
+)
+
+
+def effective_actions(agent: AgentVersion) -> frozenset[str]:
+    """The actions the agent may use: its own list, or ``LEGACY_ACTIONS`` for a version that
+    has none (D-52). Offering, enforcement, the access diff and the console read this."""
+    return LEGACY_ACTIONS if agent.actions is None else agent.actions
 
 
 @dataclass
@@ -623,6 +669,7 @@ _AGENT_KEYS = frozenset(
         "specialists",
         "audience",
         "team",
+        "actions",
     }
 )
 _GRANT_KEYS = frozenset({"notion", "drive"})
@@ -631,9 +678,15 @@ _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
 _PAGE_KEYS = frozenset({"id", "name"})
 _DRIVE_KEYS = frozenset({"folders", "files", "shared_drives", "sheets", "templates", "sections"})
 _DRIVE_ITEM_KEYS = frozenset({"id", "name"})
-_DRIVE_SHEET_KEYS = frozenset({"id", "name", "tab", "columns"})
+_DRIVE_SHEET_KEYS = frozenset({"id", "name", "tab", "columns", "header_row", "first_column"})
+_COLUMN_LETTER = re.compile(r"[A-Z]{1,3}")
 _DRIVE_TEMPLATE_KEYS = frozenset({"id", "name", "folder_id", "blanks", "drive_id"})
-_DRIVE_SECTION_KEYS = frozenset({"id", "name", "doc_id", "heading"})
+_DRIVE_SECTION_KEYS = frozenset({"id", "name", "doc_id", "heading", "marker"})
+# The style signature of a section's marker line, recorded at submit: a heading style, or a
+# normal line that is wholly bold or underlined (``NORMAL_TEXT:bold+caps`` when also all capitals).
+_MARKER_SIGNATURE = re.compile(
+    r"TITLE|SUBTITLE|HEADING_[1-6]|NORMAL_TEXT:(bold|underline|caps)(\+(bold|underline|caps)){0,2}"
+)
 DRIVE_GRANT_KINDS = ("folder", "file", "shared_drive", "sheet", "template", "section")
 # A Drive file, folder or shared-drive ID: letters, digits, - and _, at least 10 of them.
 # The connector's link parser uses the same shape, so a grant and a resolved link agree.
@@ -807,12 +860,22 @@ def _parse_drive_sheet(agent_id: str, raw: dict[str, Any], index: int = 0) -> Dr
         if any(len(c) > MAX_COLUMN_NAME for c in columns_raw):
             raise ConfigError(f"{where}: a column name may be at most {MAX_COLUMN_NAME} characters")
         columns = tuple(columns_raw)
+    header_row = raw.get("header_row", 0)
+    if isinstance(header_row, bool) or not isinstance(header_row, int) or header_row < 0:
+        raise ConfigError(f"{where}: 'header_row' must be a row number")
+    first_column = raw.get("first_column", "")
+    if not isinstance(first_column, str) or (
+        first_column and not _COLUMN_LETTER.fullmatch(first_column)
+    ):
+        raise ConfigError(f"{where}: 'first_column' must be a column letter such as C")
     return DriveGrant(
         id=grant_id,
         name=_text(where, "name", _require(raw, "name", where)),
         kind="sheet",
         tab=_text(where, "tab", _require(raw, "tab", where)),
         columns=columns,
+        header_row=header_row,
+        first_column=first_column,
     )
 
 
@@ -878,12 +941,16 @@ def _parse_drive_section(agent_id: str, raw: dict[str, Any], index: int = 0) -> 
     heading = _text(where, "heading", _require(raw, "heading", where)).strip()
     if len(heading) > MAX_HEADING_NAME:
         raise ConfigError(f"{where}: a heading name may be at most {MAX_HEADING_NAME} characters")
+    marker = _text(where, "marker", raw.get("marker", "")) if "marker" in raw else ""
+    if marker and not _MARKER_SIGNATURE.fullmatch(marker):
+        raise ConfigError(f"{where}: 'marker' is not a style the agent can record")
     return DriveGrant(
         id=grant_id,
         name=_text(where, "name", _require(raw, "name", where)),
         kind="section",
         doc_id=doc_id,
         heading=heading,
+        marker=marker,
     )
 
 
@@ -929,14 +996,19 @@ def _parse_policy(
     return cls(**values)
 
 
-def parse_agent(agent_id: str, raw: dict[str, Any], version: int | None = None) -> AgentVersion:
+def parse_agent(
+    agent_id: str, raw: dict[str, Any], version: int | None = None, *, strict: bool = True
+) -> AgentVersion:
     """Parse and validate one agent block, from the YAML file or from the database.
 
     Both sources go through this function, so an agent loaded from the
     database is checked exactly like one read from YAML. ``version`` overrides
     the block's own ``version`` field: the database assigns version numbers, so
     a stored definition has none. A key the definition may not have, a value of the
-    wrong type and a number out of range are each an error that names where.
+    wrong type and a number out of range are each an error that names where. A write path
+    and the YAML file parse strictly: an action name no manifest knows is refused. A stored
+    version is read with ``strict=False``, which ignores such a name (a connector may have
+    been removed since it was saved) so an old version still loads.
     """
     check_agent_id(agent_id)
     where = f"agent '{agent_id}'"
@@ -980,6 +1052,7 @@ def parse_agent(agent_id: str, raw: dict[str, Any], version: int | None = None) 
         audience=_parse_audience(where, raw.get("audience")),
         team=_parse_team(where, raw.get("team")),
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
+        actions=_parse_actions(where, raw.get("actions"), strict),
     )
 
 
@@ -1032,6 +1105,8 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
     }
     if agent.audience is not None:
         definition["audience"] = _audience_definition(agent.audience)
+    if agent.actions is not None:
+        definition["actions"] = sorted(agent.actions)
     if agent.grants.drive:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
@@ -1046,6 +1121,10 @@ def _drive_grant_entry(grant: DriveGrant) -> dict[str, Any]:
         entry["tab"] = grant.tab
         if grant.columns:
             entry["columns"] = list(grant.columns)
+        if grant.header_row:
+            entry["header_row"] = grant.header_row
+        if grant.first_column:
+            entry["first_column"] = grant.first_column
     if grant.kind == "template":
         entry["folder_id"] = grant.folder_id
         if grant.blanks:
@@ -1055,6 +1134,8 @@ def _drive_grant_entry(grant: DriveGrant) -> dict[str, Any]:
     if grant.kind == "section":
         entry["doc_id"] = grant.doc_id
         entry["heading"] = grant.heading
+        if grant.marker:
+            entry["marker"] = grant.marker
     return entry
 
 
@@ -1145,6 +1226,28 @@ def channel_audience_problems(
 
 
 MAX_TEAM_LENGTH = 64
+
+
+def _parse_actions(where: str, raw: Any, strict: bool = True) -> frozenset[str] | None:
+    """The ``actions`` list (D-52), or None when the definition has none (a legacy version).
+
+    Not strict, a name the manifests no longer know is dropped instead of refused."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise ConfigError(f"{where}: 'actions' must be a list of action names")
+    known = selectable_action_names()
+    if not strict:
+        raw = [name for name in raw if isinstance(name, str) and name in known]
+    for name in raw:
+        if not isinstance(name, str) or name not in known:
+            raise ConfigError(
+                f"{where}: {name!r} is not an action an agent can be given "
+                f"(choose from: {', '.join(sorted(known))})"
+            )
+    if len(set(raw)) != len(raw):
+        raise ConfigError(f"{where}: 'actions' lists an action more than once")
+    return frozenset(raw)
 
 
 def _parse_max_writes(where: str, raw: Any) -> int:

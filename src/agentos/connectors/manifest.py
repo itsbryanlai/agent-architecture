@@ -3,7 +3,7 @@
 Calling a tool is generic; what makes a tool safe for an agent that does work
 is its risk class, whether it is scoped to the requester, how a write avoids
 duplicates, and whether an admin may let it run without the requester's
-approval (``low_risk``, a comment action only). That metadata lives in a YAML
+approval (``low_risk``, a comment or a suggested edit only). That metadata lives in a YAML
 manifest per connector.
 
 The runtime reads it. ``screen`` classifies a call the model made: a read tool runs at
@@ -30,14 +30,21 @@ MANIFEST_DIR = Path(__file__).parent / "manifests"
 # The kind of task that carries out a write, by the idempotency method its manifest declares:
 # an item carrying a marker property is created, a comment ending in a marker is posted, a
 # sheet row carrying developer metadata is appended, a Doc carrying a marker appProperty is
-# copied from a template, a Doc section is replaced at the read revision.
+# copied from a template, a Doc section is replaced at the read revision, or suggested at it
+# (a suggested edit is a replace task whose tool is ``suggest_edit``, D-54).
 WRITE_KINDS = {
     "marker_property": "create_item",
     "marker_text": "add_comment",
     "developer_metadata": "append_row",
     "app_properties": "create_doc",
     "revision": "replace_section",
+    "revision_suggest": "replace_section",
 }
+
+# The idempotency methods of the actions an admin may relax (D-43): a comment, and a
+# suggested edit the Doc's owner still accepts or rejects (D-54). Never a create, an
+# append or a replace.
+LOW_RISK_METHODS = frozenset({"marker_text", "revision_suggest"})
 
 
 class RiskClass(str, Enum):
@@ -59,6 +66,16 @@ class ToolSpec:
     # action may carry it; loading refuses the flag on anything else.
     low_risk: bool = False
     connector: str = ""  # the manifest's connector; empty for a spec built outside one
+    # Set on an action an agent's creator may switch on or off (D-52): a short phrase that
+    # completes "This agent may ...". A tool with no label is never a choice (a knowledge
+    # search follows the grants; the task list follows the write actions).
+    label: str = ""
+    service: str = ""  # the manifest's service name, shown beside its actions
+    # The kind of grant the action works on (each connector's ``grant_kinds``) and
+    # how to say it, so the console can tell a creator who ticked an action that its grant
+    # is missing. Empty for a tool with no grant of its own.
+    needs: str = ""
+    needs_text: str = ""
 
     @property
     def is_write(self) -> bool:
@@ -96,11 +113,10 @@ def load_manifest(path: str | Path) -> Manifest:
         risk = RiskClass(spec["risk"])
         low_risk = bool(spec.get("low_risk", False))
         if low_risk and (
-            risk is RiskClass.READ
-            or WRITE_KINDS.get(spec.get("idempotency") or "") != "add_comment"
+            risk is RiskClass.READ or (spec.get("idempotency") or "") not in LOW_RISK_METHODS
         ):
             raise ValueError(
-                f"tool '{name}': low_risk may only mark a comment action, "
+                f"tool '{name}': low_risk may only mark a comment or a suggested edit, "
                 "never a create, append or replace"
             )
         tools[name] = ToolSpec(
@@ -113,6 +129,10 @@ def load_manifest(path: str | Path) -> Manifest:
             offer_to_llm=bool(spec.get("offer_to_llm", True)),
             low_risk=low_risk,
             connector=connector,
+            label=str(spec.get("label", "")).strip(),
+            needs=str(spec.get("needs", "")).strip(),
+            needs_text=str(spec.get("needs_text", "")).strip(),
+            service=str(raw.get("service", "")).strip(),
         )
     return Manifest(connector=connector, tools=tools)
 
@@ -191,6 +211,30 @@ def screen(name: str, tool_input: object) -> tuple[str, str]:
 def low_risk_actions() -> list[str]:
     """The actions an admin may turn requester approval off for (D-43), by name."""
     return sorted(name for name, spec in TOOLS.items() if spec.low_risk)
+
+
+def selectable_actions() -> dict[str, list[ToolSpec]]:
+    """The actions an agent's creator chooses from (D-52), by service name, from the manifests.
+
+    An action is a tool offered to the model that carries a ``label``. A new connector's
+    manifest adds its rows here and nowhere else.
+    """
+    found: dict[str, list[ToolSpec]] = {}
+    for spec in TOOLS.values():
+        if spec.offer_to_llm and spec.label:
+            found.setdefault(spec.service or spec.connector, []).append(spec)
+    return found
+
+
+def selectable_action_names() -> frozenset[str]:
+    """Every selectable action's tool name."""
+    return frozenset(s.name for specs in selectable_actions().values() for s in specs)
+
+
+def action_label(name: str) -> str:
+    """The phrase for a selectable action, or the tool name for any other."""
+    spec = TOOLS.get(name)
+    return spec.label if spec is not None and spec.label else name
 
 
 def require_idempotency(method: str) -> None:

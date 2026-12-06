@@ -636,11 +636,59 @@ async def knowledge_uncited(r: Rig, stored: bool) -> list[Recorded]:
             ToolCall("tu_s", "search_knowledge", {"query": "reset your vpn password"}),
         ),
         answer("Try the steps in the guidebook."),
+        *([answer("Try the steps in the guidebook.")] if stored else []),  # the citation retry
     )
     await start_conversation(r, "it-helper", thread, "how do I reset my vpn?", stored=stored)
     await replies(r, 1)
     # The answer cites none of the passages the search returned, so the reply names the
     # page it searched instead of leaving the user without a source.
+    meta = await r.acts.knowledge.page_meta(TENANT, [scope], [ROOT_A.replace("-", "")])
+    title, url = meta[ROOT_A.replace("-", "")]
+    assert (
+        r.slack.updates()[0]["text"]
+        == f"Try the steps in the guidebook.\n\nSearched: <{url}|{title}>"
+    )
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+async def knowledge_uncited_retry(r: Rig) -> list[Recorded]:
+    """A searched answer that cites nothing is asked once more; the cited second answer posts."""
+    thread = thread_ts(208)
+    scope = ids.knowledge_scope(ROOT_A)
+    await r.client.execute_workflow(
+        IndexingWorkflow.run,
+        args=[TENANT, scope, ROOT_A.replace("-", "")],
+        id=ids.index_workflow_id(TENANT, scope),
+        task_queue=TASK_QUEUE,
+    )
+    r.llm.queue(
+        tool_turn(ToolCall("tu_s", "search_knowledge", {"query": "reset your vpn password"})),
+        answer("Try the steps in the guidebook."),
+        answer("Use the portal [1]."),
+    )
+    await start_conversation(r, "it-helper", thread, "how do I reset my vpn?", stored=True)
+    await replies(r, 1)
+    assert r.slack.updates()[0]["text"].startswith("Use the portal [1].\n\nSources: [1] <")
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+async def knowledge_uncited_retry_no_text(r: Rig) -> list[Recorded]:
+    """The citation retry returns only a tool call: the first answer posts with its Searched line."""
+    thread = thread_ts(209)
+    scope = ids.knowledge_scope(ROOT_A)
+    await r.client.execute_workflow(
+        IndexingWorkflow.run,
+        args=[TENANT, scope, ROOT_A.replace("-", "")],
+        id=ids.index_workflow_id(TENANT, scope),
+        task_queue=TASK_QUEUE,
+    )
+    r.llm.queue(
+        tool_turn(ToolCall("tu_s", "search_knowledge", {"query": "reset your vpn password"})),
+        answer("Try the steps in the guidebook."),
+        tool_turn(ToolCall("tu_s2", "search_knowledge", {"query": "reset your vpn password"})),
+    )
+    await start_conversation(r, "it-helper", thread, "how do I reset my vpn?", stored=True)
+    await replies(r, 1)
     meta = await r.acts.knowledge.page_meta(TENANT, [scope], [ROOT_A.replace("-", "")])
     title, url = meta[ROOT_A.replace("-", "")]
     assert (
@@ -664,6 +712,7 @@ async def knowledge_uncited_dropped(r: Rig, stored: bool) -> list[Recorded]:
             ToolCall("tu_s", "search_knowledge", {"query": "reset your vpn password"}),
         ),
         answer("Try the steps in the guidebook."),
+        *([answer("Try the steps in the guidebook.")] if stored else []),  # the citation retry
     )
     # The search runs long enough for a progress edit and both attempts of that edit are
     # refused, so the uncited answer is posted as a new message that still names the page.
@@ -1463,6 +1512,139 @@ async def drive_replace_section(r: Rig) -> list[Recorded]:
     ]
 
 
+async def drive_suggest_edit(r: Rig) -> list[Recorded]:
+    """A Drive suggested-edit task (D-54): the model drafts suggest_edit on a granted Doc
+    section, the requester approves the card, and the edit is put in the Doc as one pending
+    suggestion at the read revision, the Doc's text unchanged."""
+    return await _drive_suggest_edit_with_card(r, 325)
+
+
+async def drive_suggest_edit_default_policy(r: Rig) -> list[Recorded]:
+    """The same task recorded by code that asks the approval policy (D-43): the policy is the
+    default, so the question is answered 'no' and the card shows as before."""
+    return await _drive_suggest_edit_with_card(r, 327)
+
+
+async def _drive_suggest_edit_with_card(r: Rig, thread_number: int) -> list[Recorded]:
+    thread = thread_ts(thread_number)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
+            d.update(actions=["suggest_edit"]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 26, tzinfo=UTC)
+    )
+    add_section_doc(r.google)
+    r.llm.queue(
+        tool_turn(
+            ToolCall(
+                "tu_dse",
+                "suggest_edit",
+                {"section": DRIVE_SECTION, "text": "The VPN is back up."},
+            )
+        ),
+        answer("Sent you a card."),
+    )
+    await start_conversation(r, "it-helper", thread, "suggest a VPN status edit", stored=True)
+    cards = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    actions = next(b for b in cards[0]["blocks"] if b["type"] == "actions")
+    value = json.loads(actions["elements"][0]["value"])
+    handle = r.client.get_workflow_handle(value["task_id"])
+    await wait_state(handle, "awaiting_approval")
+    await approve(handle, value["nonce"])
+    assert await handle.result() == "done"
+    paras = r.google.docs[DRIVE_SECTION]["paragraphs"]
+    assert paras[1]["text"] == "The VPN is down.\n"
+    assert len(r.google.doc_suggest_calls) == 1
+    assert any(
+        p["thread_ts"] and "Suggested an edit to a section of VPN guide" in p["text"]
+        for p in r.slack.posts()
+    )
+    return [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
+async def drive_suggest_edit_policy(r: Rig) -> list[Recorded]:
+    """A Drive suggested edit under the admin's policy (D-43, D-54): approval is turned off for
+    suggest_edit, so the task puts the suggestion in the Doc at once, with no card."""
+    thread = thread_ts(326)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
+            d.update(actions=["suggest_edit"]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 26, tzinfo=UTC)
+    )
+    add_section_doc(r.google)
+    await r.acts.policies.set(TENANT, "suggest_edit", NO_APPROVAL)
+    r.llm.queue(
+        tool_turn(
+            ToolCall(
+                "tu_dsp",
+                "suggest_edit",
+                {"section": DRIVE_SECTION, "text": "The VPN is back up."},
+            )
+        ),
+        answer("Suggested it."),
+    )
+    await start_conversation(r, "it-helper", thread, "suggest a VPN status edit", stored=True)
+    await eventually(
+        lambda: [
+            p for p in r.slack.posts() if p["thread_ts"] and "without an approval card" in p["text"]
+        ],
+        timeout=30,
+    )
+    assert len(r.google.doc_suggest_calls) == 1
+    write = next(e for e in r.acts.audit.events if e.kind == "write" and e.outcome == "policy")
+    return [
+        await current(r, "", write.task_id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
+async def drive_read_label(r: Rig) -> list[Recorded]:
+    """A slow Drive read (read_section) shows the placeholder "Reading Google Drive…", the
+    label named by the tool's connector, then the turn answers."""
+    thread = thread_ts(326)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
+            d.update(actions=["suggest_edit"]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 27, tzinfo=UTC)
+    )
+    add_section_doc(r.google)
+    r.llm.queue(
+        tool_turn(ToolCall("tu_rl", "read_section", {"section": DRIVE_SECTION})),
+        answer("The VPN is down."),
+    )
+    read_hang = r.google.hang_next_doc_read()
+    await start_conversation(r, "it-helper", thread, "what does the VPN guide say?", stored=True)
+    await read_hang.reached.wait()
+    await r.env.sleep(PROGRESS_AFTER)
+    await eventually(
+        lambda: [u for u in r.slack.updates() if u["text"] == "Reading Google Drive…"], timeout=30
+    )
+    read_hang.release()
+    await replies(r, 2)
+    assert [u["text"] for u in r.slack.updates()] == ["Reading Google Drive…", "The VPN is down."]
+    return [await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
 def _slack_update_error() -> SlackApiError:
     """A chat.update refusal as the SDK raises it: Slack's error code in the response."""
     return SlackApiError(
@@ -2008,6 +2190,9 @@ for _name, _fn in {
 }.items():
     for _stored, _run in _both(_fn).items():
         SCENARIOS[f"{_name}{'_stored' if _stored else '_inline'}"] = _run
+# Only the stored shape retries: a turn with its text in the signal never asks twice.
+SCENARIOS["knowledge_uncited_retry_stored"] = knowledge_uncited_retry
+SCENARIOS["knowledge_uncited_retry_no_text_stored"] = knowledge_uncited_retry_no_text
 
 # The nightly creator-access passes have one shape: no message or task payload rides in them.
 SCENARIOS["creator_access"] = creator_access
@@ -2026,6 +2211,14 @@ SCENARIOS["drive_append"] = drive_append
 SCENARIOS["drive_create_doc"] = drive_create_doc
 # A Drive section-replace task is new: one shape (the stored draft), no legacy inline history.
 SCENARIOS["drive_replace_section"] = drive_replace_section
+# A Drive suggested-edit task is new too: one shape (the stored draft), no legacy inline history.
+SCENARIOS["drive_suggest_edit"] = drive_suggest_edit
+# The same task under the admin's no-approval policy (D-43): no card, the suggestion at once.
+SCENARIOS["drive_suggest_edit_policy"] = drive_suggest_edit_policy
+# The carded shape recorded after the policy question existed: its history holds the marker.
+SCENARIOS["drive_suggest_edit_default_policy"] = drive_suggest_edit_default_policy
+# A slow Drive read names its connector in the placeholder: new, one shape (stored).
+SCENARIOS["drive_read_label"] = drive_read_label
 
 
 # --- files --------------------------------------------------------------------------------

@@ -36,7 +36,7 @@ NORMAL_TEXT; a Doc that moved since the read answers 400 ``revision_mismatch``.
 The fake keeps the accounts and what is shared with each, and carries the failure
 injections in one place: ``fail_after_write`` (the response is lost after the effect),
 ``hang_after_write`` (a second attempt overlaps the first), ``delay_visibility`` (a
-comment or appended row stays out of the next searches), ``hang_next_sheet_read``,
+comment or appended row stays out of the next searches), ``hang_next_sheet_read``, ``hang_next_doc_read``,
 ``fail_next_list``, ``fail_next_delete``, and the Drive tree's ``fail_next_get``/
 ``fail_next_export``/``fail_next_children`` and the lasting ``fail_get_for``/
 ``fail_export_for``/``fail_children_for``.
@@ -46,13 +46,16 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import io
 import json
+import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import NamedTuple, Protocol
+from urllib.parse import quote
 
 import requests
 from google.auth.exceptions import RefreshError, TransportError
@@ -62,12 +65,21 @@ from google.oauth2 import service_account
 from agentos.connectors.notion import Hang
 from agentos.usage import utcnow
 
+log = logging.getLogger("agentos.google_iam")
+
 IAM = "https://iam.googleapis.com/v1"
 IAM_CREDENTIALS = "https://iamcredentials.googleapis.com/v1"
 DRIVE = "https://www.googleapis.com/drive/v3"
 SHEETS = "https://sheets.googleapis.com/v4"
 DOCS = "https://docs.googleapis.com/v1"
 CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
+# The agent's own Google user (D-53): its stored refresh token is traded here for an access
+# token, and revoked here when the connection is replaced or removed.
+OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+OAUTH_REVOKE_URL = "https://oauth2.googleapis.com/revoke"
+# The deployment-created accounts end like this; any other address is an agent user, whose
+# connection (row and credential) is read on every call.
+SERVICE_ACCOUNT_SUFFIX = ".iam.gserviceaccount.com"
 
 # Google's native mime types. Only Docs, Sheets and Slides export to text; a folder is
 # walked, and anything else is skipped and counted by the indexer.
@@ -103,6 +115,12 @@ PROBLEM_TEXT = {
     "unavailable": "Google could not be reached. Try again.",
     "recently_deleted": "Google is still removing this workspace's previous Drive account; "
     "try Connect again in a few minutes.",
+    "reconnect_needed": "The agent's Google account needs to sign in again: an admin can do it "
+    "on Settings.",
+    "oauth_client_rejected": "Google does not accept this deployment's sign-in client: "
+    "ask whoever runs it to check the Google sign-in setup.",
+    "not_configured": "Signing in as the agent's Google account is not set up on this "
+    "deployment: ask whoever runs it to set the Google sign-in.",
 }
 # A Drive refusal is the tenant account's access, not the deployment account's role.
 DRIVE_REFUSED_TEXT = (
@@ -245,6 +263,43 @@ class SheetTab:
     sheet_id: int
     header: tuple[str, ...]
     data_rows: int
+    header_row: int = 1
+    first_column: str = "A"
+
+
+# A Sheet's header is the first row, within this many rows from the top, with at least two
+# non-empty cells (D-48).
+HEADER_SCAN_ROWS = 20
+HEADER_MIN_CELLS = 2
+
+
+@dataclass(frozen=True)
+class HeaderAt:
+    """Where a grant recorded its header: the 1-based row, the A1 letter of its first
+    column and how many columns it spans (0 reads the row to its last non-empty cell, as a
+    legacy grant without a recorded place does)."""
+
+    row: int = 1
+    first_column: str = "A"
+    width: int = 0
+
+
+def column_letter(index: int) -> str:
+    """The A1 letter of a zero-based column index (0 is A, 26 is AA)."""
+    letters = ""
+    index += 1
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(ord("A") + rest) + letters
+    return letters
+
+
+def column_index(letter: str) -> int:
+    """The zero-based index of an A1 column letter (A is 0, AA is 26)."""
+    index = 0
+    for char in letter.upper():
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return index - 1
 
 
 @dataclass(frozen=True)
@@ -263,29 +318,105 @@ class DocParagraph:
     """One paragraph of a Doc as the section write needs it: its text (ending in a
     newline), its named style (``HEADING_1``..``HEADING_6``, ``TITLE``, ``SUBTITLE`` or
     ``NORMAL_TEXT``) and its ``startIndex``/``endIndex`` in the document body, as Google
-    reports them (UTF-16 code-unit offsets). The section write locates a heading and the
-    paragraphs under it by these (D-50)."""
+    reports them (UTF-16 code-unit offsets). The section write locates a marker line and the
+    paragraphs under it by these (D-50).
+
+    ``bold`` and ``underline`` say every non-blank text run of the paragraph carries that
+    style, and ``rule`` that the paragraph is a horizontal line (Google gives it a
+    ``horizontalRule`` element). A normal line that is wholly bold, underlined or in capitals
+    can mark a section as a heading style does."""
 
     text: str
     style: str
     start_index: int
     end_index: int
+    bold: bool = False
+    underline: bool = False
+    rule: bool = False
+
+    @property
+    def caps(self) -> bool:
+        """Whether the line's letters are all capitals (it has at least one letter)."""
+        return self.text.strip().isupper()
+
+
+@dataclass(frozen=True)
+class DocCell:
+    """One cell of a table: its text (a single paragraph, without its final newline) and the
+    UTF-16 range ``[start_index, end_index)`` of that text, which a cell write deletes and
+    refills. ``plain`` is False for a cell holding several paragraphs or anything but text,
+    which the section write does not edit; ``why`` names what it holds ("an image", "several
+    paragraphs", "other content") (D-50)."""
+
+    text: str
+    start_index: int
+    end_index: int
+    plain: bool = True
+    why: str = ""
+
+
+@dataclass(frozen=True)
+class DocTable:
+    """One table of the body: its UTF-16 range and its rows of cells (D-50)."""
+
+    start_index: int
+    end_index: int
+    rows: tuple[tuple[DocCell, ...], ...]
+
+
+class DocSuggestedText(NamedTuple):
+    """One run of text a pending suggestion inserts or deletes, as the inline suggestions view
+    shows it (D-54): the IDs of the suggestions on the run (a run can carry several and counts
+    once), its text and the UTF-16 index it sits at in the Doc as it was before any suggestion.
+    An insertion's index is where its text goes in; a deletion's is where its text starts. The
+    view carries no author, so a reconcile matches on the text inside the granted section."""
+
+    ids: tuple[str, ...]
+    text: str
+    start_index: int
 
 
 @dataclass(frozen=True)
 class DocRead:
     """One ``documents.get`` of a Doc: its ``revisionId`` (the section write's lock), its
-    title and its body's paragraphs. References and small values plus the section text the
-    draft freezes; the revisionId is what the write's ``writeControl`` names (D-50).
+    title and its body's paragraphs and tables. References and small values plus the section
+    text the draft freezes; the revisionId is what the write's ``writeControl`` names (D-50).
 
-    ``foreign`` is the UTF-16 index ranges of the body's non-paragraph elements (tables,
-    section breaks) and inline images: a section whose content range overlaps one is not
-    plain paragraphs, so the replace refuses it (D-50)."""
+    ``paragraphs`` are the body's top-level paragraphs (a table's cell paragraphs are in
+    ``tables``). ``foreign`` is the UTF-16 index ranges of the body's other non-paragraph
+    elements (section breaks) and inline images: a section whose content range overlaps one is
+    not plain text, so the replace refuses it (D-50).
+
+    The Doc is always read as it was before any pending suggestion — inserted text left out,
+    deleted text kept, every index as it was — so a section's layout is the same with or
+    without a suggestion pending (D-54). The text pending suggestions insert is in
+    ``insertions`` and the text they delete in ``deletions``, both at the index it had before
+    any suggestion. Only a suggestion of text is listed: a style-only suggestion is not seen."""
 
     revision_id: str
     title: str
     paragraphs: tuple[DocParagraph, ...]
     foreign: tuple[tuple[int, int], ...] = ()
+    tables: tuple[DocTable, ...] = ()
+    insertions: tuple[DocSuggestedText, ...] = ()
+    deletions: tuple[DocSuggestedText, ...] = ()
+
+
+class DocEdit(NamedTuple):
+    """One edit of a section write, in the Doc's indices as read. The text is inserted first,
+    then the shifted old range ``[delete_start, delete_end)`` deleted, then the inserted range
+    ``[style_start, style_end)`` has its bold and underline switched off, and with
+    ``paragraphs`` its paragraphs set to NORMAL_TEXT with their bullets cleared. A write
+    carries its edits last-in-the-Doc first, so each one's indices still hold when it runs
+    (D-50)."""
+
+    insert_index: int
+    insert_text: str
+    delete_start: int
+    delete_end: int
+    style_start: int = 0
+    style_end: int = 0
+    paragraphs: bool = False
 
 
 def utf16_len(text: str) -> int:
@@ -310,9 +441,21 @@ class GoogleAccounts(Protocol):
         still deletes the old account. False when it is already gone at Google (404)."""
         ...
 
+    async def revoke_user(self, email: str, refresh_token: str) -> None:
+        """Revoke the agent user's refresh token at Google and forget the access token
+        minted from it. Best effort: a refusal or a lost connection is logged by code
+        and never raised, because the caller's change must stand."""
+        ...
+
     async def list_shared(self, email: str) -> DriveListing:
         """The first 100 files shared with the account and shared drives it is a member
         of, and whether more are shared."""
+        ...
+
+    async def list_folder(self, email: str, folder_id: str) -> DriveListing:
+        """One level of a folder or a shared drive's root for the grant picker: its
+        non-trashed children, folders first then by name, at most 100, and whether more
+        are there. A folder the account cannot see raises ``GoogleError``."""
         ...
 
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
@@ -350,13 +493,22 @@ class GoogleAccounts(Protocol):
         ...
 
     async def read_sheet(
-        self, email: str, file_id: str, tab: str, header_only: bool = False
+        self,
+        email: str,
+        file_id: str,
+        tab: str,
+        header_only: bool = False,
+        header_at: HeaderAt | None = None,
     ) -> SheetTab:
         """One tab's numeric sheet ID, header row and count of data rows, read from the
         spreadsheet's grid data (one ``spreadsheets.get`` asking ``ranges`` for the granted
-        tab alone; ``header_only`` asks for row 1 only, so ``data_rows`` counts that row).
-        A tab the Sheet does not have raises ``GoogleError`` (a 400), so the caller refuses
-        rather than appends blind."""
+        tab alone). ``header_only`` asks for the header alone: for the recorded place
+        ``header_at`` (just that row's span) or, with none, the tab's first 20 rows, where
+        the header is the first row with two or more non-empty cells; ``data_rows`` then
+        counts only what was read. Without ``header_only`` the whole tab is read and the
+        header is taken from ``header_at`` (row 1, column A when none). A tab the Sheet
+        does not have raises ``GoogleError`` (a 400), so the caller refuses rather than
+        appends blind."""
         ...
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
@@ -380,12 +532,16 @@ class GoogleAccounts(Protocol):
         row_index: int,
         key: str,
         value: str,
+        first_column: str = "A",
     ) -> str:
         """Append ``row`` and mark it with developer metadata in ONE atomic batchUpdate
         (``appendCells`` then ``createDeveloperMetadata`` on the appended row), so a lost
         response never leaves an unmarked row. A text cell is sent as ``stringValue`` and
         lands literally (never parsed into a formula or another type); a number as
-        ``numberValue``. Returns the created metadata's ID."""
+        ``numberValue``. The row is padded with empty cells up to ``first_column`` (the
+        column the grant's header starts in), so its values land under the header's columns;
+        the row lands after the last row with data anywhere in the tab. Returns the created
+        metadata's ID."""
         ...
 
     async def copy_file(
@@ -414,33 +570,44 @@ class GoogleAccounts(Protocol):
         is left."""
         ...
 
-    async def read_doc(self, email: str, file_id: str) -> DocRead:
+    async def read_template_text(self, email: str, file_id: str) -> str:
+        """The text of every part of a Doc that can hold a ``{{blank}}``: one
+        ``documents.get`` of every tab's body, headers, footers and footnotes, joined with
+        newlines. The plain-text export leaves headers and footers out, so the template
+        blank read and the post-fill check use this instead (D-49)."""
+        ...
+
+    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
         """One ``documents.get`` of a Doc: its revisionId, title and body paragraphs (each
         with its text, named style and UTF-16 start/end index). The section write reads the
         heading and the text under it from this, and locks the write to its revisionId
-        (D-50). A Doc that is gone or unreadable raises ``GoogleError`` with its status."""
+        (D-50). With ``suggestions`` the read asks for ``SUGGESTIONS_INLINE`` explicitly; the
+        text pending suggestions insert or delete is listed either way (``DocRead.insertions``
+        and ``deletions``, D-54). A Doc that is gone or
+        unreadable raises ``GoogleError`` with its status."""
         ...
 
     async def replace_doc_section(
-        self,
-        email: str,
-        file_id: str,
-        required_revision_id: str,
-        insert_index: int,
-        insert_text: str,
-        delete_start: int,
-        delete_end: int,
-        style_start: int = 0,
-        style_end: int = 0,
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
     ) -> str:
-        """Replace a section's content in ONE Docs ``documents.batchUpdate`` carrying
-        ``writeControl.requiredRevisionId``: insert ``insert_text`` at ``insert_index`` first
-        (the section's first content paragraph, so the new paragraphs take its NORMAL style),
-        then delete the shifted old range ``[delete_start, delete_end)``. A non-zero
-        ``[style_start, style_end)`` normalises that range to NORMAL_TEXT and clears its
-        bullets (an empty section, which has no content paragraph to inherit from). The
-        revision is the lock — a Doc that moved since the read answers 400
-        (``revision_mismatch``) and nothing is written. Returns the Doc's ID (D-50)."""
+        """Write a section's edits in ONE Docs ``documents.batchUpdate`` carrying
+        ``writeControl.requiredRevisionId``. Each edit (``DocEdit``) inserts its text first
+        (so the new paragraphs take the style at the index), then deletes the shifted old range;
+        a non-zero style range is normalised to plain text with its bullets cleared (an empty
+        part, which has no paragraph to inherit from). The edits come last-in-the-Doc first, so
+        every index still holds. The revision is the lock — a Doc that moved since the read
+        answers 400 (``revision_mismatch``) and nothing is written. Returns the Doc's ID
+        (D-50)."""
+        ...
+
+    async def suggest_doc_section(
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
+    ) -> tuple[str, ...]:
+        """``replace_doc_section`` as a suggestion (D-54): the same requests in ONE batchUpdate
+        carrying ``writeControl`` with ``requiredRevisionId`` and ``writeMode: SUGGEST``, so
+        the Doc's text is unchanged until its owner accepts. Returns the created or updated
+        suggestion IDs. A response that saved no suggestion, or whose comment state is not
+        ``ALL_SAVED``, raises ``GoogleError`` (``refused``): nothing is done."""
         ...
 
 
@@ -500,6 +667,8 @@ class RealGoogleAccounts:
         session: AuthorizedSession | None = None,
         drive_session: requests.Session | None = None,
         clock: Callable[[], datetime] = utcnow,
+        oauth_client_id: str | None = None,
+        oauth_client_secret: str | None = None,
     ):
         try:
             info = json.loads(service_account_key)
@@ -517,12 +686,22 @@ class RealGoogleAccounts:
         self._drive_session = drive_session
         self._clock = clock
         self._tokens: dict[str, tuple[str, datetime]] = {}
+        # The agent user's refresh token for an email (D-53), None for a service account.
+        # Set once the stores exist; unset, every email is a service account.
+        self._oauth_client = (oauth_client_id, oauth_client_secret)
+        self._user_refresh_token: Callable[[str], Awaitable[str | None]] | None = None
         # The deployment session and the token cache are shared: the IAM calls (create,
         # delete, mint) serialize on this lock. Drive pages never take it.
         self._iam_lock = asyncio.Lock()
 
     def account_email(self, account_id: str) -> str:
         return f"{account_id}@{self._project}.iam.gserviceaccount.com"
+
+    def use_user_tokens(self, refresh_token_for: Callable[[str], Awaitable[str | None]]) -> None:
+        """Give the client the lookup of an agent user's refresh token by its email: the
+        token the tenant stored when an admin signed in as that user, None for an email
+        that is a service account."""
+        self._user_refresh_token = refresh_token_for
 
     def _send(
         self,
@@ -535,6 +714,10 @@ class RealGoogleAccounts:
         try:
             return session.request(method, url, timeout=timeout, **kwargs)
         except RefreshError as err:
+            if getattr(err, "retryable", False):
+                # google-auth marks a server fault (5xx, temporarily_unavailable) retryable:
+                # Google's side, not a rejected key.
+                raise GoogleError("unavailable") from err
             raise GoogleError("invalid_key") from err
         except (TransportError, requests.RequestException) as err:
             raise GoogleError("unavailable") from err
@@ -622,11 +805,29 @@ class RealGoogleAccounts:
             self._tokens.pop(email, None)
             return gone
 
-    def _token_for(self, email: str) -> str:
-        now = self._clock()
-        cached = self._tokens.get(email)
-        if cached is not None and cached[1] - TOKEN_MARGIN > now:
+    def _cached_token(self, key: str) -> str | None:
+        cached = self._tokens.get(key)
+        if cached is not None and cached[1] - TOKEN_MARGIN > self._clock():
             return cached[0]
+        return None
+
+    @staticmethod
+    def _token_key(email: str, refresh_token: str | None) -> str:
+        """The cache key: the address, plus a hash of the refresh token for an agent user,
+        so a replaced sign-in never serves the access token minted from the old one."""
+        if refresh_token is None:
+            return email
+        return f"{email}\n{hashlib.sha256(refresh_token.encode()).hexdigest()}"
+
+    def _token_for(self, email: str, refresh_token: str | None = None) -> str:
+        """A Drive access token for the account: minted for the service account, or
+        traded from the agent user's refresh token."""
+        key = self._token_key(email, refresh_token)
+        cached = self._cached_token(key)
+        if cached is not None:
+            return cached
+        if refresh_token is not None:
+            return self._mint_user_token(key, refresh_token)
         response = self._request(
             "POST",
             f"{IAM_CREDENTIALS}/projects/-/serviceAccounts/{email}:generateAccessToken",
@@ -642,9 +843,70 @@ class RealGoogleAccounts:
         self._tokens[email] = (token, expires)
         return token
 
+    def _mint_user_token(self, key: str, refresh_token: str) -> str:
+        client_id, client_secret = self._oauth_client
+        if not client_id or not client_secret:
+            # This process has no OAuth client: a deployment fault, not a lost sign-in.
+            raise GoogleError("not_configured", status=401)
+        session = self._drive_session_for_call()
+        try:
+            response = self._send(
+                session,
+                "POST",
+                OAUTH_TOKEN_URL,
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+            )
+        finally:
+            if self._drive_session is None:
+                session.close()
+        if response.status_code >= 400:
+            try:
+                reason = _json_object(response).get("error")
+            except GoogleError:
+                reason = None
+            if reason == "invalid_grant":
+                # Revoked, expired or the user removed: only a new sign-in helps, so the
+                # error is final (a 401 is never retried).
+                raise GoogleError("reconnect_needed", status=401)
+            if reason in ("invalid_client", "unauthorized_client"):
+                # The deployment's OAuth client is wrong or disabled: not this tenant's
+                # sign-in, so a reconnect cannot help.
+                raise GoogleError("oauth_client_rejected", status=401, reason=reason)
+            raise GoogleError(_code_for(response.status_code))
+        try:
+            body = _json_object(response)
+            token = body["access_token"]
+            expires = self._clock() + timedelta(seconds=int(body["expires_in"]))
+        except (KeyError, ValueError, TypeError) as err:
+            raise GoogleError("unavailable") from err
+        self._tokens[key] = (token, expires)
+        return token
+
+    async def revoke_user(self, email: str, refresh_token: str) -> None:
+        def call() -> None:
+            session = self._drive_session_for_call()
+            try:
+                response = self._send(
+                    session, "POST", OAUTH_REVOKE_URL, data={"token": refresh_token}
+                )
+                if response.status_code >= 400:
+                    log.warning("google user token not revoked status=%s", response.status_code)
+            except GoogleError as err:
+                log.warning("google user token not revoked code=%s", err.code)
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        self._tokens.pop(self._token_key(email, refresh_token), None)
+        await asyncio.to_thread(call)
+
     async def list_shared(self, email: str) -> DriveListing:
-        async with self._iam_lock:
-            token = await asyncio.to_thread(self._token_for, email)
+        token = await self._drive_token(email)
 
         def call() -> DriveListing:
             session = self._drive_session if self._drive_session is not None else requests.Session()
@@ -670,28 +932,7 @@ class RealGoogleAccounts:
                     body = _json_object(response)
                     try:
                         for file in body.get("files", []):
-                            link = (
-                                file.get("webViewLink")
-                                or f"https://drive.google.com/file/d/{file['id']}"
-                            )
-                            mime = file.get("mimeType")
-                            kind = (
-                                "folder"
-                                if mime == MIME_FOLDER
-                                else "sheet"
-                                if mime == MIME_SHEET
-                                else "file"
-                            )
-                            items.append(
-                                DriveItem(
-                                    file["id"],
-                                    file["name"],
-                                    link,
-                                    kind,
-                                    mime_type=mime or "",
-                                    drive_id=file.get("driveId") or "",
-                                )
-                            )
+                            items.append(_picker_item(file))
                     except (KeyError, TypeError) as err:
                         raise GoogleError("unavailable") from err
                     page_token = body.get("nextPageToken")
@@ -746,11 +987,91 @@ class RealGoogleAccounts:
     # them for retry; a 404/403 is the tenant account's lost access to the file.
 
     async def _drive_token(self, email: str) -> str:
+        if self._user_refresh_token is not None and not email.endswith(SERVICE_ACCOUNT_SUFFIX):
+            # An agent user (D-53): the connection (row and credential) gates every token,
+            # before the cache, so a disconnect or a switch in any process takes effect on
+            # this process's next call, even for a reader built earlier. A row with no
+            # credential never falls through to impersonating a service account. The read
+            # is a store read, outside the IAM lock.
+            refresh = await self._user_refresh_token(email)
+            if refresh is None:
+                raise GoogleError("reconnect_needed", status=401)
+            return await asyncio.to_thread(self._token_for, email, refresh)
         async with self._iam_lock:
             return await asyncio.to_thread(self._token_for, email)
 
     def _drive_session_for_call(self) -> requests.Session:
         return self._drive_session if self._drive_session is not None else requests.Session()
+
+    async def list_folder(self, email: str, folder_id: str) -> DriveListing:
+        token = await self._drive_token(email)
+
+        def call() -> DriveListing:
+            session = self._drive_session_for_call()
+            try:
+                headers = {"Authorization": f"Bearer {token}"}
+                # The same two reads the indexer makes: ``drives.get`` says the ID is a
+                # shared drive's root (listed drive-scoped, as a member can only list it);
+                # a 404 means a folder, read with ``files.get`` (which refuses an ID the
+                # account cannot see) and listed unscoped.
+                drive_id = ""
+                response = self._send(
+                    session,
+                    "GET",
+                    f"{DRIVE}/drives/{quote(folder_id, safe='')}",
+                    headers=headers,
+                    params={"fields": "id,name"},
+                )
+                if response.status_code == 404:
+                    response = self._send(
+                        session,
+                        "GET",
+                        f"{DRIVE}/files/{quote(folder_id, safe='')}",
+                        headers=headers,
+                        params={"fields": "id", "supportsAllDrives": "true"},
+                    )
+                else:
+                    drive_id = folder_id
+                self._check_drive(response)
+                items: list[DriveItem] = []
+                more = False
+                page_token = None
+                while True:
+                    params = {
+                        "q": f"'{folder_id}' in parents and trashed=false",
+                        "fields": "nextPageToken,files(id,name,mimeType,webViewLink,driveId)",
+                        "includeItemsFromAllDrives": "true",
+                        "supportsAllDrives": "true",
+                        "orderBy": "folder,name",
+                        "pageSize": str(LIST_CAP),
+                    }
+                    if drive_id:
+                        params["corpora"] = "drive"
+                        params["driveId"] = drive_id
+                    if page_token:
+                        params["pageToken"] = page_token
+                    response = self._send(
+                        session, "GET", f"{DRIVE}/files", headers=headers, params=params
+                    )
+                    self._check_drive(response)
+                    body = _json_object(response)
+                    try:
+                        for file in body.get("files", []):
+                            items.append(_picker_item(file))
+                    except (KeyError, TypeError) as err:
+                        raise GoogleError("unavailable") from err
+                    page_token = body.get("nextPageToken")
+                    if len(items) >= LIST_CAP:
+                        more = bool(page_token) or len(items) > LIST_CAP
+                        break
+                    if not page_token:
+                        break
+                return DriveListing(items[:LIST_CAP], more)
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        return await asyncio.to_thread(call)
 
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
         token = await self._drive_token(email)
@@ -803,7 +1124,11 @@ class RealGoogleAccounts:
                     "supportsAllDrives": "true",
                 }
                 response = self._send(
-                    session, "GET", f"{DRIVE}/files/{file_id}", headers=headers, params=params
+                    session,
+                    "GET",
+                    f"{DRIVE}/files/{quote(file_id, safe='')}",
+                    headers=headers,
+                    params=params,
                 )
                 self._check_drive(response)
                 try:
@@ -828,7 +1153,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "GET",
-                    f"{DRIVE}/files/{file_id}/export",
+                    f"{DRIVE}/files/{quote(file_id, safe='')}/export",
                     headers=headers,
                     params={"mimeType": "text/plain"},
                 )
@@ -850,7 +1175,11 @@ class RealGoogleAccounts:
         authorizes the Sheets API)."""
         params = {"fields": "sheets(properties.title,data.rowData.values.formattedValue)"}
         response = self._send(
-            session, "GET", f"{SHEETS}/spreadsheets/{file_id}", headers=headers, params=params
+            session,
+            "GET",
+            f"{SHEETS}/spreadsheets/{quote(file_id, safe='')}",
+            headers=headers,
+            params=params,
         )
         self._check_drive(response)
         body = _json_object(response)
@@ -880,7 +1209,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "GET",
-                    f"{DRIVE}/drives/{drive_id}",
+                    f"{DRIVE}/drives/{quote(drive_id, safe='')}",
                     headers=headers,
                     params={"fields": "id,name"},
                 )
@@ -968,7 +1297,7 @@ class RealGoogleAccounts:
                     response = self._send(
                         session,
                         "GET",
-                        f"{DRIVE}/files/{file_id}/comments",
+                        f"{DRIVE}/files/{quote(file_id, safe='')}/comments",
                         headers=headers,
                         params=params,
                     )
@@ -1004,7 +1333,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "POST",
-                    f"{DRIVE}/files/{file_id}/comments",
+                    f"{DRIVE}/files/{quote(file_id, safe='')}/comments",
                     headers={"Authorization": f"Bearer {token}"},
                     params={"fields": "id", "supportsAllDrives": "true"},
                     json={"content": content},
@@ -1025,7 +1354,12 @@ class RealGoogleAccounts:
     # row is appended as the account the Sheet is shared with, never the deployment's.
 
     async def read_sheet(
-        self, email: str, file_id: str, tab: str, header_only: bool = False
+        self,
+        email: str,
+        file_id: str,
+        tab: str,
+        header_only: bool = False,
+        header_at: HeaderAt | None = None,
     ) -> SheetTab:
         token = await self._drive_token(email)
 
@@ -1035,10 +1369,10 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "GET",
-                    f"{SHEETS}/spreadsheets/{file_id}",
+                    f"{SHEETS}/spreadsheets/{quote(file_id, safe='')}",
                     headers={"Authorization": f"Bearer {token}"},
                     params={
-                        "ranges": _tab_range(tab, header_only),
+                        "ranges": _tab_range(tab, header_only, header_at),
                         "fields": "sheets(properties(sheetId,title),data.rowData.values.formattedValue)",
                     },
                 )
@@ -1050,7 +1384,7 @@ class RealGoogleAccounts:
                         if props["title"] != tab:
                             continue
                         rows = (sheet.get("data") or [{}])[0].get("rowData", [])
-                        return _sheet_tab(int(props["sheetId"]), rows)
+                        return _sheet_tab(int(props["sheetId"]), rows, header_only, header_at)
                 except (KeyError, TypeError, IndexError, ValueError) as err:
                     raise GoogleError("unavailable") from err
                 raise GoogleError("refused", f"The Sheet has no tab named '{tab}'.", status=400)
@@ -1069,7 +1403,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "GET",
-                    f"{SHEETS}/spreadsheets/{file_id}",
+                    f"{SHEETS}/spreadsheets/{quote(file_id, safe='')}",
                     headers={"Authorization": f"Bearer {token}"},
                     params={"fields": "sheets.properties.title"},
                 )
@@ -1096,7 +1430,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "POST",
-                    f"{SHEETS}/spreadsheets/{file_id}/developerMetadata:search",
+                    f"{SHEETS}/spreadsheets/{quote(file_id, safe='')}/developerMetadata:search",
                     headers={"Authorization": f"Bearer {token}"},
                     json={
                         "dataFilters": [
@@ -1142,6 +1476,7 @@ class RealGoogleAccounts:
         row_index: int,
         key: str,
         value: str,
+        first_column: str = "A",
     ) -> str:
         token = await self._drive_token(email)
 
@@ -1156,7 +1491,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "POST",
-                    f"{SHEETS}/spreadsheets/{file_id}:batchUpdate",
+                    f"{SHEETS}/spreadsheets/{quote(file_id, safe='')}:batchUpdate",
                     headers={"Authorization": f"Bearer {token}"},
                     json={
                         "requests": [
@@ -1165,7 +1500,8 @@ class RealGoogleAccounts:
                                     "sheetId": sheet_id,
                                     "rows": [
                                         {
-                                            "values": [
+                                            "values": [{}] * column_index(first_column)
+                                            + [
                                                 {"userEnteredValue": {"numberValue": v}}
                                                 if isinstance(v, (int, float))
                                                 else {"userEnteredValue": {"stringValue": v}}
@@ -1226,7 +1562,7 @@ class RealGoogleAccounts:
                 response = self._send(
                     session,
                     "POST",
-                    f"{DRIVE}/files/{template_id}/copy",
+                    f"{DRIVE}/files/{quote(template_id, safe='')}/copy",
                     headers={"Authorization": f"Bearer {token}"},
                     params={"fields": "id,name,mimeType,webViewLink", "supportsAllDrives": "true"},
                     json={
@@ -1301,11 +1637,15 @@ class RealGoogleAccounts:
                 # One replaceAllText per replacement, in order, literal text (no markup
                 # interpretation): the create write's two passes — blank forms to sentinels,
                 # sentinels to values. A string no longer present is a no-op, so a retry
-                # fills only what is left.
+                # fills only what is left. ``replaceAllText`` takes no segment or header
+                # setting: its reference says only "all instances of text matching a
+                # criteria" and, without ``tabsCriteria``, every tab. Whether that reaches
+                # headers and footers is not stated there, so the create write reads every
+                # segment after the fill and refuses while a blank is left.
                 response = self._send(
                     session,
                     "POST",
-                    f"{DOCS}/documents/{file_id}:batchUpdate",
+                    f"{DOCS}/documents/{quote(file_id, safe='')}:batchUpdate",
                     headers={"Authorization": f"Bearer {token}"},
                     json={
                         "requests": [
@@ -1327,28 +1667,61 @@ class RealGoogleAccounts:
 
         return await asyncio.to_thread(call)
 
-    async def read_doc(self, email: str, file_id: str) -> DocRead:
+    async def read_template_text(self, email: str, file_id: str) -> str:
         token = await self._drive_token(email)
 
-        def call() -> DocRead:
+        def call() -> str:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
                     session,
                     "GET",
-                    f"{DOCS}/documents/{file_id}",
+                    f"{DOCS}/documents/{quote(file_id, safe='')}",
                     headers={"Authorization": f"Bearer {token}"},
-                    params={"fields": "documentId,title,revisionId,body.content"},
+                    params={"includeTabsContent": "true", "fields": "tabs"},
                 )
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
-                    paragraphs, foreign = _doc_body(body.get("body", {}))
+                    return "\n".join(_doc_segment_texts(body.get("tabs", [])))
+                except (KeyError, TypeError, AttributeError) as err:
+                    raise GoogleError("unavailable") from err
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        return await asyncio.to_thread(call)
+
+    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+        token = await self._drive_token(email)
+
+        def call() -> DocRead:
+            session = self._drive_session_for_call()
+            try:
+                params = {"fields": "documentId,title,revisionId,body.content"}
+                if suggestions:
+                    params["suggestionsViewMode"] = "SUGGESTIONS_INLINE"
+                response = self._send(
+                    session,
+                    "GET",
+                    f"{DOCS}/documents/{quote(file_id, safe='')}",
+                    headers={"Authorization": f"Bearer {token}"},
+                    params=params,
+                )
+                self._check_drive(response)
+                body = _json_object(response)
+                try:
+                    doc_body = body.get("body", {})
+                    paragraphs, foreign, tables = _doc_body(doc_body)
+                    insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
                         paragraphs=paragraphs,
                         foreign=foreign,
+                        tables=tables,
+                        insertions=insertions,
+                        deletions=deletions,
                     )
                 except (KeyError, TypeError) as err:
                     raise GoogleError("unavailable") from err
@@ -1359,61 +1732,92 @@ class RealGoogleAccounts:
         return await asyncio.to_thread(call)
 
     async def replace_doc_section(
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
+    ) -> str:
+        await self._section_batch_update(email, file_id, required_revision_id, edits, False)
+        return file_id
+
+    async def suggest_doc_section(
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
+    ) -> tuple[str, ...]:
+        body = await self._section_batch_update(email, file_id, required_revision_id, edits, True)
+        return _suggestion_ids(body)
+
+    async def _section_batch_update(
         self,
         email: str,
         file_id: str,
         required_revision_id: str,
-        insert_index: int,
-        insert_text: str,
-        delete_start: int,
-        delete_end: int,
-        style_start: int = 0,
-        style_end: int = 0,
-    ) -> str:
+        edits: list[DocEdit],
+        suggest: bool,
+    ) -> dict:
         token = await self._drive_token(email)
 
-        def call() -> str:
+        def call() -> dict:
             session = self._drive_session_for_call()
             try:
-                # Insert the new text first at the section's first content paragraph, so the
-                # new paragraphs take that paragraph's NORMAL style, then delete the old range
-                # at its shifted position (the caller passes the shifted indices). An empty
-                # section has no content paragraph to inherit from, so the inserted range is
-                # normalised to NORMAL_TEXT and its bullets cleared. The writeControl locks the
+                # Each edit inserts its new text first, so the new paragraphs take the style
+                # at the index, then deletes the old range at its shifted position (the caller
+                # passes the shifted indices). Every inserted range has its bold and underline
+                # switched off, so a new line never takes the marker's look; an empty part has
+                # no paragraph to inherit from, so its range is also normalised to NORMAL_TEXT
+                # with its bullets cleared. The writeControl locks the
                 # batchUpdate to the read revision: a Doc that moved answers 400
-                # FAILED_PRECONDITION and nothing is written.
-                requests: list[dict] = [
-                    {"insertText": {"location": {"index": insert_index}, "text": insert_text}}
-                ]
-                if delete_end > delete_start:
-                    requests.append(
-                        {
-                            "deleteContentRange": {
-                                "range": {"startIndex": delete_start, "endIndex": delete_end}
+                # FAILED_PRECONDITION and nothing is written. A suggestion (D-54) sends the
+                # same requests with ``writeMode: SUGGEST``.
+                requests: list[dict] = []
+                for edit in edits:
+                    if edit.insert_text:
+                        requests.append(
+                            {
+                                "insertText": {
+                                    "location": {"index": edit.insert_index},
+                                    "text": edit.insert_text,
+                                }
                             }
-                        }
-                    )
-                if style_end > style_start:
-                    style_range = {"startIndex": style_start, "endIndex": style_end}
-                    requests.append(
-                        {
-                            "updateParagraphStyle": {
-                                "range": style_range,
-                                "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
-                                "fields": "namedStyleType",
+                        )
+                    if edit.delete_end > edit.delete_start:
+                        requests.append(
+                            {
+                                "deleteContentRange": {
+                                    "range": {
+                                        "startIndex": edit.delete_start,
+                                        "endIndex": edit.delete_end,
+                                    }
+                                }
                             }
-                        }
-                    )
-                    requests.append({"deleteParagraphBullets": {"range": style_range}})
+                        )
+                    if edit.style_end > edit.style_start:
+                        style_range = {"startIndex": edit.style_start, "endIndex": edit.style_end}
+                        if edit.paragraphs:
+                            requests.append(
+                                {
+                                    "updateParagraphStyle": {
+                                        "range": style_range,
+                                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                                        "fields": "namedStyleType",
+                                    }
+                                }
+                            )
+                            requests.append({"deleteParagraphBullets": {"range": style_range}})
+                        requests.append(
+                            {
+                                "updateTextStyle": {
+                                    "range": style_range,
+                                    "textStyle": {"bold": False, "underline": False},
+                                    "fields": "bold,underline",
+                                }
+                            }
+                        )
+                write_control = {"requiredRevisionId": required_revision_id}
+                if suggest:
+                    write_control["writeMode"] = "SUGGEST"
                 response = self._send(
                     session,
                     "POST",
-                    f"{DOCS}/documents/{file_id}:batchUpdate",
+                    f"{DOCS}/documents/{quote(file_id, safe='')}:batchUpdate",
                     headers={"Authorization": f"Bearer {token}"},
-                    json={
-                        "requests": requests,
-                        "writeControl": {"requiredRevisionId": required_revision_id},
-                    },
+                    json={"requests": requests, "writeControl": write_control},
                 )
                 if response.status_code == 400 and _is_revision_mismatch(response):
                     raise GoogleError(
@@ -1422,13 +1826,40 @@ class RealGoogleAccounts:
                         status=400,
                     )
                 self._check_drive(response)
-                _json_object(response)
-                return file_id
+                return _json_object(response)
             finally:
                 if self._drive_session is None:
                     session.close()
 
         return await asyncio.to_thread(call)
+
+
+SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."
+_SUGGESTION_ID_KEYS = (
+    "createdSuggestionIds",
+    "updatedSummarySuggestionIds",
+    "updatedSuggestionIds",
+)
+
+
+def _suggestion_ids(body: dict) -> tuple[str, ...]:
+    """The suggestion IDs a SUGGEST batchUpdate created or updated, in the order Google
+    listed them (D-54). Raises ``GoogleError`` (``refused``) unless at least one was saved and
+    every ``commentUpdateState`` Google reports is ``ALL_SAVED`` (or absent): the text may
+    commit while the suggestion fails to save, and that is not done."""
+    found: list[str] = []
+    states = [body.get("commentUpdateState")]
+    for entry in body.get("suggestionResponses") or []:
+        if not isinstance(entry, dict):
+            continue
+        states.append(entry.get("commentUpdateState"))
+        for key in _SUGGESTION_ID_KEYS:
+            for suggestion_id in entry.get(key) or []:
+                if isinstance(suggestion_id, str) and suggestion_id not in found:
+                    found.append(suggestion_id)
+    if not found or any(state not in (None, "ALL_SAVED") for state in states):
+        raise GoogleError("refused", SUGGESTION_NOT_SAVED_TEXT, status=400)
+    return tuple(found)
 
 
 def _is_revision_mismatch(response: requests.Response) -> bool:
@@ -1442,35 +1873,236 @@ def _is_revision_mismatch(response: requests.Response) -> bool:
     return _drive_reason(response) == "failedPrecondition"
 
 
-def _doc_body(body: dict) -> tuple[tuple[DocParagraph, ...], tuple[tuple[int, int], ...]]:
-    """A Doc body's structural elements as paragraphs and foreign ranges: each paragraph's
-    text (its text runs joined), its named style and its UTF-16 start/end index; a
-    non-paragraph element (a table, a section break) contributes its index range to
-    ``foreign``, and an inline image run contributes its range, so a section overlapping one
-    is refused as not plain paragraphs (D-50). A non-text run contributes no text."""
+def _structural_text(content: list) -> str:
+    """The text of a list of structural elements: paragraph runs joined within a paragraph,
+    table cells and tables of contents walked, one line per paragraph."""
+    lines: list[str] = []
+    for element in content:
+        if "paragraph" in element:
+            runs = element["paragraph"].get("elements", [])
+            lines.append(
+                "".join(r.get("textRun", {}).get("content", "") for r in runs).rstrip("\n")
+            )
+        elif "table" in element:
+            for row in element["table"].get("tableRows", []):
+                for cell in row.get("tableCells", []):
+                    lines.append(_structural_text(cell.get("content", [])))
+        elif "tableOfContents" in element:
+            lines.append(_structural_text(element["tableOfContents"].get("content", [])))
+    return "\n".join(lines)
+
+
+def _doc_segment_texts(tabs: list) -> list[str]:
+    """The text of the body, every header, every footer and every footnote of each tab
+    (child tabs included), each as one string."""
+    texts: list[str] = []
+    for tab in tabs:
+        doc_tab = tab.get("documentTab", {})
+        texts.append(_structural_text(doc_tab.get("body", {}).get("content", [])))
+        for key in ("headers", "footers", "footnotes"):
+            for segment in doc_tab.get(key, {}).values():
+                texts.append(_structural_text(segment.get("content", [])))
+        texts.extend(_doc_segment_texts(tab.get("childTabs", [])))
+    return texts
+
+
+def _inserted(run: dict) -> bool:
+    """Whether a text run is text a pending suggestion inserts (D-54)."""
+    return bool(run.get("textRun", {}).get("suggestedInsertionIds"))
+
+
+def _body_runs(content: list):
+    """Every run of a body's paragraphs in document order, table cells included."""
+    for element in content:
+        if "paragraph" in element:
+            yield from element["paragraph"].get("elements", [])
+        elif "table" in element:
+            for row in element["table"].get("tableRows", []):
+                for cell in row.get("tableCells", []):
+                    yield from _body_runs(cell.get("content", []))
+
+
+def _original_index_of(body: dict):
+    """A function from an index of the inline suggestions view to the index the same place had
+    before any pending suggestion: the view holds the inserted text, so every index after an
+    insertion is shifted by its length (D-54)."""
+    spans = [
+        (int(run.get("startIndex", 0)), int(run["endIndex"]))
+        for run in _body_runs(body.get("content", []))
+        if _inserted(run) and "endIndex" in run
+    ]
+
+    def original(index: int) -> int:
+        return index - sum(max(0, min(end, index) - start) for start, end in spans)
+
+    return original
+
+
+def _doc_pending(
+    body: dict, original
+) -> tuple[tuple[DocSuggestedText, ...], tuple[DocSuggestedText, ...]]:
+    """The text pending suggestions insert and the text they delete, each in document order and
+    at the index it had before any suggestion (D-54). A run counts once however many suggestion
+    IDs it carries. Style-only suggestions are not listed."""
+    inserted: list[DocSuggestedText] = []
+    deleted: list[DocSuggestedText] = []
+    for run in _body_runs(body.get("content", [])):
+        text_run = run.get("textRun")
+        if text_run is None:
+            continue
+        at = original(int(run.get("startIndex", 0)))
+        content = str(text_run.get("content", ""))
+        if text_run.get("suggestedInsertionIds"):
+            ids = tuple(str(i) for i in text_run["suggestedInsertionIds"])
+            inserted.append(DocSuggestedText(ids, content, at))
+        elif text_run.get("suggestedDeletionIds"):
+            ids = tuple(str(i) for i in text_run["suggestedDeletionIds"])
+            deleted.append(DocSuggestedText(ids, content, at))
+    return tuple(inserted), tuple(deleted)
+
+
+def _doc_body(
+    body: dict,
+) -> tuple[tuple[DocParagraph, ...], tuple[tuple[int, int], ...], tuple[DocTable, ...]]:
+    """A Doc body's structural elements as paragraphs, foreign ranges and tables: each
+    paragraph's text (its text runs joined), its named style, whether its text is wholly bold
+    or underlined, whether it is a horizontal line, and its UTF-16 start/end index; a table
+    becomes a ``DocTable`` of its cells' text and ranges; any other non-paragraph element (a
+    section break) contributes its index range to ``foreign``, and an inline image run
+    contributes its range, so a section overlapping one is refused as not plain text (D-50). A
+    non-text run contributes no text.
+
+    The Doc is read as it was before any pending suggestion (D-54): the text suggestions insert
+    is left out and every index is the one it had without them. A paragraph made only of
+    inserted text is not a paragraph of the Doc; a paragraph whose closing newline is inserted
+    (a suggestion that splits it) is joined to the next, which holds the original newline and
+    its style."""
+    original = _original_index_of(body)
     paragraphs: list[DocParagraph] = []
     foreign: list[tuple[int, int]] = []
-    for element in body.get("content", []):
-        paragraph = element.get("paragraph")
-        if paragraph is None:
-            foreign.append((int(element["startIndex"]), int(element["endIndex"])))
-            continue
-        text = ""
-        for run in paragraph.get("elements", []):
-            if "textRun" in run:
-                text += run["textRun"].get("content", "")
-            elif "inlineObjectElement" in run:
-                foreign.append((int(run["startIndex"]), int(run["endIndex"])))
-        style = paragraph.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
+    tables: list[DocTable] = []
+    # A paragraph whose closing newline a suggestion inserts, waiting for the paragraph that
+    # holds the original one: its text, the styles of its runs, whether it is a line, its start.
+    carry: tuple[str, list[tuple[bool, bool]], bool, int] | None = None
+    carry_end = 0
+
+    def emit(text, styled, rule, named, start, end) -> None:
         paragraphs.append(
             DocParagraph(
                 text=text,
-                style=style,
-                start_index=int(element["startIndex"]),
-                end_index=int(element["endIndex"]),
+                style=named,
+                start_index=start,
+                end_index=end,
+                bold=bool(styled) and all(b for b, _ in styled),
+                underline=bool(styled) and all(u for _, u in styled),
+                rule=rule,
             )
         )
-    return tuple(paragraphs), tuple(foreign)
+
+    for element in body.get("content", []):
+        start = int(element.get("startIndex", 0))
+        end = int(element["endIndex"])
+        paragraph = element.get("paragraph")
+        if paragraph is None:
+            if carry is not None:
+                emit(carry[0], carry[1], carry[2], "NORMAL_TEXT", carry[3], carry_end)
+                carry = None
+            if "table" in element:
+                tables.append(
+                    _doc_table(element["table"], original(start), original(end), original)
+                )
+            else:
+                foreign.append((original(start), original(end)))
+            continue
+        text = ""
+        styled: list[tuple[bool, bool]] = []
+        rule = False
+        elements = paragraph.get("elements", [])
+        kept = [run for run in elements if not _inserted(run)]
+        if elements and not kept:
+            continue
+        for run in kept:
+            if "textRun" in run:
+                content = run["textRun"].get("content", "")
+                text += content
+                if content.strip():
+                    style = run["textRun"].get("textStyle", {})
+                    # A link is shown underlined by Docs without the owner underlining it:
+                    # it does not count as underline.
+                    styled.append(
+                        (
+                            bool(style.get("bold")),
+                            bool(style.get("underline")) and "link" not in style,
+                        )
+                    )
+            elif "horizontalRule" in run:
+                rule = True
+            elif "inlineObjectElement" in run:
+                foreign.append((original(int(run["startIndex"])), original(int(run["endIndex"]))))
+        first = original(start)
+        if carry is not None:
+            text, styled, rule, first = (
+                carry[0] + text,
+                carry[1] + styled,
+                carry[2] or rule,
+                carry[3],
+            )
+            carry = None
+        if len(kept) < len(elements) and not text.endswith("\n"):
+            carry, carry_end = (text, styled, rule, first), original(end)
+            continue
+        named = paragraph.get("paragraphStyle", {}).get("namedStyleType", "NORMAL_TEXT")
+        emit(text, styled, rule, named, first, original(end))
+    if carry is not None:
+        emit(carry[0], carry[1], carry[2], "NORMAL_TEXT", carry[3], carry_end)
+    return tuple(paragraphs), tuple(foreign), tuple(tables)
+
+
+def _cell_why(content: list) -> str:
+    """What stops a table cell being plain text, or "" when it is one paragraph of text runs:
+    an inline image, several paragraphs, or any other element (D-50)."""
+    if len(content) != 1 or "paragraph" not in content[0]:
+        return "several paragraphs" if len(content) > 1 else "other content"
+    for run in content[0]["paragraph"].get("elements", []):
+        if "inlineObjectElement" in run:
+            return "an image"
+        if "textRun" not in run:
+            return "other content"
+    return ""
+
+
+def _doc_table(table: dict, start: int, end: int, original) -> DocTable:
+    """A table element as rows of cells. A cell's editable range is its one paragraph's text,
+    without the paragraph's final newline; a cell with several paragraphs, an inline image or
+    any other element than text is not ``plain`` and says why (D-50). ``start`` and ``end`` are
+    already as the Doc had them before any pending suggestion, and ``original`` maps the cells'
+    indices the same way (D-54); inserted text is not the cell's text."""
+    rows: list[tuple[DocCell, ...]] = []
+    for row in table.get("tableRows", []):
+        cells: list[DocCell] = []
+        for cell in row.get("tableCells", []):
+            content = cell.get("content", [])
+            why = _cell_why(content)
+            if not why:
+                para = content[0]
+                text = "".join(
+                    run["textRun"].get("content", "")
+                    for run in para["paragraph"].get("elements", [])
+                    if not _inserted(run)
+                )
+                cells.append(
+                    DocCell(
+                        text=text.removesuffix("\n"),
+                        start_index=original(int(para.get("startIndex", 0))),
+                        end_index=original(int(para["endIndex"]) - 1),
+                    )
+                )
+            else:
+                first = original(int(content[0].get("startIndex", 0))) if content else 0
+                last = original(int(content[-1]["endIndex"]) - 1) if content else 0
+                cells.append(DocCell("", first, last, plain=False, why=why))
+        rows.append(tuple(cells))
+    return DocTable(start, end, tuple(rows))
 
 
 def _split_doc_paragraphs(text: str) -> list[dict]:
@@ -1483,7 +2115,7 @@ def _split_doc_paragraphs(text: str) -> list[dict]:
     return [{"text": piece + "\n", "style": "NORMAL_TEXT"} for piece in pieces]
 
 
-def _u16_slice(text: str, start: int, end: int | None = None) -> str:
+def u16_slice(text: str, start: int, end: int | None = None) -> str:
     """A substring by UTF-16 code-unit offset, the unit Google Docs indexes by."""
     units = text.encode("utf-16-le")
     if end is None:
@@ -1491,24 +2123,108 @@ def _u16_slice(text: str, start: int, end: int | None = None) -> str:
     return units[start * 2 : end * 2].decode("utf-16-le")
 
 
+def _fake_attrs(p: dict) -> dict:
+    """A fake paragraph's formatting (named style, bullet, bold, underline), without its text
+    and its structural markers: what an insertion at the paragraph inherits."""
+    return {
+        k: v
+        for k, v in p.items()
+        if k not in ("text", "kind", "rule", "size", "rows", "image_cells")
+    }
+
+
+def _fake_cell_footprint(text: str) -> int:
+    """A table cell's index units: its start, its text and the paragraph's final newline."""
+    return 1 + utf16_len(text) + 1
+
+
+def _fake_table_size(p: dict) -> int:
+    """A fake table's index units: a table with ``rows`` (lists of cell text) is laid out as
+    Google does (the table, each row and each cell take one unit, each cell's paragraph its text
+    and a newline); a table with only a ``size`` is opaque and keeps it."""
+    if "rows" not in p:
+        return int(p.get("size", 1))
+    return 1 + sum(1 + sum(_fake_cell_footprint(c) for c in row) for row in p["rows"])
+
+
+def _fake_table_cells(p: dict, start: int) -> list[list[tuple[int, int]]]:
+    """Each cell's text range ``(start, end)`` of a fake table that starts at ``start``."""
+    cells: list[list[tuple[int, int]]] = []
+    idx = start + 1
+    for row in p["rows"]:
+        idx += 1
+        row_cells: list[tuple[int, int]] = []
+        for text in row:
+            row_cells.append((idx + 1, idx + 1 + utf16_len(text)))
+            idx += _fake_cell_footprint(text)
+        cells.append(row_cells)
+    return cells
+
+
+def _fake_apply_edits(paragraphs: list[dict], edits: list[DocEdit]) -> list[dict]:
+    """The paragraphs after Google's structural rules run a section write's edits in request
+    order: insert first (the new paragraphs take the style at the insertion index), then delete
+    the shifted old range (never the body's final newline), then normalise an empty part's
+    inserted range to NORMAL_TEXT and clear its bullets. A table's start index refuses an
+    insert. A refused request raises and changes nothing (D-50)."""
+    result = paragraphs
+    for edit in edits:
+        if edit.insert_text:
+            result = _fake_insert(result, edit.insert_index, edit.insert_text)
+        if edit.delete_end > edit.delete_start:
+            result = _fake_delete(result, edit.delete_start, edit.delete_end)
+        if edit.style_end > edit.style_start:
+            result = _fake_restyle(
+                result, edit.style_start, edit.style_end, clear_bullets=edit.paragraphs
+            )
+    return result
+
+
+def _fake_text_runs(paragraphs: list[dict], start: int, end: int) -> list[tuple[int, str]]:
+    """The text of ``[start, end)`` as the runs Google would split it into: one per paragraph
+    (its newline included) or table cell the range touches, each as ``(index, text)``."""
+    bounds, _, _, _ = _fake_doc_index(paragraphs)
+    runs: list[tuple[int, str]] = []
+    for p, (s, e) in zip(paragraphs, bounds):
+        if p.get("kind") == "table":
+            spans = (
+                [
+                    (text, ts, te)
+                    for row, cells in zip(p["rows"], _fake_table_cells(p, s))
+                    for text, (ts, te) in zip(row, cells)
+                ]
+                if "rows" in p
+                else []
+            )
+        else:
+            spans = [(p["text"], s, s + utf16_len(p["text"]))]
+        for text, ts, te in spans:
+            lo, hi = max(start, ts), min(end, te)
+            if lo < hi:
+                runs.append((lo, u16_slice(text, lo - ts, hi - ts)))
+    return runs
+
+
 def _fake_doc_index(paragraphs: list[dict]):
     """The fake Doc body's index model: each entry's ``(start, end)`` bound, the start index
-    of every table, the foreign ranges (tables and inline-image paragraphs) and the body's
-    end. A table entry (``kind == "table"``) occupies ``size`` index units and is not a
-    paragraph; an ``image`` paragraph carries an inline image (D-50)."""
+    of every table, the foreign ranges (opaque tables and inline-image paragraphs) and the
+    body's end. A table entry (``kind == "table"``) occupies its table size and is not a
+    paragraph; a ``rule`` paragraph is a horizontal line (one unit for the line, one for its
+    newline); an ``image`` paragraph carries an inline image (D-50)."""
     bounds: list[tuple[int, int]] = []
     table_starts: list[int] = []
     foreign: list[tuple[int, int]] = []
     idx = 0
     for p in paragraphs:
         if p.get("kind") == "table":
-            size = int(p.get("size", 1))
+            size = _fake_table_size(p)
             table_starts.append(idx)
-            foreign.append((idx, idx + size))
+            if "rows" not in p:
+                foreign.append((idx, idx + size))
             bounds.append((idx, idx + size))
             idx += size
         else:
-            end = idx + utf16_len(p["text"])
+            end = idx + utf16_len(p["text"]) + (1 if p.get("rule") else 0)
             if p.get("image"):
                 foreign.append((idx, end))
             bounds.append((idx, end))
@@ -1516,12 +2232,47 @@ def _fake_doc_index(paragraphs: list[dict]):
     return bounds, table_starts, foreign, idx
 
 
+def _fake_in_cell(paragraphs: list[dict], index: int, end: int | None = None):
+    """The ``(table position, row, column, cell start)`` whose text range holds ``index`` (and
+    ``end``, when given), or None. An index inside a table but outside every cell's text is
+    refused: a table's structure is not editable (D-50)."""
+    bounds, _, _, _ = _fake_doc_index(paragraphs)
+    for pos, (p, (s, e)) in enumerate(zip(paragraphs, bounds)):
+        if p.get("kind") != "table" or "rows" not in p or not (s <= index < e):
+            continue
+        for r, row in enumerate(_fake_table_cells(p, s)):
+            for c, (ts, te) in enumerate(row):
+                if ts <= index <= te and (end is None or end <= te):
+                    return pos, r, c, ts
+        raise GoogleError("refused", "Cannot edit a table's structure.", status=400)
+    return None
+
+
+def _fake_edit_cell(
+    paragraphs: list[dict], pos: int, r: int, c: int, offset: int, remove: int, text: str
+) -> list[dict]:
+    """A copy of ``paragraphs`` whose table at ``pos`` has ``remove`` units dropped at
+    ``offset`` of cell (r, c) and ``text`` inserted there."""
+    if "\n" in text:
+        raise GoogleError("refused", "A table cell takes one line here.", status=400)
+    rows = [list(row) for row in paragraphs[pos]["rows"]]
+    cell = rows[r][c]
+    rows[r][c] = u16_slice(cell, 0, offset) + text + u16_slice(cell, offset + remove)
+    return [*paragraphs[:pos], {**paragraphs[pos], "rows": rows}, *paragraphs[pos + 1 :]]
+
+
 def _fake_insert(paragraphs: list[dict], insert_index: int, insert_text: str) -> list[dict]:
     """Google's insertText: the inserted text takes the paragraph style at the insertion
-    index (lists included); a newline starts a new paragraph with that style. The text before
-    the first newline joins the paragraph at the index, the text after the last newline joins
-    its remainder. Inserting at a table's start index is refused (D-50)."""
+    index (lists, bold and underline included); a newline starts a new paragraph with that
+    style. The text before the first newline joins the paragraph at the index, the text after
+    the last newline joins its remainder. Text lands in a table cell's text; inserting at a
+    table's start index, or anywhere else in a table's structure, is refused; inserting at a
+    horizontal line's start index puts whole new paragraphs before it (D-50)."""
     bounds, table_starts, _, _ = _fake_doc_index(paragraphs)
+    cell = _fake_in_cell(paragraphs, insert_index)
+    if cell is not None:
+        pos, r, c, text_start = cell
+        return _fake_edit_cell(paragraphs, pos, r, c, insert_index - text_start, 0, insert_text)
     if insert_index in table_starts:
         raise GoogleError("refused", "Cannot insert text at the start of a table.", status=400)
     target = next((i for i, (s, e) in enumerate(bounds) if s <= insert_index < e), None)
@@ -1529,64 +2280,103 @@ def _fake_insert(paragraphs: list[dict], insert_index: int, insert_text: str) ->
         raise GoogleError("refused", "Cannot insert text at that index.", status=400)
     p = paragraphs[target]
     start, _ = bounds[target]
+    if p.get("rule"):
+        if insert_index != start or not insert_text.endswith("\n"):
+            raise GoogleError("refused", "Cannot insert text inside a line.", status=400)
+        fresh = [
+            {"text": line + "\n", "style": "NORMAL_TEXT"} for line in insert_text[:-1].split("\n")
+        ]
+        return paragraphs[:target] + fresh + paragraphs[target:]
     offset = insert_index - start
-    head = _u16_slice(p["text"], 0, offset)
-    tail = _u16_slice(p["text"], offset)
-    style, bullet = p.get("style", "NORMAL_TEXT"), p.get("bullet", False)
+    head = u16_slice(p["text"], 0, offset)
+    tail = u16_slice(p["text"], offset)
+    attrs = _fake_attrs(p)
     lines = insert_text.split("\n")
     if len(lines) == 1:
-        pieces = [{"text": head + lines[0] + tail, "style": style, "bullet": bullet}]
+        pieces = [{**attrs, "text": head + lines[0] + tail}]
     else:
-        pieces = [{"text": head + lines[0] + "\n", "style": style, "bullet": bullet}]
-        pieces += [{"text": line + "\n", "style": style, "bullet": bullet} for line in lines[1:-1]]
-        pieces.append({"text": lines[-1] + tail, "style": style, "bullet": bullet})
+        pieces = [{**attrs, "text": head + lines[0] + "\n"}]
+        pieces += [{**attrs, "text": line + "\n"} for line in lines[1:-1]]
+        pieces.append({**attrs, "text": lines[-1] + tail})
     return paragraphs[:target] + pieces + paragraphs[target + 1 :]
 
 
 def _fake_delete(paragraphs: list[dict], delete_start: int, delete_end: int) -> list[dict]:
     """Google's deleteContentRange: remove ``[delete_start, delete_end)`` from the body,
     merging paragraphs across the range. The body's final newline cannot be deleted, so a
-    range reaching the body end is refused (D-50)."""
-    _, _, _, body_end = _fake_doc_index(paragraphs)
+    range reaching the body end is refused. The range lies inside one table cell's text, or
+    inside one run of text paragraphs: a range over a table or a horizontal line is refused
+    (D-50)."""
+    bounds, table_starts, _, body_end = _fake_doc_index(paragraphs)
     if delete_end >= body_end:
         raise GoogleError("refused", "Cannot delete the document's final newline.", status=400)
-    text_paras = [p for p in paragraphs if p.get("kind") != "table"]
-    units = "".join(p["text"] for p in text_paras).encode("utf-16-le")
-    styles: list[str] = []
-    for p in text_paras:
-        styles.extend([p.get("style", "NORMAL_TEXT")] * utf16_len(p["text"]))
-    new_units = units[: delete_start * 2] + units[delete_end * 2 :]
-    new_styles = styles[:delete_start] + styles[delete_end:]
+    if delete_end in table_starts and _fake_in_cell(paragraphs, delete_start, delete_end) is None:
+        raise GoogleError("refused", "Cannot delete the newline before a table.", status=400)
+    cell = _fake_in_cell(paragraphs, delete_start, delete_end)
+    if cell is not None:
+        pos, r, c, text_start = cell
+        return _fake_edit_cell(
+            paragraphs, pos, r, c, delete_start - text_start, delete_end - delete_start, ""
+        )
+    first = next((i for i, (s, e) in enumerate(bounds) if s <= delete_start < e), None)
+    if first is None or not _fake_is_text(paragraphs[first]):
+        raise GoogleError("refused", "Cannot delete across a table or a line.", status=400)
+    last = first
+    while (
+        last + 1 < len(paragraphs)
+        and _fake_is_text(paragraphs[last + 1])
+        and bounds[last][1] < delete_end
+    ):
+        last += 1
+    if bounds[last][1] < delete_end:
+        raise GoogleError("refused", "Cannot delete across a table or a line.", status=400)
+    run = paragraphs[first : last + 1]
+    base = bounds[first][0]
+    units = "".join(p["text"] for p in run).encode("utf-16-le")
+    attrs: list[dict] = []
+    for p in run:
+        attrs.extend([_fake_attrs(p)] * utf16_len(p["text"]))
+    lo, hi = delete_start - base, delete_end - base
+    new_units = units[: lo * 2] + units[hi * 2 :]
+    new_attrs = attrs[:lo] + attrs[hi:]
     result: list[dict] = []
     buf = bytearray()
-    para_style = "NORMAL_TEXT"
-    have_style = False
+    para_attrs: dict = {}
+    have_attrs = False
     for cu in range(len(new_units) // 2):
         pair = new_units[cu * 2 : cu * 2 + 2]
-        if not have_style:
-            para_style = new_styles[cu]
-            have_style = True
+        if not have_attrs:
+            para_attrs = new_attrs[cu]
+            have_attrs = True
         buf.extend(pair)
         if pair.decode("utf-16-le") == "\n":
-            result.append({"text": bytes(buf).decode("utf-16-le"), "style": para_style})
+            result.append({**para_attrs, "text": bytes(buf).decode("utf-16-le")})
             buf = bytearray()
-            have_style = False
+            have_attrs = False
     if buf:
-        result.append({"text": bytes(buf).decode("utf-16-le"), "style": para_style})
-    return result
+        result.append({**para_attrs, "text": bytes(buf).decode("utf-16-le")})
+    return paragraphs[:first] + result + paragraphs[last + 1 :]
+
+
+def _fake_is_text(p: dict) -> bool:
+    """Whether a fake body entry is an ordinary text paragraph (not a table, not a line)."""
+    return p.get("kind") != "table" and not p.get("rule")
 
 
 def _fake_restyle(
     paragraphs: list[dict], style_start: int, style_end: int, *, clear_bullets: bool
 ) -> list[dict]:
-    """Google's updateParagraphStyle (NORMAL_TEXT) and deleteParagraphBullets over a range:
-    every paragraph the range touches takes the named style, and its bullets are cleared."""
+    """Google's updateTextStyle (no bold, no underline) over a range, and with ``clear_bullets``
+    also updateParagraphStyle (NORMAL_TEXT) and deleteParagraphBullets: every text paragraph the
+    range touches loses its bold and underline, and with ``clear_bullets`` takes the named
+    style and loses its bullets."""
     bounds, _, _, _ = _fake_doc_index(paragraphs)
     result: list[dict] = []
     for p, (s, e) in zip(paragraphs, bounds):
-        if p.get("kind") != "table" and s < style_end and e > style_start:
-            p = {**p, "style": "NORMAL_TEXT"}
+        if _fake_is_text(p) and s < style_end and e > style_start:
+            p = {**p, "bold": False, "underline": False}
             if clear_bullets:
+                p["style"] = "NORMAL_TEXT"
                 p["bullet"] = False
         result.append(p)
     return result
@@ -1599,26 +2389,103 @@ def _trim_trailing_empty(values: list[str]) -> list[str]:
     return values[:end]
 
 
-def _tab_range(tab: str, header_only: bool) -> str:
-    """The A1 range of the granted tab — row 1 alone for a header check. The tab name is
-    quoted (it may hold spaces) and its own single quotes doubled, as A1 notation asks."""
+def _tab_range(tab: str, header_only: bool, header_at: HeaderAt | None = None) -> str:
+    """The A1 range of the granted tab. A header check asks for the header alone: the
+    recorded row's span (``C3:F3``), or the tab's first 20 rows when no place is recorded
+    yet (submit's scan). The tab name is quoted (it may hold spaces) and its own single
+    quotes doubled, as A1 notation asks."""
     quoted = "'" + tab.replace("'", "''") + "'"
-    return f"{quoted}!1:1" if header_only else quoted
+    if not header_only:
+        return quoted
+    if header_at is None:
+        return f"{quoted}!1:{HEADER_SCAN_ROWS}"
+    if header_at.width:
+        last = column_letter(column_index(header_at.first_column) + header_at.width - 1)
+        return f"{quoted}!{header_at.first_column}{header_at.row}:{last}{header_at.row}"
+    if header_at.first_column == "A":
+        return f"{quoted}!{header_at.row}:{header_at.row}"
+    return f"{quoted}!{header_at.first_column}{header_at.row}:{header_at.row}"
 
 
-def _sheet_tab(sheet_id: int, rows: list[dict]) -> SheetTab:
-    """The tab's header (first row, trailing empty cells trimmed) and its count of data
-    rows: the index after the last row holding any value, where ``appendCells`` appends."""
+def _sheet_tab(
+    sheet_id: int,
+    rows: list[dict],
+    header_only: bool = False,
+    header_at: HeaderAt | None = None,
+) -> SheetTab:
+    """The tab's header and its count of data rows: the index after the last row holding
+    any value, where ``appendCells`` appends. ``rows`` are the cells Google served for the
+    asked range."""
     grid = [
         [(cell or {}).get("formattedValue", "") for cell in (row.get("values") or [])]
         for row in rows
     ]
-    header = tuple(_trim_trailing_empty(grid[0])) if grid else ()
+    return sheet_tab_from_grid(sheet_id, grid, header_only, header_at)
+
+
+def find_header(grid: list[list[str]]) -> tuple[int, int, list[str]] | None:
+    """The header of a grid's first 20 rows: its 1-based row, the zero-based index of its
+    first column and its cells from the first to the last non-empty one (a blank inside
+    is kept, for the caller to refuse). None when no row has two non-empty cells."""
+    for number, row in enumerate(grid[:HEADER_SCAN_ROWS], start=1):
+        filled = [i for i, value in enumerate(row) if str(value).strip()]
+        if len(filled) >= HEADER_MIN_CELLS:
+            return number, filled[0], list(row[filled[0] : filled[-1] + 1])
+    return None
+
+
+def sheet_tab_from_grid(
+    sheet_id: int,
+    grid: list[list[str]],
+    header_only: bool,
+    header_at: HeaderAt | None,
+) -> SheetTab:
+    """The one place both the real client and the fake turn served cells into a SheetTab.
+
+    ``grid`` starts where the asked range starts: the tab's top-left for a scan or a whole
+    tab read, the recorded span's first cell for a header-only read of a recorded place."""
     data_rows = 0
     for i, row in enumerate(grid):
         if any(value != "" for value in row):
             data_rows = i + 1
-    return SheetTab(sheet_id, header, data_rows)
+    if header_only and header_at is None:
+        found = find_header(grid)
+        if found is None:
+            return SheetTab(sheet_id, (), data_rows)
+        row_number, first, cells = found
+        return SheetTab(sheet_id, tuple(cells), data_rows, row_number, column_letter(first))
+    place = header_at or HeaderAt()
+    first = column_index(place.first_column)
+    if header_only:
+        cells = grid[0] if grid else []
+    else:
+        cells = grid[place.row - 1][first:] if len(grid) >= place.row else []
+    if place.width:
+        cells = cells[: place.width]
+    return SheetTab(
+        sheet_id, tuple(_trim_trailing_empty(cells)), data_rows, place.row, place.first_column
+    )
+
+
+def _picker_item(file: dict) -> DriveItem:
+    """One Drive file as a picker row: the kind the grant picker acts on, its link and
+    the shared drive it sits in. Both listings (the top level and one folder) map here."""
+    link = file.get("webViewLink") or f"https://drive.google.com/file/d/{file['id']}"
+    mime = file.get("mimeType")
+    kind = "folder" if mime == MIME_FOLDER else "sheet" if mime == MIME_SHEET else "file"
+    return DriveItem(
+        file["id"],
+        file["name"],
+        link,
+        kind,
+        mime_type=mime or "",
+        drive_id=file.get("driveId") or "",
+    )
+
+
+def _is_drive_root(file: DriveFile) -> bool:
+    """A shared drive's root: its ``driveId`` is its own ID."""
+    return bool(file.drive_id) and file.drive_id == file.id
 
 
 def _drive_file(file: dict) -> DriveFile:
@@ -1645,6 +2512,8 @@ class FakeGoogleAccounts:
         self.created: list[str] = []
         self.create_calls: list[str] = []
         self.delete_calls: list[str] = []
+        # The (email, refresh token) of every revoke of an agent user's sign-in (D-53).
+        self.revoke_calls: list[tuple[str, str]] = []
         self._fail_after_write = {
             "create": 0,
             "delete": 0,
@@ -1653,6 +2522,8 @@ class FakeGoogleAccounts:
             "copy": 0,
             "fill": 0,
             "replace": 0,
+            "suggest": 0,
+            "revoke": 0,
         }
         self._hang_after_write: dict[str, list[Hang]] = {
             "create": [],
@@ -1661,12 +2532,14 @@ class FakeGoogleAccounts:
             "append": [],
             "copy": [],
             "replace": [],
+            "suggest": [],
         }
         self._visibility_delay = 0
         self._hidden_comments: dict[str, int] = {}
         self._hidden_metadata: dict[int, int] = {}
         self._hidden_copies: dict[str, int] = {}
         self._sheet_read_hangs: list[Hang] = []
+        self._doc_read_hangs: list[Hang] = []
         self._list_error: Exception | None = None
         self._delete_error: Exception | None = None
         # The Drive tree the read surface serves: metadata by ID, a folder's child IDs,
@@ -1677,6 +2550,12 @@ class FakeGoogleAccounts:
         self.drive_files: dict[str, DriveFile] = {}
         self.drive_children: dict[str, list[str]] = {}
         self.drive_content: dict[str, list[DriveSection]] = {}
+        # The text of a Doc's headers and footers, which the plain-text export leaves out:
+        # the structural read returns it, a copy carries it and the fill replaces in it.
+        self.drive_segments: dict[str, list[str]] = {}
+        # False models a fill that does not reach headers and footers, so the post-fill
+        # check has something to catch.
+        self.fill_reaches_segments = True
         self.drive_refused: set[str] = set()
         # The comments each file carries, as Google returns them (id, content, author).
         # ``comment_calls`` and ``comment_list_calls`` record the (email, file ID) of every
@@ -1714,7 +2593,14 @@ class FakeGoogleAccounts:
         # index refuses an insert). The replace failure injections live in ``_after_write``.
         self.docs: dict[str, dict] = {}
         self.doc_read_calls: list[tuple[str, str]] = []
+        self.template_read_calls: list[tuple[str, str]] = []
         self.doc_replace_calls: list[tuple[str, str]] = []
+        # The suggestion surface (D-54): the (email, ID) of every SUGGEST batchUpdate, and
+        # whether each documents.get asked for the inline suggestions view. A pending suggestion
+        # lives in its Doc's model (``docs[id]["suggestions"]``), outside ``paragraphs``, so the
+        # plain text is unchanged until the owner accepts.
+        self.doc_suggest_calls: list[tuple[str, str]] = []
+        self.doc_read_inline: list[bool] = []
         self.export_calls: list[tuple[str, str]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_calls: list[tuple[str, str]] = []
@@ -1730,13 +2616,13 @@ class FakeGoogleAccounts:
 
     def fail_after_write(self, kind: str = "create", times: int = 1) -> None:
         """The next ``times`` writes of ``kind`` ("create", "delete", "comment", "append",
-        "copy", "fill" or "replace") take effect and then raise, as when the response is
-        lost."""
+        "copy", "fill", "replace", "suggest" or "revoke") take effect and then raise, as
+        when the response is lost."""
         self._fail_after_write[kind] = times
 
     def hang_after_write(self, kind: str = "create") -> Hang:
-        """The next write of ``kind`` ("create", "delete", "comment", "append", "copy" or
-        "replace") takes effect, then waits until the returned ``Hang`` is released. Another
+        """The next write of ``kind`` ("create", "delete", "comment", "append", "copy",
+        "replace" or "suggest") takes effect, then waits until the returned ``Hang`` is released. Another
         attempt meanwhile runs normally: this is how two overlap."""
         hang = Hang()
         self._hang_after_write[kind].append(hang)
@@ -1753,6 +2639,13 @@ class FakeGoogleAccounts:
         Sheets read does. Other reads run normally."""
         hang = Hang()
         self._sheet_read_hangs.append(hang)
+        return hang
+
+    def hang_next_doc_read(self) -> Hang:
+        """The next ``read_doc`` waits until the returned ``Hang`` is released, as a slow Docs
+        read does. Other reads run normally."""
+        hang = Hang()
+        self._doc_read_hangs.append(hang)
         return hang
 
     @staticmethod
@@ -1794,6 +2687,10 @@ class FakeGoogleAccounts:
         del self.accounts[account_id]
         await self._after_write("delete")
         return True
+
+    async def revoke_user(self, email: str, refresh_token: str) -> None:
+        self.revoke_calls.append((email, refresh_token))
+        await self._after_write("revoke")
 
     async def _after_write(self, kind: str) -> None:
         if self._fail_after_write[kind]:
@@ -1860,6 +2757,10 @@ class FakeGoogleAccounts:
     def set_drive_content(self, file_id: str, sections: list[DriveSection]) -> None:
         self.drive_content[file_id] = list(sections)
 
+    def set_drive_segments(self, file_id: str, texts: list[str]) -> None:
+        """A Doc's header and footer texts, as ``documents.get`` returns them."""
+        self.drive_segments[file_id] = list(texts)
+
     def trash_drive_file(self, file_id: str) -> None:
         self.drive_files[file_id] = replace(self.drive_files[file_id], trashed=True)
 
@@ -1899,6 +2800,10 @@ class FakeGoogleAccounts:
             "rows": [list(header), *[list(r) for r in rows]],
         }
         return sheet_id
+
+    def set_sheet_rows(self, file_id: str, tab: str, rows: list[list[str]]) -> None:
+        """Replace a tab's whole grid, so a header can sit below a title or right of column A."""
+        self.sheets[file_id][tab]["rows"] = [list(r) for r in rows]
 
     def set_sheet_header(self, file_id: str, tab: str, header: list[str]) -> None:
         """Replace a tab's header row, as a creator editing the Sheet's columns would."""
@@ -1978,6 +2883,35 @@ class FakeGoogleAccounts:
             if c in self.drive_files and not self.drive_files[c].trashed
         ]
 
+    async def list_folder(self, email: str, folder_id: str) -> DriveListing:
+        # The same two paths as the real client: a shared drive's root through
+        # ``get_drive``, a folder through ``get_file``; either refuses an ID the account
+        # cannot see.
+        try:
+            await self.get_drive(email, folder_id)
+        except GoogleError as err:
+            if err.status != 404:
+                raise
+            await self.get_file(email, folder_id)
+        children = await self.list_children(email, folder_id)
+        children.sort(key=lambda f: (f.mime_type != MIME_FOLDER, f.name))
+        items = [
+            DriveItem(
+                f.id,
+                f.name,
+                f.web_view_link,
+                "folder"
+                if f.mime_type == MIME_FOLDER
+                else "sheet"
+                if f.mime_type == MIME_SHEET
+                else "file",
+                mime_type=f.mime_type,
+                drive_id=f.drive_id,
+            )
+            for f in children
+        ]
+        return DriveListing(items[:LIST_CAP], len(items) > LIST_CAP)
+
     async def get_file(self, email: str, file_id: str) -> DriveFile:
         self.get_calls.append((email, file_id))
         if self._get_error is not None:
@@ -1988,7 +2922,9 @@ class FakeGoogleAccounts:
         if file_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         file = self.drive_files.get(file_id)
-        if file is None:
+        # Google answers ``files.get`` for a shared drive's ID with a 404: a drive is not a
+        # file; ``drives.get`` is how it is read.
+        if file is None or _is_drive_root(file):
             raise GoogleError("not_found", status=404)
         return file
 
@@ -2010,7 +2946,7 @@ class FakeGoogleAccounts:
         if drive_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         drive = self.drive_files.get(drive_id)
-        if drive is None:
+        if drive is None or not _is_drive_root(drive):
             raise GoogleError("not_found", status=404)
         return DriveFile(
             drive.id,
@@ -2049,7 +2985,12 @@ class FakeGoogleAccounts:
         return comment_id
 
     async def read_sheet(
-        self, email: str, file_id: str, tab: str, header_only: bool = False
+        self,
+        email: str,
+        file_id: str,
+        tab: str,
+        header_only: bool = False,
+        header_at: HeaderAt | None = None,
     ) -> SheetTab:
         self.sheet_read_calls.append((email, file_id))
         if self._sheet_read_hangs:
@@ -2061,14 +3002,16 @@ class FakeGoogleAccounts:
         state = self.sheets.get(file_id, {}).get(tab)
         if state is None:
             raise GoogleError("refused", f"The Sheet has no tab named '{tab}'.", status=400)
-        # Google answers a ranges read with the asked rows alone: row 1 for a header check.
-        rows = state["rows"][:1] if header_only else state["rows"]
-        header = tuple(_trim_trailing_empty(rows[0])) if rows else ()
-        data_rows = 0
-        for i, row in enumerate(rows):
-            if any(value != "" for value in row):
-                data_rows = i + 1
-        return SheetTab(state["sheet_id"], header, data_rows)
+        # Google answers a ranges read with the asked cells alone: the first 20 rows for a
+        # scan, the recorded row's span from its first cell for a check of a recorded place.
+        grid = state["rows"]
+        if header_only and header_at is None:
+            grid = grid[:HEADER_SCAN_ROWS]
+        elif header_only:
+            first = column_index(header_at.first_column)
+            row = grid[header_at.row - 1] if len(grid) >= header_at.row else []
+            grid = [row[first:]]
+        return sheet_tab_from_grid(state["sheet_id"], grid, header_only, header_at)
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
         if file_id in self.drive_refused:
@@ -2109,6 +3052,7 @@ class FakeGoogleAccounts:
         row_index: int,
         key: str,
         value: str,
+        first_column: str = "A",
     ) -> str:
         self.append_calls.append((email, file_id))
         if file_id in self.drive_refused:
@@ -2122,6 +3066,7 @@ class FakeGoogleAccounts:
         if tab is None:
             raise GoogleError("refused", "The Sheet has no tab with that ID.", status=400)
         rows = self.sheets[file_id][tab]["rows"]
+        row = [""] * column_index(first_column) + list(row)
         # appendCells adds after the last row with data, inserting rows if necessary — it
         # never overwrites a data row, whatever index the read before the write computed.
         end = 0
@@ -2185,6 +3130,7 @@ class FakeGoogleAccounts:
         )
         self.drive_files[new_id] = copied
         self.drive_content[new_id] = list(self.drive_content.get(template_id, []))
+        self.drive_segments[new_id] = list(self.drive_segments.get(template_id, []))
         self.drive_children.setdefault(folder_id, []).append(new_id)
         # The marker lands with the copy, as the one files.copy request carries it.
         self.drive_app_properties.setdefault(new_id, {})[key] = value
@@ -2225,10 +3171,28 @@ class FakeGoogleAccounts:
                 text = text.replace(old, new)
             filled.append(DriveSection(section.heading, text))
         self.drive_content[file_id] = filled
+        segments = []
+        for text in self.drive_segments.get(file_id, []):
+            for old, new in replacements if self.fill_reaches_segments else []:
+                text = text.replace(old, new)
+            segments.append(text)
+        self.drive_segments[file_id] = segments
         await self._after_write("fill")
 
-    async def read_doc(self, email: str, file_id: str) -> DocRead:
+    async def read_template_text(self, email: str, file_id: str) -> str:
+        self.template_read_calls.append((email, file_id))
+        if file_id in self.drive_refused:
+            raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
+        if file_id not in self.drive_files:
+            raise GoogleError("not_found", status=404)
+        body = [s.text for s in self.drive_content.get(file_id, [])]
+        return "\n".join(body + self.drive_segments.get(file_id, []))
+
+    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
         self.doc_read_calls.append((email, file_id))
+        self.doc_read_inline.append(suggestions)
+        if self._doc_read_hangs:
+            await self._doc_read_hangs.pop(0).wait()
         if file_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         if file_id not in self.drive_files:
@@ -2243,24 +3207,57 @@ class FakeGoogleAccounts:
             paragraphs = doc["paragraphs"]
             revision_id = doc["revision_id"]
         bounds, _, foreign, _ = _fake_doc_index(paragraphs)
-        indexed = [
-            DocParagraph(p["text"], p.get("style", "NORMAL_TEXT"), s, e)
-            for p, (s, e) in zip(paragraphs, bounds)
-            if p.get("kind") != "table"
-        ]
-        return DocRead(revision_id, self.drive_files[file_id].name, tuple(indexed), tuple(foreign))
+        indexed: list[DocParagraph] = []
+        tables: list[DocTable] = []
+        for p, (s, e) in zip(paragraphs, bounds):
+            if p.get("kind") != "table":
+                indexed.append(
+                    DocParagraph(
+                        p["text"],
+                        p.get("style", "NORMAL_TEXT"),
+                        s,
+                        e,
+                        bold=bool(p.get("bold")) and bool(p["text"].strip()),
+                        underline=bool(p.get("underline")) and bool(p["text"].strip()),
+                        rule=bool(p.get("rule")),
+                    )
+                )
+            elif "rows" in p:
+                cells = _fake_table_cells(p, s)
+                tables.append(
+                    DocTable(
+                        s,
+                        e,
+                        tuple(
+                            tuple(
+                                DocCell(
+                                    text,
+                                    ts,
+                                    te,
+                                    plain=(r, c) not in p.get("image_cells", ()),
+                                    why="an image" if (r, c) in p.get("image_cells", ()) else "",
+                                )
+                                for c, (text, (ts, te)) in enumerate(zip(row, row_cells))
+                            )
+                            for r, (row, row_cells) in enumerate(zip(p["rows"], cells))
+                        ),
+                    )
+                )
+        # A pending suggestion is listed as Google's inline view lists it, whichever way the
+        # read asked: its text at the index it has in the Doc without suggestions.
+        suggestions_pending = (doc or {}).get("suggestions", [])
+        return DocRead(
+            revision_id,
+            self.drive_files[file_id].name,
+            tuple(indexed),
+            tuple(foreign),
+            tuple(tables),
+            tuple(t for sg in suggestions_pending for t in sg["insertions"]),
+            tuple(t for sg in suggestions_pending for t in sg["deletions"]),
+        )
 
     async def replace_doc_section(
-        self,
-        email: str,
-        file_id: str,
-        required_revision_id: str,
-        insert_index: int,
-        insert_text: str,
-        delete_start: int,
-        delete_end: int,
-        style_start: int = 0,
-        style_end: int = 0,
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
     ) -> str:
         self.doc_replace_calls.append((email, file_id))
         if file_id in self.drive_refused:
@@ -2279,13 +3276,10 @@ class FakeGoogleAccounts:
             )
         # Google's structural rules, in request order: insert first (the new paragraphs take
         # the style at the insertion index), then delete the shifted old range (never the
-        # body's final newline), then normalise an empty section's inserted range to
-        # NORMAL_TEXT and clear its bullets. A table's start index refuses an insert.
-        result = _fake_insert(doc["paragraphs"], insert_index, insert_text)
-        if delete_end > delete_start:
-            result = _fake_delete(result, delete_start, delete_end)
-        if style_end > style_start:
-            result = _fake_restyle(result, style_start, style_end, clear_bullets=True)
+        # body's final newline), then normalise an empty part's inserted range to
+        # NORMAL_TEXT and clear its bullets. A table's start index refuses an insert. A refused
+        # request leaves the Doc as it was.
+        result = _fake_apply_edits(doc["paragraphs"], edits)
         doc["paragraphs"] = result
         # The revision is opaque, as Google's revisionId is: a write moves it to a fresh token,
         # never a number a caller could predict or compare arithmetically.
@@ -2297,13 +3291,90 @@ class FakeGoogleAccounts:
         await self._after_write("replace")
         return file_id
 
+    async def suggest_doc_section(
+        self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
+    ) -> tuple[str, ...]:
+        self.doc_suggest_calls.append((email, file_id))
+        if file_id in self.drive_refused:
+            raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
+        if file_id not in self.drive_files:
+            raise GoogleError("not_found", status=404)
+        doc = self.docs.get(file_id)
+        if doc is None:
+            raise GoogleError("refused", "The Doc has no readable body.", status=400)
+        if required_revision_id != doc["revision_id"]:
+            raise GoogleError(
+                "revision_mismatch",
+                "The document changed since this write was drafted.",
+                status=400,
+            )
+        # The batch must be one Google would accept, so the edits run on a copy exactly as a
+        # replace runs them; the Doc's own paragraphs are never changed (the owner accepts or
+        # rejects), and a refused request leaves the Doc as it was.
+        _fake_apply_edits(doc["paragraphs"], edits)
+        suggestion_id = f"suggest.{uuid.uuid4().hex[:12]}"
+        # What the inline view shows of this suggestion: the text it inserts at its index and
+        # the text it deletes, each at the index it has in the Doc without suggestions. The
+        # edits' deletions are in the shifted indexes of the request, so they shift back.
+        doc.setdefault("suggestions", []).append(
+            {
+                "id": suggestion_id,
+                "edits": list(edits),
+                "insertions": [
+                    DocSuggestedText((suggestion_id,), edit.insert_text, edit.insert_index)
+                    for edit in reversed(edits)
+                    if edit.insert_text
+                ],
+                "deletions": [
+                    DocSuggestedText((suggestion_id,), text, at)
+                    for edit in reversed(edits)
+                    if edit.delete_end > edit.delete_start
+                    for at, text in _fake_text_runs(
+                        doc["paragraphs"],
+                        edit.delete_start - utf16_len(edit.insert_text),
+                        edit.delete_end - utf16_len(edit.insert_text),
+                    )
+                ],
+            }
+        )
+        # A suggestion moves the revision, as a direct write does.
+        doc["revision_id"] = uuid.uuid4().hex
+        self.set_drive_version(file_id, doc["revision_id"])
+        await self._after_write("suggest")
+        return (suggestion_id,)
+
+    def accept_suggestions(self, file_id: str) -> None:
+        """The Doc's owner accepting every pending suggestion: their edits become the Doc's
+        text and the revision moves (D-54)."""
+        doc = self.docs[file_id]
+        for suggestion in doc.get("suggestions", []):
+            doc["paragraphs"] = _fake_apply_edits(doc["paragraphs"], suggestion["edits"])
+        doc["suggestions"] = []
+        doc["revision_id"] = uuid.uuid4().hex
+        self.set_drive_version(file_id, doc["revision_id"])
+        self.drive_content[file_id] = [
+            DriveSection(
+                "", "".join(p["text"] for p in doc["paragraphs"] if p.get("kind") != "table")
+            )
+        ]
+
 
 def accounts_from_settings(
-    project_id: str | None, service_account_key: str | None
+    project_id: str | None,
+    service_account_key: str | None,
+    oauth_client_id: str | None = None,
+    oauth_client_secret: str | None = None,
 ) -> RealGoogleAccounts | None:
     """The deployment's Google client, or None when either setting is unset: Drive is
     then not set up on this deployment. A malformed key raises ``GoogleError`` here,
-    at start-up, never at the first click."""
+    at start-up, never at the first click. The OAuth client (D-53) lets the client trade
+    an agent user's refresh token for an access token; without it only service accounts
+    work."""
     if not project_id or not service_account_key:
         return None
-    return RealGoogleAccounts(project_id, service_account_key)
+    return RealGoogleAccounts(
+        project_id,
+        service_account_key,
+        oauth_client_id=oauth_client_id,
+        oauth_client_secret=oauth_client_secret,
+    )

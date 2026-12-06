@@ -250,6 +250,25 @@ def agent_health_notice_key(tenant: str, agent_id: str, checked_at: str, recipie
     return f"{tenant}:agent-health-notice:{agent_id}:{checked_at}:{recipient}"
 
 
+# Connector health. One check that flips a connector's status is one transition, named by
+# when it ran: its audit event and the notice to each admin happen once, however often the
+# check runs.
+
+
+def audit_connector_health_key(tenant: str, connector: str, status: str, broke_at: str) -> str:
+    """The audit event of one connector-health transition. ``broke_at`` is when the break
+    began (the row's ``since``), so two checks that race to the same transition name it
+    alike."""
+    return f"{tenant}:audit:connector-health:{connector}:{status}:{broke_at}"
+
+
+def connector_health_notice_key(
+    tenant: str, connector: str, status: str, broke_at: str, recipient: str
+) -> str:
+    """The idempotency key of the direct message that tells one admin about one transition."""
+    return f"{tenant}:connector-health-notice:{connector}:{status}:{broke_at}:{recipient}"
+
+
 def edit_event_id(unique: str) -> str:
     """The ``inbound_events`` row that holds one saved Edit form (not a Slack event)."""
     return f"edit:{unique}"

@@ -358,11 +358,13 @@ When a workspace removes the app, Slack sends `app_uninstalled` (and
 `tokens_revoked` for its bot tokens). The gateway handles both for the
 workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
-its Drive connection row, and records one `uninstall` audit event (the event
+its Drive connection row (and, for a connection to the agent's own Google
+user, its `google_user` credential, revoked at Google best effort), and
+records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
 a refusal is logged with the tenant ID and never blocks the uninstall, and the
-delete is tried even when no Drive row is stored (D-45). The
+delete is tried even when no Drive row is stored (D-45, D-53). The
 **Notion credential is kept**, with the rest of
 the tenant's data, under normal retention. A retry of an event already
 handled changes nothing, even after a reinstall (its audit key is checked
@@ -393,11 +395,13 @@ effect without reinstalling the app into each workspace. The uninstall flow
 needs migration `037` (the `uninstall` audit kind); a new install gets it
 from `scripts/init_db.sql`.
 
-## Google Drive (one service account per tenant)
+## Google Drive (a service account per tenant, or the agent as a Workspace user)
 
 Drive connects with one Google service account per tenant, created
 automatically in the deployment's Google Cloud project when an admin clicks
-**Connect Google Drive** on the settings page (D-45). Whatever that account
+**Connect Google Drive** on the settings page (D-45), or, for a customer who
+needs the agent to be a real user in their Workspace, as that user (D-53,
+below). Whatever that account
 can see is the tenant's: isolation is by identity, there is no sharer-matching
 rule. The customer's whole setup is that one click plus sharing folders and
 files with the account's address — no Google Cloud console steps, no keys to
@@ -430,6 +434,58 @@ With either variable unset, Drive is simply not set up on that deployment:
 the settings page says so and offers no button. A malformed key stops the
 console or gateway at start-up with a plain message.
 
+**The agent as a user in the customer's Workspace (D-53).** A customer who
+needs the agent to be a real user (`it-helper@customer.com`: no shared drive,
+external sharing blocked, a robot author name) connects Drive that way instead
+of with the built-in account. Two settings, shared variables like the others,
+turn the button on for every tenant at once:
+
+- `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` — one OAuth client
+  for all tenants. Set on the console and the worker; unset, the settings page
+  offers only the built-in account. A worker without them cannot trade a
+  stored sign-in: its Drive reads for an agent user fail with "Signing in as
+  the agent's Google account is not set up on this deployment"
+  (`not_configured`), not with a request to sign in again. The secret is never logged and never
+  appears in a repr. Set only one of the two and the console stops at start-up
+  with a plain message.
+
+Google Cloud setup (once per deployment, in the same project):
+
+1. Enable the **Google Drive API** (and the Sheets and Docs APIs) on the
+   project, as above.
+2. On the OAuth consent screen choose **Internal** (the hosting company's own
+   Google organisation) and add the scopes `openid`, `email` and
+   `https://www.googleapis.com/auth/drive`. Moving to **External** later is a
+   change of settings, not of code, but the Drive scope is restricted: Google
+   verifies the app and requires a security assessment before an External
+   client may serve other organisations.
+3. Create an OAuth client of type **Web application** and add the redirect URI
+   `<AGENTOS_CONSOLE_URL>/auth/google/callback`. Put its ID and secret in the
+   two shared variables.
+
+The customer's side is two steps of their own: their Workspace admin creates
+the Google user and allows our app (client ID above) in the Admin console's
+API controls, then a console admin presses **Sign in as the agent's Google
+account** on Settings and signs in once as that user, not as themselves. An
+account with no Workspace (a personal Gmail) is refused: "Sign in with an
+account in your organisation's Google Workspace. Without Workspace, keep the
+agent's built-in Google address." The user's refresh token is stored encrypted
+per tenant (the `google_user` credential, migration `043`); the connection
+row's kind is `user` and its email column holds the user's address. A user
+address belongs to one tenant (a second tenant's attempt is refused in plain
+words and its sign-in revoked). Reconnecting as the same address replaces the
+stored token, records a `drive_connect` event again and revokes the old token.
+The connection gates every call: a disconnect or switch takes effect on the
+next Drive call in every process. Files shared with the built-in address must be
+shared again with the user's address; grants are file IDs and survive. If
+Google stops accepting the sign-in (the user was removed or the token
+revoked) the settings page says "The agent's Google account needs to sign in
+again: an admin can do it on Settings." and offers the sign-in button again;
+reads are not retried meanwhile. **Switch back to the built-in address**
+deletes and revokes the stored sign-in and uses the service account kept at
+Google; **Disconnect** removes the connection, the stored sign-in (revoked,
+best effort) and that service account.
+
 **Limits.** A project holds about **100 service accounts by default** — one
 per connected tenant. Raise the quota on request to Google, or add projects,
 before the product outgrows it; the account ID is deterministic from the
@@ -438,7 +494,9 @@ lists at most the **first 100 items** shared with the address (files and
 shared drives together) and says so when more are shared. Service accounts
 created after 2025-04-15 cannot own Drive files: create-from-template (D-49)
 works only in Workspace shared drives. Disconnect deletes
-the account at Google and the row; files shared with the address keep their
+the account at Google and the row (for the agent as a Workspace user: the row,
+the stored sign-in revoked at Google, and the service account kept from
+before, if any); files shared with the address keep their
 sharing until their owners remove it. A reconnect right after a disconnect
 can be refused with "Google is still removing this workspace's previous
 Drive account; try Connect again in a few minutes" — Google's IAM API is
@@ -494,14 +552,17 @@ Commenter or above on the file (or its folder / shared drive); a view-only
 share is refused and the task reports it could not comment. The Drive
 connector switch and the writes switch (Console → Switches) stop the write
 while off. The minted token now carries the full `drive` scope (reads
-included); no re-consent is needed — the accounts are service accounts.
+included); no re-consent is needed for the service accounts (the agent as a
+Workspace user signs in with the `drive` scope from the start).
 
 **Drive writes (append a row, D-48).** An agent granted a Sheet is offered
 `append_row`: it drafts a row for one named tab of that Sheet, and nothing is
 appended until the requester approves the card in Slack — an append always
 asks, never low-risk. To grant a Sheet, the creator picks it from what the
-account can see on the version page (**Choose from Google Drive**); a Sheet
-asks for its tab next — the platform reads the Sheet's tab titles and the
+account can see on the version page (**Choose from Google Drive**), opening
+shared drives and folders one level at a time, so one share of a shared drive
+is enough to pick a Sheet, a template, a destination folder or a Doc inside it;
+a Sheet asks for its tab next — the platform reads the Sheet's tab titles and the
 creator picks the one to append to. The definition editor can also add it
 directly as `grants.drive.sheets` with the file's ID, a label and the tab name
 (`{id, name, tab}`). The file must be shared with the workspace's Drive address
@@ -540,7 +601,9 @@ the Doc's body: the platform reads the exported body text, so blanks written
 only in a header or footer are not read. To grant it, the creator picks the
 template Doc and the destination folder from what the account can see on the
 version page (**Choose a template**) — only Google Docs are offered as
-templates and only folders inside a shared drive as destinations; the
+templates and only folders inside a shared drive as destinations (a
+shared drive's top level is not one: open it and pick a folder, or browse into a
+folder and choose **Put new Docs in this folder**); the
 definition editor can also add it directly as `grants.drive.templates` with the
 template's file ID, a label and the folder's ID (`{id, name, folder_id}`). Two
 shares are needed: the template Doc shared with the workspace's Drive address
@@ -595,7 +658,10 @@ switch and the writes switch stop it while off.
 Google Doc, and nothing is written until the requester approves the card in Slack
 — a replace always asks, never low-risk. The section is a **heading** the creator
 names: everything under that heading up to the next heading of the same or higher
-level (a deeper heading is part of the section); the heading itself is kept. To
+level (a deeper heading is part of the section); the heading itself is kept. The line
+can also be a normal line whose whole text is bold or underlined (capitals alone mark
+nothing); its section then ends at the next line in that style or one with more styles
+(bold and underlined after a bold line), or at any heading. To
 grant it, the creator shares the Doc with the workspace's Drive address **as
 Editor** (Viewer is enough for reading, but replacing writes the body), picks the
 Doc and chooses its heading from a one-read list of the Doc's headings (or types
@@ -603,15 +669,18 @@ it) — the definition editor can also add it directly as `grants.drive.sections
 with the Doc's file ID, a label, the same Doc ID as `doc_id` (it must equal the ID)
 and the heading (`{id, name, doc_id, heading}`). A Doc already granted as a read
 file shows a plain message: a Doc is granted once across kinds. The Doc is granted
-as for reads: it is indexed and citable like any file. The section must be **plain
-paragraphs only** — a table, an inline image or any other non-paragraph element
-under the heading refuses it. When the version is submitted, the platform reads the
+as for reads: it is indexed and citable like any file. The section may hold text,
+horizontal lines and tables; an inline image or any other element under the heading
+refuses it, and so does a line whose text is exactly `---` or starts with `|` (it would
+read like a divider or table row to the model). When the version is submitted, the platform reads the
 Doc's metadata and body and checks the heading exists exactly once and the section
-is plain paragraphs: a missing heading refuses with "I can't find the heading
-'<name>' in <doc>; ask the creator to update the agent", a duplicated one with "The
-heading '<name>' appears more than once in <doc>; ask the creator to update the
-agent", and a table or image with "I can only replace a section made of plain
-paragraphs; '<doc>' has a table or image under '<heading>'". The version page shows
+holds only text, lines and tables: a missing heading refuses with "I can't find the
+heading '<name>' in <doc>; ask the creator to update the agent", a duplicated one with
+"The heading '<name>' appears more than once in <doc>; ask the creator to update the
+agent", an image with "I can only replace a section made of text, lines and tables;
+'<doc>' has an image or other content under '<heading>' that I can't edit", and a divider-
+or table-like line with "'<doc>' has a line that reads like a divider or table row under
+'<heading>'". The version page shows
 the heading. The card previews the Doc (name and link), the section's heading, the
 whole current text (before, spread over section blocks, never cut) and the
 replacement (after); Edit changes the new text and needs a fresh approval, keeping
@@ -620,13 +689,18 @@ to 2000 characters); a character Google Docs strips (a control character other t
 newline and tab, or a private-use code point) is refused at draft and edit. The
 section's current text is bounded too: over 5,000 characters refuses the draft in
 plain words. The model sees the granted sections and their headings in the tool's
-description; a name two granted sections share is refused, and the model must use
+description, and is offered a second tool, `read_section`, exactly when it is offered
+the replace: it returns the section's current text with each horizontal line as a line
+holding `---` and each table as pipe rows (`| a | b |`), and the replacement must keep
+the same lines and the same tables at the same rows and columns (only cell text
+changes). A replacement that does not is sent back to the model in plain words before
+any card, so it can read the section and draft again; a name two granted sections share is refused, and the model must use
 the section's ID. The write is one Docs `batchUpdate` locked to the revision read at
 the draft (`writeControl.requiredRevisionId`): it inserts the new text first at the
 section's first content paragraph (so the new paragraphs keep its NORMAL style),
-then deletes the shifted old range; an empty section normalises the inserted range
-to NORMAL_TEXT, and a section ending at the body end keeps the body's final
-newline. If the Doc moved since the read — a collaborator
+then deletes the shifted old range; every inserted range has bold and underline
+switched off, an empty section also normalises it to NORMAL_TEXT, and a part ending
+at the body end or right before a table keeps its final newline. If the Doc moved since the read — a collaborator
 edited it, or a retry follows a lost response — the revision no longer holds and
 nothing is written; the platform reads the section and compares it with the
 approved text: equal means the earlier attempt landed (done), different refuses
@@ -636,6 +710,26 @@ approval, or the heading was renamed, removed or duplicated, the replace is
 refused with nothing written. The replacement lands as the workspace's Drive
 account. There is no follow-up watch on a replace. The Drive connector switch and
 the writes switch stop it while off.
+
+**Drive writes (suggest an edit, D-54).** An agent whose creator chose the action
+"Suggest an edit to a section of a Doc" and that holds a granted section is offered
+`suggest_edit`: the same section grant, the same draft, the same approval card and Edit
+as the replace above (unless an admin turned approval off for suggestions: see
+[Approval policy](#approval-policy-low-risk-actions)), but the write is a tracked suggestion, not a change to the text.
+Share the Doc with the workspace's Drive address **as Commenter** for suggestions only
+(Editor is needed only for `replace_section`); Google itself then stops the agent
+changing text directly. The Doc's owner accepts or rejects the suggestion in the Doc
+with one click, and the requester is told so in the thread with the Doc's link. The
+suggested text is visible in the Doc to everyone with access, and Google's notification
+email carries it; the requester's card does not. The model is offered `read_section`
+when either action is chosen. If Google answers without saving a suggestion the task
+says "Google did not save the suggestion." A suggestion on a section that already reads
+as approved refuses with "The section already reads that, so there is nothing to
+suggest". A section that already holds a pending suggestion (an insertion or a deletion; a
+style-only suggestion is not seen) is refused, for a suggestion and for a replace, with
+"'<heading>' in '<doc>' already has a suggestion waiting for its owner. Ask them to accept
+or reject it first." A retry that finds the owner already accepted the suggestion is done,
+and the thread says the section already reads as approved.
 
 ## Encrypted workflow data
 
@@ -1150,6 +1244,44 @@ agent's or tenant's failed check never skips the rest. An admin's kill switch
 is separate: it is checked first, and turning an agent off is not a health
 transition.
 
+A broken **connection** is tracked separately from a broken grant (D-55): the
+tenant's own Notion token or Drive account, not one agent's access. One
+`connector_health` row per tenant and connector (`notion`, `drive`) is `healthy`
+or `broken` with a cause; no row means healthy. A real call that fails with a
+lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a deleted
+Drive service account) marks the connector broken; the worker also re-checks
+**broken** connectors only, at most once every five minutes, with one cheap
+authenticated read (Notion's bot user, Drive's first shared-items page), and a
+pass marks it healthy. A healthy connector is never polled. While broken, the
+connector's writes are refused in plain words with the cause and the one fix —
+at draft, at Submit and just before the write — and its reads still run, so a
+recovery is noticed. The tenant's admins get one Slack DM per transition (to
+broken: the cause and the fix; recovered: one line), and each transition is
+audited as `connector_health`. The settings page's **Connections** section shows
+each connector healthy, or broken with the cause text, the fix and since when.
+An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
+reconnect marks the connector healthy at once. A transient failure (rate limit,
+server error, timeout) and a single missing or unshared page or file change no
+connector health.
+
+Two causes are the **operator's** to fix, not the customer admin's:
+`deployment_setup` — the deployment's Google service-account key is not accepted
+(`invalid_key`), the deployment's service account lacks a role on the project (an
+IAM 403 when minting), the Google sign-in is not configured (`not_configured`), or
+Google rejects the deployment's sign-in client (`invalid_client`,
+`unauthorized_client`). The
+customer admin sees "This deployment's Google setup is not working. Ask whoever
+runs this deployment to fix its Google setup." and cannot fix it themselves. The
+worker logs it at **error** level with the tenant ID, for example:
+
+    connector health tenant_id=acme connector=drive cause=deployment_setup
+
+Fix the deployment's `GOOGLE_SERVICE_ACCOUNT_KEY` / `GOOGLE_PROJECT_ID` (service
+account) or `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` (agent-user
+sign-in); the next re-check or real call marks the connector healthy again. A
+connector switch an admin turns off is separate: it is the admin's intent,
+checked first, and is not a health transition.
+
 ## Railway (hosted)
 
 The whole project runs on Railway from code. One app image (the root
@@ -1172,7 +1304,11 @@ that documents it.
    [CLI](https://docs.railway.com/cli)), then `railway login`
    ([login](https://docs.railway.com/cli/login)). The first `railway ssh` asks to
    register an SSH key ([ssh](https://docs.railway.com/cli/ssh)); the schema check
-   in step 9 needs it.
+   in step 9 needs it. When the key is not the default one, add `-i <key file>` to
+   each `railway ssh` below (`scripts/railway-status.sh` reads the key file's path
+   from `RAILWAY_SSH_KEY`). The host key of `ssh.railway.com` rotates and Railway
+   publishes none, so a changed-host-key warning from `railway ssh` is expected:
+   remove the old line for that host from `~/.ssh/known_hosts` and retry.
 2. **Create the project and apply the config.** `railway init --name
    agent-architecture` creates the project and links this directory
    ([init](https://docs.railway.com/cli/init)). Install the authoring SDK the CLI
@@ -1215,6 +1351,11 @@ that documents it.
 
    `config/agents.yaml` ships in the image for these imports; afterwards the
    database is the source of truth.
+
+   A host command that writes an audit event (`switches`, `tenant_keys`,
+   `notion_webhook`, `retention set`, `usage reprice`) prints a `request id` when it
+   runs. If the connection drops before you see the result, run the same command with
+   `--request-id <that id>`: the change is recorded once.
 7. **Point the Slack app at the fixed URLs**, once: Event Subscriptions
    `https://<gateway domain>/slack/events`, Interactivity & Shortcuts
    `https://<gateway domain>/slack/interactivity`, OAuth redirect
@@ -1274,6 +1415,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | console | secrets; sign-in needs both, plus `AGENTOS_CONSOLE_URL` |
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
+| `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |
 | `RAILWAY_RUN_UID` | temporal | `0`: the only service that runs as root (see below) |
 
@@ -1464,7 +1606,7 @@ answer did not cite. `hits` can exceed `dropped + kept`: hits whose page fails t
 re-check, or beyond the per-page and per-search passage caps, are not counted in either.
 
 An answer that cites its passages gets the Sources line. When a turn's searches returned
-passages but the answer cites none of them, the reply instead shows a Searched line naming
+passages but the answer cites none of them (after one retry that asks the model to cite, for a turn whose text is stored), the reply instead shows a Searched line naming
 up to three of those pages, nearest first, built from the same stored page metadata and
 only scopes still granted to the agent. A turn whose searches returned nothing shows no
 footer. The Searched line is behind the `searched-footer` patch marker, so histories
@@ -1703,9 +1845,9 @@ The row holds the item's title and link, its last known status, the listed state
 (awaiting approval, filed, watching, done, failed, cancelled), when the task last
 reported, and the thread it lives in — short metadata, never conversation text.
 
-The tool is offered only to an agent with a write grant (a Notion database), and the
-grant is checked again when the call runs: a call the model invents for an agent
-without one is a tool error and lists nothing. It takes no input and lists the asker's
+The tool is offered only to an agent with a write grant (a Notion database or a Drive
+scope) and a write action chosen (D-52), and both are checked again when the call runs:
+a call the model invents for an agent without them is a tool error and lists nothing. It takes no input and lists the asker's
 own tasks made through any agent in the workspace: the requester comes from the
 runtime, open tasks first, then newest, at most 10. A connector switch stops only that
 connector's tools, so turning Notion off does not refuse `my_tasks` (the platform's
@@ -1729,12 +1871,12 @@ wires the Postgres store (`tasks=PostgresTaskStore(pool)`); the row-level securi
 grants are the same shape as the other tenant tables (SELECT, INSERT, UPDATE for the
 app role).
 
-## Approval policy (low-risk comments)
+## Approval policy (low-risk actions)
 
 Every write asks the requester to approve before it runs, unless an admin turned
 approval off for that low-risk action (D-43). The manifest's `low_risk` flag marks
-which actions may be relaxed — today only Notion's `add_comment`; loading refuses
-the flag on any create, append or replace. The policy is one row per tenant and
+which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit`;
+loading refuses the flag on any create, append or replace. The policy is one row per tenant and
 action in `approval_policies` (migration 040): `requester_approval` (the default,
 also for an action with no row) or `none`. An admin changes it in the **Approvals**
 section of the settings page, audited as `policy_change`; the worker reads it on
@@ -1752,6 +1894,13 @@ says why, audited `write` with `error`). In every other case — the default pol
 item the requester did not file, an item with no creating task, any create, the
 nudge's comment — the card shows as before. The new workflow commands sit behind
 the `approval-policy` patch marker; tasks recorded before it keep showing the card.
+
+A suggested edit to a Doc section (`suggest_edit`, D-54) is the second low-risk action.
+With its policy `none` the task puts the suggestion in the Doc at once, with no card and
+no condition on who filed anything: the Doc grant, the shape checks, the
+pending-suggestion refusal and the revision lock still apply, and the Doc's owner still
+accepts or rejects it. The thread says it was suggested without an approval card, as the
+admin set; the audit outcome is `policy`. The marker is `suggest-approval-policy`.
 
 ## Nudge the assignee
 
@@ -1934,10 +2083,11 @@ process on its next directory refresh, with no restart.
   `tenant_settings`. A tenant with no default agent sees a "not set up" banner with the
   steps left (create an agent, publish it, choose it here).
 - **Approvals.** Each low-risk action the manifests declare (today `add_comment`, a
-  comment on an item the requester filed) with a switch: requester approval (the
-  default) or no approval. With no approval, the comment runs without a card on the
-  requester's own item; every other write still shows its card. Audited as
-  `policy_change`; see [Approval policy](#approval-policy-low-risk-comments).
+  comment on an item the requester filed, and `suggest_edit`, a suggested edit to a
+  Doc section) with a switch: requester approval (the default) or no approval. With no
+  approval, the comment runs without a card on the requester's own item and the
+  suggestion goes into the Doc at once; every other write still shows its card. Audited as
+  `policy_change`; see [Approval policy](#approval-policy-low-risk-actions).
 - **Agent health.** Each published agent's status (available / unavailable), the reason
   and when the worker last checked it, read from `agent_health`; an agent no check has
   recorded shows "never checked". Read-only: fix the grant in Notion or the agent's

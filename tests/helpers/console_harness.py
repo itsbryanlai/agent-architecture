@@ -131,6 +131,8 @@ class ConsoleHarness:
         creator_access=None,
         drive=None,
         google=None,
+        google_signin=None,
+        connector_health=None,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -187,6 +189,7 @@ class ConsoleHarness:
             test_sets=self.test_sets,
             drive=drive,
             google=google,
+            connector_health=connector_health,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)
@@ -197,6 +200,7 @@ class ConsoleHarness:
             sessions=self.sessions,
             console=self.console,
             picker=picker,
+            google_signin=google_signin,
         )
         self.base_url = console_url
         self._picker = picker
@@ -278,4 +282,4 @@ async def post(client: httpx.AsyncClient, path: str, token: str | None, **fields
     if token is not None:
         data["csrf"] = token
     headers = {**form_headers(), "Content-Type": "application/x-www-form-urlencoded"}
-    return await client.post(path, content=urlencode(data), headers=headers)
+    return await client.post(path, content=urlencode(data, doseq=True), headers=headers)

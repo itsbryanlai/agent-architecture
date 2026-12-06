@@ -34,6 +34,14 @@ from agentos.audience_pauses import InMemoryPauseStore, PostgresPauseStore
 from agentos.audit import InMemoryAuditStore, PostgresAuditStore
 from agentos.budgets import BudgetNotFound, InMemoryBudgetStore, PostgresBudgetStore
 from agentos.config import Settings, TenantsConfig, parse_agents_config
+from agentos.connector_health import (
+    BROKEN,
+    HEALTHY,
+    SIGN_IN_LOST,
+    ConnectorHealth,
+    InMemoryConnectorHealthStore,
+    PostgresConnectorHealthStore,
+)
 from agentos.creator_access import (
     CANNOT_VERIFY,
     LOST,
@@ -45,6 +53,8 @@ from agentos.creator_access import (
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
+    SERVICE_ACCOUNT,
+    USER,
     InMemoryDriveConnectionStore,
     PostgresDriveConnectionStore,
 )
@@ -502,6 +512,41 @@ async def test_agent_health_reports_a_transition_once_and_reads_the_last_check_b
     assert await health.list(other_tenant) == []
 
 
+# --- connector health ------------------------------------------------------------------
+
+
+@pytest.fixture
+def connector_health(store_pool):
+    return twin(store_pool, InMemoryConnectorHealthStore, PostgresConnectorHealthStore)
+
+
+async def test_connector_health_reports_a_transition_once_and_reads_the_last_check_back(
+    connector_health, tenant: str, other_tenant: str
+):
+    """Fails if a repeated status or a first healthy check reports a transition, or the row read back is not the last check."""
+    broken = ConnectorHealth(tenant, "notion", BROKEN, SIGN_IN_LOST, NOW, NOW)
+    assert await connector_health.record(broken) is True
+    assert await connector_health.get(tenant, "notion") == broken
+
+    later = dataclasses.replace(broken, checked_at=NOW + timedelta(minutes=5))
+    assert await connector_health.record(later) is False
+    assert await connector_health.get(tenant, "notion") == later
+
+    recovered = dataclasses.replace(
+        broken, status=HEALTHY, cause=None, since=None, checked_at=NOW + timedelta(minutes=10)
+    )
+    assert await connector_health.record(recovered) is True
+    assert await connector_health.list(tenant) == [recovered]
+
+    assert (
+        await connector_health.record(ConnectorHealth(tenant, "drive", HEALTHY, None, None, NOW))
+        is False
+    )
+    assert (await connector_health.get(tenant, "drive")).status == HEALTHY
+    assert await connector_health.get(other_tenant, "notion") is None
+    assert await connector_health.list(other_tenant) == []
+
+
 # --- tasks ---------------------------------------------------------------------------
 
 
@@ -782,6 +827,38 @@ async def test_a_drive_connection_reads_back_its_account_and_last_check_per_tena
     assert await drive_connections.delete(tenant) is True
     assert await drive_connections.delete(tenant) is False
     assert await drive_connections.get(tenant) is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["plain connect", "any letter case", "service account address", "replaced", "deleted"],
+)
+async def test_a_user_connection_is_found_by_its_address_only_while_it_is_one(
+    drive_connections, tenant: str, other_tenant: str, case: str
+):
+    """Fails if a connect without a kind is not a service account, a user connection is not
+    found by its address in any letter case, a service account's address is found as a user's,
+    or a replaced or deleted user connection is still found."""
+    at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    service = "ag-abcdefghijklmnopqrstuvwx@test-project.iam.gserviceaccount.com"
+    agent = f"it-helper-{tenant}@acme.test"  # one address per tenant: the database is shared
+    if case == "plain connect":
+        await drive_connections.connect(tenant, service, at)
+        assert (await drive_connections.get(tenant)).kind == SERVICE_ACCOUNT
+    elif case == "service account address":
+        await drive_connections.connect(other_tenant, service, at)
+        assert await drive_connections.tenant_for_user_email(service) is None
+    else:
+        await drive_connections.connect(tenant, agent.title(), at, kind=USER)
+        if case == "any letter case":
+            assert (await drive_connections.get(tenant)).kind == USER
+            assert await drive_connections.tenant_for_user_email(agent.upper()) == tenant
+        elif case == "replaced":
+            await drive_connections.connect(tenant, service, at)
+            assert await drive_connections.tenant_for_user_email(agent) is None
+        else:
+            assert await drive_connections.delete(tenant) is True
+            assert await drive_connections.tenant_for_user_email(agent) is None
 
 
 # --- test sets ---------------------------------------------------------------------

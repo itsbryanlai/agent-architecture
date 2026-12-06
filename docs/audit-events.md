@@ -8,6 +8,7 @@ Contents: [Columns](#columns) · [Conversation and tools](#conversation-and-tool
 [Feedback](#feedback) ·
 [Writes](#writes) · [Agent lifecycle](#agent-lifecycle) · [Test sets](#test-sets) · [Members](#members) ·
 [Audiences](#audiences) · [Budgets and usage](#budgets-and-usage) · [Switches](#switches) ·
+[Agent health](#agent-health) · [Connector health](#connector-health) ·
 [Retention](#retention) · [Webhook token](#webhook-token) · [Install](#install) ·
 [Uninstall](#uninstall) · [Connector](#connector) · [Tenant settings](#tenant-settings) · [Access review](#access-review) · [What the log never holds](#what-the-log-never-holds) ·
 [How to read it](#how-to-read-it) · [What you see in a live run](#what-you-see-in-a-live-run)
@@ -174,6 +175,19 @@ transition (see Switches).
 |---|---|---|---|---|---|---|---|
 | `agent_health` | The worker's health check flips an agent's health: unavailable (a grant problem, or a granted object its creator can no longer see) or available again (both sources pass). | `system:agent-health` for both | The agent and the version checked | the new status: `unavailable` or `available` | - | `ok` | `<tenant>:audit:agent-health:<agent id>:<checked at>` (once per transition); `output_sha256` is the hash of the reason when unavailable |
 
+## Connector health
+
+Written by the worker's connector checks and the console's reconnect (D-55), only on a
+transition: a connector becoming broken (its own access is gone — a lost sign-in or a
+deployment fault), or healthy again (a passing re-check or a reconnect). A repeated check
+that finds the same status records nothing. The cause itself (`sign_in_lost` or
+`deployment_setup`) lives in `connector_health`, never in the audit row; the row carries its
+hash. A connector switch an admin turns off or on is not a health transition (see Switches).
+
+| Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
+|---|---|---|---|---|---|---|---|
+| `connector_health` | A connector's health flips: broken (a lost sign-in or a deployment fault) or healthy again (a passing re-check or a reconnect on Settings). | `system:connector-health` for both | none (a tenant-wide event) | the new status: `broken` or `healthy` | the connector name: `notion` or `drive` | `ok` | `<tenant>:audit:connector-health:<connector>:<status>:<when the break began>` (once per transition); `output_sha256` is the hash of the cause when broken |
+
 ## Retention
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
@@ -249,9 +263,11 @@ sign-in in the same transaction as the member change and records the revoke with
 as target. A revoke with nothing stored writes nothing. The token is never in these rows
 either.
 
-The same kind records the tenant's Google Drive connection (D-45): `drive_connect` when the
-deployment's Google service account creates (or finds) the tenant's own service account,
-`drive_disconnect` when the account is deleted at Google. Written in the same transaction as
+The same kind records the tenant's Google Drive connection (D-45, D-53): `drive_connect` when the
+deployment's Google service account creates (or finds) the tenant's own service account, or when
+an admin signs in as the agent's own Google user (the user's address in `target`; a new sign-in for
+the same address records again, a repeat of the same sign-in does not), `drive_disconnect` when
+the account is deleted at Google or the agent's Google user is signed out. Written in the same transaction as
 the connection row, after the Google call succeeds. A second click on an already-connected
 tenant, a disconnect with nothing connected, or a refused connect (a non-admin, a deployment
 without the Google settings, a failed Google call) writes nothing. No key is created or
@@ -263,19 +279,19 @@ connector event.
 |---|---|---|---|---|---|---|---|
 | `connector` | Notion is connected (or reconnected), or disconnected | the admin / `user:<admin>` | none | `connect` or `disconnect` | the Notion workspace ID on connect; empty on disconnect | `ok` | Control key |
 | `connector` | A creator consents to keep their Notion sign-in (a consented pick replaces it), or the consent is revoked: by the creator, by an unticked re-pick, or by an admin's member change | the creator / `user:<creator>`, or the admin / `user:<admin>` for a member change | none | `creator_consent` or `creator_consent_revoked` | the creator's Slack ID on consent; the member's Slack ID when a member change deletes it; empty on a self-revoke | `ok` | Control key |
-| `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email | `ok` | Control key |
+| `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45, D-53) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email, or the agent's Google user's address | `ok` | Control key |
 
 ## Tenant settings
 
 Written by the console's settings page (the control plane), in the same transaction as the
 change. Admin only. Setting what is already in force changes nothing and records
 nothing; a refused change (an unpublished agent, a channel outside its agent's audience,
-an action that is not low-risk, an unknown policy) records nothing.
+an action that is not low-risk, such as a section replace, an unknown policy) records nothing.
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
 | `tenant_settings` | The default agent or the channel routing changes | the admin / `user:<admin>` | none | `routing` | `default=<agent or ->; <channel>-><agent>,...`, cut at 300 characters | `ok` | Control key |
-| `policy_change` | The tenant's approval policy for a low-risk action changes (D-43) | the admin / `user:<admin>` | none | the action's name (`add_comment`) | the new policy: `none` or `requester_approval` | `ok` | Control key |
+| `policy_change` | The tenant's approval policy for a low-risk action changes (D-43) | the admin / `user:<admin>` | none | the action's name (`add_comment`, `suggest_edit`) | the new policy: `none` or `requester_approval` | `ok` | Control key |
 
 ## Access review
 

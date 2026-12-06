@@ -78,13 +78,19 @@ from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
-    from agentos.activities import HAND_OFF_TOOL, MY_TASKS_TOOL, AgentActivities
+    from agentos.activities import (
+        FIXED_STOP_REASONS,
+        HAND_OFF_TOOL,
+        MY_TASKS_TOOL,
+        AgentActivities,
+    )
     from agentos.audience import (
         UNAVAILABLE,
         AudienceDecision,
         decision_text,
     )
     from agentos.config import AgentVersion
+    from agentos.connectors.manifest import TOOLS
     from agentos.knowledge.search import SEARCH_RESULTS
     from agentos.models import (
         CUT_SHORT,
@@ -172,6 +178,10 @@ PATCH_MY_TASKS = "my-tasks"
 # One refresh per turn, and no poke for a task that just reported: a my-tasks history
 # recorded before this patch pokes and waits on every call, even a second in the turn.
 PATCH_MY_TASKS_ONCE = "my-tasks-once-per-turn"
+# One more model call when a turn that searched answered without citing a passage.
+PATCH_CITATION_RETRY = "citation-retry"
+# A read's placeholder names the tool's connector service; before, every read said Notion.
+PATCH_READ_LABEL = "read-label-connector"
 EMPTY_MESSAGE_REPLY = "What would you like to ask?"
 
 _T = TypeVar("_T")
@@ -185,6 +195,8 @@ PROGRESS_GAP = timedelta(seconds=3)
 # the runtime already knows, never from the model or a tool's input.
 SEARCHING_SOURCES = "Searching the knowledge sources…"
 READING_NOTION = "Reading Notion…"
+READING = "Reading {service}…"
+READING_ANY = "Reading…"
 DRAFTING_REQUEST = "Drafting the request…"
 HANDING_OVER = "Handing over to {agent}…"
 CHECKING_REQUESTS = "Checking your requests…"
@@ -196,13 +208,15 @@ def progress_label(
     *,
     source_titles: list[str] | None = None,
     agent_name: str = "",
+    service: str | None = None,
 ) -> str | None:
     """The placeholder text while ``name`` runs, or None for a tool with no label.
 
     ``source_titles`` are the agent's granted knowledge pages, ``agent_name`` the specialist a
-    hand-off names. Each is escaped for Slack mrkdwn here, once, at the point of use. A Notion
-    read shows the fixed "Reading Notion…": the runtime never knows the page title before the
-    read returns, and the label must not wait on it.
+    hand-off names. Each is escaped for Slack mrkdwn here, once, at the point of use. A read
+    names the tool's connector service (the manifest's ``service``), "Reading…" when it has
+    none; ``service=None`` is the label before connectors were named, "Reading Notion…". The
+    runtime never knows the page title before a read returns, and the label must not wait on it.
     """
     if name == "search_knowledge":
         titles = source_titles or []
@@ -214,7 +228,9 @@ def progress_label(
     if name == MY_TASKS_TOOL:
         return CHECKING_REQUESTS
     if kind == READ_KIND:
-        return READING_NOTION
+        if service is None:
+            return READING_NOTION
+        return READING.format(service=escape_slack(service)) if service else READING_ANY
     if kind in EDITABLE_FIELDS:
         return DRAFTING_REQUEST
     return None
@@ -248,6 +264,8 @@ class _TurnState:
         # True once this turn refreshed the thread's task, or found it fresh enough: a
         # second my_tasks call lists the store without another poke and wait.
         self.task_refreshed = False
+        # True once the turn asked the model again for a citation: at most once per turn.
+        self.cite_retried = False
 
 
 @workflow.defn(name="ConversationWorkflow")
@@ -578,6 +596,33 @@ class ConversationWorkflow:
             cut_off = stop_reason == MAX_TOKENS_STOP and (refs or workflow.patched(PATCH_CUT_OFF))
             if not calls:
                 if refs:
+                    if await self._needs_citation_retry(
+                        ctx, state, conv_id, key, cut_off, step, agent.max_steps
+                    ):
+                        # The answer drew on the searched pages without citing one: ask
+                        # once more. The second answer is final when it has text. A retry
+                        # that fails, is refused (budget, spend unknown, switched off) or has
+                        # no text keeps the first answer, which is shown as it was.
+                        state.cite_retried = True
+                        first_key, key = key, f"{key}:cite"
+                        try:
+                            second: StepResult | None = await workflow.execute_activity_method(
+                                AgentActivities.retry_model_for_citations,
+                                args=[ctx, conv_id, first_key, key],
+                                start_to_close_timeout=LLM_TIMEOUT,
+                                retry_policy=RETRY,
+                            )
+                        except ActivityError:
+                            second = None
+                        if (
+                            second is None
+                            or second.stop_reason in FIXED_STOP_REASONS
+                            or not second.has_text
+                        ):
+                            key = first_key
+                        else:
+                            outcome = second
+                            cut_off = outcome.stop_reason == MAX_TOKENS_STOP
                     await self._reply_stored(
                         ctx, state, placeholder_ts, key, cut_off and outcome.has_text
                     )
@@ -752,6 +797,33 @@ class ConversationWorkflow:
                 AgentActivities.post_final_reply,
                 [ctx, placeholder_ts, OUT_OF_STEPS, [], False],
             )
+
+    async def _needs_citation_retry(
+        self,
+        ctx: TurnContext,
+        state: "_TurnState",
+        conv_id: str,
+        key: str,
+        cut_off: bool,
+        step: int,
+        max_steps: int,
+    ) -> bool:
+        """Whether the stored final answer searched but cites no passage, and may be asked again.
+
+        Not for a reply cut off at the token limit, a second retry, or a turn on its last
+        step (the step budget is spent, so it gets no extra call). The activity also says no
+        for a fixed stop text (agent off, budget reached).
+        """
+        if cut_off or state.cite_retried or not state.searched or step >= max_steps - 1:
+            return False
+        if not workflow.patched(PATCH_CITATION_RETRY):
+            return False
+        return await workflow.execute_activity_method(
+            AgentActivities.needs_citation_retry,
+            args=[ctx, conv_id, key, list(self.citations)],
+            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            retry_policy=RETRY,
+        )
 
     async def _finalize(self, state: "_TurnState", activity, post_activity, args: list) -> None:
         """Show the turn's final text. ``args[1]`` is the placeholder ts in every finalize
@@ -1163,8 +1235,15 @@ class ConversationWorkflow:
                 )
             return ToolResult(call.id, HAND_OFF_EXTRA, is_error=True)
         kind = self._kind(call)
+        service = None
+        if kind == READ_KIND and workflow.patched(PATCH_READ_LABEL):
+            spec = TOOLS.get(call.name)
+            service = spec.service if spec is not None else ""
         label = progress_label(
-            call.name, kind, source_titles=[g.name for g in agent.grants.notion_pages]
+            call.name,
+            kind,
+            source_titles=[g.name for g in agent.grants.notion_pages],
+            service=service,
         )
         return await self._with_progress(
             ctx, state, label, self._run_call(ctx, state, agent, conv_id, call, kind, first_marker)
@@ -1325,7 +1404,7 @@ class ConversationWorkflow:
                 return ToolResult(call.id, error, is_error=True)
             # The task resolves the item and checks the grant before any card.
             payload = {"item": item.strip(), "comment": comment.strip()}
-            drafted = _drafted_text(kind, ctx)
+            drafted = _drafted_text(kind, ctx, call.name)
         else:
             title = call.input.get("title")
             details = call.input.get("details")
@@ -1347,7 +1426,7 @@ class ConversationWorkflow:
                 "details": details.strip(),
                 "database_id": agent.grants.notion_databases[0].id,
             }
-            drafted = _drafted_text(kind, ctx)
+            drafted = _drafted_text(kind, ctx, call.name)
         spec = TaskSpec(
             ctx=ctx,
             tool_name=kind,
@@ -1396,11 +1475,12 @@ class ConversationWorkflow:
             id=task_id,
             parent_close_policy=ParentClosePolicy.ABANDON,
         )
-        return ToolResult(call.id, _drafted_text(kind, ctx))
+        return ToolResult(call.id, _drafted_text(kind, ctx, call.name))
 
 
-def _drafted_text(kind: str, ctx: TurnContext) -> str:
-    """What the model is told after a write became a task waiting for approval."""
+def _drafted_text(kind: str, ctx: TurnContext, tool: str = "") -> str:
+    """What the model is told after a write became a task waiting for approval. ``tool`` is the
+    manifest tool the model called: a suggested edit (D-54) is a replace task with its own words."""
     if kind == "add_comment":
         return (
             f"Drafted the comment and sent <@{ctx.requester_user_id}> an approval card. "
@@ -1415,6 +1495,11 @@ def _drafted_text(kind: str, ctx: TurnContext) -> str:
         return (
             f"Drafted the new Doc and sent <@{ctx.requester_user_id}> an approval card. "
             "Nothing is created until they click Submit."
+        )
+    if kind == "replace_section" and tool == "suggest_edit":
+        return (
+            f"Drafted a suggested edit and sent <@{ctx.requester_user_id}> an approval card. "
+            "Nothing is suggested until they click Submit."
         )
     if kind == "replace_section":
         return (

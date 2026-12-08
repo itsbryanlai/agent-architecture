@@ -87,8 +87,11 @@ DEFAULT_PORT = 8100
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 ACTOR_VARIABLE = "AGENTOS_CONTROL_ACTOR"
 MAX_AUDIT_LIMIT = 200
+# Browsers apply form-action to the redirect a form POST answers with: Connect Notion and
+# the Google sign-in POST, then go on to these two authorize hosts.
 CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "form-action 'self' https://api.notion.com https://accounts.google.com; "
     "frame-ancestors 'none'"
 )
 _SLACK_USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")

@@ -53,7 +53,7 @@ from agentos.slack_signin import parse_console_url
 from agentos.tenant_store import TenantStore
 from agentos.unit_of_work import UnitOfWork
 
-AUTHORIZE_URL = "https://slack.com/api/oauth.v2.authorize"
+AUTHORIZE_URL = "https://slack.com/oauth/v2/authorize"
 TOKEN_URL = "https://slack.com/api/oauth.v2.access"
 INSTALL_PATH = "/install/slack"
 INSTALL_CALLBACK_PATH = "/install/slack/callback"

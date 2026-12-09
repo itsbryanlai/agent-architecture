@@ -35,6 +35,7 @@ from tests.helpers.console_harness import (
     ConsoleHarness,
     csrf_token,
     fake_slack_for,
+    forwarded_to,
     post,
     using,
 )
@@ -134,8 +135,7 @@ async def build_harness(seen: dict, *, directory_ttl: float = 0, **transport_kw)
 
 async def start_state(c) -> str:
     response = await post(c, f"{SETTINGS}/notion/start", await csrf_token(c))
-    assert response.status_code == 303
-    location = response.headers["location"]
+    location = forwarded_to(response)
     assert location.startswith("https://api.notion.com/v1/oauth/authorize")
     query = parse_qs(urlsplit(location).query)
     assert query["owner"] == ["workspace"]

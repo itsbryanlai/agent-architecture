@@ -35,6 +35,7 @@ from tests.helpers.console_harness import (
     ROOT,
     ConsoleHarness,
     csrf_token,
+    forwarded_to,
     post,
     using,
 )
@@ -85,8 +86,7 @@ async def stored_token(h) -> str | None:
 
 async def start_state(c) -> str:
     response = await post(c, f"{SETTINGS}/drive/google/start", await csrf_token(c))
-    assert response.status_code == 303
-    location = response.headers["location"]
+    location = forwarded_to(response)
     assert location.startswith("https://accounts.google.com/o/oauth2/v2/auth")
     query = parse_qs(urlsplit(location).query)
     assert query["access_type"] == ["offline"] and query["prompt"] == ["consent"]

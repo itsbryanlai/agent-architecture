@@ -344,6 +344,12 @@ def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
 
 
+def _forward(url: str, site: str) -> HTMLResponse:
+    """Send the browser on to another site after a form POST. A redirect would be a form
+    navigation, and browsers check form-action on every hop of it; the refresh is not."""
+    return _page("forward.html", url=url, site=site)
+
+
 def _page(template: str, status: int = 200, **values: Any) -> HTMLResponse:
     values.setdefault("ctx", None)
     values.setdefault("notice", None)
@@ -1913,8 +1919,11 @@ class WebUI:
         token = parsed[1] if parsed else ""
         flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose="connect")
         state = picker.sessions.begin(flow, ctx.now)
-        return _redirect(
-            notion_authorize_url(picker.config, self.deps.console.sign_in, state, owner="workspace")
+        return _forward(
+            notion_authorize_url(
+                picker.config, self.deps.console.sign_in, state, owner="workspace"
+            ),
+            "Notion",
         )
 
     async def notion_connect_callback(self, request: Request, flow: Flow) -> Response:
@@ -2005,7 +2014,9 @@ class WebUI:
         token = parsed[1] if parsed else ""
         flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose="google")
         state = signin.sessions.begin(flow, ctx.now)
-        return _redirect(google_authorize_url(signin.config, self.deps.console.sign_in, state))
+        return _forward(
+            google_authorize_url(signin.config, self.deps.console.sign_in, state), "Google"
+        )
 
     async def google_callback(self, request: Request) -> Response:
         """Google sent the browser back from the sign-in. The state must be one this

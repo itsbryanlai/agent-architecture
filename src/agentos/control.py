@@ -390,7 +390,8 @@ class TenantSettingsView:
     ``published`` are the agents a default or a channel may name. ``slack_channels`` is
     None when Slack could not be read (``slack_problem`` says why); the page still renders.
     ``notion_connected_by``/``at`` come from the tenant's newest ``connector`` connect
-    event. ``notion_env_var`` names the environment variable in use when no credential
+    event; ``notion_connected_by_name`` is that user's Slack name, None when Slack could
+    not say. ``notion_env_var`` names the environment variable in use when no credential
     is connected; None when Notion is connected or the tenant has no token at all.
     ``health`` holds the worker's last check of each published agent, by agent ID.
     ``approvals`` holds, for each low-risk action by name, its manifest label and the tenant's
@@ -413,6 +414,7 @@ class TenantSettingsView:
     notion_workspace_id: str | None = None
     notion_workspace_name: str | None = None
     notion_connected_by: str | None = None
+    notion_connected_by_name: str | None = None
     notion_connected_at: datetime | None = None
     notion_env_var: str | None = None
     webhook_state: str | None = None
@@ -2102,6 +2104,7 @@ class ControlPlane:
         )
         slack_channels: list[SlackChannel] | None = None
         slack_problem: str | None = None
+        slack = None
         if self._slack_for is not None:
             try:
                 slack = await self._slack_for(tenant_id)
@@ -2117,6 +2120,13 @@ class ControlPlane:
                 event = await self._audit.latest(tenant_id, "connector", "connect")
                 if event is not None:
                     connected_by, connected_at = event.requester_user_id, event.at
+        connected_by_name: str | None = None
+        if connected_by and slack is not None:
+            # A read for this view only; the ID stays on the page when Slack cannot say.
+            try:
+                connected_by_name = (await slack.user_info(connected_by)).display_name or None
+            except SlackLookupError:
+                pass
         env_var = config.secrets.notion_token_env
         notion_env_var = None if connected or not read_secret(env_var) else env_var
         webhook_state = (
@@ -2183,6 +2193,7 @@ class ControlPlane:
             notion_workspace_id=config.notion_workspace_id,
             notion_workspace_name=config.notion_workspace_name,
             notion_connected_by=connected_by,
+            notion_connected_by_name=connected_by_name,
             notion_connected_at=connected_at,
             notion_env_var=notion_env_var,
             webhook_state=webhook_state,

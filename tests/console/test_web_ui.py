@@ -878,8 +878,7 @@ async def test_security_headers_are_on_pages_redirects_json_and_refusals(h):
     assert [r.status_code for r in responses] == [200, 303, 200, 200, 421, 403]
     for response in responses:
         assert response.headers["content-security-policy"] == (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "form-action 'self' https://api.notion.com https://accounts.google.com; "
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
             "frame-ancestors 'none'"
         )
         assert response.headers["x-content-type-options"] == "nosniff"

@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Continue to {{ site }}{% endblock %}
+{% block head %}<meta http-equiv="refresh" content="0; url={{ url }}">{% endblock %}
+{% block body %}
+<h1>Continue to {{ site }}</h1>
+<p><a href="{{ url }}">Continue to {{ site }}</a> if this page does not move on by itself.</p>
+{% endblock %}

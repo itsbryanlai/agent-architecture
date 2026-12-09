@@ -1,6 +1,7 @@
 """A web console on fakes: in-memory stores, a fake Slack and a clock the test sets."""
 
 import base64
+import html
 import json
 import re
 from contextlib import asynccontextmanager
@@ -249,6 +250,18 @@ def csrf_in(html: str) -> str:
     match = re.search(r'name="csrf" value="([^"]+)"', html)
     assert match, "the page carries no CSRF token"
     return match.group(1)
+
+
+def forwarded_to(response: httpx.Response) -> str:
+    """Where a forwarding page sends the browser: its refresh and its link must agree, and
+    neither may be a redirect (browsers check form-action on every redirect hop)."""
+    assert response.status_code == 200
+    refresh = re.search(r'<meta http-equiv="refresh" content="0; url=([^"]+)">', response.text)
+    link = re.search(r'<p><a href="([^"]+)">Continue to ', response.text)
+    assert refresh, "the page does not move on by itself"
+    assert link, "the page has no link to continue by hand"
+    assert html.unescape(refresh.group(1)) == html.unescape(link.group(1))
+    return html.unescape(refresh.group(1))
 
 
 def fake_slack_for(slack):

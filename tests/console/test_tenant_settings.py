@@ -17,7 +17,7 @@ from agentos.credentials import NOTION, InMemoryCredentialStore, TenantCredentia
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.notion_webhook import InMemoryWebhookTokenStore, WebhookTokens
 from agentos.payload_codec import decrypt_for_tenant
-from agentos.slack_client import FakeSlack
+from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import (
     ACME_WORKSPACE,
@@ -126,6 +126,7 @@ async def build_harness(seen: dict, *, directory_ttl: float = 0, **transport_kw)
     )
     await harness.seed_members()
     harness.store = store
+    harness.directory = slack
     harness.keys = keys
     harness.credentials = credentials
     harness.credential_store = credential_store
@@ -270,6 +271,23 @@ async def test_the_notion_connect_callback_stores_only_a_validated_workspace_tok
             assert config.notion_workspace_id == ACME_WORKSPACE
             assert config.notion_workspace_name is None
             assert h.audit.events == []
+
+
+@pytest.mark.parametrize("slack_reads", [True, False], ids=["name", "slack unreadable"])
+async def test_settings_names_who_connected_notion(slack_reads):
+    """Fails if Settings shows the raw Slack user ID when Slack can name the person, or
+    fails to render (or drops who connected) when Slack cannot be read."""
+    h = await build_harness({})
+    h.directory.users[ROOT] = SlackUser(ROOT, TEAM, display_name="Robin Root")
+    admin = await h.signed_in(ROOT)
+    async with using(admin):
+        assert (await connect_flow(admin)).status_code == 303
+        if not slack_reads:
+            h.directory.fail_lookups(SlackLookupError("ratelimited", transient=True))
+        page = await admin.get(SETTINGS)
+    assert page.status_code == 200
+    expected = "Robin Root" if slack_reads else ROOT
+    assert f"Connected by {expected}, " in page.text
 
 
 async def test_disconnect_removes_the_credential_and_the_workspace_and_audits():

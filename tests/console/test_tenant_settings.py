@@ -617,8 +617,7 @@ async def test_the_pick_flow_keeps_the_sign_in_only_with_consent(case):
     async def pick(code: str, consent: bool = True):
         fields = {"consent": "yes"} if consent else {}
         start = await post(admin, f"{version}/pick/start", await csrf_token(admin), **fields)
-        assert start.status_code == 303
-        query = parse_qs(urlsplit(start.headers["location"]).query)
+        query = parse_qs(urlsplit(forwarded_to(start)).query)
         response = await admin.get(CALLBACK, params={"code": code, "state": query["state"][0]})
         assert response.status_code == 303
         # The flow still leaves a listing the creator can pick from.
@@ -676,8 +675,7 @@ async def test_the_pick_purpose_flow_stores_no_credential():
     async with using(admin):
         version = f"/ui/{TENANT}/agents/it-helper/versions/1"
         start = await post(admin, f"{version}/pick/start", await csrf_token(admin))
-        assert start.status_code == 303
-        query = parse_qs(urlsplit(start.headers["location"]).query)
+        query = parse_qs(urlsplit(forwarded_to(start)).query)
         assert query["owner"] == ["user"]
         response = await admin.get(CALLBACK, params={"code": "abc", "state": query["state"][0]})
         assert response.status_code == 303

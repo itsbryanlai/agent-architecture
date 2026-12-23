@@ -1152,7 +1152,9 @@ class WebUI:
             consent=ctx.get("consent") == "yes",
         )
         state = picker.sessions.begin(flow, ctx.now)
-        return _redirect(notion_authorize_url(picker.config, self.deps.console.sign_in, state))
+        return _forward(
+            notion_authorize_url(picker.config, self.deps.console.sign_in, state), "Notion"
+        )
 
     async def notion_callback(self, request: Request) -> Response:
         """Notion sends the browser back here. The state must be one this session began."""

@@ -27,6 +27,7 @@ from agentos.connectors.google_iam import (
     MIME_FOLDER,
     MIME_SHEET,
     MIME_SLIDES,
+    OAUTH_TOKEN_URL,
     DocEdit,
     DriveFile,
     DriveSection,
@@ -1964,3 +1965,79 @@ async def test_a_refresh_token_is_revoked_at_googles_endpoint_and_a_failure_neve
     ]
     assert "1//secret-refresh" not in caplog.text
     assert bool(caplog.text) == (outcome != "revoked")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["read", "write", "agent-user", "refused-again", "write-503", "account-gone"],
+)
+async def test_a_drive_token_google_refuses_is_replaced_once(case, deployment_key):
+    """Fails if a cached token Google refuses is not replaced and the call run again, a
+    write is accepted twice, a second refusal is tried a third time, a 503 write is sent
+    again, or an account missing at mint is retried as if it could pass."""
+    clock = Clock()
+    clock.now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    email = USER_EMAIL if case == "agent-user" else EMAIL
+    minted: list[str] = []
+    refused: set[str] = set()
+    tried: list[str] = []
+    accepted: list[str] = []
+
+    def handler(request):
+        if request.path_url == MINT_PATH or request.url.startswith(OAUTH_TOKEN_URL):
+            if case == "account-gone":
+                minted.append("none")
+                return reply(request, 404, {"error": {"status": "NOT_FOUND"}})
+            minted.append(f"token-{len(minted) + 1}")
+            return reply(
+                request,
+                200,
+                {
+                    "accessToken": minted[-1],
+                    "expireTime": EXPIRES,
+                    "access_token": minted[-1],
+                    "expires_in": 3600,
+                },
+            )
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        tried.append(token)
+        if token in refused or case == "refused-again":
+            return reply(request, 401, {"error": {"code": 401}})
+        if request.method == "POST":
+            if case == "write-503":
+                return reply(request, 503, {})
+            accepted.append(token)
+            return reply(request, 200, {"id": "comment-1"})
+        return reply(request, 200, {"id": "f1", "name": "Guide", "mimeType": MIME_DOC})
+
+    if case == "agent-user":
+        client, _sent = user_client_with(handler, deployment_key, clock)
+    else:
+        client, _sent = client_with(handler, deployment_key, clock=clock)
+
+    if case in ("read", "write", "agent-user"):
+        await client.get_file(email, "f1")  # caches token-1
+        refused.add("token-1")  # the account was deleted and made again
+        tried.clear()
+        if case == "write":
+            assert await client.create_comment(email, "f1", "hello") == "comment-1"
+            assert accepted == ["token-2"]
+        else:
+            assert (await client.get_file(email, "f1")).name == "Guide"
+        assert tried == ["token-1", "token-2"]
+        return
+
+    with pytest.raises(GoogleError) as err:
+        if case == "write-503":
+            await client.create_comment(email, "f1", "hello")
+        else:
+            await client.get_file(email, "f1")
+    if case == "refused-again":
+        assert err.value.status == 401
+        assert tried == ["token-1", "token-2"]
+    elif case == "write-503":
+        assert err.value.status == 503
+        assert tried == ["token-1"]
+    else:
+        assert err.value.status == 401 and drive_errors.is_final(err.value)
+        assert minted == ["none"] and tried == []

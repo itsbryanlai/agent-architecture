@@ -833,6 +833,9 @@ class RealGoogleAccounts:
             f"{IAM_CREDENTIALS}/projects/-/serviceAccounts/{email}:generateAccessToken",
             json={"scope": list(DRIVE_SCOPES), "lifetime": TOKEN_LIFETIME},
         )
+        if response.status_code == 404:
+            # The account is gone at Google: a lost sign-in, final like a rejected one.
+            raise GoogleError("not_found", status=401)
         self._check(response)
         try:
             body = _json_object(response)
@@ -906,9 +909,7 @@ class RealGoogleAccounts:
         await asyncio.to_thread(call)
 
     async def list_shared(self, email: str) -> DriveListing:
-        token = await self._drive_token(email)
-
-        def call() -> DriveListing:
+        def call(token: str) -> DriveListing:
             session = self._drive_session if self._drive_session is not None else requests.Session()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -979,12 +980,31 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     # --- the Drive read surface (knowledge) -------------------------------------------
     # These carry the TENANT account's minted token, like list_shared, and run on a
     # session per call. Errors carry the HTTP status so ``drive_errors`` can classify
     # them for retry; a 404/403 is the tenant account's lost access to the file.
+
+    async def _with_token[T](self, email: str, call: Callable[[str], T]) -> T:
+        """Run one Drive call with the account's token. A token Google refuses (401) is
+        forgotten and the call runs once more with a new one: a cached token outlives an
+        account deleted and made again by another process. Only a 401 is repeated, since a
+        refused request wrote nothing; after a timeout or a 5xx a write may have landed.
+        Each ``call`` makes at most one write request."""
+        token = await self._drive_token(email)
+        try:
+            return await asyncio.to_thread(call, token)
+        except GoogleError as err:
+            if err.status != 401:
+                raise
+        # By value: a fresh token another call already minted stays.
+        for key, (cached, _) in list(self._tokens.items()):
+            if cached == token:
+                self._tokens.pop(key, None)
+        token = await self._drive_token(email)
+        return await asyncio.to_thread(call, token)
 
     async def _drive_token(self, email: str) -> str:
         if self._user_refresh_token is not None and not email.endswith(SERVICE_ACCOUNT_SUFFIX):
@@ -1004,9 +1024,7 @@ class RealGoogleAccounts:
         return self._drive_session if self._drive_session is not None else requests.Session()
 
     async def list_folder(self, email: str, folder_id: str) -> DriveListing:
-        token = await self._drive_token(email)
-
-        def call() -> DriveListing:
+        def call(token: str) -> DriveListing:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1071,12 +1089,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
-        token = await self._drive_token(email)
-
-        def call() -> list[DriveFile]:
+        def call(token: str) -> list[DriveFile]:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1110,12 +1126,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def get_file(self, email: str, file_id: str) -> DriveFile:
-        token = await self._drive_token(email)
-
-        def call() -> DriveFile:
+        def call(token: str) -> DriveFile:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1139,12 +1153,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def export_file(self, email: str, file_id: str, mime_type: str) -> list[DriveSection]:
-        token = await self._drive_token(email)
-
-        def call() -> list[DriveSection]:
+        def call(token: str) -> list[DriveSection]:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1163,7 +1175,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     def _export_sheet(
         self, session: requests.Session, headers: dict, file_id: str
@@ -1200,9 +1212,7 @@ class RealGoogleAccounts:
         return sections
 
     async def get_drive(self, email: str, drive_id: str) -> DriveFile:
-        token = await self._drive_token(email)
-
-        def call() -> DriveFile:
+        def call(token: str) -> DriveFile:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1228,12 +1238,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def list_drive_children(self, email: str, drive_id: str) -> list[DriveFile]:
-        token = await self._drive_token(email)
-
-        def call() -> list[DriveFile]:
+        def call(token: str) -> list[DriveFile]:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1271,16 +1279,14 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     # --- the comment write surface (D-47) ----------------------------------------------
     # These carry the TENANT account's minted token, like the reads, so a comment is
     # written as the account the files are shared with, never the deployment's.
 
     async def list_comments(self, email: str, file_id: str) -> list[DriveComment]:
-        token = await self._drive_token(email)
-
-        def call() -> list[DriveComment]:
+        def call(token: str) -> list[DriveComment]:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1322,12 +1328,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def create_comment(self, email: str, file_id: str, content: str) -> str:
-        token = await self._drive_token(email)
-
-        def call() -> str:
+        def call(token: str) -> str:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
@@ -1347,7 +1351,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     # --- the Sheet append write surface (D-48) -----------------------------------------
     # These carry the TENANT account's minted token, like the reads and the comment, so a
@@ -1361,9 +1365,7 @@ class RealGoogleAccounts:
         header_only: bool = False,
         header_at: HeaderAt | None = None,
     ) -> SheetTab:
-        token = await self._drive_token(email)
-
-        def call() -> SheetTab:
+        def call(token: str) -> SheetTab:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
@@ -1392,12 +1394,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
-        token = await self._drive_token(email)
-
-        def call() -> list[str]:
+        def call(token: str) -> list[str]:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
@@ -1417,14 +1417,12 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def search_sheet_metadata(
         self, email: str, file_id: str, key: str, value: str
     ) -> list[SheetMetadata]:
-        token = await self._drive_token(email)
-
-        def call() -> list[SheetMetadata]:
+        def call(token: str) -> list[SheetMetadata]:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
@@ -1465,7 +1463,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def append_sheet_row(
         self,
@@ -1478,9 +1476,7 @@ class RealGoogleAccounts:
         value: str,
         first_column: str = "A",
     ) -> str:
-        token = await self._drive_token(email)
-
-        def call() -> str:
+        def call(token: str) -> str:
             session = self._drive_session_for_call()
             try:
                 # One batchUpdate: Google applies its requests together atomically, so the
@@ -1543,7 +1539,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     # --- the create-from-template write surface (D-49) ---------------------------------
     # These carry the TENANT account's minted token, like the reads and the other writes, so
@@ -1552,9 +1548,7 @@ class RealGoogleAccounts:
     async def copy_file(
         self, email: str, template_id: str, folder_id: str, title: str, key: str, value: str
     ) -> DriveFile:
-        token = await self._drive_token(email)
-
-        def call() -> DriveFile:
+        def call(token: str) -> DriveFile:
             session = self._drive_session_for_call()
             try:
                 # The marker appProperty lands in the same request as the copy, so a lost
@@ -1580,14 +1574,12 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def search_app_properties(
         self, email: str, folder_id: str, drive_id: str, key: str, value: str
     ) -> list[DriveFile]:
-        token = await self._drive_token(email)
-
-        def call() -> list[DriveFile]:
+        def call(token: str) -> list[DriveFile]:
             session = self._drive_session_for_call()
             try:
                 headers = {"Authorization": f"Bearer {token}"}
@@ -1626,12 +1618,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def fill_doc(self, email: str, file_id: str, replacements: list[tuple[str, str]]) -> None:
-        token = await self._drive_token(email)
-
-        def call() -> None:
+        def call(token: str) -> None:
             session = self._drive_session_for_call()
             try:
                 # One replaceAllText per replacement, in order, literal text (no markup
@@ -1665,12 +1655,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def read_template_text(self, email: str, file_id: str) -> str:
-        token = await self._drive_token(email)
-
-        def call() -> str:
+        def call(token: str) -> str:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
@@ -1690,12 +1678,10 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
-        token = await self._drive_token(email)
-
-        def call() -> DocRead:
+        def call(token: str) -> DocRead:
             session = self._drive_session_for_call()
             try:
                 params = {"fields": "documentId,title,revisionId,body.content"}
@@ -1729,7 +1715,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
     async def replace_doc_section(
         self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
@@ -1751,9 +1737,7 @@ class RealGoogleAccounts:
         edits: list[DocEdit],
         suggest: bool,
     ) -> dict:
-        token = await self._drive_token(email)
-
-        def call() -> dict:
+        def call(token: str) -> dict:
             session = self._drive_session_for_call()
             try:
                 # Each edit inserts its new text first, so the new paragraphs take the style
@@ -1831,7 +1815,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await asyncio.to_thread(call)
+        return await self._with_token(email, call)
 
 
 SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."

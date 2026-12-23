@@ -164,8 +164,9 @@ def classify(connector: str, err: BaseException) -> str:
             return DEPLOYMENT_SETUP
         if err.status is None:
             # An IAM or settings error (no Drive read status): a refused mint means the
-            # deployment's service account lacks a role; a missing account means the
-            # tenant's Drive account is gone at Google.
+            # deployment's service account lacks a role; not_found means Google could not
+            # find the account or the project. A mint for a missing account is not here:
+            # it carries status 401.
             if err.code == "permission_denied":
                 return DEPLOYMENT_SETUP
             if err.code == "not_found":

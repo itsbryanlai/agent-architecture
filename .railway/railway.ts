@@ -183,6 +183,8 @@ export default defineRailway(() => {
     env: {
       AGENTOS_DATABASE_URL: APP_DATABASE_URL,
       AGENTOS_APP_DB_PASSWORD: "${{shared.AGENTOS_APP_DB_PASSWORD}}",
+      // "Run tests" on a version page starts its run on Temporal.
+      AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
       // Sign-in with Slack is required to bind beyond loopback; all three
       // must be set. The console's Host and Origin allowlists are built from
       // AGENTOS_CONSOLE_URL, so it must be the exact public base URL.

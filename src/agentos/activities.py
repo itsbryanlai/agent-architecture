@@ -112,11 +112,14 @@ from agentos.connector_health import (
     BROKEN as CONNECTOR_BROKEN,
 )
 from agentos.connector_health import (
+    DEPLOYMENT_SETUP,
+    SIGN_IN_LOST,
     ConnectorBroken,
     ConnectorHealthChecker,
     ConnectorHealthStore,
     InMemoryConnectorHealthStore,
     broken_refusal_text,
+    classify,
 )
 from agentos.connectors.base import Connector, ConnectorError, Entry
 from agentos.connectors.drive import (
@@ -139,10 +142,10 @@ from agentos.connectors.manifest import (
 from agentos.connectors.notion import normalize_id, nudge_comment_text
 from agentos.connectors.registry import connector_for, error_classes
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
-from agentos.drive_connections import DriveConnectionStore
+from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
 from agentos.history_view import prepare_for_model
-from agentos.knowledge.drive_search import DriveChecker, ScopeChecker
+from agentos.knowledge.drive_search import DriveChecker, ScopeChecker, select_checked
 from agentos.knowledge.embedder import Embedder
 from agentos.knowledge.search import (
     ITEM_RULES,
@@ -152,9 +155,9 @@ from agentos.knowledge.search import (
     cited_markers,
     escape_attribute,
     format_sources,
+    left_out_note,
     searched_footer,
     searched_pages,
-    select_passages,
     sources_footer,
 )
 from agentos.knowledge.store import ChunkHit, KnowledgeStore
@@ -249,6 +252,11 @@ from agentos.usage import UsageRecorder
 from agentos.workflows import ACTIVITY_TIMEOUT, WRITE_LEASE_SECONDS
 
 log = logging.getLogger("agentos.activities")
+
+# Google may answer a token mint for a just-created service account with 404 or 403 for a
+# minute or more, which reads as a lost sign-in or a missing role. Within this long of the
+# connect, a Drive error marks nothing broken and tells no admin.
+NEW_DRIVE_ACCOUNT_GRACE = timedelta(minutes=5)
 
 MAX_LISTED_ITEMS = 20
 HAND_OFF_TOOL = "hand_off"
@@ -737,9 +745,33 @@ class AgentActivities:
     ) -> None:
         """Let a real call's error mark its connector broken (D-55), where the activity
         already classifies it. A transient or item error changes no health; a failure to
-        record never escapes into the call. No checker wired records nothing."""
-        if self._connector_checker is not None:
-            await self._connector_checker.note_error(tenant_id, connector, err)
+        record never escapes into the call. No checker wired records nothing, and neither
+        does a Drive error on a service account connected moments ago."""
+        if self._connector_checker is None:
+            return
+        if connector == DRIVE and await self._new_drive_account(tenant_id):
+            return
+        await self._connector_checker.note_error(tenant_id, connector, err)
+
+    async def _new_drive_account(self, tenant_id: str) -> bool:
+        """True for a service account connected within ``NEW_DRIVE_ACCOUNT_GRACE``. False
+        when the connection cannot be read, so the error is reported as usual."""
+        if self.drive_connections is None:
+            return False
+        try:
+            row = await self.drive_connections.get(tenant_id)
+        except Exception as err:  # noqa: BLE001 - the call that found the error must stand
+            log.warning(
+                "drive connection not read tenant_id=%s error_type=%s",
+                tenant_id,
+                type(err).__name__,
+            )
+            return False
+        return (
+            row is not None
+            and row.kind == SERVICE_ACCOUNT
+            and self.clock() - row.connected_at < NEW_DRIVE_ACCOUNT_GRACE
+        )
 
     async def _spec_payload(self, spec: TaskSpec) -> dict:
         """The task's payload: the revision its ``draft_ref`` names, else what it carries.
@@ -1948,15 +1980,37 @@ class AgentActivities:
             if any(ids.is_drive_scope(scope) for scope in roots)
             else None
         )
-        checker = ScopeChecker(PageChecker(self._runtime(ctx.tenant_id).notion_api), drive_checker)
-        kept = await select_passages(hits, checker, roots)
+
+        async def refused(connector: str, err: Exception) -> None:
+            """Return for an error that leaves the source out; raise one that may pass."""
+            lasting = (SIGN_IN_LOST, DEPLOYMENT_SETUP)
+            if _final_entry(err) is None and classify(connector, err) not in lasting:
+                _reraise(err)
+            code = getattr(err, "code", None)
+            log.warning(
+                "search source left out tenant_id=%s agent_id=%s connector=%s error_type=%s"
+                " code=%s status=%s",
+                ctx.tenant_id,
+                ctx.agent_id,
+                connector,
+                type(err).__name__,
+                getattr(code, "value", code),
+                getattr(err, "status", None),
+            )
+            await self._note_connector_error(ctx.tenant_id, connector, err)
+
+        checker = ScopeChecker(
+            PageChecker(self._runtime(ctx.tenant_id).notion_api), drive_checker, refused
+        )
+        kept = await select_checked(hits, checker, roots)
         self._log_search(ctx, len(roots), candidates, candidates - len(hits), kept)
         citations = [
             Citation(first_marker + i, hit.scope, hit.page_id, distance=hit.distance)
             for i, hit in enumerate(kept)
         ]
         passages = [(c.marker, hit.title, hit.text) for c, hit in zip(citations, kept)]
-        return format_sources(passages), False, citations
+        notes = [left_out_note(connector) for connector in checker.left_out]
+        return format_sources(passages, notes), False, citations
 
     def _log_search(
         self, ctx: TurnContext, scopes: int, hits: int, dropped: int, kept: list[ChunkHit]

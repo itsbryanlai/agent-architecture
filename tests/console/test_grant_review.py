@@ -34,6 +34,7 @@ from tests.helpers.console_harness import (
     ROOT,
     ConsoleHarness,
     csrf_token,
+    forwarded_to,
     post,
     using,
 )
@@ -466,8 +467,7 @@ async def hp():
 
 async def start_flow(c) -> str:
     response = await post(c, f"{VERSION}/pick/start", await csrf_token(c))
-    assert response.status_code == 303
-    location = response.headers["location"]
+    location = forwarded_to(response)
     assert location.startswith("https://api.notion.com/v1/oauth/authorize")
     return parse_qs(urlsplit(location).query)["state"][0]
 

@@ -2,16 +2,19 @@
 
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from notion_client.errors import APIResponseError
 from temporalio.client import ScheduleOverlapPolicy, WorkflowExecutionStatus
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.budgets import BudgetGuard
 from agentos.config import parse_agents_config
+from agentos.connector_health import BROKEN
+from agentos.connectors.google_iam import GoogleError
 from agentos.connectors.notion import text_block
 from agentos.index_knowledge import apply_schedules
 from agentos.knowledge.search import KNOWLEDGE_RULES, sources_footer
@@ -19,7 +22,7 @@ from agentos.models import (
     Citation,
     InboundMessage,
 )
-from agentos.switches import AGENT
+from agentos.switches import AGENT, DRIVE, NOTION
 from agentos.workflows.conversation import ConversationWorkflow
 from tests.conftest import (
     ALICE,
@@ -46,6 +49,14 @@ from tests.helpers.knowledge import (
     search,
     tool_turn,
     turn_ctx,
+)
+from tests.helpers.knowledge_sources import (
+    DRIVE_NOTE,
+    GUIDE_TEXT,
+    NESTED_TEXT,
+    NOTION_NOTE,
+    NOTION_TEXT,
+    both_sources,
 )
 from tests.helpers.llm_errors import StatusError
 from tests.helpers.replay_support import suggest_continue_as_new_after
@@ -645,3 +656,87 @@ FOOTER_META = {"P": ("P", "uP"), "Q": ("Q", "uQ")}
 def test_sources_footer_lists_pages_by_lowest_number_with_every_number(cited, expected):
     """Fails if the footer drops a number, orders pages wrongly, or lists a page the store no longer has."""
     assert sources_footer(cited, FOOTER_META) == expected
+
+
+@pytest.mark.parametrize(
+    ("refused", "connected_for", "kept", "left_out", "note", "status", "dm_count"),
+    [
+        (
+            DRIVE,
+            timedelta(hours=1),
+            [NOTION_TEXT],
+            [GUIDE_TEXT, NESTED_TEXT],
+            DRIVE_NOTE,
+            BROKEN,
+            1,
+        ),
+        (
+            NOTION,
+            timedelta(hours=1),
+            [GUIDE_TEXT, NESTED_TEXT],
+            [NOTION_TEXT],
+            NOTION_NOTE,
+            BROKEN,
+            1,
+        ),
+        (
+            DRIVE,
+            timedelta(minutes=1),
+            [NOTION_TEXT],
+            [GUIDE_TEXT, NESTED_TEXT],
+            DRIVE_NOTE,
+            None,
+            0,
+        ),
+    ],
+    ids=["drive-refuses", "notion-refuses", "drive-refuses-just-connected"],
+)
+async def test_a_refused_source_is_left_out_named_and_reported(
+    refused, connected_for, kept, left_out, note, status, dm_count
+):
+    """Fails if one refused source fails the search, any of its passages reaches the model,
+    the output does not name it, the connection is not marked broken with one admin DM, or a
+    Drive account connected a minute ago is marked broken."""
+    w = await both_sources(connected_for=connected_for)
+    w.refuse(refused)
+
+    text, result = await w.search()
+
+    assert not result.is_error
+    for passage in kept:
+        assert passage in text
+    for passage in left_out:
+        assert passage not in text
+    assert len(result.citations) == len(kept)
+    assert note in text.split("</sources>")[1]
+    row = await w.health.get(TENANT, refused)
+    assert (row.status if row is not None else None) == status
+    assert len(w.dms()) == dm_count
+
+
+async def test_a_search_of_only_a_refused_source_says_it_could_not_be_checked():
+    """Fails if a search whose only source refused tells the model that nothing matched."""
+    w = await both_sources(sources=(DRIVE,))
+    w.refuse(DRIVE)
+
+    text, result = await w.search()
+
+    assert not result.is_error and result.citations == []
+    assert text.startswith(DRIVE_NOTE)
+    assert "No documents" not in text
+
+
+@pytest.mark.parametrize("source", [DRIVE, NOTION])
+async def test_a_re_check_that_may_pass_later_fails_the_search_for_a_retry(source):
+    """Fails if a 503 from the re-check leaves the source out instead of raising, stores an
+    output, or counts against the connection."""
+    w = await both_sources()
+    w.unavailable(source)
+
+    with pytest.raises((GoogleError, APIResponseError)) as err:
+        await w.search()
+
+    assert err.value.status == 503
+    assert await w.outputs.get_many(TENANT, "conv", ["tu"]) == {}
+    assert await w.health.get(TENANT, source) is None
+    assert w.dms() == []

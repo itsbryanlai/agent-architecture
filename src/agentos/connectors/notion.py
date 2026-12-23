@@ -366,6 +366,7 @@ class FakeNotionAPI:
         self.database_info: dict[str, dict] = {}
         self.comments: dict[str, list[dict]] = {}
         self._fail_next_query: Exception | None = None
+        self._fail_retrieves: Exception | None = None
         # The body blocks of pages created through ``create_page``, by page ID.
         self.bodies: dict[str, list[dict]] = {}
         self.bot_id = "notion-bot"
@@ -427,6 +428,10 @@ class FakeNotionAPI:
     def fail_next_query(self, error: Exception) -> None:
         """Make the next query_database raise ``error``."""
         self._fail_next_query = error
+
+    def fail_retrieves(self, error: Exception) -> None:
+        """Make every retrieve_page raise ``error``, as when the token is no longer taken."""
+        self._fail_retrieves = error
 
     def add_database(self, database_id: str) -> None:
         self.databases.setdefault(normalize_id(database_id), {})
@@ -635,6 +640,8 @@ class FakeNotionAPI:
 
     async def retrieve_page(self, page_id: str) -> dict:
         self.calls.append(("retrieve_page", {"page_id": page_id}))
+        if self._fail_retrieves is not None:
+            raise self._fail_retrieves
         hang = self._take_read_hang("retrieve_page")
         if hang is not None:
             await hang.wait()

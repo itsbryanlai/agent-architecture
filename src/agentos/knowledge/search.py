@@ -28,6 +28,7 @@ from agentos.knowledge.notion_text import parent_ref
 from agentos.knowledge.store import ChunkHit
 from agentos.models import Citation
 from agentos.slack_format import escape_slack
+from agentos.switches import DRIVE
 
 SEARCH_CANDIDATES = 16
 SEARCH_RESULTS = 6
@@ -197,14 +198,25 @@ def escape_attribute(value: str) -> str:
 _escape_title = escape_attribute
 
 
-def format_sources(passages: list[tuple[int, str, str]]) -> str:
+def left_out_note(connector: str) -> str:
+    """What the model is told about a source a search could not check."""
+    name = "Google Drive" if connector == DRIVE else "Notion"
+    return (
+        f"{name} could not be checked, so its documents are left out of this search: "
+        "say so in your answer."
+    )
+
+
+def format_sources(passages: list[tuple[int, str, str]], notes: list[str] | None = None) -> str:
     """The text the model reads: numbered passages wrapped as untrusted data, then the
     reminder that every statement taken from them ends with its passage's number.
 
-    ``passages`` holds ``(marker, title, text)``.
+    ``passages`` holds ``(marker, title, text)``. ``notes`` name the sources left out; they
+    stand outside the data tags, and with no passages they replace ``NO_MATCH``.
     """
+    notes = notes or []
     if not passages:
-        return NO_MATCH
+        return "\n".join(notes) or NO_MATCH
     lines = ["<sources>"]
     for marker, title, text in passages:
         lines.append(
@@ -212,6 +224,7 @@ def format_sources(passages: list[tuple[int, str, str]]) -> str:
         )
     lines.append("</sources>")
     lines.append(PASSAGE_CITE_RULE)
+    lines.extend(notes)
     return "\n".join(lines)
 
 

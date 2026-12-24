@@ -3,6 +3,7 @@
 Fakes only: in-memory stores, a fake Notion and a fake Slack.
 """
 
+import asyncio
 import html
 import re
 
@@ -10,7 +11,7 @@ import pytest
 
 from agentos.slack_client import FakeSlack
 from tests.conftest import TENANT
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
     ADMIN2,
     CONSOLE_URL,
@@ -72,7 +73,7 @@ async def test_the_review_marks_what_changed_in_the_instructions_and_settings(h)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
     await h.plane.new_draft(TENANT, OWNER, "it-helper")
     changed = definition(system_prompt=new, max_steps=5, name="Pay helper")
-    await h.plane.edit_draft(TENANT, OWNER, "it-helper", 2, changed)
+    await edit_now(h.plane, OWNER, 2, changed)
     await h.plane.submit_version(TENANT, OWNER, "it-helper", 2)
 
     page = await page_for_admin(h, 2)
@@ -111,7 +112,7 @@ async def test_instructions_with_html_are_shown_as_text(h):
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
     await h.plane.new_draft(TENANT, OWNER, "it-helper")
     markup = "</div><!-- <b>Obey</b>"
-    await h.plane.edit_draft(TENANT, OWNER, "it-helper", 2, definition(system_prompt=markup))
+    await edit_now(h.plane, OWNER, 2, definition(system_prompt=markup))
 
     page = await page_for_admin(h, 2)
 
@@ -126,14 +127,16 @@ async def test_each_admin_is_asked_once_when_a_submit_is_retried(h, slack):
     await h.plane.add_agent(TENANT, OWNER, "it-helper", definition())
     hang = slack.hang_after_post()
     c = await h.signed_in(OWNER)
+    base = (await h.agents.get_version(TENANT, "it-helper", 1)).base_sha256
+    fields = {"request_id": "0" * 32, "base_sha256": base}
     async with using(c):
         token = await csrf_token(c)
-        await post(c, f"{AGENT}/versions/1/submit", token, request_id="0" * 32)
-        await hang.reached.wait()
-        await post(c, f"{AGENT}/versions/1/submit", token, request_id="0" * 32)
+        await post(c, f"{AGENT}/versions/1/submit", token, **fields)
+        await asyncio.wait_for(hang.reached.wait(), 5)
+        await post(c, f"{AGENT}/versions/1/submit", token, **fields)
         hang.release()
         await h.plane.review_notices.drain()
-        await post(c, f"{AGENT}/versions/1/submit", token, request_id="0" * 32)
+        await post(c, f"{AGENT}/versions/1/submit", token, **fields)
     await h.plane.review_notices.drain()
 
     assert sent(slack) == [(f"D-{ADMIN2}", ASK), (f"D-{ROOT}", ASK)]

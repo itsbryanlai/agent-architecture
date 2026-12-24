@@ -1003,6 +1003,7 @@ class WebUI:
             paused=paused,
             reading=reading,
             definition=text if text is not None else definition_text(record.definition),
+            instructions=record.agent().system_prompt,
             editor=editor,
             is_draft=record.status == "draft",
             is_pending=record.status == PENDING,

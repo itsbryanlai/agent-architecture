@@ -204,6 +204,7 @@ class ConsoleHarness:
             knowledge=self.knowledge,
             knowledge_reads=self.knowledge_reads,
             slack_directory=self.slack_directory,
+            console_url=console_url,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

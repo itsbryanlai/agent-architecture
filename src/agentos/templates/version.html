@@ -152,6 +152,20 @@
 <ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ change_what(c) }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
+<h2>What it is told to do</h2>
+{% if review and review.diff and review.diff.instructions %}
+<p>Compared with the published version:</p>
+<table class="compare">
+  {% for line in review.diff.instructions %}
+  <tr class="{{ line.kind }}"><th>{% if line.kind in ("added", "removed") %}{{ line.kind }}{% endif %}</th><td>{% if line.kind == "skipped" %}<span class="muted">({{ line.text }})</span>{% else %}{{ line.text }}{% endif %}</td></tr>
+  {% endfor %}
+</table>
+<p>In full:</p>
+{% elif review and review.diff and review.diff.baseline %}
+<p class="muted">The same as in the published version.</p>
+{% endif %}
+<div class="instructions">{{ instructions }}</div>
+
 {% if reports is not none %}
 <h2>Grant check: {% if grants_ok %}no problems{% else %}problems found{% endif %}</h2>
 {% if reports %}

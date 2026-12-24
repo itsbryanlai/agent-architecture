@@ -147,9 +147,9 @@ A case that expects a source needs that page's or file's ID. Knowledge has to be
 
 ### 9. Publish it
 
-1. The creator clicks **Submit for approval** and tells an admin. The console doesn't send a notice.
-2. The admin opens the version and checks what it can reach, what it may do and how many people can use it.
-3. The admin ticks the confirmations and clicks **Publish**.
+1. The creator clicks **Submit for approval**. Each other admin gets a direct message from the app with a link to the version.
+2. The admin opens the version and checks what it is told to do, what it can reach, what it may do and how many people can use it.
+3. The admin ticks the confirmations and clicks **Publish**. The creator gets a direct message.
 
 One admin can do both.
 

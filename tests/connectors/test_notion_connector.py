@@ -108,7 +108,7 @@ async def test_a_cached_requester_is_looked_up_again_after_the_ttl(agents):
 
 @pytest.mark.parametrize(
     ("mention", "text_len", "fits"),
-    [(None, 1900, True), (BOB_NOTION, 1899, True), (BOB_NOTION, 1900, False)],
+    [(None, 1952, True), (BOB_NOTION, 1951, True), (BOB_NOTION, 1952, False)],
     ids=["plain-at-limit", "mention-under-limit", "mention-space-overflows"],
 )
 async def test_the_comment_body_check_counts_the_mentions_leading_space(
@@ -118,7 +118,7 @@ async def test_the_comment_body_check_counts_the_mentions_leading_space(
     api = make_fake_notion()
     page = api.add_page(DB_ID, {"Name": title_prop("Broken VPN")})
     conn = connector(api, agents)
-    name = "a" * 26  # the longest signature name: text plus signature is text plus 100
+    name = "a" * 26  # the longest signature name: text plus signature is text plus 48
 
     if fits:
         await conn.create_comment(

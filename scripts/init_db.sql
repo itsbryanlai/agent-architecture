@@ -1,7 +1,7 @@
 -- Every table that holds a tenant's rows starts its primary key with tenant_id: the
 -- skeleton runs one tenant by configuration, but the data is already shaped for many.
 -- The two tables with no tenant (schema_migrations, audit_kinds) are shared lookups.
--- This file equals migrations 000 to 043 applied in order; a test in tests/pg checks it.
+-- This file equals migrations 000 to 045 applied in order; a test in tests/pg checks it.
 
 CREATE TABLE conversation_messages (
   tenant_id       text        NOT NULL,
@@ -1045,6 +1045,8 @@ CREATE TABLE IF NOT EXISTS agent_health (
   status        text        NOT NULL CHECK (status IN ('available', 'unavailable')),
   reason        text,
   checked_at    timestamptz NOT NULL DEFAULT now(),
+  -- Same as migration 045.
+  recheck_at    timestamptz,
   PRIMARY KEY (tenant_id, agent_id),
   CONSTRAINT agent_health_agent_id_pattern CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$'),
   CONSTRAINT agent_health_reason_matches_status CHECK (
@@ -1094,7 +1096,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   url               text        NOT NULL DEFAULT '',
   page_id           text        NOT NULL DEFAULT '',
   state             text        NOT NULL CHECK (
-    state IN ('awaiting_approval', 'filed', 'watching', 'done', 'failed', 'cancelled')),
+    state IN ('awaiting_approval', 'filed', 'watching', 'done', 'failed', 'cancelled', 'untracked')),
   last_status       text        NOT NULL DEFAULT '',
   updated_at        timestamptz NOT NULL DEFAULT now(),
   channel           text        NOT NULL,
@@ -1317,5 +1319,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045')
 ON CONFLICT DO NOTHING;

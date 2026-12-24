@@ -23,6 +23,7 @@ from agentos.activities import AgentActivities
 from agentos.agent_health import (
     AgentHealthChecker,
     PostgresAgentHealthStore,
+    connection_changes,
     run_health_refresh,
 )
 from agentos.agent_store import (
@@ -520,7 +521,14 @@ async def main() -> None:
         # Unavailable agents are re-checked on the same cadence, bounded per agent, and
         # a newly published version is checked at once: recovery needs no restart.
         health_refresher = asyncio.create_task(
-            run_health_refresh(health_checker, registry, agent_store, health, TENANT_SYNC_SECONDS)
+            run_health_refresh(
+                health_checker,
+                registry,
+                agent_store,
+                health,
+                TENANT_SYNC_SECONDS,
+                changes=connection_changes(credentials, connector_health),
+            )
         )
         # Broken connectors are re-checked on the same cadence, bounded per connector; a
         # healthy one is never polled (real calls find a break): recovery needs no restart.

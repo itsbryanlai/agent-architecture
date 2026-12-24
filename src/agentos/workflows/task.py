@@ -74,6 +74,7 @@ with workflow.unsafe.imports_passed_through():
         check_field,
     )
     from agentos.switches import DRIVE, agent_off_card_text, agent_off_text
+    from agentos.tasks import UNTRACKED
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
         POKE_GAP,
@@ -697,7 +698,7 @@ class TaskWorkflow:
                     task_notices.STOPPED_WATCH, f"{task_id}:stopped", task_id, subject=item.title
                 )
                 self._state = "done"
-                await self._record(last_status or "")
+                await self._record(last_status or "", listed=UNTRACKED)
                 return self._state
             if hop and _hop_due():
                 # Signals that arrive after this point make Temporal refuse the hop and run
@@ -797,7 +798,7 @@ class TaskWorkflow:
                         subject=item.title,
                     )
                     self._state = "done"
-                    await self._record(last_status or "")
+                    await self._record(last_status or "", listed=UNTRACKED)
                     return self._state
                 workflow.logger.warning("watch poll failed after retries; still watching")
                 continue
@@ -1593,13 +1594,15 @@ class TaskWorkflow:
         )
         await self._try(AgentActivities.post_in_thread, ctx, text, idem_key)
 
-    async def _record(self, status: str = "") -> None:
+    async def _record(self, status: str = "", listed: str = "") -> None:
         """Record the task's state in the platform's store, for the asker's ``my_tasks``.
 
         Best-effort: a failed record never ends the task. The activity reads the item's
         title and link from the stored draft or the write's result; the workflow carries
         only its state, the status and the time. Histories recorded before the store
-        existed never record (the patch marker is absent).
+        existed never record (the patch marker is absent). ``listed`` records another
+        state than the workflow's own (a watch that ended without the item being done is
+        ``untracked``, while the workflow still returns ``done``).
         """
         if not workflow.patched(TASK_RECORD_PATCH):
             return
@@ -1607,7 +1610,7 @@ class TaskWorkflow:
             AgentActivities.record_task_state,
             self._spec,
             workflow.info().workflow_id,
-            self._state,
+            listed or self._state,
             status,
             workflow.now(),
         )

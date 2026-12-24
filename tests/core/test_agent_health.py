@@ -20,13 +20,16 @@ from agentos.agent_health import (
     AgentHealth,
     AgentHealthChecker,
     InMemoryAgentHealthStore,
+    connection_changes,
     health_due,
     refresh_health_once,
 )
 from agentos.agent_store import InMemoryAgentStore, seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import TASK_QUEUE, Settings, parse_agents_config
+from agentos.connector_health import HEALTHY, ConnectorHealth, InMemoryConnectorHealthStore
 from agentos.connectors.notion import ConnectorError
+from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import ConversationRef, InboundMessage, LLMResponse, Usage
@@ -90,6 +93,12 @@ class SchemaRaises:
         if database_id == self._database_id:
             raise self._error
         return await self._inner.retrieve_schema(database_id)
+
+
+class Unshared(Exception):
+    """What Notion answers for a database not shared with the connection."""
+
+    status = 404
 
 
 class Clock:
@@ -482,3 +491,40 @@ async def test_a_new_published_version_is_checked_at_once():
 
     row = await w.health.get(TENANT, "it-helper")
     assert (row.status, row.agent_version) == (AVAILABLE, 2)
+
+
+@pytest.mark.parametrize("change", ["credential-stored", "connector-recovered"])
+@pytest.mark.parametrize(
+    "readable", [False, True], ids=["database-unreadable", "database-readable"]
+)
+async def test_a_changed_connection_checks_the_agent_once(change, readable):
+    """Fails if a reconnect that cannot read a granted database leaves the agent available or
+    tells its creator twice, or one change keeps a healthy agent being checked."""
+    notion = make_fake_notion()
+    clock = Clock(datetime(2025, 12, 31, tzinfo=UTC))  # before the credential store's first tick
+    w = World(notion=notion, store=await published_store(), clock=clock)
+    await w.check()
+    credentials, connectors = InMemoryCredentialStore(), InMemoryConnectorHealthStore()
+    changes = connection_changes(TenantCredentials(credentials, None), connectors)
+
+    if not readable:
+        w.registry.set(TENANT, runtime_for(w.cfg, w.slack, SchemaRaises(notion, DB_ID, Unshared())))
+    clock.now = datetime(2026, 1, 1, 1, tzinfo=UTC)
+    if change == "credential-stored":
+        await credentials.put(TENANT, "notion", b"sealed", 1)
+    else:
+        await connectors.record(ConnectorHealth(TENANT, "notion", HEALTHY, None, None, clock.now))
+    clock.now += timedelta(minutes=1)
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now, changes=changes)
+    reads = notion.count("retrieve_schema")
+    for _ in range(3):
+        clock.now += timedelta(seconds=5)
+        await refresh_health_once(
+            w.checker, w.registry, w.agents, w.health, clock.now, changes=changes
+        )
+
+    row = await w.health.get(TENANT, "it-helper")
+    assert row.status == (AVAILABLE if readable else UNAVAILABLE)
+    assert row.checked_at == datetime(2026, 1, 1, 1, 1, tzinfo=UTC)
+    assert notion.count("retrieve_schema") == reads
+    assert [len(texts) for texts in w.dms().values()] == ([] if readable else [1])

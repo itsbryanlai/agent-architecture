@@ -380,3 +380,21 @@ async def test_the_check_command_resolves_the_client_through_an_async_resolver(a
 
     assert code == 0
     assert "agent 'db-helper'" in capsys.readouterr().out
+
+
+async def test_the_check_command_reports_a_database_it_cannot_read_and_goes_on(agents, capsys):
+    """Fails if a database not shared with the connection ends the command with a traceback,
+    or the grants after it are not checked."""
+    store = InMemoryAgentStore()
+    await make_published(store, "a-helper", helper_block())
+    await make_published(store, "b-helper", helper_block())
+
+    class Unshared:
+        async def retrieve_schema(self, database_id):
+            raise Status(404)
+
+    code = await check_published(TenantsConfig.of(agents), store, lambda config: Unshared())
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert out.count("PROBLEM  database 'IT requests' cannot be read with this token") == 2

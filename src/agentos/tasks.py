@@ -39,8 +39,11 @@ WATCHING = "watching"
 DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"
+# The watch ended without the item being done (unreadable, or the watch limit): the agent
+# no longer follows it, so its last known status may be out of date.
+UNTRACKED = "untracked"
 
-LISTED_STATES = (AWAITING_APPROVAL, FILED, WATCHING, DONE, FAILED, CANCELLED)
+LISTED_STATES = (AWAITING_APPROVAL, FILED, WATCHING, DONE, FAILED, CANCELLED, UNTRACKED)
 OPEN_STATES = (AWAITING_APPROVAL, FILED, WATCHING)
 
 _WORKFLOW_TO_LISTED = {
@@ -52,9 +55,11 @@ _WORKFLOW_TO_LISTED = {
     "failed": FAILED,
     "cancelled": CANCELLED,
     "expired": CANCELLED,
+    "untracked": UNTRACKED,
 }
 
-# At most this many of the asker's tasks are listed, open ones first, then newest.
+# At most this many of the asker's tasks are listed: open ones first, then untracked ones,
+# then the rest, newest first within each.
 MAX_MY_TASKS = 10
 
 # How long the in-thread wait for a poke-answered poll may take: the watch answers a
@@ -98,7 +103,8 @@ class TaskStore(Protocol):
     async def list_for_requester(
         self, tenant_id: str, requester_user_id: str, limit: int = MAX_MY_TASKS
     ) -> list[TaskRecord]:
-        """The requester's tasks: open ones first, then newest, at most ``limit``."""
+        """The requester's tasks: open ones first, then untracked ones, then the rest,
+        newest first within each, at most ``limit``."""
         ...
 
     async def watching_in_thread(
@@ -126,7 +132,10 @@ class InMemoryTaskStore:
             for (t, _), r in self._rows.items()
             if t == tenant_id and r.requester_user_id == requester_user_id
         ]
-        rows.sort(key=lambda r: (r.state in OPEN_STATES, r.updated_at), reverse=True)
+        rows.sort(
+            key=lambda r: (r.state in OPEN_STATES, r.state == UNTRACKED, r.updated_at),
+            reverse=True,
+        )
         return rows[:limit]
 
     async def watching_in_thread(
@@ -206,10 +215,10 @@ class PostgresTaskStore:
                 f"""
                 SELECT {_COLUMNS} FROM tasks
                 WHERE tenant_id = %s AND requester_user_id = %s
-                ORDER BY (state = ANY(%s)) DESC, updated_at DESC
+                ORDER BY (state = ANY(%s)) DESC, (state = %s) DESC, updated_at DESC
                 LIMIT %s
                 """,
-                (tenant_id, requester_user_id, list(OPEN_STATES), limit),
+                (tenant_id, requester_user_id, list(OPEN_STATES), UNTRACKED, limit),
             )
             return [TaskRecord(*row) for row in await cur.fetchall()]
 
@@ -231,6 +240,12 @@ class PostgresTaskStore:
         return None if row is None else TaskRecord(*row)
 
 
+UNTRACKED_NOTE = (
+    'Items with state="untracked" are no longer tracked by the agent: it stopped following '
+    "them before they were done, so their status may be out of date. Say so."
+)
+
+
 def format_task_list(records: list[TaskRecord], *, team_id: str) -> str:
     """The model-facing output of ``my_tasks``: one line per task, open ones first.
 
@@ -250,4 +265,7 @@ def format_task_list(records: list[TaskRecord], *, team_id: str) -> str:
             f'updated="{escape_attribute(updated)}" thread="{escape_attribute(thread)}">'
             f"{escape_attribute(r.title)}</item>"
         )
-    return "<items>\n" + "\n".join(lines) + "\n</items>"
+    listed = "<items>\n" + "\n".join(lines) + "\n</items>"
+    if any(r.state == UNTRACKED for r in records):
+        listed += f"\n{UNTRACKED_NOTE}"
+    return listed

@@ -40,9 +40,10 @@ from agentos.access_diff import WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_store import PENDING, AgentNotFound, VersionChanged
+from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
-from agentos.config import DRIVE_ID, ConfigError
+from agentos.config import ASSISTANT_ID, DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
@@ -199,6 +200,9 @@ def _usd2(value: Decimal) -> str:
 
 
 _env.filters["stamp"] = _stamp
+_env.filters["agent_label"] = lambda agent_id: (
+    ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
+)
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
@@ -1955,6 +1959,7 @@ class WebUI:
                 ctx.get("default_agent").strip() or None,
                 channels,
                 request_id=_form_request_id(ctx),
+                acknowledge_automatic=ctx.get("checked_reach") == "yes",
             )
         except REFUSALS as err:
 

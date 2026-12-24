@@ -27,7 +27,7 @@ Employees never open a console. They send the app a direct message, or @mention 
 | Nudge | If a request hasn't moved for 3 days, the agent offers to nudge the assignee: a comment on the item and a direct message, both shown for approval first. Two nudges per request by default. |
 | "Where is my request?" | Lists the asker's own requests, open ones first, with their status and links. |
 | "My" questions | "My open requests" always means the person asking. The platform supplies who that is, not the AI. |
-| Hand-off | The front-door agent passes a specialist question to the right agent and says which one took over. |
+| Hand-off | People message one app. Each question goes to the right agent among those they may use, which says it took over. Nobody keeps a list. The thread stays with that agent. |
 | Feedback | 👍 or 👎 on any answer. A 👎 can carry a short reason. A vote can be changed. |
 
 ## What an agent can read
@@ -90,7 +90,7 @@ Creators see only their own agents.
 | Find by name | Search the workspace's people, channels and user groups by name. A private channel is shown only to people who are in it. Available through the API; no page uses it yet. |
 | Roles | Add admins and creators, change roles, remove people. |
 | Approve and publish | See exactly what a new version adds, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
-| Routing | Choose the default agent and send a channel to a particular agent. |
+| Routing | Questions are passed to the right agent automatically. Optionally choose a default agent instead, or send a channel to a particular agent. |
 | Approval policy | Turn approval off for the two low-risk actions above. |
 | Usage and cost | Tokens and dollars per month by agent, team and model, with a CSV download. Never by person. |
 | Budgets | Monthly limits for the organisation and each agent: a warning from 80%, and the agent stops at 100%. |

@@ -640,6 +640,9 @@ _PROPERTY_ID_FIELDS = {
 
 
 AGENT_ID_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,39}")
+# The built-in assistant (``agentos.assistant``). It matches the pattern, because the tables that
+# keep an agent ID check it, and no agent definition may take it.
+ASSISTANT_ID = "builtin-assistant"
 
 
 def check_agent_id(agent_id: object) -> str:
@@ -654,6 +657,8 @@ def check_agent_id(agent_id: object) -> str:
             f"agent ID {agent_id!r} is invalid: use 2 to 40 lowercase ASCII letters, digits "
             "and hyphens, starting with a letter"
         )
+    if agent_id == ASSISTANT_ID:
+        raise ConfigError(f"agent ID {agent_id!r} is reserved for the built-in assistant")
     return agent_id
 
 

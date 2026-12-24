@@ -346,6 +346,7 @@ async def publish_helper(h, agent_id: str = "it-helper", **over) -> None:
     ("case", "status"),
     [
         ("valid", 303),
+        ("valid channel", 303),
         ("automatic", 303),
         ("automatic, not ticked", 409),
         ("automatic, nothing changes", 303),
@@ -357,6 +358,7 @@ async def publish_helper(h, agent_id: str = "it-helper", **over) -> None:
     ],
     ids=[
         "valid",
+        "valid-channel",
         "automatic",
         "automatic-unticked",
         "automatic-nothing-changes",
@@ -381,38 +383,29 @@ async def test_routing_is_validated_like_the_yaml_import_and_audited(case, statu
     actor = OWNER if case == "non-admin" else ROOT
     c = await h.signed_in(actor)
     fields = {
-        "valid": {"default_agent": "it-helper", "new_channel": CHANNEL, "new_agent": "it-helper"},
+        "valid": {"default_agent": "it-helper"},
+        "valid channel": {"channel": CHANNEL, "agent_id": "it-helper"},
         "automatic": {"default_agent": "", "checked_reach": "yes"},
         "automatic, not ticked": {"default_agent": ""},
         "automatic, nothing changes": {"default_agent": ""},
         "unpublished default": {"default_agent": "draft-only"},
-        "unknown channel agent": {
-            "default_agent": "it-helper",
-            "new_channel": CHANNEL,
-            "new_agent": "no-such-agent",
-        },
-        "channel outside audience": {
-            "default_agent": "it-helper",
-            "new_channel": "C0OTHER",
-            "new_agent": "it-helper",
-        },
-        "bad channel id": {
-            "default_agent": "it-helper",
-            "new_channel": "not-a-channel",
-            "new_agent": "it-helper",
-        },
+        "unknown channel agent": {"channel": CHANNEL, "agent_id": "no-such-agent"},
+        "channel outside audience": {"channel": "C0OTHER", "agent_id": "it-helper"},
+        "bad channel id": {"channel": "not-a-channel", "agent_id": "it-helper"},
         "non-admin": {"default_agent": "it-helper"},
     }[case]
     async with using(c):
-        response = await post(c, f"{SETTINGS}/routing", await csrf_token(c), **fields)
+        form = "channels" if "channel" in fields else "routing"
+        response = await post(c, f"{SETTINGS}/{form}", await csrf_token(c), **fields)
         assert response.status_code == status, response.text
-        if case == "valid":
+        if case == "valid channel":
             page = (await c.get(SETTINGS)).text
             assert "it-requests" in page  # the mapped channel's name, from Slack
 
     config = (await h.store.load(TENANT)).config
-    if case == "valid":
-        assert (config.default_agent, config.channels) == ("it-helper", {CHANNEL: "it-helper"})
+    if case in ("valid", "valid channel"):
+        saved = ("it-helper", {}) if case == "valid" else (None, {CHANNEL: "it-helper"})
+        assert (config.default_agent, config.channels) == saved
         events = [e for e in h.audit.events if e.kind == "tenant_settings"]
         assert [(e.tool, e.identity) for e in events] == [("routing", f"user:{ROOT}")]
     else:
@@ -519,6 +512,7 @@ async def test_the_settings_page_shows_each_published_agents_health(case, shown)
         page = (await c.get(SETTINGS)).text
     [row] = re.findall(r'<li[^>]*data-agent="it-helper".*?</li>', page, re.DOTALL)
     assert shown in row
+    assert (" not checked yet<" in page) is (case == "never checked")
     if case == "unavailable":
         assert reason in page and "2026-11-14 12:00 UTC" in page
     else:
@@ -572,30 +566,44 @@ async def test_the_page_shows_a_routing_change_at_once_and_an_unchanged_form_rec
     admin = await h.signed_in(ROOT)
     async with using(admin):
         await admin.get(SETTINGS)  # prime the directory cache
-        saved = await post(
-            admin,
-            f"{SETTINGS}/routing",
-            await csrf_token(admin),
-            default_agent="it-helper",
-            new_channel=CHANNEL,
-            new_agent="it-helper",
-        )
+        form = {"channel": CHANNEL, "agent_id": "it-helper"}
+        saved = await post(admin, f"{SETTINGS}/channels", await csrf_token(admin), **form)
         assert saved.status_code == 303
         # Still inside the cache's TTL: the page must show the mapping just saved.
         page = (await admin.get(SETTINGS)).text
-        assert f'name="route_{CHANNEL}"' in page
-        again = await post(
-            admin,
-            f"{SETTINGS}/routing",
-            await csrf_token(admin),
-            default_agent="it-helper",
-            **{f"route_{CHANNEL}": "it-helper"},
-        )
+        assert f'data-channel="{CHANNEL}"' in page
+        again = await post(admin, f"{SETTINGS}/channels", await csrf_token(admin), **form)
         assert again.status_code == 303
     events = [e for e in h.audit.events if e.kind == "tenant_settings"]
-    assert [(e.tool, e.target) for e in events] == [
-        ("routing", f"default=it-helper; {CHANNEL}->it-helper")
-    ]
+    assert [(e.tool, e.target) for e in events] == [("routing", f"{CHANNEL}->it-helper")]
+
+
+async def test_hundreds_of_channels_can_each_be_changed_and_the_page_stays_small():
+    """Fails if changing or removing one channel's agent loses another's, stops working with
+    many channels, or the page lists every agent once per channel."""
+    h = await build_harness({})
+    many = [f"C{i:09}" for i in range(300)]
+    audience = {"channels": [*many, CHANNEL], "dm": "everyone"}
+    await publish_helper(h, audience=audience)
+    await h.store.set_routing(TENANT, "it-helper", dict.fromkeys(many, "it-helper"))
+    admin = await h.signed_in(ROOT)
+    async with using(admin):
+        token = await csrf_token(admin)
+        page = (await admin.get(f"{SETTINGS}?q={many[-1]}")).text
+        for fields in (
+            {"channel": CHANNEL, "agent_id": "it-helper"},
+            {"channel": many[0], "remove": "yes"},
+            {"channel": many[0], "remove": "yes"},  # the form sent twice
+        ):
+            done = await post(admin, f"{SETTINGS}/channels", token, **fields)
+            assert done.status_code == 303
+    assert re.findall(r'data-channel="([^"]+)"', page) == [many[-1]]
+    assert page.count('<option value="it-helper"') == 2
+    config = (await h.store.load(TENANT)).config
+    assert config.default_agent == "it-helper"
+    assert config.channels == dict.fromkeys([*many[1:], CHANNEL], "it-helper")
+    targets = [e.target for e in h.audit.events if e.kind == "tenant_settings"]
+    assert targets == [f"{CHANNEL}->it-helper", f"{many[0]}->-"]
 
 
 @pytest.mark.parametrize("case", ["no token", "env only"], ids=["not-connected", "env-only"])

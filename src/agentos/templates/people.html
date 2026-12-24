@@ -2,10 +2,14 @@
 {% set section, look = "people", "narrow" %}
 {% from "macros.html" import button, confirm_step, error_box, hidden, pager, person, search_field %}
 {% block title %}People{% endblock %}
-{% macro role_choice() %}
+{% set where = {"q": listing.query, "page": listing.page} %}
+{# A refused form comes back as it was sent. ``sent`` says which of the two it was. #}
+{% set sent = ctx.get("form") if error else "" %}
+{% macro role_choice(form) %}
+{% set role = ctx.get("role") if sent == form else "creator" %}
 <fieldset class="gap"><legend class="sr">Role</legend>
-  <label class="opt"><input type="radio" name="role" value="creator" checked><span><strong>Creator</strong><span class="d">Builds agents and sees only their own.</span></span></label>
-  <label class="opt"><input type="radio" name="role" value="admin"><span><strong>Admin</strong><span class="d">Publishes agents, manages connections and people.</span></span></label>
+  <label class="opt"><input type="radio" name="role" value="creator"{% if role != "admin" %} checked{% endif %}><span><strong>Creator</strong><span class="d">Builds agents and sees only their own.</span></span></label>
+  <label class="opt"><input type="radio" name="role" value="admin"{% if role == "admin" %} checked{% endif %}><span><strong>Admin</strong><span class="d">Publishes agents, manages connections and people.</span></span></label>
 </fieldset>
 {% endmacro %}
 {% block body %}
@@ -20,31 +24,31 @@
   {% if found is not none %}
   {% if found.results %}
   <form method="post" action="{{ base }}/members" class="gap">
-    {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "form": "found", "find": find, "after": after}) }}
     <fieldset><legend class="sr">People found</legend>
       {% for p in found.results %}
       {% if p.id in have_access %}
       <p class="muted">{{ p.name }} already has access.</p>
       {% else %}
-      <label class="opt"><input type="checkbox" name="user_id" value="{{ p.id }}"><span title="{{ p.id }}">{{ p.name }}{% if p.is_guest %} <span class="muted">guest</span>{% endif %}</span></label>
+      <label class="opt"><input type="checkbox" name="user_id" value="{{ p.id }}"{% if sent == "found" and p.id in ctx.getlist("user_id") %} checked{% endif %}><span title="{{ p.id }}">{{ p.name }}{% if p.is_guest %} <span class="muted">guest</span>{% endif %}</span></label>
       {% endif %}
       {% endfor %}
     </fieldset>
     {% if found.next_cursor %}<p class="small"><a href="{{ base }}/people?{{ {"find": find, "after": found.next_cursor} | urlencode }}#add">Show more names</a></p>{% endif %}
-    {{ role_choice() }}
+    {{ role_choice("found") }}
     <div class="actions gap">{{ button("Add", "primary") }}</div>
   </form>
   {% else %}
   <p class="muted gap">No one by that name. New people in Slack show up here within a day.</p>
   {% endif %}
   {% endif %}
-  <details class="gap"{% if found is not none and not found.results %} open{% endif %}>
+  <details class="gap"{% if sent == "id" or (found is not none and not found.results) %} open{% endif %}>
     <summary class="small muted">Can't find someone?</summary>
     <form method="post" action="{{ base }}/members">
-      {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
-      <div class="field"><label for="user_id">Slack member ID</label><input type="text" id="user_id" name="user_id" required autocomplete="off"></div>
+      {{ hidden(ctx.csrf, {"request_id": new_token(), "form": "id", "find": find, "after": after}) }}
+      <div class="field"><label for="user_id">Slack member ID</label><input type="text" id="user_id" name="user_id" required autocomplete="off" value="{% if sent == "id" %}{{ ctx.get("user_id") }}{% endif %}"></div>
       <p class="small muted">In Slack, open the person's profile, then the three dots, then Copy member ID.</p>
-      {{ role_choice() }}
+      {{ role_choice("id") }}
       <div class="actions gap">{{ button("Add by ID") }}</div>
     </form>
   </details>
@@ -56,20 +60,22 @@
   {% for p in listing.rows %}
   <li class="line">
     <div class="grow">{{ person(p.user_id, ctx.names) }}
-      {% if p.record %}<p class="small muted">Added by {{ person(p.record.added_by, ctx.names) }}{% if p.record.added_at %}, {{ p.record.added_at | day }}{% endif %}</p>
-      {% else %}<p class="small muted">Always an admin. This is set outside the console.</p>{% endif %}</div>
-    {% if not p.record %}
-    <span class="small muted">Admin{% if p.user_id == ctx.user_id %} (you){% endif %}</span>
-    {% else %}
+      {% if p.record %}<p class="small muted">Added by {{ person(p.record.added_by, ctx.names) }}{% if p.record.added_at %}, {{ p.record.added_at | day }}{% endif %}</p>{% endif %}
+      {% if p.configured %}<p class="small muted">Always an admin. This is set outside the console.{% if p.record %} The role stored here, {{ p.record.role | capitalize }}, changes nothing.{% endif %}</p>{% endif %}</div>
     {% set who = ctx.person(p.user_id) %}
+    {% set you = p.user_id == ctx.user_id %}
+    {% if p.configured %}
+    <span class="small muted">Admin{% if you %} (you){% endif %}</span>
+    {% if p.record %}{% call confirm_step("Remove stored role", base ~ "/members/" ~ (p.user_id | urlencode) ~ "/remove", ctx.csrf, "Yes, remove it", {"request_id": new_token()} | merge(where), about=who, look="quiet") %}Remove the role stored here for {{ "you" if you else who }}? {{ "You stay" if you else "They stay" }} an admin, because that is set outside the console.{% endcall %}{% endif %}
+    {% else %}
     <form class="inline" method="post" action="{{ base }}/members/{{ p.user_id | urlencode }}/role">
-      {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+      {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
       <select name="role" aria-label="Role of {{ who }}">
-        {% for r in roles %}<option value="{{ r }}"{% if r == p.role %} selected{% endif %}>{{ r | capitalize }}</option>{% endfor %}
+        {% for r in roles %}<option value="{{ r }}"{% if r == p.record.role %} selected{% endif %}>{{ r | capitalize }}</option>{% endfor %}
       </select>
       <button type="submit" class="btn">Change<span class="sr"> the role of {{ who }}</span></button>
     </form>
-    {% call confirm_step("Remove", base ~ "/members/" ~ (p.user_id | urlencode) ~ "/remove", ctx.csrf, "Yes, remove", {"request_id": new_token()}, about=who, look="quiet") %}Remove {{ who }}{% if p.user_id == ctx.user_id %} (you){% endif %}? They are signed out at once. Agents they made stay.{% endcall %}
+    {% call confirm_step("Remove", base ~ "/members/" ~ (p.user_id | urlencode) ~ "/remove", ctx.csrf, "Yes, remove", {"request_id": new_token()} | merge(where), about=who, look="quiet") %}{% if you %}Remove yourself? You lose access to the console at once, and only another admin can add you again. Agents you made stay.{% else %}Remove {{ who }}? They lose access to the console at once. Agents they made stay.{% endif %}{% endcall %}
     {% endif %}
   </li>
   {% else %}

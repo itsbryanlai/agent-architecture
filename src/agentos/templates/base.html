@@ -12,7 +12,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}Console{% endblock %} - Agent console</title>
 {% block head %}{% endblock %}
-<link rel="stylesheet" href="/static/console.css?v={{ css_version }}">
+<link rel="stylesheet" href="/static/console.css?v={{ asset_version }}">
+<script src="/static/console.js?v={{ asset_version }}" defer></script>
 </head>
 <body>
 <a class="btn skip" href="#main">Skip to the page</a>

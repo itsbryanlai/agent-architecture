@@ -47,7 +47,7 @@ from agentos.config import (
     TenantSecrets,
     load_settings,
 )
-from agentos.stores import joined_transaction, tenant_transaction
+from agentos.stores import joined_transaction
 
 log = logging.getLogger("agentos.tenants")
 
@@ -94,8 +94,8 @@ class TenantStore(Protocol):
         """Every tenant, enabled or not. Needs no tenant context."""
         ...
 
-    async def load(self, tenant_id: str) -> TenantRow | None:
-        """One tenant's settings, read as that tenant."""
+    async def load(self, tenant_id: str, conn: Any = None) -> TenantRow | None:
+        """One tenant's settings, read as that tenant. ``conn`` joins a unit of work."""
         ...
 
     async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:
@@ -195,9 +195,9 @@ class PostgresTenantStore:
             cur = await conn.execute("SELECT tenant_id, enabled, updated_at FROM list_tenants()")
             return [TenantRef(*row) for row in await cur.fetchall()]
 
-    async def load(self, tenant_id: str) -> TenantRow | None:
-        async with tenant_transaction(self._pool, tenant_id) as conn:
-            cur = await conn.execute(
+    async def load(self, tenant_id: str, conn: Any = None) -> TenantRow | None:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
                 """
                 SELECT tenant_id, slack_team_id, default_agent, notion_workspace_id,
                        notion_workspace_name, channels, admins, secret_env, enabled, updated_at
@@ -317,7 +317,7 @@ class InMemoryTenantStore:
             for _, row in sorted(self._rows.items())
         ]
 
-    async def load(self, tenant_id: str) -> TenantRow | None:
+    async def load(self, tenant_id: str, conn: Any = None) -> TenantRow | None:
         return self._rows.get(tenant_id)
 
     async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:

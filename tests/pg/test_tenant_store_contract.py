@@ -8,6 +8,7 @@ import pytest
 
 from agentos.config import ConfigError, parse_agents_config
 from agentos.tenant_store import InMemoryTenantStore, PostgresTenantStore
+from agentos.unit_of_work import InMemoryUnitOfWork, PostgresUnitOfWork
 from tests.conftest import agents_dict
 
 
@@ -60,13 +61,17 @@ async def test_a_stored_tenant_loads_with_its_settings_and_secret_names_only(
     assert "made-up-value-123" not in repr(row)
 
 
-async def test_routing_changes_load_back_and_move_the_change_time(store, tenant: str):
-    """Fails if a saved default agent or channel map does not load back, or the directory
-    cannot notice the change."""
+async def test_routing_changes_load_back_and_move_the_change_time(store, store_pool, tenant: str):
+    """Fails if a saved default agent or channel map does not load back, in the unit of work
+    that saved it or after, or the directory cannot notice the change."""
     await store.insert(tenant_config(tenant))
     before = await store.load(tenant)
 
-    await store.set_routing(tenant, None, {"C2": "it-helper"})
+    work = InMemoryUnitOfWork() if store_pool is None else PostgresUnitOfWork(store_pool)
+    async with work.begin(tenant) as conn:
+        await store.set_routing(tenant, None, {"C2": "it-helper"}, conn=conn)
+        within = await store.load(tenant, conn=conn)
+        assert within.config.channels == {"C2": "it-helper"}
 
     after = await store.load(tenant)
     assert (after.config.default_agent, after.config.channels) == (None, {"C2": "it-helper"})

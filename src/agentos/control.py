@@ -127,7 +127,8 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -2419,72 +2420,123 @@ class ControlPlane:
         row = await self._tenant_store.load(tenant_id)
         return row.config if row is not None and row.enabled else None
 
-    async def set_tenant_routing(
+    async def set_default_agent(
         self,
         tenant_id: str,
         actor: str,
-        default_agent: str | None,
-        channels: dict[str, str],
+        agent_id: str | None,
         request_id: str | None = None,
         acknowledge_automatic: bool = False,
     ) -> None:
-        """Set the default agent and the channel map. Only an admin.
+        """Choose who answers first, or None to pass questions on automatically. Only an admin.
 
-        Validated like the YAML import: the default and every mapped agent must have a
-        published version, and a mapped channel must be inside its agent's audience.
-        Setting what is already in force changes nothing and records nothing. The
-        directory refresh picks the change up without a restart.
+        The agent must have a published version. Setting what is already in force changes
+        nothing and records nothing. The directory refresh picks the change up without a
+        restart.
 
-        Turning a default agent off (``default_agent`` None) is refused with
-        ``WideningNotAcknowledged`` when it changes who reaches an agent (see
-        ``automatic_changes``) unless ``acknowledge_automatic`` is true; the
-        event's target then says how many changes were acknowledged.
+        Turning a default agent off is refused with ``WideningNotAcknowledged`` when it
+        changes who reaches an agent (see ``automatic_changes``) unless
+        ``acknowledge_automatic`` is true; the event's target then says how many changes
+        were acknowledged.
         """
         await self._require_role(tenant_id, actor, ADMIN)
-        if self._tenant_store is None:
-            raise ConfigError("tenant settings cannot be changed on this console")
-        # Fresh, not the directory cache: the no-op comparison must see a change this
-        # page made moments ago, or an unchanged resubmit records a second event.
-        config = await self._fresh_config(tenant_id)
-        if config is None:
-            raise ConfigError(f"tenant '{tenant_id}' is not available")
         published = await self._agents.published_all(tenant_id)
-        default_agent = default_agent or None
-        if default_agent is not None and default_agent not in published:
-            raise ConfigError(f"default agent '{default_agent}' has no published version")
-        for channel, agent_id in channels.items():
-            if not CHANNEL_ID.fullmatch(channel):
-                raise ConfigError(f"'{channel}' is not a Slack channel ID")
+        if agent_id is not None and agent_id not in published:
+            raise ConfigError(f"default agent '{agent_id}' has no published version")
+        async with self._routing(tenant_id) as (config, conn):
+            if agent_id == config.default_agent:
+                return
+            changes = automatic_changes(published) if agent_id is None else []
+            if changes and not acknowledge_automatic:
+                raise WideningNotAcknowledged(
+                    "Passing questions on automatically changes who reaches your agents: "
+                    + "; ".join(changes)
+                    + ". Tick 'I have checked who can reach each agent' and save again."
+                )
+            checked = f"; reach_checked={len(changes)}" if changes else ""
+            await self._save_routing(
+                config,
+                agent_id,
+                config.channels,
+                actor,
+                f"default={agent_id or '-'}{checked}",
+                request_id,
+                conn,
+            )
+
+    async def set_channel_agent(
+        self,
+        tenant_id: str,
+        actor: str,
+        channel: str,
+        agent_id: str | None,
+        request_id: str | None = None,
+    ) -> None:
+        """Fix one channel to an agent, or None to end that. Only an admin.
+
+        Validated like the YAML import: the agent must have a published version and its
+        audience must hold the channel. The other channels stay as they are, whatever a
+        page opened earlier showed. No change records nothing.
+        """
+        await self._require_role(tenant_id, actor, ADMIN)
+        if not CHANNEL_ID.fullmatch(channel):
+            raise ConfigError(f"'{channel}' is not a Slack channel ID")
+        if agent_id is not None:
+            published = await self._agents.published_all(tenant_id)
             if agent_id not in published:
                 raise ConfigError(
                     f"channel '{channel}': agent '{agent_id}' has no published version"
                 )
-        if problems := channel_audience_problems(channels, published):
-            raise ConfigError(problems[0])
-        if default_agent == config.default_agent and channels == config.channels:
-            return
-        changes = []
-        if default_agent is None and config.default_agent is not None:
-            changes = automatic_changes(published)
-        if changes and not acknowledge_automatic:
-            raise WideningNotAcknowledged(
-                "Passing questions on automatically changes who reaches your agents: "
-                + "; ".join(changes)
-                + ". Tick 'I have checked who can reach each agent' and save again."
-            )
-        mapping = ",".join(f"{c}->{a}" for c, a in sorted(channels.items()))
-        checked = f"reach_checked={len(changes)}; " if changes else ""
-        async with self._uow.begin(tenant_id) as conn:
-            await self._tenant_store.set_routing(tenant_id, default_agent, channels, conn=conn)
-            await self._record(
-                "tenant_settings",
-                tenant_id,
+            if problems := channel_audience_problems({channel: agent_id}, published):
+                raise ConfigError(problems[0])
+        async with self._routing(tenant_id) as (config, conn):
+            if config.channels.get(channel) == agent_id:
+                return
+            channels = {c: a for c, a in config.channels.items() if c != channel}
+            if agent_id is not None:
+                channels[channel] = agent_id
+            await self._save_routing(
+                config,
+                config.default_agent,
+                channels,
                 actor,
-                tool="routing",
-                target=f"default={default_agent or '-'}; {checked}{mapping}"[:300],
-                request_id=request_id,
-                conn=conn,
+                f"{channel}->{agent_id or '-'}",
+                request_id,
+                conn,
             )
+
+    @asynccontextmanager
+    async def _routing(self, tenant_id: str) -> AsyncIterator[tuple[AgentsConfig, Any]]:
+        """The tenant's stored settings, read and changed under its lock: two admins saving
+        at once both keep their change. Read from the store, not the directory's cache."""
+        if self._tenant_store is None:
+            raise ConfigError("tenant settings cannot be changed on this console")
+        async with self._uow.begin(tenant_id) as conn:
+            row = await self._tenant_store.load(tenant_id, conn=conn)
+            if row is None or not row.enabled:
+                raise ConfigError(f"tenant '{tenant_id}' is not available")
+            yield row.config, conn
+
+    async def _save_routing(
+        self,
+        config: AgentsConfig,
+        default_agent: str | None,
+        channels: dict[str, str],
+        actor: str,
+        target: str,
+        request_id: str | None,
+        conn: Any,
+    ) -> None:
+        await self._tenant_store.set_routing(config.tenant_id, default_agent, channels, conn=conn)
+        await self._record(
+            "tenant_settings",
+            config.tenant_id,
+            actor,
+            tool="routing",
+            target=target,
+            request_id=request_id,
+            conn=conn,
+        )
 
     async def set_approval_policy(
         self,
@@ -3268,19 +3320,25 @@ class ControlPlane:
     async def drop_member(
         self, tenant_id: str, actor: str, user_id: str, request_id: str | None = None
     ) -> None:
+        """Delete a stored role. A configured admin's can go too: they stay an admin."""
         await self._require_role(tenant_id, actor, ADMIN)
         configured = await self._config_admins(tenant_id)
         async with self._uow.begin(tenant_id) as conn:
             if await self._role(tenant_id, actor, configured, conn) != ADMIN:
                 raise RoleForbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
-            current = await self._protected_member(tenant_id, user_id, configured, conn)
-            if current.role == ADMIN and await self._admin_count(tenant_id, configured, conn) <= 1:
-                raise Forbidden("the tenant's last admin cannot be removed")
+            stays = user_id in configured
+            current = await self._members.get_member(tenant_id, user_id, conn=conn)
+            if current is None or not stays:
+                current = await self._protected_member(tenant_id, user_id, configured, conn)
+                last = await self._admin_count(tenant_id, configured, conn) <= 1
+                if current.role == ADMIN and last:
+                    raise Forbidden("the tenant's last admin cannot be removed")
             await self._members.remove_member(tenant_id, user_id, conn=conn)
             await self._record(
                 "member_remove", tenant_id, actor, target=user_id, request_id=request_id, conn=conn
             )
-            await self._revoke_creator_signin(tenant_id, actor, user_id, conn, request_id)
+            if not stays:
+                await self._revoke_creator_signin(tenant_id, actor, user_id, conn, request_id)
 
     async def _protected_member(
         self, tenant_id: str, user_id: str, configured: tuple[str, ...], conn: Any = None

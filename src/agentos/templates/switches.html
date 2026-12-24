@@ -3,14 +3,15 @@
 {% from "macros.html" import confirm_step, error_box, pager, person, post_button, search_field, state %}
 {% block title %}Turn things off{% endblock %}
 {# ``held`` is why the thing is off although its own switch is on. #}
-{% macro row(line, name, what, question, held="") %}
+{% macro row(line, name, what, question, held="", tick="") %}
+{% set where = {"request_id": new_token(), "scope": line.scope, "target": line.target, "q": listing.query, "page": listing.page} %}
 <li class="line" data-switch="{{ line.scope }}{{ ":" ~ line.target if line.target }}">
   <div class="grow"><h3>{{ name }}</h3><p class="small muted">{% if line.off %}Turned off by {{ person(line.switch.turned_off_by, ctx.names) }}, {{ line.switch.turned_off_at | stamp }}{% else %}{{ held or what }}{% endif %}</p></div>
   {% if line.off or held %}{{ state("Off", "bad") }}{% else %}{{ state("On", "ok") }}{% endif %}
   {% if line.off %}
-  {{ post_button(base ~ "/switches/on", ctx.csrf, "Turn on", {"scope": line.scope, "target": line.target, "request_id": new_token()}) }}
+  {{ post_button(base ~ "/switches/on", ctx.csrf, "Turn on", where) }}
   {% else %}
-  {% call confirm_step("Turn off", base ~ "/switches/off", ctx.csrf, "Yes, turn off", {"scope": line.scope, "target": line.target, "request_id": new_token()}, tick="I confirm" if line.scope in needs_confirm else "", about=name) %}{{ question }}{% endcall %}
+  {% call confirm_step("Turn off", base ~ "/switches/off", ctx.csrf, "Yes, turn off", where, tick=tick, about=name, open=error and ctx.get("scope") == line.scope and ctx.get("target") == line.target) %}{{ question }}{% endcall %}
   {% endif %}
 </li>
 {% endmacro %}
@@ -20,8 +21,8 @@
 {{ error_box(error) }}
 <h2 class="sech">For everyone</h2>
 <ul class="list">
-  {{ row(view.all_agents, "All agents", "Every agent answers.", "Turn off every agent? Each one replies that it is turned off, and changes waiting for approval won't run.") }}
-  {{ row(view.writes, "All changes to other systems", "Agents may prepare changes, and approved ones run.", "Turn off all changes? Agents still answer and prepare changes. None can be submitted, and approved ones that haven't run won't.") }}
+  {{ row(view.all_agents, "All agents", "Every agent answers.", "Turn off every agent? Each one replies that it is turned off, and changes waiting for approval won't run.", tick="I confirm that every agent stops answering") }}
+  {{ row(view.writes, "All changes to other systems", "Agents may prepare changes, and approved ones run.", "Turn off all changes? Agents still answer and prepare changes. None can be submitted, and approved ones that haven't run won't.", tick="I confirm that no agent can change anything in other systems") }}
   {% for c in view.connectors %}
   {{ row(c, connector_name(c.target), "Agents can read and change what they are given there.", "Turn off " ~ connector_name(c.target) ~ "? Agents can't read, search or change anything there, and new content isn't read.") }}
   {% endfor %}

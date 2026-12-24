@@ -19,10 +19,12 @@
 {% for words, lines in days %}
 <h2 class="sech">{{ words }}</h2>
 <ul class="list">
-  {% for e, line in lines %}
-  <li data-event="{{ e.seq }}"><details class="event">
+  {% for entry, line in lines %}
+  {% set e = entry[-1] %}
+  <li><details class="event">
     <summary class="line"><span class="grow"><strong>{{ line.who }}</strong> {{ line.did }}</span><span class="small result">{{ line.result }}</span><span class="small when"><span class="muted">{% if e.at %}{{ e.at.strftime("%H:%M") }}{% endif %}</span> <span class="link">Details</span></span></summary>
-    <dl class="facts">
+    {% for e in entry %}
+    <dl class="facts" data-event="{{ e.seq }}">
       {{ fact("Number", e.seq) }}
       {{ fact("Recorded", e.at | stamp) }}
       {{ fact("Kind", e.kind) }}
@@ -36,6 +38,7 @@
       {{ fact("Input hash", e.input_sha256) }}
       {{ fact("Output hash", e.output_sha256) }}
     </dl>
+    {% endfor %}
   </details></li>
   {% endfor %}
 </ul>

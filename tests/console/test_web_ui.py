@@ -731,7 +731,7 @@ async def test_html_in_a_definition_is_escaped_everywhere_it_is_shown(h):
             c, f"{UI}/agents", token, agent_id="x", definition="<script>alert(1)</script>"
         )
     for page in (draft, pending, rejected):
-        assert "<script" not in page.text
+        assert "<script>" not in page.text
         assert "<img" not in page.text and "<b>bold" not in page.text
     assert "&lt;script&gt;alert(&#34;pwned&#34;)&lt;/script&gt;" in pending.text
     assert "&lt;b&gt;bold&lt;/b&gt;" in pending.text
@@ -747,8 +747,9 @@ async def test_a_notice_comes_only_from_a_fixed_key_never_from_the_url(h):
     assert "Draft saved." in known.text
 
 
-async def test_pages_load_nothing_from_outside_and_run_no_script(h):
-    """Fails if a page loads anything but the console's own stylesheet, or runs a script."""
+async def test_pages_load_nothing_from_outside_and_run_no_inline_script(h):
+    """Fails if a page loads anything but the console's own stylesheet and script file, or
+    runs a script written into the page."""
     await make_pending(h)
     c = await h.signed_in(ROOT)
     async with using(c):
@@ -758,7 +759,9 @@ async def test_pages_load_nothing_from_outside_and_run_no_script(h):
         pages.append(await c.get(VERSION))
     for page in pages:
         assert page.status_code == 200
-        assert "<script" not in page.text and "<style" not in page.text
+        assert "<style" not in page.text
+        [script] = re.findall(r"<script[^>]*>[^<]*</script>", page.text)
+        assert re.fullmatch(r'<script src="/static/console.js[^"]*" defer></script>', script)
         [sheet] = re.findall(r"<link [^>]*>", page.text)
         assert 'href="/static/console.css?v=' in sheet
         assert not re.search(r'(src|href)="https?:', page.text)
@@ -926,13 +929,14 @@ async def test_member_refusals_are_pages_with_the_api_messages(h):
     async with using(c):
         token = await csrf_token(c)
         duplicate = await post(c, f"{UI}/members", token, user_id=OWNER, role="creator")
-        assert duplicate.status_code == 409 and "already a member" in duplicate.text
+        assert duplicate.status_code == 409 and "already has access" in duplicate.text
         bad_role = await post(c, f"{UI}/members", token, user_id="U_NEW", role="owner")
         assert bad_role.status_code == 422
         config_admin = await post(c, f"{UI}/members/{ROOT}/remove", token)
-        assert config_admin.status_code == 403 and "tenant file" in config_admin.text
+        assert config_admin.status_code == 403
+        assert "set outside the console" in config_admin.text
         ghost = await post(c, f"{UI}/members/U_GHOST/remove", token)
-        assert ghost.status_code == 404
+        assert ghost.status_code == 404 and "have access" in ghost.text
 
 
 async def test_a_creator_cannot_drive_the_admin_forms(h):
@@ -947,6 +951,7 @@ async def test_a_creator_cannot_drive_the_admin_forms(h):
             (f"{UI}/members/{OTHER}/role", {"role": "admin"}),
             (f"{UI}/members/{OTHER}/remove", {}),
             (f"{UI}/settings/routing", {"default_agent": "it-helper"}),
+            (f"{UI}/settings/channels", {"channel": "C0REQUESTS", "agent_id": "it-helper"}),
             (f"{UI}/settings/approvals", {"action": "add_comment", "policy": "none"}),
             (f"{UI}/settings/notion/disconnect", {}),
             (f"{UI}/settings/webhook/reveal", {}),
@@ -1050,9 +1055,99 @@ async def test_people_found_in_slack_are_added_together_and_a_refusal_names_who_
         form = {"user_id": ["U_LAST", OWNER], "role": "creator", "request_id": "b" * 32}
         partly = await post(c, f"{UI}/members", await csrf_token(c), **form)
     assert (added.status_code, again.status_code, partly.status_code) == (303, 409, 409)
-    assert "Added: U_LAST." in partly.text and f"{OWNER} is already a member" in partly.text
+    assert "Added: U_LAST." in partly.text and f"{OWNER} already has access" in partly.text
     events = [e.target for e in h.audit.events if e.kind == "member_add"]
     assert sorted(events) == ["U_LAST", "U_NEW", "U_NEXT"]
+
+
+async def test_activity_names_who_acted_and_one_publish_is_one_line():
+    """Fails if an event is told as done by someone who only asked for it, or publishing
+    reads as several acts."""
+    h = await named_harness(directory())
+    await make_pending(h)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    seed_event(h, "tool_call", tool="search_items")
+    seed_event(h, "approval", tool="create_item", approver=OWNER)
+    seed_event(h, "write", tool="create_item", approver=OWNER)
+    seed_event(h, "approval_closed", tool="declined", approver=OWNER)
+    seed_event(h, "approval_closed", tool="expired")
+    seed_event(h, "answer")
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = html.unescape((await c.get(f"{UI}/activity")).text)
+    told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
+    assert told == [
+        (ASKER, "asked IT helper"),
+        ("IT helper", f"stopped waiting for {ASKER} to approve a change"),
+        ("Olive Owner", "declined a change by IT helper"),
+        ("IT helper", f"made a change for {ASKER}: Create Notion items"),
+        ("Olive Owner", "approved a change by IT helper: Create Notion items"),
+        ("IT helper", f"looked something up for {ASKER}: Search Notion items"),
+        ("Robin Root", "published IT helper, which Olive Owner asked for"),
+        ("Olive Owner", "asked for approval of IT helper"),
+        ("Olive Owner", "created IT helper"),
+    ]
+    assert "Confirmed wider access" in page
+    assert len(re.findall("data-event=", page)) == len(h.audit.events)
+
+
+@pytest.mark.parametrize(
+    "path, fields, kept",
+    [
+        (
+            "members",
+            {"form": "found", "find": "n", "user_id": ["U_NEW", OWNER], "role": "admin"},
+            [
+                'name="find" value="n"',
+                'value="U_NEXT"><span',
+                'value="admin" checked',
+            ],
+        ),
+        (
+            "budgets",
+            {"agent_id": "it-helper", "amount": "lots", "q": "helper", "page": "1"},
+            ['value="lots"', 'name="q" value="helper"', "<details open>"],
+        ),
+        (
+            "switches/off",
+            {"scope": "writes", "target": "", "q": "helper", "page": "1"},
+            ['name="q" value="helper"', '<details class="confirm" open>'],
+        ),
+        (
+            "settings/channels",
+            {"channel": "C0OTHER", "agent_id": "it-helper"},
+            ['<option value="it-helper" selected>'],
+        ),
+    ],
+    ids=["people", "budget", "switch", "channel"],
+)
+async def test_a_refused_form_keeps_what_was_typed_and_where_the_person_was(h, path, fields, kept):
+    """Fails if a refused form comes back empty, or its page forgets the search it was on."""
+    await make_pending(h)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    people = [DirectoryEntry("U_NEW", "Nora New"), DirectoryEntry("U_NEXT", "Ned Next")]
+    await h.slack_directory.replace(TENANT, "person", people, h.clock())
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        refused = await post(c, f"{UI}/{path}", await csrf_token(c), **fields)
+    assert refused.status_code in (409, 422)
+    for part in kept:
+        assert part in refused.text, part
+
+
+async def test_an_admin_set_outside_the_console_can_lose_only_the_role_stored_here(h):
+    """Fails if the page hides that such an admin also has a stored role, or removing it is
+    refused or takes their access away."""
+    await h.members.add_member(TENANT, ROOT, "creator", ADMIN2)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        before = (await c.get(f"{UI}/people")).text
+        removed = await post(c, f"{UI}/members/{ROOT}/remove", await csrf_token(c))
+        after = await c.get(f"{UI}/people")
+    assert f'action="{UI}/members/{ROOT}/remove"' in before
+    assert removed.status_code == 303 and after.status_code == 200
+    assert f'action="{UI}/members/{ROOT}/remove"' not in after.text
+    assert await h.members.get_member(TENANT, ROOT) is None
 
 
 async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
@@ -1133,8 +1228,8 @@ async def test_a_refused_test_case_keeps_what_was_typed(h):
 @pytest.mark.parametrize(
     "path, fields, status, message",
     [
-        ("budgets", {"agent_id": "", "amount": "lots"}, 422, "amount"),
-        ("budgets/remove", {"agent_id": ""}, 404, "no budget is set for the organisation"),
+        ("budgets", {"agent_id": "", "amount": "lots"}, 422, "Enter an amount"),
+        ("budgets/remove", {"agent_id": ""}, 404, "no limit to remove"),
     ],
     ids=["set", "remove"],
 )
@@ -1156,6 +1251,7 @@ FORM_ROUTES = [
     ("switches/off", {"scope": "writes", "target": ""}),
     ("budgets", {"agent_id": "mine", "amount": "5"}),
     ("settings/routing", {"default_agent": "it-helper"}),
+    ("settings/channels", {"channel": "C0REQUESTS", "agent_id": "it-helper"}),
     ("settings/approvals", {"action": "add_comment", "policy": "none"}),
     ("settings/notion/start", {}),
     ("settings/notion/disconnect", {}),

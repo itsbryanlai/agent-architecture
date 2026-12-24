@@ -1,7 +1,8 @@
 """The audit log in plain words, for the console's Activity page.
 
-One sentence and one result per event, built only from what the event holds: the page never
-shows an event as something it was not. The exact row stays on the page, behind Details.
+One line per thing that was done, naming who did it, built only from what the events hold.
+Publishing with its confirmations is one line: they are one click of the approver. The exact
+rows stay on the page, behind Details.
 Words only: nothing here decides who may read the log.
 """
 
@@ -17,6 +18,18 @@ from agentos.models import AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
 
 CONNECTOR_NAMES = {"notion": "Notion", "drive": "Google Drive"}
+# Tools with no label of their own: they are never a choice on an agent.
+_TOOLS = {
+    "search_knowledge": "Search its documents",
+    "read_section": "Read a section of a Doc",
+    "get_item": "Read a Notion item",
+    "my_tasks": "List the asker's tasks",
+    "nudge": "Nudge the assignee",
+    "nudge_comment": "Comment to the assignee",
+    "nudge_dm": "Message to the assignee",
+}
+# What an approver confirms while publishing, each its own event after ``agent_publish``.
+_CONFIRMED = {"widening_confirm": "wider access", "audience_confirm": "who can use it"}
 _REFUSED = {
     "health": "Not working at the time",
     "off": "Turned off at the time",
@@ -39,16 +52,8 @@ _AGENT_DID = {
     "agent_submit": "asked for approval of",
     "agent_withdraw": "took back a change to",
     "agent_reject": "turned down a change to",
-    "agent_publish": "asked for approval of",
-    "audience_confirm": "asked for approval of",
-    "widening_confirm": "asked for approval of",
     "grant_pick": "chose what to read in Notion for",
     "test_run": "ran the tests of",
-}
-_AGENT_RESULT = {
-    "agent_publish": "Published",
-    "audience_confirm": "Who can use it confirmed",
-    "widening_confirm": "Wider access confirmed",
 }
 _TEST_CASE = {
     "add": "added a test question to",
@@ -86,7 +91,15 @@ def people_in(event: AuditEvent) -> list[str]:
     return [i for i in ids if i and USER_ID.fullmatch(i)]
 
 
+def _routed(event: AuditEvent) -> list[str]:
+    """The channel and its agent ("-" for none) of a routing event about one channel."""
+    parts = (event.target or "").split("->")
+    return parts if len(parts) == 2 and CHANNEL_ID.fullmatch(parts[0]) else []
+
+
 def channels_in(event: AuditEvent) -> list[str]:
+    if event.kind == "tenant_settings":
+        return _routed(event)[:1]
     if not event.kind.startswith("audience_") or not event.target:
         return []
     first = event.target.split(" ")[0]
@@ -95,12 +108,15 @@ def channels_in(event: AuditEvent) -> list[str]:
 
 def _tool(event: AuditEvent) -> str:
     spec = TOOLS.get(event.tool or "")
-    return (spec.label if spec else "") or (event.tool or "").replace("_", " ").capitalize()
+    label = _TOOLS.get(event.tool or "") or (spec.label if spec else "")
+    return label or (event.tool or "").replace("_", " ").capitalize()
 
 
 def _who(user_id: str, names: Namer) -> str:
     if user_id == "import:yaml":
-        return "The first import"
+        return "The first setup"
+    if user_id == "system:uninstall":
+        return "Slack"
     if user_id.startswith("system:"):
         return "An automatic check"
     if user_id.startswith("operator:"):
@@ -119,36 +135,43 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
     return names.agent(target)
 
 
-def _asked(event: AuditEvent, names: Namer) -> str | None:
-    """How a question to an agent ended, or None when the event is not about a question."""
+def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
+    """A step of answering someone, or None for anything else. Only the end of a turn reads
+    as a question; what the agent did on the way is the agent's, and an approval the
+    approver's."""
+    asker, agent = _who(event.requester_user_id, names), names.agent(event.agent_id or "")
+    approver = names.person(event.approver_user_id) if event.approver_user_id else asker
     failed = event.outcome == "error"
-    by = f" by {names.person(event.approver_user_id)}" if event.approver_user_id else ""
+    tool = event.tool or ""
     match event.kind:
         case "answer":
-            return "Found no answer" if event.output_sha256 == NO_ANSWER_SHA256 else "Answered"
+            none = event.output_sha256 == NO_ANSWER_SHA256
+            return Line(asker, f"asked {agent}", "Found no answer" if none else "Answered")
+        case "notice" if tool == "hand_off":
+            return Line(agent, f"told {asker} who takes over", "")
+        case "notice" if tool == "empty_message":
+            return Line(asker, f"wrote to {agent} without a question", "")
         case "notice":
-            return {
-                "step_limit": "Stopped: too many steps",
-                "failure": "Something went wrong",
-                "hand_off": "Passed on",
-                "empty_message": "Sent no question",
-            }.get(event.tool or "", "Got a notice")
-        case "tool_call":
-            return f"{'Could not finish' if failed else 'Used'}: {_tool(event)}"
-        case "hand_off":
-            return f"Passed on to {names.agent(event.target or '')}"
-        case "approval":
-            return f"Approved{by}: {_tool(event)}"
-        case "approval_closed":
-            return "Not approved in time" if event.tool == "expired" else f"Declined{by}"
-        case "write" if failed:
-            return f"Not done: {_tool(event)}"
-        case "write" if event.outcome == "policy":
-            return f"Done without a check: {_tool(event)}"
-        case "write":
-            return f"Done: {_tool(event)}"
+            ended = "Stopped: too many steps" if tool == "step_limit" else "Something went wrong"
+            return Line(asker, f"asked {agent}", ended)
         case "audience_refused":
-            return _REFUSED.get(event.tool or "", "Refused: may not use it there")
+            ended = _REFUSED.get(tool, "Refused: may not use it there")
+            return Line(asker, f"asked {agent}", ended)
+        case "tool_call":
+            ended = "Could not finish" if failed else ""
+            return Line(agent, f"looked something up for {asker}: {_tool(event)}", ended)
+        case "hand_off":
+            return Line(agent, f"passed {asker} on to {names.agent(event.target or '')}", "")
+        case "approval":
+            return Line(approver, f"approved a change by {agent}: {_tool(event)}", "")
+        case "approval_closed" if tool == "expired":
+            return Line(agent, f"stopped waiting for {asker} to approve a change", "Not done")
+        case "approval_closed":
+            return Line(approver, f"declined a change by {agent}", "Not done")
+        case "write":
+            done = "Done without a check" if event.outcome == "policy" else "Done"
+            ended = "Not done" if failed else done
+            return Line(agent, f"made a change for {asker}: {_tool(event)}", ended)
     return None
 
 
@@ -156,10 +179,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
     """What was done, and its result, for everything that is not a question."""
     agent = names.agent(event.agent_id) if event.agent_id else "all agents"
     tool, target = event.tool or "", event.target or ""
-    by = names.person(event.approver_user_id) if event.approver_user_id else ""
     if event.kind in _AGENT_DID:
-        result = _AGENT_RESULT.get(event.kind, "")
-        return f"{_AGENT_DID[event.kind]} {agent}", f"{result} by {by}" if result and by else result
+        return f"{_AGENT_DID[event.kind]} {agent}", ""
     role = tool.removeprefix("role:").capitalize()
     where = names.channel(target.split(" ")[0])
     system = CONNECTOR_NAMES.get(target, target)
@@ -193,13 +214,18 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
         case "install":
             return "added the app to Slack" if tool == "install" else "added the app again", ""
         case "uninstall":
-            return "found the app removed from Slack", ""
+            return "reported that the app was removed", ""
         case "agent_health":
             return f"looked at {agent}", "Working" if tool == "available" else "Not working"
         case "connector_health":
             return f"looked at {system}", "Working" if tool == "healthy" else "Not working"
         case "connector":
             return _CONNECTOR_DID.get(tool, "changed a connection"), ""
+        case "tenant_settings" if routed := _routed(event):
+            channel, chosen = names.channel(routed[0]), routed[1]
+            if chosen == "-":
+                return f"removed the fixed agent of {channel}", ""
+            return f"fixed {names.agent(chosen)} to {channel}", ""
         case "tenant_settings":
             return "changed where agents answer", ""
         case "policy_change":
@@ -212,12 +238,53 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
     return event.kind.replace("_", " "), ""
 
 
-def describe(event: AuditEvent, names: Namer) -> Line:
-    who = _who(event.requester_user_id, names)
-    ended = _asked(event, names)
-    if ended is not None:
-        return Line(who, f"asked {names.agent(event.agent_id or '')}", ended)
-    return Line(who, *_did(event, names))
+def _published(events: list[AuditEvent], names: Namer) -> Line:
+    """One publish, with what was confirmed for it. A confirmation without its publish (it
+    is on another page of the list) says what it belongs to."""
+    event = events[-1]
+    agent = names.agent(event.agent_id or "")
+    approver = event.approver_user_id or event.requester_user_id
+    confirmed = " and ".join(_CONFIRMED[e.kind] for e in reversed(events) if e.kind in _CONFIRMED)
+    if event.kind != "agent_publish":
+        return Line(names.person(approver), f"confirmed {confirmed} to publish {agent}", "")
+    asked = event.requester_user_id
+    for_whom = f", which {names.person(asked)} asked for" if asked != approver else ""
+    return Line(
+        _who(approver, names),
+        f"published {agent}{for_whom}",
+        f"Confirmed {confirmed}" if confirmed else "",
+    )
+
+
+def describe(events: list[AuditEvent], names: Namer) -> Line:
+    """The line for one entry of ``entries``."""
+    event = events[-1]
+    if event.kind == "agent_publish" or event.kind in _CONFIRMED:
+        return _published(events, names)
+    turn = _in_a_turn(event, names)
+    return turn or Line(_who(event.requester_user_id, names), *_did(event, names))
+
+
+def entries(events: list[AuditEvent]) -> list[list[AuditEvent]]:
+    """Events (newest first) by what was done: a publish takes in the confirmations made with
+    it, which are recorded right after it; every other event stands alone."""
+
+    def act(event: AuditEvent) -> tuple:
+        return event.agent_id, event.agent_version, event.approver_user_id
+
+    found: list[list[AuditEvent]] = []
+    for event in events:
+        last = found[-1][-1] if found else None
+        if (
+            last is not None
+            and last.kind in _CONFIRMED
+            and (event.kind in _CONFIRMED or event.kind == "agent_publish")
+            and act(last) == act(event)
+        ):
+            found[-1].append(event)
+        else:
+            found.append([event])
+    return found
 
 
 def day_words(day: date, today: date) -> str:
@@ -228,13 +295,16 @@ def day_words(day: date, today: date) -> str:
     return f"{day.day} {day:%B}" + ("" if day.year == today.year else f" {day.year}")
 
 
-def by_day(events: list[AuditEvent], now: datetime) -> list[tuple[str, list[AuditEvent]]]:
-    """The events in their order, under the UTC day each was recorded on."""
-    groups: list[tuple[str, list[AuditEvent]]] = []
+def by_day(
+    found: list[list[AuditEvent]], now: datetime
+) -> list[tuple[str, list[list[AuditEvent]]]]:
+    """The entries in their order, under the UTC day each was recorded on."""
+    groups: list[tuple[str, list[list[AuditEvent]]]] = []
     today = now.astimezone(UTC).date()
-    for event in events:
-        words = "" if event.at is None else day_words(event.at.astimezone(UTC).date(), today)
+    for entry in found:
+        at = entry[-1].at
+        words = "" if at is None else day_words(at.astimezone(UTC).date(), today)
         if not groups or groups[-1][0] != words:
             groups.append((words, []))
-        groups[-1][1].append(event)
+        groups[-1][1].append(entry)
     return groups

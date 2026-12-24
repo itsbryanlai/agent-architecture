@@ -20,14 +20,17 @@
 <li><details class="fold"><summary class="line"><b class="grow">{{ title }}</b><span class="small muted">{{ about }}</span></summary><div>{{ caller() }}</div></details></li>
 {% endmacro %}
 {% macro spent(line) %}{{ line.spend | usd }}{% if line.amount is not none %} of {{ line.amount | usd2 }} ({{ line.percent }}%){% endif %}{% endmacro %}
+{# Whether this agent's (or everyone's) limit is the one just refused. #}
+{% macro refused(agent_id) %}{% if error and "amount" in ctx.form and ctx.get("agent_id") == agent_id %}yes{% endif %}{% endmacro %}
 {% macro budget_form(line, label, agent_id) %}
+{% set where = {"agent_id": agent_id, "q": listing.query, "page": listing.page, "month": report.month} %}
 <div class="end gap">
   <form class="inline" method="post" action="{{ base }}/budgets">
-    {{ hidden(ctx.csrf, {"request_id": new_token(), "agent_id": agent_id}) }}
-    <input type="text" name="amount" size="10" inputmode="decimal" autocomplete="off" aria-label="Monthly budget in US dollars for {{ label }}" placeholder="Dollars" value="{% if line.amount is not none %}{{ line.amount }}{% endif %}">
+    {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
+    <input type="text" name="amount" size="10" inputmode="decimal" autocomplete="off" aria-label="Monthly budget in US dollars for {{ label }}" placeholder="Dollars" value="{% if refused(agent_id) %}{{ ctx.get("amount") }}{% elif line.amount is not none %}{{ line.amount }}{% endif %}">
     {{ button("Change limit" if line.amount is not none else "Set limit") }}
   </form>
-  {% if line.amount is not none %}{{ post_button(base ~ "/budgets/remove", ctx.csrf, "Remove limit", {"agent_id": agent_id, "request_id": new_token()}, look="quiet") }}{% endif %}
+  {% if line.amount is not none %}{{ post_button(base ~ "/budgets/remove", ctx.csrf, "Remove limit", {"request_id": new_token()} | merge(where), look="quiet") }}{% endif %}
 </div>
 {% endmacro %}
 {% block body %}
@@ -54,7 +57,7 @@
   {% for line in listing.rows %}
   {% set name = ctx.agent(line.agent_id) %}
   <li data-agent="{{ line.agent_id }}"><div class="line"><span class="grow">{{ name }}</span><span class="small">{{ spent(line) }}</span></div>
-    {% if ctx.is_admin %}<details><summary class="small muted">{{ "Change limit" if line.amount is not none else "Set a limit" }}<span class="sr"> for {{ name }}</span></summary>{{ budget_form(line, name, line.agent_id) }}</details>
+    {% if ctx.is_admin %}<details{% if refused(line.agent_id) %} open{% endif %}><summary class="small muted">{{ "Change limit" if line.amount is not none else "Set a limit" }}<span class="sr"> for {{ name }}</span></summary>{{ budget_form(line, name, line.agent_id) }}</details>
     {% elif line.amount is none %}<p class="small muted">No limit set.</p>{% endif %}</li>
   {% else %}
   <li class="muted">{% if listing.query %}No agent by that name.{% else %}No agents yet.{% endif %}</li>

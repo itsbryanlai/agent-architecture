@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set section, look = "settings", "narrow" %}
-{% from "macros.html" import button, confirm_step, error_box, hidden, person, post_button, state %}
+{% from "macros.html" import button, confirm_step, error_box, hidden, pager, person, post_button, search_field, state %}
 {% block title %}Settings{% endblock %}
 {% macro agent_options(chosen) %}{% for a in view.published %}<option value="{{ a.agent_id }}"{% if a.agent_id == chosen %} selected{% endif %}>{{ ctx.agent(a.agent_id) }}</option>{% endfor %}{% endmacro %}
 {% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. Agents can't change anything there until it works again.</p>{% endmacro %}
@@ -162,7 +162,7 @@
       <p class="small muted">For direct messages, and for channels not listed below.</p>
       <div class="field"><select name="default_agent" id="default_agent">
         <option value="">Pass questions to the right agent automatically</option>
-        {{ agent_options(view.default_agent) }}
+        {{ agent_options(ctx.get("default_agent") if "default_agent" in ctx.form else view.default_agent) }}
       </select></div>
       {% if view.automatic_changes %}
       <div class="warn gap">
@@ -172,34 +172,41 @@
       </div>
       {% endif %}
       {% if not view.published %}<p class="small muted gap">No published agents yet. Create one under <a href="{{ base }}/agents">Agents</a> and publish it.</p>{% endif %}
-      <h3 class="sech">Channels with a fixed agent</h3>
-      <p class="small muted">Everywhere else, an agent answers where its own “who can use it” says so. An agent can be fixed only to a channel listed there.</p>
-      <ul class="rows">
-        {% for channel, agent_id in view.channels.items() %}
-        {% set matches = (view.slack_channels or []) | selectattr("id", "equalto", channel) | list %}
-        <li class="line"><label class="grow" for="route_{{ channel }}" title="{{ channel }}">{% if matches %}#{{ matches[0].name }}{% else %}{{ channel }}{% endif %}</label>
-          <select name="route_{{ channel }}" id="route_{{ channel }}"><option value="">No fixed agent</option>{{ agent_options(agent_id) }}</select></li>
-        {% else %}
-        <li class="muted">None.</li>
-        {% endfor %}
-      </ul>
-      {% if view.slack_channels is not none %}
-      <div class="filters">
-        <div class="field"><label for="new_channel">Add a channel</label><select name="new_channel" id="new_channel">
+      <div class="actions gap">{{ button("Save who answers first") }}</div>
+    </form>
+    <h3 class="sech">Channels with a fixed agent</h3>
+    <p class="small muted">Everywhere else, an agent answers where its own “who can use it” says so. An agent can be fixed only to a channel listed there.</p>
+    {% if view.channels | length > page_size %}<div class="gap">{{ search_field(base ~ "/settings", "Search channels and agents", listing, at="#where") }}</div>{% endif %}
+    {% set where = {"request_id": new_token(), "q": listing.query, "page": listing.page} %}
+    <ul class="rows">
+      {% for id, agent_id in listing.rows %}
+      {% set name = "#" ~ slack[id] if id in slack else id %}
+      <li class="line" data-channel="{{ id }}"><div class="grow"><span title="{{ id }}">{{ name }}</span><p class="small muted">{{ ctx.agent(agent_id) }}</p></div>
+        <div class="actions"><a class="link" href="{{ base }}/settings?{{ {"channel": id, "q": listing.query, "page": listing.page} | urlencode }}#fix">Change<span class="sr"> the agent of {{ name }}</span></a>
+        <form class="inline" method="post" action="{{ base }}/settings/channels">{{ hidden(ctx.csrf, where | merge({"channel": id, "remove": "yes"})) }}<button type="submit" class="btn quiet">Remove<span class="sr"> the fixed agent of {{ name }}</span></button></form></div></li>
+      {% else %}
+      <li class="muted">{% if listing.query %}No channel or agent by that name.{% else %}None.{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {{ pager(base ~ "/settings", listing, at="#where") }}
+    {% if view.slack_problem %}<p class="error gap">Slack's channels couldn't be read, so no other channel can be added now. Those above can still be changed.</p>{% endif %}
+    {% if choices %}
+    <form method="post" action="{{ base }}/settings/channels" id="fix">
+      {{ hidden(ctx.csrf, where) }}
+      <div class="filters gap">
+        <div class="field"><label for="channel">Channel</label><select name="channel" id="channel">
           <option value="">Choose a channel</option>
-          {% for c in view.slack_channels if c.id not in view.channels %}<option value="{{ c.id }}">#{{ c.name }}</option>{% endfor %}
+          {% for id, name in choices %}<option value="{{ id }}"{% if id == channel %} selected{% endif %}>{{ "#" if id in slack }}{{ name }}{% if id in view.channels %} (now {{ ctx.agent(view.channels[id]) }}){% endif %}</option>{% endfor %}
         </select></div>
-        <div class="field"><label for="new_agent">Its agent</label><select name="new_agent" id="new_agent"><option value="">Choose an agent</option>{{ agent_options("") }}</select></div>
+        <div class="field"><label for="agent_id">Its agent</label><select name="agent_id" id="agent_id"><option value="">Choose an agent</option>{{ agent_options(ctx.get("agent_id") or view.channels.get(channel, "")) }}</select></div>
+        {{ button("Save channel") }}
       </div>
       <p class="small muted">Only channels the app was added to in Slack are listed.</p>
-      {% elif view.slack_problem %}
-      <p class="error">Slack's channels couldn't be read, so none can be added now. Those above can still be changed.</p>
-      {% endif %}
-      <div class="actions gap">{{ button("Save where agents answer") }}</div>
     </form>
+    {% endif %}
   </div></details></li>
 
-  <li id="health"><details class="fold"{% if failing %} open{% endif %}><summary class="line"><b class="grow">Agent health</b>{% if failing %}{{ state(failing ~ " not working", "bad") }}{% else %}<span class="small muted">No known problems</span>{% endif %}</summary><div>
+  <li id="health"><details class="fold"{% if failing %} open{% endif %}><summary class="line"><b class="grow">Agent health</b>{% if failing %}{{ state(failing ~ " not working", "bad") }}{% endif %}{% if never_checked %}<span class="small muted">{{ never_checked }} not checked yet</span>{% elif view.published and not failing %}<span class="small muted">All working</span>{% endif %}</summary><div>
     <p class="small muted">Whether each published agent can still read what it was given. An agent that can't gives a fixed reply until a check passes. Fix its access in Notion or on the agent, and the next check clears it.</p>
     <ul class="rows">
       {% for a in health_agents %}
@@ -211,12 +218,11 @@
       <li class="muted">No published agents yet.</li>
       {% endfor %}
     </ul>
-    {% if unlisted %}<p class="small muted">And {{ unlisted }} more with no known problem.</p>{% endif %}
+    {% if unlisted %}<p class="small muted">And {{ unlisted }} more that are working or not checked yet.</p>{% endif %}
   </div></details></li>
 
   <li class="line"><span class="grow"><a class="go" href="{{ base }}/switches">Turn things off</a></span>
     {% set off = ([switches.all_agents, switches.writes] + switches.connectors + switches.agents) | selectattr("off") | list | length %}
     {% if switches.all_agents.off %}{{ state("All agents are off", "bad") }}{% elif off %}{{ state(off ~ " turned off", "warn") }}{% else %}<span class="small muted">Everything is on</span>{% endif %}</li>
 </ul>
-<script src="/static/console.js" defer></script>
 {% endblock %}

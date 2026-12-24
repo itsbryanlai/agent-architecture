@@ -6,30 +6,36 @@
 <p class="muted">Organisation settings, for admins. Every change is recorded in the audit log and picked up by every process on its next refresh, with no restart.</p>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 
-{% if view.default_agent is none %}
+{% if not view.published %}
 <div class="warn">
-  <p><strong>This organisation is not set up yet.</strong> Slack messages get a fixed "not set up" reply until a default agent is chosen. Steps left:</p>
+  <p><strong>This organisation is not set up yet.</strong> Slack messages get a fixed "not set up" reply until an agent is published. Steps left:</p>
   <ol>
     <li><a href="{{ base }}/agents">Create an agent</a> (or ask a creator to).</li>
     <li>Submit it, then publish it as an admin.</li>
-    <li>Choose it as the default agent below.</li>
     <li>Connect Notion below, if the agent reads or writes Notion.</li>
   </ol>
 </div>
 {% endif %}
 
 <h2>Default agent and channel routing</h2>
-<p class="muted">Direct messages and mentions in unmapped channels go to the default agent. A mapped channel goes to its agent, which must list the channel in its audience — the same rule as the tenant file. Only published agents can be chosen.</p>
+<p class="muted">Direct messages and mentions in unmapped channels go to the default agent, or, when questions are passed on automatically, to whichever agent fits among those the asker may use. A mapped channel goes to its agent, which must list the channel in its audience — the same rule as the tenant file. Only published agents can be chosen.</p>
 <form method="post" action="{{ base }}/settings/routing">
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <label for="default_agent">Default agent</label>
   <select name="default_agent" id="default_agent">
-    <option value="">— not set —</option>
+    <option value="">Pass questions to the right agent automatically</option>
     {% for a in view.published %}
     <option value="{{ a.agent_id }}" {% if a.agent_id == view.default_agent %}selected{% endif %}>{{ a.name }} ({{ a.agent_id }})</option>
     {% endfor %}
   </select>
+  {% if view.automatic_changes %}
+  <div class="warn">
+    <p>Passing questions to the right agent automatically would change this:</p>
+    <ul>{% for change in view.automatic_changes %}<li>{{ change }}</li>{% endfor %}</ul>
+    <label><input type="checkbox" name="checked_reach" value="yes"> I have checked who can reach each agent</label>
+  </div>
+  {% endif %}
   {% if not view.published %}<p class="muted">No published agents yet. Create one on the <a href="{{ base }}/agents">Agents</a> page and publish it.</p>{% endif %}
   <table>
     <tr><th>Channel</th><th>Agent</th></tr>
@@ -47,9 +53,10 @@
       </td>
     </tr>
     {% else %}
-    <tr><td colspan="2" class="muted">No channels mapped. The default agent answers everywhere.</td></tr>
+    <tr><td colspan="2" class="muted">No channels mapped.</td></tr>
     {% endfor %}
   </table>
+  <p class="muted">With questions passed on automatically, each agent answers in the other channels where its audience includes the channel.</p>
   {% if view.slack_channels is not none %}
   <label>Add a channel the app is in</label>
   <select name="new_channel">

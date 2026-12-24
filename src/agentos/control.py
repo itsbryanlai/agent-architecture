@@ -278,6 +278,12 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
+from agentos.slack_directory import (
+    InMemorySlackDirectoryStore,
+    SlackDirectoryStore,
+    SlackFinder,
+    SlackMatches,
+)
 from agentos.slack_names import LOOKUP_SECONDS, PageNames, SlackNames
 from agentos.switches import (
     CONNECTORS,
@@ -417,6 +423,20 @@ class ConnectionStatus:
     since: datetime | None = None
 
 
+def automatic_changes(published: dict[str, AgentVersion]) -> list[str]:
+    """What turning a default agent off would change about who reaches which agent, in words."""
+    changes = []
+    for agent in sorted(published.values(), key=lambda a: a.agent_id):
+        if agent.specialists:
+            changes.append(f"{agent.name} will no longer be offered; its agents will be")
+        elif agent.audience is None:
+            changes.append(
+                f"{agent.name} will answer everyone by direct message, and no longer in "
+                "channels unless you choose them under who can use it"
+            )
+    return changes
+
+
 @dataclass
 class TenantSettingsView:
     """What the admin settings page shows: routing, the Notion connection, the webhook token.
@@ -435,7 +455,8 @@ class TenantSettingsView:
     ``drive_more`` when more than the first 100 items are shared, and ``drive_problem``
     the plain words for the failed live check or the row's last error. ``connections``
     holds each connector's own health (D-55): healthy, or broken with the cause's words,
-    the fix and when it broke. The GET writes nothing (D-45).
+    the fix and when it broke. The GET writes nothing (D-45). ``automatic_changes`` is what
+    passing questions on automatically would change, empty once that is the setting.
     """
 
     default_agent: str | None
@@ -463,6 +484,7 @@ class TenantSettingsView:
     # Each connector's own health (D-55), by connector name: healthy, or broken with the
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
+    automatic_changes: list[str] = field(default_factory=list)
 
 
 def _slack_problem(err: Exception) -> str:
@@ -573,6 +595,7 @@ class ControlPlane:
         name_lookup_seconds: float = LOOKUP_SECONDS,
         knowledge: KnowledgeStore | None = None,
         knowledge_reads: KnowledgeReadStore | None = None,
+        slack_directory: SlackDirectoryStore | None = None,
     ):
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
@@ -602,7 +625,9 @@ class ControlPlane:
         self._webhook_tokens = webhook_tokens
         self._slack_for = slack_for
         # Names for the console's pages; without a Slack client they show IDs.
-        self._names = SlackNames(slack_for, clock, name_lookup_seconds)
+        directory = InMemorySlackDirectoryStore() if slack_directory is None else slack_directory
+        self._names = SlackNames(slack_for, clock, name_lookup_seconds, directory)
+        self._finder = SlackFinder(directory, slack_for, name_lookup_seconds, clock)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -640,6 +665,14 @@ class ControlPlane:
         """Slack names for one page of the console. Display only: it grants nothing, and
         the caller shows them only beside what the reader's role already let it read."""
         return self._names.page(tenant_id)
+
+    async def find_in_slack(
+        self, tenant_id: str, actor: Actor, kind: str, query: str = "", cursor: str | None = None
+    ) -> SlackMatches:
+        """People, channels or user groups whose name holds ``query``, ten at a time. Anyone
+        with a role. A private channel is named only to someone Slack says is in it."""
+        who = await self._require(tenant_id, actor, *ROLES)
+        return await self._finder.find(tenant_id, who.user_id, kind, query, cursor)
 
     # --- roles ---------------------------------------------------------------
 
@@ -2335,6 +2368,11 @@ class ControlPlane:
             default_agent=config.default_agent,
             channels=dict(config.channels),
             published=published,
+            automatic_changes=(
+                []
+                if config.default_agent is None
+                else automatic_changes({a.agent_id: a for a in published})
+            ),
             slack_channels=slack_channels,
             slack_problem=slack_problem,
             notion_connected=connected,
@@ -2373,6 +2411,7 @@ class ControlPlane:
         default_agent: str | None,
         channels: dict[str, str],
         request_id: str | None = None,
+        acknowledge_automatic: bool = False,
     ) -> None:
         """Set the default agent and the channel map. Only an admin.
 
@@ -2380,6 +2419,11 @@ class ControlPlane:
         published version, and a mapped channel must be inside its agent's audience.
         Setting what is already in force changes nothing and records nothing. The
         directory refresh picks the change up without a restart.
+
+        Turning a default agent off (``default_agent`` None) is refused with
+        ``WideningNotAcknowledged`` when it changes who reaches an agent (see
+        ``automatic_changes``) unless ``acknowledge_automatic`` is true; the
+        event's target then says how many changes were acknowledged.
         """
         await self._require_role(tenant_id, actor, ADMIN)
         if self._tenant_store is None:
@@ -2404,7 +2448,17 @@ class ControlPlane:
             raise ConfigError(problems[0])
         if default_agent == config.default_agent and channels == config.channels:
             return
+        changes = []
+        if default_agent is None and config.default_agent is not None:
+            changes = automatic_changes(published)
+        if changes and not acknowledge_automatic:
+            raise WideningNotAcknowledged(
+                "Passing questions on automatically changes who reaches your agents: "
+                + "; ".join(changes)
+                + ". Tick 'I have checked who can reach each agent' and save again."
+            )
         mapping = ",".join(f"{c}->{a}" for c, a in sorted(channels.items()))
+        checked = f"reach_checked={len(changes)}; " if changes else ""
         async with self._uow.begin(tenant_id) as conn:
             await self._tenant_store.set_routing(tenant_id, default_agent, channels, conn=conn)
             await self._record(
@@ -2412,7 +2466,7 @@ class ControlPlane:
                 tenant_id,
                 actor,
                 tool="routing",
-                target=f"default={default_agent or '-'}; {mapping}"[:300],
+                target=f"default={default_agent or '-'}; {checked}{mapping}"[:300],
                 request_id=request_id,
                 conn=conn,
             )

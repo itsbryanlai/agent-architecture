@@ -137,6 +137,9 @@ class FakeScheduleHandle:
         self.client.schedules[self.id] = updater(None).schedule
         self.client.log.append(("update", self.id))
 
+    async def trigger(self, overlap=None):
+        self.client.log.append(("trigger", self.id))
+
     async def delete(self):
         del self.client.schedules[self.id]
         self.client.log.append(("delete", self.id))

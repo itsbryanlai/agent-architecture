@@ -68,6 +68,7 @@ from agentos.access_log import hide_query_strings
 from agentos.agent_store import AgentStore, startup_agent_failure
 from agentos.audit import AuditStore
 from agentos.config import (
+    ASSISTANT_ID,
     TASK_QUEUE,
     TENANT_ID_PATTERN,
     ConfigError,
@@ -106,6 +107,7 @@ from agentos.models import (
     row_limits,
 )
 from agentos.notion_webhook import WebhookTokens
+from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_format import from_slack_text
 from agentos.stores import TaskLinkStore
 from agentos.switches import WRITES_OFF_TEXT, SwitchStore, read_state
@@ -194,6 +196,8 @@ class GatewayDeps:
     # or no row. None (a gateway without Drive configured) leaves uninstall as it was.
     drive: DriveConnectionStore | None = None
     google: GoogleAccounts | None = None
+    # The workspace's names, deleted with the disable. None leaves them to the worker's run.
+    slack_directory: SlackDirectoryStore | None = None
 
 
 def create_app(
@@ -217,6 +221,7 @@ def create_app(
     credentials: TenantCredentials | None = None,
     drive: DriveConnectionStore | None = None,
     google: GoogleAccounts | None = None,
+    slack_directory: SlackDirectoryStore | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
     hide_query_strings()
@@ -246,6 +251,7 @@ def create_app(
             credentials=credentials,
             drive=drive,
             google=google,
+            slack_directory=slack_directory,
         )
 
     def deps(request: Request) -> GatewayDeps:
@@ -319,6 +325,12 @@ def create_app(
             agent_id = config.channels.get(channel, agent_id)
         if d.content is None:
             raise RuntimeError("the gateway has no content store to keep inbound events in")
+        if agent_id is None:
+            if d.agents is None:
+                raise RuntimeError("the gateway has no agent store to see the published agents")
+            # No default agent means the built-in assistant, once there is an agent to offer.
+            if await d.agents.published_all(tenant):
+                agent_id = ASSISTANT_ID
         inbound = {
             "kind": "message",
             "agent_id": agent_id,
@@ -509,7 +521,7 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
     """Disable the workspace's tenant and delete its Slack credential, once per event.
 
     In one unit of work: the tenant row disabled, its ``slack_bot`` credential deleted,
-    its Drive connection row deleted (D-45) and one ``uninstall`` audit event (the event
+    its Drive connection row deleted (D-45), the workspace's names deleted and one ``uninstall`` audit event (the event
     type in ``tool``, the team ID in ``target``, never a token). The Notion credential is
     kept: a reinstall resumes the tenant with its data. The tenant's Google service
     account is deleted at Google under the same tenant lock, best effort: a refusal is
@@ -561,6 +573,8 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
             )
             return
         await d.tenant_store.set_enabled(tenant, False, conn=conn)
+        if d.slack_directory is not None:
+            await d.slack_directory.delete_tenant(tenant, conn=conn)
         drive_row = None if d.drive is None else await d.drive.get(tenant, conn=conn)
         user_token = None
         if drive_row is not None:
@@ -1336,6 +1350,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
     from agentos.schema_version import require_current_schema
     from agentos.slack_client import RealSlackPoster
+    from agentos.slack_directory import PostgresSlackDirectoryStore
     from agentos.slack_install import DEFAULT_MANIFEST_PATH, app_name_from_manifest
     from agentos.stores import PostgresTaskLinkStore
     from agentos.switches import PostgresSwitchStore
@@ -1419,6 +1434,7 @@ async def _real_lifespan(app: FastAPI):
             uow=PostgresUnitOfWork(pool),
             drive=drive,
             google=google,
+            slack_directory=PostgresSlackDirectoryStore(pool),
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.
         relay_task = asyncio.create_task(relay.run(), name="inbound-relay")

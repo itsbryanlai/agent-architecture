@@ -37,7 +37,7 @@ from agentos.agent_health import UNAVAILABLE as HEALTH_UNAVAILABLE
 from agentos.agent_health import HealthStore, agent_unavailable_text
 from agentos.agent_store import AgentStore
 from agentos.audience_pauses import PauseStore
-from agentos.config import AgentsConfig, AgentVersion
+from agentos.config import ASSISTANT_ID, AgentsConfig, AgentVersion
 from agentos.slack_client import SlackLookupError, SlackPoster, SlackUser
 from agentos.slack_format import escape_slack
 from agentos.switches import SwitchStore, agent_off_text, read_state
@@ -116,6 +116,18 @@ def effective_audience(
         routed = published.get(routed_id)
         return routed is not None and agent.agent_id in routed.specialists
 
+    if agent.agent_id == ASSISTANT_ID:
+        # The built-in assistant takes direct messages and every channel the tenant has not
+        # mapped; what it offers there is each agent's own audience.
+        return EffectiveAudience(
+            explicit=False,
+            channels=(),
+            dm_everyone=True,
+            dm_user_groups=(),
+            guests=False,
+            any_unmapped_channel=True,
+            mapped=tuple(config.channels),
+        )
     channels = tuple(c for c, routed in config.channels.items() if reaches(routed))
     return EffectiveAudience(
         explicit=False,
@@ -235,7 +247,19 @@ class AudienceChecker:
         directory = self.directory(tenant_id)
         user = await directory.user(user_id)
         if reason := person_refusal(user, config.slack_team_id, audience.guests):
-            return AudienceDecision(False, reason)
+            # The built-in assistant takes a guest exactly when an agent it could offer them
+            # here does, as that agent's approved audience says. Deactivated people and people
+            # from another organisation are refused above the guest rule, so never get here.
+            guest_of_assistant = reason == GUEST and agent.agent_id == ASSISTANT_ID
+            if not guest_of_assistant or not await self.reachable(
+                tenant_id,
+                [published[a] for a in agent.specialists if a in published],
+                user_id,
+                channel,
+                channel_kind,
+                strict=True,
+            ):
+                return AudienceDecision(False, reason)
         if not in_channel and not audience.dm_everyone:
             for group in audience.dm_user_groups:
                 if user_id in await directory.group_members(group):
@@ -250,8 +274,12 @@ class AudienceChecker:
         user_id: str,
         channel: str,
         channel_kind: str,
+        strict: bool = False,
     ) -> list[AgentVersion]:
-        """The agents among ``agents`` this asker may use here; a failed lookup keeps none.
+        """The agents among ``agents`` this asker may use here.
+
+        An agent whose lookup failed is left out. With ``strict`` the failure is raised
+        instead, for the built-in assistant, which must not read it as "not allowed".
 
         An agent an admin turned off, or one whose grant check failed, is never kept,
         so a thread is not offered to it.
@@ -278,6 +306,8 @@ class AudienceChecker:
                     tenant_id, agent, user_id, channel, channel_kind, published
                 )
             except SlackLookupError as err:
+                if strict:
+                    raise
                 log.warning(
                     "audience lookup failed tenant_id=%s agent_id=%s code=%s",
                     tenant_id,

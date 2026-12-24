@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 from slack_sdk.signature import SignatureVerifier
 
 from agentos import ids
+from agentos.agent_store import seeded_agent_store
 from agentos.audit import InMemoryAuditStore
-from agentos.config import TASK_QUEUE, Settings, TenantsConfig
+from agentos.config import ASSISTANT_ID, TASK_QUEUE, Settings, TenantsConfig
 from agentos.connectors.google_iam import FakeGoogleAccounts, GoogleError
 from agentos.credentials import (
     GOOGLE_USER,
@@ -24,6 +25,7 @@ from agentos.drive_connections import USER, InMemoryDriveConnectionStore
 from agentos.gateway.app import MAX_WEBHOOK_BODY, create_app
 from agentos.models import ApprovalDecision, ConversationRef, InboundMessage
 from agentos.slack_client import FakeSlack
+from agentos.slack_directory import DirectoryEntry, InMemorySlackDirectoryStore
 from agentos.slack_install import installed_tenant_secrets
 from agentos.stores import InMemoryTaskLinkStore
 from agentos.tenant_store import InMemoryTenantStore, TenantDirectory
@@ -216,6 +218,7 @@ async def test_a_tenant_with_no_agent_gets_one_fixed_not_set_up_reply(
         SignatureVerifier(secret),
         slack_for=slack_for,
         app_name=app_name,
+        agents=seeded_agent_store(agents),
     )
     client = TestClient(app)
     event = im_event()
@@ -235,6 +238,35 @@ async def test_a_tenant_with_no_agent_gets_one_fixed_not_set_up_reply(
     )
     assert (post["channel"], post["thread_ts"]) == ("D123", "1700000000.000200")
     assert [c["arg"].tenant_id for c in temporal.signal_with_starts] == [TENANT]
+
+
+@pytest.mark.parametrize(
+    "default_agent, event, expected",
+    [
+        (None, {}, ASSISTANT_ID),
+        (None, {"type": "app_mention", "channel": "C0UNMAPPED"}, ASSISTANT_ID),
+        (None, {"type": "app_mention", "channel": "C0MAPPED"}, "it-helper"),
+        ("it-helper", {}, "it-helper"),
+    ],
+    ids=["automatic-dm", "automatic-unmapped", "automatic-mapped", "default-set"],
+)
+async def test_where_a_message_starts(agents, temporal, secret, default_agent, event, expected):
+    """Fails if a tenant with published agents and no default agent is not given the built-in
+    assistant, or a channel mapping or a set default agent stops winning."""
+    config = replace(agents, default_agent=default_agent, channels={"C0MAPPED": "it-helper"})
+    app = create_app(
+        Settings(),
+        TenantsConfig.of(config),
+        temporal,
+        InMemoryTaskLinkStore(),
+        SignatureVerifier(secret),
+        agents=seeded_agent_store(agents),
+    )
+
+    assert post_event(TestClient(app), secret, im_event(**event)).status_code == 200
+    assert await deliver_inbound(app) == 1
+
+    assert [c["arg"].agent_id for c in temporal.signal_with_starts] == [expected]
 
 
 # --- uninstall --------------------------------------------------------------------
@@ -261,6 +293,10 @@ async def uninstall_gateway(agents, temporal, secret):
     account_id = ids.drive_account_id(TENANT)
     await google.ensure_account(account_id)
     await drive.connect(TENANT, google.account_email(account_id), datetime(2026, 1, 1, tzinfo=UTC))
+    directory = InMemorySlackDirectoryStore()
+    await directory.replace(
+        TENANT, "person", [DirectoryEntry("U1", "Ann")], datetime(2026, 1, 1, tzinfo=UTC)
+    )
     audit = InMemoryAuditStore()
     app = create_app(
         Settings(),
@@ -271,11 +307,25 @@ async def uninstall_gateway(agents, temporal, secret):
         tenant_store=store,
         credentials=credentials,
         audit=audit,
-        uow=InMemoryUnitOfWork(store, credential_store, audit, drive),
+        uow=InMemoryUnitOfWork(store, credential_store, audit, drive, directory),
         drive=drive,
         google=google,
+        slack_directory=directory,
     )
     return TestClient(app), store, credential_store, audit, credentials, drive, google
+
+
+async def test_an_uninstall_deletes_the_workspaces_names(uninstall_gateway, secret):
+    """Fails if an uninstall leaves the names of the workspace's people stored."""
+    client, *_ = uninstall_gateway
+    directory = client.app.state.deps.slack_directory
+    assert not await directory.is_empty(TENANT)
+    event = {"type": "app_uninstalled"}
+    payload = {"type": "event_callback", "team_id": TEAM, "event_id": "EvU1", "event": event}
+
+    assert post_event(client, secret, payload).status_code == 200
+
+    assert await directory.is_empty(TENANT)
 
 
 @pytest.mark.parametrize(

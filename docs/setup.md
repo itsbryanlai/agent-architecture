@@ -155,9 +155,10 @@ One admin can do both.
 
 ### 10. Make it available in Slack
 
-1. In **Settings**, set the **Default agent** and click **Save routing**. It answers every direct message, and mentions in channels with no agent of their own.
-2. In each channel, type `/invite @` and choose the app.
-3. To give a channel a different agent, add it to that agent's audience first, then choose the channel and agent in **Settings**.
+No agent has to be chosen: people message the app, and each question goes to the right agent among those they may use.
+
+1. In each channel, type `/invite @` and choose the app. In a channel, people reach the agents whose audience includes it.
+2. To give a channel a different agent, add it to that agent's audience first, then choose the channel and agent in **Settings**.
 
 ### 11. Load the knowledge
 
@@ -173,7 +174,7 @@ If the agent can file requests, ask it for something small. Check the card, clic
 
 | What you see | What to do |
 |---|---|
-| "… is installed but not set up yet" | Choose a default agent (step 10) |
+| "… is installed but not set up yet" | Publish an agent (step 9) |
 | "This console is not set up for your Slack workspace" | The app isn't installed there yet (steps 1 and 2) |
 | The install is refused because of the allowlist | Send us your workspace ID (step 1) |
 | It can't find something your documents say | Look at the version's page: it says how far each page or file has been read. A change made since shows after the next night. Check that the file is a Google Doc, Sheet or Slides file, not a PDF |

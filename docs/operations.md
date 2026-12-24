@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -151,6 +151,18 @@ event from any other Notion workspace is ignored (200, no action).
 
 ## Front door and channels
 
+A tenant with no `default_agent` needs none of the YAML below: the built-in
+assistant passes each question to one of the published agents the asker may use
+there ([architecture.md §3](architecture.md#3-workflow-model), D-57). It has no
+grants. A guest reaches it only when such an agent admits guests.
+
+Older code does not know the built-in assistant. Before rolling back past the
+release that added it, set a default agent for every tenant; and choose
+"Pass questions to the right agent automatically" only once every worker and
+gateway runs the new version.
+
+To define a front door of your own instead:
+
 An agent whose config lists `specialists` is a **front door**. It answers what
 it can and hands a question that belongs to one of those agents over with the
 `hand_off` tool, which names only its own specialists. Each specialist needs a
@@ -277,7 +289,8 @@ uv run python -m agentos.tenant_store import
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
   served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
-  schedule (04:00 UTC) and creator-access schedule (05:00 UTC) at start-up, and
+  schedule (04:00 UTC), creator-access schedule (05:00 UTC) and Slack directory
+  schedule (06:00 UTC plus up to an hour) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
   wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
@@ -333,8 +346,8 @@ key stay as they are, and every process rebuilds that tenant's Slack client
 from the new token on its next read.
 
 **A tenant with no agents yet.** An installed tenant has no agents and no
-Notion. Its `default_agent` is NULL until an admin sets one; until then the
-gateway answers every DM and mention with one fixed reply — "<app name> is
+Notion. Its `default_agent` is NULL, which means the built-in assistant (below);
+until an agent is published the gateway answers every DM and mention with one fixed reply — "<app name> is
 installed but not set up yet. An admin can finish setup at
 `<AGENTOS_CONSOLE_URL>`." — with no model call and no Notion call. The app
 name is `display_information.name` from `slack/app-manifest.yaml` ("This app"
@@ -360,7 +373,8 @@ When a workspace removes the app, Slack sends `app_uninstalled` (and
 workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
-user, its `google_user` credential, revoked at Google best effort), and
+user, its `google_user` credential, revoked at Google best effort) and the
+stored Slack names (`slack_directory`), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1174,9 +1188,24 @@ ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
-refusal (`owner_pings`) is purged after two days. Audit and usage rows are kept (append-only by
+refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
+days in which no complete listing returned it. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
+
+## Slack directory
+
+A daily Temporal schedule (between 06:00 and 07:00 UTC) lists each tenant's people, channels and
+user groups from Slack and stores their IDs and names in `slack_directory`, so the console finds
+them by name (D-59). Migration `048_slack_directory.sql` adds the table: apply it as the owner role
+before starting the new worker, gateway and console. There is no command to run: the worker
+creates the schedule, and starts the first run at once for a tenant with no names stored. The
+runs have their own task queue (`agentos-slack-directory`), polled by the same worker process,
+four listings at a time.
+
+It uses scopes the app already has (`users:read`, `channels:read`, `groups:read`,
+`usergroups:read`). The worker logs each kind's counts, or `slack directory not refreshed` with
+Slack's error code and the missing scope when Slack names one; that kind keeps the rows it had.
 
 ## Creator access
 
@@ -2146,8 +2175,10 @@ process on its next directory refresh, with no restart.
   agents, and map channels — picked from the channels the app is in — to agents. The same
   rules as the tenant file apply: the default and every mapped agent need a published
   version, and a mapped channel must be in its agent's audience. Audited as
-  `tenant_settings`. A tenant with no default agent sees a "not set up" banner with the
-  steps left (create an agent, publish it, choose it here).
+  `tenant_settings`. The default may also be "Pass questions to the right agent
+  automatically" (the built-in assistant, and the state of a new tenant). A tenant with
+  no published agent sees a "not set up" banner with the steps left (create an agent,
+  publish it).
 - **Approvals.** Each low-risk action the manifests declare (today `add_comment`, a
   comment on an item the requester filed, and `suggest_edit`, a suggested edit to a
   Doc section) with a switch: requester approval (the default) or no approval. With no

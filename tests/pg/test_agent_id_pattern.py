@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from psycopg import errors
 
+from agentos.config import ASSISTANT_ID
 from agentos.schema_version import EXPECTED_VERSIONS
 from tests.helpers.pg_seed import seed_version
 from tests.pg.conftest import BASE_SCHEMA, Databases, TestDatabase, load_migrate
@@ -55,7 +56,7 @@ def test_a_column_refuses_an_agent_id_that_breaks_the_pattern(
         insert(conn, tenant, table, bad)
 
 
-@pytest.mark.parametrize("good", ["it-helper", "a1", "a" + "b" * 39])
+@pytest.mark.parametrize("good", ["it-helper", "a1", "a" + "b" * 39, ASSISTANT_ID])
 @pytest.mark.parametrize("table", sorted(COLUMNS))
 def test_a_column_accepts_an_agent_id_the_pattern_allows(
     db: TestDatabase, tenant: str, table: str, good: str

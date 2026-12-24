@@ -82,6 +82,10 @@ TASK_QUEUE = "agentos-main"
 # Test runs poll their own queue, so a burst of them never parks the turns and tasks
 # of the main queue; the worker registers the test-run workflow on it.
 TEST_TASK_QUEUE = "agentos-tests"
+# The daily Slack listings poll their own queue with a few slots: a large workspace's listing
+# holds its slot for many minutes, and must never hold one a turn or a task needs.
+SLACK_DIRECTORY_TASK_QUEUE = "agentos-slack-directory"
+SLACK_DIRECTORY_SLOTS = 4
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
 # second provider selectable for testing.
@@ -636,6 +640,9 @@ _PROPERTY_ID_FIELDS = {
 
 
 AGENT_ID_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,39}")
+# The built-in assistant (``agentos.assistant``). It matches the pattern, because the tables that
+# keep an agent ID check it, and no agent definition may take it.
+ASSISTANT_ID = "builtin-assistant"
 
 
 def check_agent_id(agent_id: object) -> str:
@@ -650,6 +657,8 @@ def check_agent_id(agent_id: object) -> str:
             f"agent ID {agent_id!r} is invalid: use 2 to 40 lowercase ASCII letters, digits "
             "and hyphens, starting with a letter"
         )
+    if agent_id == ASSISTANT_ID:
+        raise ConfigError(f"agent ID {agent_id!r} is reserved for the built-in assistant")
     return agent_id
 
 

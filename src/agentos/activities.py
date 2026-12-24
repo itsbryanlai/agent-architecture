@@ -145,8 +145,13 @@ from agentos.connectors.registry import connector_for, error_classes
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
-from agentos.history_view import prepare_for_model
-from agentos.knowledge.drive_search import DriveChecker, ScopeChecker, select_checked
+from agentos.history_view import last_turn, prepare_for_model
+from agentos.knowledge.drive_search import (
+    DriveChecker,
+    ScopeChecker,
+    connector_of,
+    select_checked,
+)
 from agentos.knowledge.embedder import Embedder
 from agentos.knowledge.search import (
     ITEM_RULES,
@@ -156,7 +161,9 @@ from agentos.knowledge.search import (
     cited_markers,
     escape_attribute,
     format_sources,
+    left_out_line,
     left_out_note,
+    left_out_sources,
     searched_footer,
     searched_pages,
     sources_footer,
@@ -1595,6 +1602,8 @@ class AgentActivities:
         text = step.reply_text
         shown = text + CUT_SHORT if cut_short else text
         footer = await self._sources_footer(ctx, text, citations, searched)
+        if step.stop_reason not in FIXED_STOP_REASONS:
+            footer += await self._left_out_footer(ctx, footer, searched)
         slack = self._runtime(ctx.tenant_id).slack
         rendered = await self._rendered_reply(ctx, slack, shown)
         full = rendered + footer
@@ -1732,6 +1741,8 @@ class AgentActivities:
         searched: list[Citation],
     ) -> None:
         footer = await self._sources_footer(ctx, text, citations or [], searched)
+        if audit_answer:
+            footer += await self._left_out_footer(ctx, footer, searched)
         slack = self._runtime(ctx.tenant_id).slack
         rendered = await self._rendered_reply(ctx, slack, text)
         full = rendered + footer
@@ -1818,6 +1829,22 @@ class AgentActivities:
             return ""
         meta = await self.knowledge.page_meta(ctx.tenant_id, scopes, [c.page_id for c in pages])
         return searched_footer(pages, meta)
+
+    async def _left_out_footer(
+        self, ctx: TurnContext, footer: str, searched: list[Citation]
+    ) -> str:
+        """One line under an answer for each source this turn's searches could not check.
+
+        Read from the turn's stored results, so no activity or workflow command changes. A
+        source that a search of this turn did return passages from is not named.
+        """
+        conversation_id = ids.conversation_id(ctx.tenant_id, ctx.channel, ctx.thread_ts)
+        messages = await self.history.load_window(ctx.tenant_id, conversation_id)
+        used = {connector_of(c.scope) for c in searched}
+        lines = [left_out_line(c) for c in left_out_sources(last_turn(messages)) if c not in used]
+        if not lines:
+            return ""
+        return ("\n" if footer else "\n\n") + "\n".join(lines)
 
     async def _granted_scopes(self, tenant_id: str, agent_id: str) -> list[str]:
         agent = await self._agent(tenant_id, agent_id)

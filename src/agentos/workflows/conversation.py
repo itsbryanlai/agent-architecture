@@ -1479,36 +1479,35 @@ class ConversationWorkflow:
 
 
 def _drafted_text(kind: str, ctx: TurnContext, tool: str = "") -> str:
-    """What the model is told after a write became a task waiting for approval. ``tool`` is the
-    manifest tool the model called: a suggested edit (D-54) is a replace task with its own words."""
+    """What the model is told after a write became a task. ``tool`` is the manifest tool the
+    model called: a suggested edit (D-54) is a replace task with its own words.
+
+    An admin may have turned approval off for a Notion comment or a suggested edit (D-43),
+    which this code does not know, so for those two it says neither that a card was sent nor
+    that the write is done.
+    """
+    user = f"<@{ctx.requester_user_id}>"
+    if tool in ("add_comment", "suggest_edit"):
+        drafted = "a suggested edit" if tool == "suggest_edit" else "the comment"
+        return (
+            f"Drafted {drafted}. The platform itself now shows {user} either an approval card "
+            "or a line saying it is done. You do not know which: do not say which, and do not "
+            "say it is done."
+        )
     if kind == "add_comment":
-        return (
-            f"Drafted the comment and sent <@{ctx.requester_user_id}> an approval card. "
-            "Nothing is posted until they click Submit."
-        )
-    if kind == "append_row":
-        return (
-            f"Drafted the row and sent <@{ctx.requester_user_id}> an approval card. "
-            "Nothing is appended until they click Submit."
-        )
-    if kind == "create_doc":
-        return (
-            f"Drafted the new Doc and sent <@{ctx.requester_user_id}> an approval card. "
-            "Nothing is created until they click Submit."
-        )
-    if kind == "replace_section" and tool == "suggest_edit":
-        return (
-            f"Drafted a suggested edit and sent <@{ctx.requester_user_id}> an approval card. "
-            "Nothing is suggested until they click Submit."
-        )
-    if kind == "replace_section":
-        return (
-            f"Drafted the section replacement and sent <@{ctx.requester_user_id}> an approval "
-            "card. Nothing is written until they click Submit."
-        )
+        drafted, pending = "the comment", "posted"
+    elif kind == "append_row":
+        drafted, pending = "the row", "appended"
+    elif kind == "create_doc":
+        drafted, pending = "the new Doc", "created"
+    elif kind == "replace_section":
+        drafted, pending = "the section replacement", "written"
+    else:
+        drafted, pending = "the request", "filed"
     return (
-        f"Drafted the request and sent <@{ctx.requester_user_id}> an approval card. "
-        "Nothing is filed until they click Submit."
+        f"Drafted {drafted} and sent {user} an approval card. "
+        f"Nothing is {pending} until they click Submit. It does not exist yet: do not say it "
+        "was created, filed, added or posted."
     )
 
 

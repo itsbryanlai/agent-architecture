@@ -133,6 +133,14 @@ def _starts_a_turn(message: dict) -> bool:
     )
 
 
+def last_turn(messages: list[dict]) -> list[dict]:
+    """The messages of the newest turn: from the last user message with text on."""
+    for i in range(len(messages) - 1, -1, -1):
+        if _starts_a_turn(messages[i]):
+            return messages[i:]
+    return messages
+
+
 def window(messages: list[dict], budget: int = HISTORY_BUDGET_CHARS) -> list[dict]:
     """Keep the most recent whole turns that fit ``budget``.
 

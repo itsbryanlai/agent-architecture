@@ -55,6 +55,7 @@ class BothSources:
     def __init__(self, acts, notion, google, slack, health, outputs):
         self.acts, self.notion, self.google, self.slack = acts, notion, google, slack
         self.health, self.outputs = health, outputs
+        self.llm = acts.llm
 
     def refuse(self, source: str) -> None:
         """The source refuses the re-check. Drive confirms the first file and refuses the

@@ -740,3 +740,61 @@ async def test_a_re_check_that_may_pass_later_fails_the_search_for_a_retry(sourc
     assert await w.outputs.get_many(TENANT, "conv", ["tu"]) == {}
     assert await w.health.get(TENANT, source) is None
     assert w.dms() == []
+
+
+async def _turn(w, event_id: str, reply: str) -> str:
+    """One turn that searches once, its activities run in the workflow's order: what is posted."""
+    ctx = turn_ctx("it-helper")
+    conv = ids.conversation_id(TENANT, ctx.channel, ctx.thread_ts)
+    env, acts = ActivityEnvironment(), w.acts
+    search = call(f"tu-{event_id}", GUIDE_TEXT)
+    w.llm.queue(tool_turn(search), answer(reply))
+    await acts.history.append(
+        TENANT, conv, f"{event_id}:user", "user", [{"type": "text", "text": "VPN?"}]
+    )
+    step = await env.run(acts.call_model, ctx, conv, f"{event_id}:s0")
+    result = await env.run(acts.run_stored_read_tool, ctx, conv, step.tool_calls[0], 1)
+    await env.run(acts.append_tool_results, TENANT, conv, f"{event_id}:s0:results", [result])
+    await env.run(acts.call_model, ctx, conv, f"{event_id}:s1")
+    await env.run(
+        acts.finalize_searched_model_reply,
+        ctx,
+        f"ph-{event_id}",
+        f"{event_id}:s1",
+        result.citations,
+        False,
+        result.citations,
+    )
+    return w.slack.updates()[-1]["text"]
+
+
+LEFT_OUT_LINE = "Notion could not be checked, so this answer does not use it."
+
+
+@pytest.mark.parametrize(
+    ("reply", "footer"),
+    [("Use the guide [1].", "Sources: [1] <"), ("That is not covered.", "Searched: <")],
+    ids=["cited", "uncited"],
+)
+async def test_the_reply_names_a_left_out_source(reply, footer):
+    """Fails if a reply does not itself say which source its search could not check."""
+    w = await both_sources()
+    w.refuse(NOTION)
+
+    posted = await _turn(w, "Ev1", reply)
+
+    assert posted.startswith(f"{reply}\n\n{footer}")
+    assert posted.endswith(f"\n{LEFT_OUT_LINE}")
+    assert posted.count("could not be checked") == 1
+
+
+async def test_a_later_turn_with_fine_searches_does_not_name_the_earlier_left_out_source():
+    """Fails if a source left out of one turn's search is named under a later turn's reply."""
+    w = await both_sources()
+    w.refuse(NOTION)
+    assert LEFT_OUT_LINE in await _turn(w, "Ev1", "Use the guide [1].")
+    w.notion.fail_retrieves(None)
+
+    posted = await _turn(w, "Ev2", "Use the guide [1].")
+
+    assert "could not be checked" not in posted

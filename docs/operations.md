@@ -1278,8 +1278,8 @@ pass marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that
-refuses, answers from the other one, and tells the model to say which source
-could not be checked. An open request keeps being watched: its status checks
+refuses, answers from the other one, and adds a line under the reply naming the
+source that could not be checked. An open request keeps being watched: its status checks
 fail while Notion refuses the connection and work again after a reconnect. The
 tenant's admins get one Slack DM per transition (to
 broken: the cause and the fix; recovered: one line), and each transition is
@@ -1637,6 +1637,10 @@ up to three of those pages, nearest first, built from the same stored page metad
 only scopes still granted to the agent. A turn whose searches returned nothing shows no
 footer. The Searched line is behind the `searched-footer` patch marker, so histories
 recorded before it replay unchanged.
+
+When a search in a turn could not check a source, the runtime itself adds one line for that
+source under the answer, "Notion could not be checked, so this answer does not use it."
+(or "Google Drive ..."), whether or not the answer cites anything.
 
 ### Upgrading an existing index
 

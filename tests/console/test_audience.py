@@ -69,11 +69,11 @@ from tests.helpers.audience import CHAN, THREAD, converse, running, say, tenant_
 from tests.helpers.console_harness import ROOT as CONSOLE_ADMIN
 from tests.helpers.console_harness import (
     ConsoleHarness,
+    access_shown,
     csrf_token,
     fake_slack_for,
     post,
     using,
-    widening_shown,
 )
 from tests.helpers.control_api import JSON, StandIn
 
@@ -969,7 +969,7 @@ async def test_the_console_publishes_only_with_the_box_ticked_and_current_counts
             token,
             **ACK_FORM,
             definition_sha256=await sha_of(h.agents),
-            reviewed_widening=await widening_shown(h.plane),
+            reviewed_access=await access_shown(h.plane),
             confirm="yes",
             total="4",
             guests="1",

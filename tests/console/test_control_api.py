@@ -32,7 +32,7 @@ from tests.conftest import (
     two_tenant_dicts,
 )
 from tests.helpers.agents import helper_block
-from tests.helpers.console_harness import widening_shown
+from tests.helpers.console_harness import access_shown
 from tests.helpers.control_api import BASE, JSON, StandIn
 
 ROOT = "U_ROOT"  # an admin from the tenant file
@@ -115,7 +115,7 @@ async def seen(h: Harness, agent: str = "it-helper", version: int = 1) -> dict:
         "definition_sha256": (record and record.definition_sha256) or "none",
         "acknowledge_widening": True,
         "reviewed_published": await published_number(h, agent),
-        "reviewed_widening": await widening_shown(h.plane, version, agent),
+        "reviewed_access": await access_shown(h.plane, version, agent),
     }
 
 

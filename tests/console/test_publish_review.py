@@ -27,10 +27,10 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_token,
     post,
     using,
-    widening_shown,
 )
 from tests.helpers.control_api import JSON
 from tests.helpers.control_plane_tenants import tenants
@@ -91,7 +91,7 @@ async def publish_through(surface: str, h: ConsoleHarness, sha: str | None):
                 "definition_sha256": sha,
                 "acknowledge_widening": True,
                 "reviewed_published": "none",
-                "reviewed_widening": await widening_shown(h.plane),
+                "reviewed_access": await access_shown(h.plane),
             }
         )
         async with api_client(h) as c:
@@ -105,7 +105,7 @@ async def publish_through(surface: str, h: ConsoleHarness, sha: str | None):
                 "definition_sha256": sha,
                 "widening": "yes",
                 "reviewed_published": "none",
-                "reviewed_widening": await widening_shown(h.plane),
+                "reviewed_access": await access_shown(h.plane),
             }
         )
         return await post(c, f"{VERSION}/publish", await csrf_token(c), **fields)

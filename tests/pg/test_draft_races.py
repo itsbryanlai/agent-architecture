@@ -7,8 +7,13 @@ import asyncio
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
-from agentos.access_diff import WideningChanged
-from agentos.agent_store import DraftChanged, PostgresAgentStore, WaitingForApproval
+from agentos.access_diff import AccessChanged
+from agentos.agent_store import (
+    AgentStoreError,
+    DraftChanged,
+    PostgresAgentStore,
+    WaitingForApproval,
+)
 from agentos.audit import PostgresAuditStore, canonical_sha256
 from agentos.config import TenantsConfig, parse_agents_config
 from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
@@ -125,16 +130,53 @@ async def test_a_specialist_published_while_an_approval_waits_refuses_the_approv
 
     async with PostgresUnitOfWork(pool).begin(tenant) as conn:
         approval = asyncio.create_task(
-            plane.publish_version(
-                tenant, ROOT, "it-helper", 1, reviewed_widening=shown.widening_sha256
-            )
+            plane.publish_version(tenant, ROOT, "it-helper", 1, reviewed_access=shown.access_sha256)
         )
         await queued(conn, 1)
         await PostgresAgentStore(pool).publish(tenant, "hr", 1, ROOT, conn=conn)
 
-    with pytest.raises(WideningChanged):
+    with pytest.raises(AccessChanged):
         await approval
     assert (await plane.get_version(tenant, ROOT, "it-helper", 1)).status == "pending"
+
+
+@pytest.mark.parametrize(
+    ("withdrawn", "refusal"),
+    [("before the approval", "is draft"), ("while the approval waits", "changed since you opened")],
+)
+async def test_a_version_submitted_again_while_its_approval_runs_is_refused(
+    pool, tenant, withdrawn, refusal
+):
+    """Fails if a version withdrawn and submitted again unchanged is published by an approval
+    that checked it before, or that found it withdrawn and so checked nothing."""
+    plane, _ = drive_plane(pool, tenant)
+    store = PostgresAgentStore(pool)
+    await plane.add_agent(tenant, ROOT, "it-helper", helper_block())
+    seen = await plane.submit_version(tenant, ROOT, "it-helper", 1)
+    if withdrawn == "before the approval":
+        await store.withdraw(tenant, "it-helper", 1)
+
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        approval = asyncio.create_task(
+            plane.publish_version(
+                tenant, ROOT, "it-helper", 1, reviewed_sha256=seen.definition_sha256
+            )
+        )
+        # Refused before it asks for the lock, or waiting for it.
+        await asyncio.wait(
+            [approval, waiting := asyncio.create_task(queued(conn, 1))],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if withdrawn != "before the approval":
+            await store.withdraw(tenant, "it-helper", 1, conn=conn)
+        again = await store.submit(tenant, "it-helper", 1, ROOT, conn=conn)
+
+    assert again.definition_sha256 == seen.definition_sha256
+    with pytest.raises(AgentStoreError, match=refusal):
+        await approval
+    assert await plane.get_version(tenant, ROOT, "it-helper", 1) == again
 
 
 HANDBOOK = PickedObject("cccccccc000000000000000000000001", "page", "Handbook")

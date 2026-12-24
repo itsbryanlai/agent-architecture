@@ -526,6 +526,17 @@ def _wrong_status(agent_id: str, version: int, status: str, wanted: str) -> Agen
     )
 
 
+def check_pending(
+    record: AgentVersionRecord | None, agent_id: str, version: int
+) -> AgentVersionRecord:
+    """The version, when it is waiting for approval; else the refusal a publish gives."""
+    if record is None:
+        raise _no_such(agent_id, version)
+    if record.status != PENDING:
+        raise _wrong_status(agent_id, version, record.status, PENDING)
+    return record
+
+
 # --- Postgres -----------------------------------------------------------------
 
 _COLUMNS = (

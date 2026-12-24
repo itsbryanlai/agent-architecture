@@ -38,7 +38,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
-from agentos.access_diff import WideningChanged, WideningNotAcknowledged
+from agentos.access_diff import AccessChanged, WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections, list_action_rows
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_store import (
@@ -1162,17 +1162,18 @@ class WebUI:
             can_go_live = live is None or version > live.version
             if current is None or current.version != version:
                 newer = current or live
+        review = (
+            await ctx.plane.version_review(ctx.tenant_id, ctx.principal, agent_id, version)
+            if editor or ctx.is_admin
+            else None
+        )
         audience = await ctx.plane.audience_view(
             ctx.tenant_id,
             ctx.principal,
             agent_id,
             version,
             count=(editor or ctx.is_admin) and record.status in ("draft", PENDING),
-        )
-        review = (
-            await ctx.plane.version_review(ctx.tenant_id, ctx.principal, agent_id, version)
-            if editor or ctx.is_admin
-            else None
+            reach=review.diff.reach if review and review.diff else None,
         )
         picker = self.deps.picker
         may_see_access = picker is not None and (editor or ctx.is_admin)
@@ -2249,7 +2250,7 @@ class WebUI:
             extra["reviewed_sha256"] = ctx.get("definition_sha256").strip() or "none"
             extra["acknowledge_widening"] = ctx.get("widening") == "yes"
             extra["reviewed_published"] = ctx.get("reviewed_published").strip() or "unknown"
-            extra["reviewed_widening"] = ctx.get("reviewed_widening").strip() or "unknown"
+            extra["reviewed_access"] = ctx.get("reviewed_access").strip() or "unknown"
         try:
             await call(
                 ctx.tenant_id,
@@ -2790,7 +2791,7 @@ def _console_refusal(err: Exception) -> str | None:
     """
     if isinstance(err, RoleForbidden):
         return "You don't have permission to do this. Ask an admin."
-    if isinstance(err, WideningChanged):
+    if isinstance(err, AccessChanged):
         return "What this agent can reach changed since you opened this page. Look again."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None

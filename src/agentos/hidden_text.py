@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 # Controls (but tab and line feed), format characters, blank letters and fillers, spaces of an
@@ -54,6 +54,8 @@ _KANJI = re.compile("[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
 _WIDE = re.compile("[\u3001-\u30ff\u3400-\u9fff\uf900-\ufaff\uff01-\uff9f\U00020000-\U0003ffff]")
 # This many single letters in a row, each followed by one of these characters, are no writing.
 _SPELLED_OUT = 3
+# How far from a direction mark its right-to-left letter may be.
+_NEARBY = 12
 
 
 def _is_emoji(char: str) -> bool:
@@ -82,7 +84,12 @@ def _is_ordinary(text: str, start: int, end: int) -> bool:
         return start == 0
     if set(run) == {_WIDE_SPACE}:
         return bool(_WIDE.match(before) or _WIDE.match(after))
-    return len(run) == 1 and _fits(before, run, after) and not _spelled_out(text, start)
+    if len(run) > 1 or _spelled_out(text, start):
+        return False
+    if run in _DIRECTION_MARKS:
+        sides = reversed(text[max(0, start - _NEARBY) : start]), text[end : end + _NEARBY]
+        return any(_meets_right_to_left(side) for side in sides)
+    return _fits(before, run, after)
 
 
 def _fits(before: str, char: str, after: str) -> bool:
@@ -94,8 +101,6 @@ def _fits(before: str, char: str, after: str) -> bool:
             (_UNSPACED.match(before) and (_UNSPACED.match(after) or after.isalnum()))
             or (before.isalnum() and _UNSPACED.match(after))
         )
-    if char in _DIRECTION_MARKS:
-        return _is_right_to_left(before) or _is_right_to_left(after)
     if char == _SOFT_HYPHEN:
         return before.isalpha() and after.isalpha()
     if "\ufe00" <= char <= "\ufe0f" or "\U000e0100" <= char <= "\U000e01ef":
@@ -103,8 +108,15 @@ def _fits(before: str, char: str, after: str) -> bool:
     return False
 
 
-def _is_right_to_left(char: str) -> bool:
-    return char.isalpha() and unicodedata.bidirectional(char) in ("R", "AL")
+def _meets_right_to_left(chars: Iterable[str]) -> bool:
+    """Whether the first letter in ``chars`` is a right-to-left one, looking past spaces,
+    punctuation, digits and vowel signs."""
+    for char in chars:
+        if char.isalpha():
+            return unicodedata.bidirectional(char) in ("R", "AL")
+        if char == "\n" or unicodedata.category(char)[0] == "C":
+            return False
+    return False
 
 
 def _spelled_out(text: str, at: int) -> bool:

@@ -6,9 +6,10 @@ access: any new grant, a grant pointed at other properties, a new channel, direc
 messages opened wider, guests let in, or an agent it may hand over to
 answering in more places (``handover_reach``). A widening publish needs the approver's
 acknowledgement (``ControlPlane.publish_version``), which names the published version the
-diff was computed against and the widening lines shown (``AccessDiff.widening_sha256``). With no published version to compare with, everything the version
-grants and every place it answers is new, so a first publish widens whenever it grants or
-reaches anything. An audience that closes direct messages to nobody says so plainly, with
+diff was computed against. Every publish names what was shown of the access: the widening
+lines and where the version will answer (``AccessDiff.access_sha256``). With no published
+version to compare with, everything the version grants and every place it answers is new, so
+a first publish widens whenever it grants or reaches anything. An audience that closes direct messages to nobody says so plainly, with
 the way to keep them open; that is a narrowing, not a widening.
 
 It also lists the other settings that change what the agent does (its name, instructions,
@@ -36,9 +37,9 @@ class WideningNotAcknowledged(Exception):
     they had seen it."""
 
 
-class WideningChanged(WideningNotAcknowledged):
-    """A publish was refused because what the version widens is no longer what the approver
-    was shown."""
+class AccessChanged(WideningNotAcknowledged):
+    """A publish was refused because what the version widens, or where it will answer, is no
+    longer what the approver was shown."""
 
 
 @dataclass
@@ -76,8 +77,9 @@ class AccessDiff:
     changes: list[AccessChange] = field(default_factory=list)
     # The published and the new instructions; the same when nothing is published.
     prompts: tuple[str, str] = ("", "")
-    # Whether the widening also follows from other agents or the tenant's channels, which
-    # change without this version or the published one changing.
+    reach: EffectiveAudience | None = None  # where the version will answer
+    # Whether the widening or the reach also follows from other agents or the tenant's channels,
+    # which change without this version or the published one changing.
     depends_on_others: bool = False
 
     @cached_property
@@ -91,10 +93,25 @@ class AccessDiff:
         return any(c.widens for c in self.changes)
 
     @property
-    def widening_sha256(self) -> str:
-        """Names the widening lines an approver was shown, so a publish can tell whether they
-        still hold."""
-        return canonical_sha256(sorted([c.kind, c.what] for c in self.changes if c.widens))
+    def access_sha256(self) -> str:
+        """Names the widening lines and the reach an approver was shown, so a publish can tell
+        whether they still hold."""
+        lines = sorted([c.kind, c.what] for c in self.changes if c.widens)
+        return canonical_sha256([lines, self.reach_shown()])
+
+    def reach_shown(self) -> dict[str, Any] | None:
+        """``reach`` as plain values. The mapped channels count only for an agent that answers
+        in every other one."""
+        r = self.reach
+        if r is None:
+            return None
+        return {
+            "channels": sorted(r.channels),
+            "dm_everyone": r.dm_everyone,
+            "dm_user_groups": sorted(r.dm_user_groups),
+            "guests": r.guests,
+            "every_channel_except": sorted(r.mapped) if r.any_unmapped_channel else None,
+        }
 
 
 _DRIVE_KIND_LABELS = {

@@ -45,12 +45,12 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_in,
     csrf_token,
     fake_slack_for,
     post,
     using,
-    widening_shown,
 )
 
 UI = f"/ui/{TENANT}"
@@ -95,7 +95,7 @@ async def shown(h, action: str) -> dict[str, str]:
         "definition_sha256": record.definition_sha256,
         "widening": "yes",
         "reviewed_published": "none" if now is None else str(now.version),
-        "reviewed_widening": await widening_shown(h.plane),
+        "reviewed_access": await access_shown(h.plane),
     }
 
 

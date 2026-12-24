@@ -257,11 +257,11 @@ class ConsoleHarness:
         return client
 
 
-async def widening_shown(plane, version: int = 1, agent: str = "it-helper") -> str:
+async def access_shown(plane, version: int = 1, agent: str = "it-helper") -> str:
     """The digest an admin's version page carries now, or "none" for a missing version."""
     if await plane.get_version(TENANT, ROOT, agent, version) is None:
         return "none"
-    return (await plane.version_review(TENANT, ROOT, agent, version)).diff.widening_sha256
+    return (await plane.version_review(TENANT, ROOT, agent, version)).diff.access_sha256
 
 
 @asynccontextmanager

@@ -33,6 +33,7 @@ class AccessChange:
     kind: str
     what: str
     widens: bool
+    channel: str | None = None  # the channel a line is about, for showing it by name
 
     def text(self) -> str:
         return f"{self.kind}: {self.what}"
@@ -133,9 +134,9 @@ def diff_access(
                 changes.append(AccessChange("removed", f"action {service}: {spec.label}", False))
 
     for channel in sorted(set(new_audience.channels) - set(old_audience.channels)):
-        changes.append(AccessChange("added", f"channel {channel}", True))
+        changes.append(AccessChange("added", f"channel {channel}", True, channel))
     for channel in sorted(set(old_audience.channels) - set(new_audience.channels)):
-        changes.append(AccessChange("removed", f"channel {channel}", False))
+        changes.append(AccessChange("removed", f"channel {channel}", False, channel))
     if new_audience.any_unmapped_channel and not old_audience.any_unmapped_channel:
         changes.append(AccessChange("added", "every channel the tenant file does not map", True))
     dm_closed = not new_audience.dm_everyone and not new_audience.dm_user_groups

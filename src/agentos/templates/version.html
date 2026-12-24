@@ -2,6 +2,7 @@
 {% from "macros.html" import post_button, paused_channels, person, channel %}
 {% block title %}{{ record.agent_id }} v{{ record.version }}{% endblock %}
 {% block body %}
+{% macro change_what(c) %}{% if c.channel %}channel {{ channel(c.channel, ctx.names) }}{% else %}{{ c.what }}{% endif %}{% endmacro %}
 <p><a href="{{ base }}/agents">Agents</a> / <a href="{{ agent_url }}">{{ record.agent_id }}</a></p>
 <h1>{{ record.agent_id }} version {{ record.version }} <span class="status">{{ record.status }}</span></h1>
 <table>
@@ -30,7 +31,7 @@
       <input type="hidden" name="reviewed_published" value="{{ review.diff.published if review and review.diff else 'unknown' }}">
       {% if widens %}
       <div class="error"><strong>This version widens access.</strong>
-        <ul>{% for c in review.diff.changes if c.widens %}<li>{{ c.what }} ({{ c.kind }})</li>{% endfor %}</ul>
+        <ul>{% for c in review.diff.changes if c.widens %}<li>{{ change_what(c) }} ({{ c.kind }})</li>{% endfor %}</ul>
         <label><input type="checkbox" name="widening" value="yes"> I have seen what this version adds and approve it</label>
       </div>
       {% endif %}
@@ -139,7 +140,7 @@
 {% if review and review.diff and review.diff.changes %}
 <h2>Changes against the published version</h2>
 {% if not review.diff.baseline %}<p class="muted">Nothing is published yet, so all of it is new.</p>{% endif %}
-<ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ c.what }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
+<ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ change_what(c) }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
 {% if reports is not none %}
@@ -193,13 +194,13 @@
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <p><label for="case-question">Question</label><br>
-  <textarea id="case-question" name="question" rows="2"></textarea></p>
+  <textarea id="case-question" name="question" rows="2">{{ case_form.get("question", "") }}</textarea></p>
   <p><label for="case-expect">Expected behaviour</label>
   <select id="case-expect" name="expect">
     <option value="">choose later</option>
-    {% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}
+    {% for k in expect_kinds %}<option value="{{ k }}"{% if k == case_form.get("expect") %} selected{% endif %}>{{ expect_labels[k] }}</option>{% endfor %}
   </select>
-  <input type="text" name="target" placeholder="page, database, Drive file or folder ID, or agent ID">
+  <input type="text" name="target" value="{{ case_form.get("target", "") }}" placeholder="page, database, Drive file or folder ID, or agent ID">
   <button type="submit">Add case</button></p>
 </form>
 {{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}

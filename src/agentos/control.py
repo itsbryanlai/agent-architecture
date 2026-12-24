@@ -323,6 +323,11 @@ class Forbidden(Exception):
     """The actor's role does not allow the action."""
 
 
+class RoleForbidden(Forbidden):
+    """The actor's role is not one the action needs. The text names IDs for the API and the
+    log; the console says it in its own words."""
+
+
 @dataclass(frozen=True)
 class Principal:
     """Who is acting, resolved once per request by ``ControlPlane.principal``.
@@ -649,14 +654,14 @@ class ControlPlane:
     async def _principal(self, tenant_id: str, actor: Actor) -> Principal:
         if isinstance(actor, Principal):
             if actor.tenant_id != tenant_id:
-                raise Forbidden(f"'{actor.user_id}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor.user_id}' may not do this in tenant '{tenant_id}'")
             return actor
         return await self.principal(tenant_id, actor)
 
     async def _require(self, tenant_id: str, actor: Actor, *allowed: str) -> Principal:
         who = await self._principal(tenant_id, actor)
         if who.role not in allowed:
-            raise Forbidden(f"'{who.user_id}' may not do this in tenant '{tenant_id}'")
+            raise RoleForbidden(f"'{who.user_id}' may not do this in tenant '{tenant_id}'")
         return who
 
     async def _require_role(self, tenant_id: str, actor: Actor, *allowed: str) -> str:
@@ -2991,7 +2996,7 @@ class ControlPlane:
         async with self._uow.begin(tenant_id) as conn:
             # Under the tenant's lock: who may act, the count and the change are one decision.
             if await self._role(tenant_id, actor, configured, conn) != ADMIN:
-                raise Forbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
             current = await self._protected_member(tenant_id, user_id, configured, conn)
             if current.role == role:
                 raise MemberError(f"'{user_id}' already has the role {role}")
@@ -3015,7 +3020,7 @@ class ControlPlane:
         configured = await self._config_admins(tenant_id)
         async with self._uow.begin(tenant_id) as conn:
             if await self._role(tenant_id, actor, configured, conn) != ADMIN:
-                raise Forbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
             current = await self._protected_member(tenant_id, user_id, configured, conn)
             if current.role == ADMIN and await self._admin_count(tenant_id, configured, conn) <= 1:
                 raise Forbidden("the tenant's last admin cannot be removed")

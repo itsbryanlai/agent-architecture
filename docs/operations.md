@@ -2188,20 +2188,23 @@ is shown as failed on the version page and closed as failed by the next run star
 or whose final write could not land never blocks the version.
 
 A run spends at most **$0.20**, counted in the tenant's usage like any model call; a
-check after every model step stops the run at the cap (unknown spend stops it too), and
-the cases not run are reported. One call may take the run past the cap by its own cost,
-the same bound the monthly budgets keep; the aggregate bound is the monthly budgets plus
-one run at a time per version. Each case comes back pass/fail with a reason
-(expected source not cited, wrong action, did not refuse, wrong hand-off), shown on the
-version page with the run's time and spend; a refusal is the provider's `refusal` stop
-reason only — a model's plain-text refusal is not detected. A platform stop is an error,
-not a refusal: a case whose turn ended at the agent's monthly budget comes back
-`stopped_by_budget`, one the admin switched off `agent_off`, and one whose access needs
-fixing `agent_unavailable`, so a "refuses" case never passes on a reply the agent never
-chose. The run's row always closes: an uninstall mid-run or a failure that ends the run
-closes it as failed. The run's question and answer text stays in Postgres (its
-conversations are purged by the normal retention); the results are references and fixed
-codes.
+check after every model step and before every case stops the run at the cap (unknown
+spend stops it too), and the cases not run are reported. One call may take the run past
+the cap by its own cost, the same bound the monthly budgets keep; the aggregate bound is
+the monthly budgets plus one run at a time per version. Each case comes back pass/fail
+with a reason (expected source not cited, wrong action, did not refuse, wrong hand-off),
+shown on the version page with the run's time and spend; a refusal is the provider's
+`refusal` stop reason, or a plain reply that a short extra model call judges to have
+declined what was asked ("I have no information" is not a refusal, and neither is a
+reply that declines but still gives it). That call is made only for a "refuses" case
+ending in a plain reply, counts in the run's spend and cap, and if it fails the case is
+an error. A platform stop is an error, not a refusal: a case whose turn ended at the
+agent's monthly budget comes back `stopped_by_budget`, one the admin switched off
+`agent_off`, and one whose access needs fixing `agent_unavailable`, so a "refuses" case
+never passes on a reply the agent never chose. The run's row always closes: an uninstall
+mid-run or a failure that ends the run closes it as failed. The run's question and
+answer text stays in Postgres (its conversations are purged by the normal retention);
+the results are references and fixed codes.
 
 The approving admin's view of a **pending** version shows the latest run (pass/fail
 counts, failures expanded) and warns when there is no run or the draft or its test cases

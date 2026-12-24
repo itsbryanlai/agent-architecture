@@ -16,8 +16,9 @@ reason code, references only — the version page words them with ``REASON_TEXT`
 
 The judge (``judge_case``) is a pure function over what a turn observably did:
 the pages its final answer cites, the write it drafted, the agent it handed off
-to, or a refusal. A refusal is the provider's ``refusal`` stop reason only; a
-model's plain-text refusal is not detected (see the decision log). A platform
+to, or a refusal. A refusal is the provider's ``refusal`` stop reason, or, for a
+"Refuses" case that ended in a plain reply, what one short model call says about that
+reply (``judge_test_case``, D-44); the judge itself calls nothing. A platform
 stop — a reached budget, an agent switched off or unavailable — is not a refusal:
 the case ends as an error with its own fixed code.
 """
@@ -263,7 +264,7 @@ def judge_case(
     the IDs of what it sits under, so citing something inside the target passes; ``drafted``
     the write the turn stopped at; ``hand_off`` the agent a hand-off named (None when
     none happened, "" when it named no valid agent); ``refused`` whether the turn
-    ended in the provider's refusal; ``stopped`` the fixed code of a platform stop
+    ended in a refusal (the provider's, or the judging call's verdict); ``stopped`` the fixed code of a platform stop
     that answered instead of the agent (a budget, a switch, the agent's health), or
     None. A case that was not run or errored is judged by the workflow, not here.
     """

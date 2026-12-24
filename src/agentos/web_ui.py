@@ -82,6 +82,7 @@ from agentos.slack_install import (
 from agentos.slack_install import (
     authorize_url as install_authorize_url,
 )
+from agentos.slack_names import PageNames
 from agentos.slack_signin import (
     CALLBACK_PATH,
     LOGIN_COOKIE,
@@ -289,6 +290,7 @@ class Ctx:
     plane: ControlPlane
     config_admins: tuple[str, ...]
     now: datetime
+    names: PageNames
     form: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -493,7 +495,13 @@ class WebUI:
             plane=deps.plane,
             config_admins=config.admins,
             now=deps.console.clock(),
+            names=deps.plane.page_names(tenant_id),
         )
+        # The header names the signed-in user. A form post asks Slack nothing for it.
+        if post:
+            ctx.names.recall([ctx.user_id])
+        else:
+            await ctx.names.resolve(users=[ctx.user_id])
         if post:
             form = await self.read_form(request, session.csrf_secret, ctx)
             if isinstance(form, Response):
@@ -750,6 +758,7 @@ class WebUI:
         notice: str | None = None,
     ) -> Response:
         agents = await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)
+        await ctx.names.resolve(users=[a.created_by for a in agents])
         return _page(
             "agents.html",
             status,
@@ -804,6 +813,11 @@ class WebUI:
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
         can_edit = self.can_edit(ctx, owner)
+        paused = await self.paused_of(ctx, agent_id) if can_edit else []
+        await ctx.names.resolve(
+            users=[u for v in versions for u in (v.created_by, v.submitted_by, v.approved_by)],
+            channels=[v.pause.channel for v in paused],
+        )
         return _page(
             "agent.html",
             status,
@@ -814,7 +828,7 @@ class WebUI:
             writes_off=switches.writes.off,
             versions=versions,
             can_edit=can_edit,
-            paused=await self.paused_of(ctx, agent_id) if can_edit else [],
+            paused=paused,
             error=error,
             notice=notice,
             base=self.base(ctx),
@@ -941,6 +955,16 @@ class WebUI:
             drive_configured, drive_connected = await ctx.plane.drive_connection_state(
                 ctx.tenant_id, ctx.principal
             )
+        paused = await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else []
+        run = run_review.run if run_review else None
+        await ctx.names.resolve(
+            users=[record.created_by, record.submitted_by, record.approved_by]
+            + ([run.started_by] if run else [])
+            + [pick.picked_by for pick in (review.picks.values() if review else [])],
+            channels=[*audience.effective.channels]
+            + [p.place for p in (audience.summary.places if audience.summary else [])]
+            + [v.pause.channel for v in paused],
+        )
         return _page(
             "version.html",
             status,
@@ -957,7 +981,7 @@ class WebUI:
             widens=bool(review and review.diff and review.diff.widens),
             picker_enabled=picker is not None,
             creator_consented=creator_consented,
-            paused=await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else [],
+            paused=paused,
             definition=text if text is not None else definition_text(record.definition),
             editor=editor,
             is_draft=record.status == "draft",
@@ -1709,6 +1733,9 @@ class WebUI:
 
     async def members(self, request: Request, ctx: Ctx) -> Response:
         rows = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
+        await ctx.names.resolve(
+            users=[*ctx.config_admins, *(u for m in rows for u in (m.user_id, m.added_by))]
+        )
         return _page(
             "members.html",
             ctx=ctx,
@@ -1747,6 +1774,9 @@ class WebUI:
             ctx.tenant_id, ctx.user_id, AUDIT_PAGE, before_seq=before
         )
         older = events[-1].seq if len(events) == AUDIT_PAGE else None
+        await ctx.names.resolve(
+            users=[u for e in events for u in (e.requester_user_id, e.approver_user_id)]
+        )
         return _page("audit.html", ctx=ctx, events=events, older=older, base=self.base(ctx))
 
     async def usage(self, request: Request, ctx: Ctx) -> Response:
@@ -1789,11 +1819,14 @@ class WebUI:
         """The kill switches, for admins. A creator reads an agent's state on its own page."""
         if not ctx.is_admin:
             raise Forbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
+        view = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        lines = [view.all_agents, view.writes, *view.connectors, *view.agents]
+        await ctx.names.resolve(users=[x.switch.turned_off_by for x in lines if x.off])
         return _page(
             "switches.html",
             status,
             ctx=ctx,
-            view=await ctx.plane.switches(ctx.tenant_id, ctx.principal),
+            view=view,
             needs_confirm=CONFIRMED_SWITCHES,
             error=error,
             notice=self.notice(request),
@@ -1846,6 +1879,7 @@ class WebUI:
     ) -> Response:
         """The admin settings page. ``webhook_token`` is shown once, after a reveal."""
         view = await ctx.plane.tenant_settings(ctx.tenant_id, ctx.principal)
+        await ctx.names.resolve(users=[view.notion_connected_by])
         return _page(
             "settings.html",
             status,

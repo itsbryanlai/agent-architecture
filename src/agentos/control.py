@@ -262,6 +262,7 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
+from agentos.slack_names import LOOKUP_SECONDS, PageNames, SlackNames
 from agentos.switches import (
     CONNECTORS,
     DRIVE,
@@ -402,8 +403,7 @@ class TenantSettingsView:
     ``published`` are the agents a default or a channel may name. ``slack_channels`` is
     None when Slack could not be read (``slack_problem`` says why); the page still renders.
     ``notion_connected_by``/``at`` come from the tenant's newest ``connector`` connect
-    event; ``notion_connected_by_name`` is that user's Slack name, None when Slack could
-    not say. ``notion_env_var`` names the environment variable in use when no credential
+    event. ``notion_env_var`` names the environment variable in use when no credential
     is connected; None when Notion is connected or the tenant has no token at all.
     ``health`` holds the worker's last check of each published agent, by agent ID.
     ``approvals`` holds, for each low-risk action by name, its manifest label and the tenant's
@@ -426,7 +426,6 @@ class TenantSettingsView:
     notion_workspace_id: str | None = None
     notion_workspace_name: str | None = None
     notion_connected_by: str | None = None
-    notion_connected_by_name: str | None = None
     notion_connected_at: datetime | None = None
     notion_env_var: str | None = None
     webhook_state: str | None = None
@@ -550,6 +549,7 @@ class ControlPlane:
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
         connector_health: ConnectorHealthChecker | None = None,
+        name_lookup_seconds: float = LOOKUP_SECONDS,
     ):
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
         self._policies = InMemoryApprovalPolicyStore() if policies is None else policies
@@ -576,6 +576,8 @@ class ControlPlane:
         self._tenant_store = tenant_store
         self._webhook_tokens = webhook_tokens
         self._slack_for = slack_for
+        # Names for the console's pages; without a Slack client they show IDs.
+        self._names = SlackNames(slack_for, clock, name_lookup_seconds)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -608,6 +610,11 @@ class ControlPlane:
             if unit_of_work is None
             else unit_of_work
         )
+
+    def page_names(self, tenant_id: str) -> PageNames:
+        """Slack names for one page of the console. Display only: it grants nothing, and
+        the caller shows them only beside what the reader's role already let it read."""
+        return self._names.page(tenant_id)
 
     # --- roles ---------------------------------------------------------------
 
@@ -2136,13 +2143,6 @@ class ControlPlane:
                 event = await self._audit.latest(tenant_id, "connector", "connect")
                 if event is not None:
                     connected_by, connected_at = event.requester_user_id, event.at
-        connected_by_name: str | None = None
-        if connected_by and slack is not None:
-            # A read for this view only; the ID stays on the page when Slack cannot say.
-            try:
-                connected_by_name = (await slack.user_info(connected_by)).display_name or None
-            except SlackLookupError:
-                pass
         env_var = config.secrets.notion_token_env
         notion_env_var = None if connected or not read_secret(env_var) else env_var
         webhook_state = (
@@ -2213,7 +2213,6 @@ class ControlPlane:
             notion_workspace_id=config.notion_workspace_id,
             notion_workspace_name=config.notion_workspace_name,
             notion_connected_by=connected_by,
-            notion_connected_by_name=connected_by_name,
             notion_connected_at=connected_at,
             notion_env_var=notion_env_var,
             webhook_state=webhook_state,

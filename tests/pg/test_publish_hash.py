@@ -93,7 +93,7 @@ def test_the_hash_changes_only_at_submit_and_withdraw(
 # --- the migration over rows ---------------------------------------------------------------
 
 
-def database_at_016(databases: Databases) -> tuple[TestDatabase, dict]:
+def database_at(databases: Databases, last: str) -> tuple[TestDatabase, dict]:
     migrate = load_migrate()
     database = databases.create()
     database.execute_file(
@@ -101,9 +101,7 @@ def database_at_016(databases: Databases) -> tuple[TestDatabase, dict]:
     )
     files = migrate.migration_files()
     with database.owner() as conn:
-        migrate.migrate(
-            conn, {v: p for v, p in files.items() if v <= "016"}, log=lambda _line: None
-        )
+        migrate.migrate(conn, {v: p for v, p in files.items() if v <= last}, log=lambda _line: None)
     return database, files
 
 
@@ -111,7 +109,7 @@ def test_migrate_applies_017_over_rows_and_backfills_them(databases: Databases):
     """Fails if 017 cannot run over existing versions, leaves one without a hash, hashes a
     draft, or leaves the immutability trigger off."""
     migrate = load_migrate()
-    database, files = database_at_016(databases)
+    database, files = database_at(databases, "016")
     with database.owner() as conn:
         conn.execute("INSERT INTO agents VALUES ('t', 'aa', 'u', now())")
         for version, status in enumerate(("draft", "pending", "published", "superseded"), 1):
@@ -294,3 +292,18 @@ async def test_two_admins_demoting_each_other_leave_one_in_postgres(pool, tenant
     assert sum(isinstance(r, Forbidden) for r in results) == 1
     rows = await PostgresMemberStore(pool).list_members(tenant)
     assert [m.role for m in rows].count("admin") == 1
+
+
+def test_migrate_applies_046_over_published_rows(databases: Databases):
+    """Fails if 046 cannot run over published versions, leaves one without a change time, or
+    leaves the immutability trigger off."""
+    migrate = load_migrate()
+    database, files = database_at(databases, "045")
+    with database.owner() as conn:
+        seed_version(conn, "t", "aa", "published")
+        applied = migrate.migrate(conn, files, log=lambda _line: None)
+        assert applied == [v for v in EXPECTED_VERSIONS if v >= "046"]
+        kept = conn.execute("SELECT changed_at = created_at FROM agent_versions").fetchall()
+        assert kept == [(True,)]
+        with pytest.raises(errors.RaiseException):
+            conn.execute("UPDATE agent_versions SET changed_at = now()")

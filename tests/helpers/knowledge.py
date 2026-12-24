@@ -1,6 +1,12 @@
 """Helpers that index a fake Notion tree and run knowledge-search conversations."""
 
-from temporalio.client import ScheduleAlreadyRunningError
+from temporalio.client import (
+    ScheduleAlreadyRunningError,
+    WorkflowExecutionStatus,
+    WorkflowFailureError,
+)
+from temporalio.exceptions import ApplicationError
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
@@ -134,6 +140,47 @@ class FakeScheduleHandle:
     async def delete(self):
         del self.client.schedules[self.id]
         self.client.log.append(("delete", self.id))
+
+
+class FakeRunClient:
+    """Temporal's side of the reading step: a start of a running ID reuses that run (as
+    ``USE_EXISTING`` does), and a test says how each run ends."""
+
+    def __init__(self):
+        self.started: list[str] = []
+        self.runs: dict[str, tuple[WorkflowExecutionStatus, object]] = {}
+
+    async def start_workflow(self, _run, *, args, id, task_queue, id_conflict_policy):
+        running = WorkflowExecutionStatus.RUNNING
+        if self.runs.get(id, (None, None))[0] != running:
+            self.runs[id] = (running, None)
+            self.started.append(id)
+
+    def end(self, workflow_id, status, outcome=None):
+        self.runs[workflow_id] = (status, outcome)
+
+    def get_workflow_handle(self, workflow_id):
+        return FakeRunHandle(self, workflow_id)
+
+    def get_workflow_handle_for(self, _run, workflow_id, run_id=None):
+        return FakeRunHandle(self, workflow_id)
+
+
+class FakeRunHandle:
+    def __init__(self, client, workflow_id):
+        self.client, self.id = client, workflow_id
+
+    async def describe(self):
+        if self.id not in self.client.runs:
+            raise RPCError("workflow not found", RPCStatusCode.NOT_FOUND, b"")
+        status = self.client.runs[self.id][0]
+        return type("Description", (), {"status": status, "run_id": "r1"})()
+
+    async def result(self):
+        status, outcome = self.client.runs[self.id]
+        if status == WorkflowExecutionStatus.FAILED:
+            raise WorkflowFailureError(cause=ApplicationError("no text", type=outcome))
+        return outcome
 
 
 class FakeScheduleClient:

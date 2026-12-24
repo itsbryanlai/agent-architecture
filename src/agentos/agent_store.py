@@ -71,6 +71,7 @@ from agentos.config import (
     check_front_doors,
     parse_agent,
 )
+from agentos.connectors.notion import normalize_id
 from agentos.models import AuditEvent
 from agentos.stores import joined_transaction, tenant_transaction
 
@@ -120,6 +121,7 @@ class AgentVersionRecord:
     approved_by: str | None = None
     published_at: datetime | None = None
     definition_sha256: str | None = None  # set by submit; None while a draft
+    changed_at: datetime | None = None  # last definition change, submit or withdraw
 
     def agent(self) -> AgentVersion:
         """The definition parsed and validated like a YAML agent block.
@@ -178,6 +180,17 @@ class AgentStore(Protocol):
 
     async def versions(self, tenant_id: str, agent_id: str) -> list[AgentVersionRecord]:
         """Every version of one agent, newest first."""
+        ...
+
+    async def open_versions(self, tenant_id: str, since: datetime) -> list[AgentVersionRecord]:
+        """Every draft or pending version of the tenant changed at or after ``since``."""
+        ...
+
+    async def touch_open_versions(
+        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+    ) -> None:
+        """Set ``changed_at`` on the agent's draft and pending versions that grant one of
+        these Notion pages (normalised IDs). Nothing else of a version changes."""
         ...
 
     async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None: ...
@@ -325,6 +338,10 @@ def _validated(agent_id: str, definition: dict[str, Any]) -> dict[str, Any]:
     return stored
 
 
+def _grants_a_page(record: AgentVersionRecord, page_ids: set[str]) -> bool:
+    return any(normalize_id(g.id) in page_ids for g in record.agent().grants.notion_pages)
+
+
 def _stale(agent_id: str, version: int, published: int) -> AgentStoreError:
     return AgentStoreError(
         f"agent '{agent_id}' version {version} is older than the published version "
@@ -353,7 +370,7 @@ def _wrong_status(agent_id: str, version: int, status: str, wanted: str) -> Agen
 
 _COLUMNS = (
     "tenant_id, agent_id, version, status, definition, created_by, created_at, "
-    "submitted_by, submitted_at, approved_by, published_at, definition_sha256"
+    "submitted_by, submitted_at, approved_by, published_at, definition_sha256, changed_at"
 )
 _COLUMN_NAMES = [c.strip() for c in _COLUMNS.split(",")]
 _AGENT_COLUMNS = "tenant_id, agent_id, created_by, created_at"
@@ -425,6 +442,41 @@ class PostgresAgentStore:
                 (tenant_id, agent_id),
             )
             return [_record(row) for row in await cur.fetchall()]
+
+    async def open_versions(self, tenant_id: str, since: datetime) -> list[AgentVersionRecord]:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_COLUMNS} FROM agent_versions
+                WHERE tenant_id = %s AND status IN ('draft', 'pending') AND changed_at >= %s
+                ORDER BY agent_id, version
+                """,
+                (tenant_id, since),
+            )
+            return [_record(row) for row in await cur.fetchall()]
+
+    async def touch_open_versions(
+        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+    ) -> None:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            await self._lock(db, tenant_id)
+            cur = await db.execute(
+                f"""
+                SELECT {_COLUMNS} FROM agent_versions
+                WHERE tenant_id = %s AND agent_id = %s AND status IN ('draft', 'pending')
+                """,
+                (tenant_id, agent_id),
+            )
+            for record in [_record(row) for row in await cur.fetchall()]:
+                if _grants_a_page(record, page_ids):
+                    await db.execute(
+                        """
+                        UPDATE agent_versions SET changed_at = now()
+                        WHERE tenant_id = %s AND agent_id = %s AND version = %s
+                          AND status IN ('draft', 'pending')
+                        """,
+                        (tenant_id, agent_id, record.version),
+                    )
 
     async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -530,7 +582,7 @@ class PostgresAgentStore:
             await self._lock(db, tenant_id)
             cur = await db.execute(
                 f"""
-                UPDATE agent_versions SET definition = %s
+                UPDATE agent_versions SET definition = %s, changed_at = now()
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'draft'
                 RETURNING {_COLUMNS}
                 """,
@@ -570,7 +622,7 @@ class PostgresAgentStore:
             cur = await db.execute(
                 f"""
                 UPDATE agent_versions
-                SET status = 'pending', submitted_by = %s, submitted_at = now(),
+                SET status = 'pending', submitted_by = %s, submitted_at = now(), changed_at = now(),
                     definition_sha256 = %s
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'draft'
                   AND definition = %s
@@ -594,7 +646,8 @@ class PostgresAgentStore:
             await self._lock(db, tenant_id)
             cur = await db.execute(
                 f"""
-                UPDATE agent_versions SET status = 'draft', definition_sha256 = NULL
+                UPDATE agent_versions
+                SET status = 'draft', definition_sha256 = NULL, changed_at = now()
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'pending'
                 RETURNING {_COLUMNS}
                 """,
@@ -855,6 +908,22 @@ class InMemoryAgentStore:
     async def versions(self, tenant_id: str, agent_id: str) -> list[AgentVersionRecord]:
         return sorted(self._rows(tenant_id, agent_id), key=lambda r: -r.version)
 
+    async def open_versions(self, tenant_id: str, since: datetime) -> list[AgentVersionRecord]:
+        return [
+            row
+            for (tenant, _), rows in sorted(self._agents.items())
+            if tenant == tenant_id
+            for row in sorted(rows, key=lambda r: r.version)
+            if row.status in (DRAFT, PENDING) and row.changed_at and row.changed_at >= since
+        ]
+
+    async def touch_open_versions(
+        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+    ) -> None:
+        for row in list(self._rows(tenant_id, agent_id)):
+            if row.status in (DRAFT, PENDING) and _grants_a_page(row, page_ids):
+                self._set(row, changed_at=datetime.now(UTC))
+
     async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
         rows = self._rows(tenant_id, agent_id)
         if not rows:
@@ -873,6 +942,7 @@ class InMemoryAgentStore:
         self, tenant_id: str, agent_id: str, definition: dict[str, Any], created_by: str
     ) -> AgentVersionRecord:
         rows = self._agents[(tenant_id, agent_id)]
+        now = datetime.now(UTC)
         row = AgentVersionRecord(
             tenant_id,
             agent_id,
@@ -880,7 +950,8 @@ class InMemoryAgentStore:
             DRAFT,
             _without_version(definition),
             created_by,
-            datetime.now(UTC),
+            now,
+            changed_at=now,
         )
         rows.append(row)
         return row
@@ -928,7 +999,7 @@ class InMemoryAgentStore:
         row = self._find(tenant_id, agent_id, version)
         if row.status != DRAFT:
             raise _wrong_status(agent_id, version, row.status, DRAFT)
-        return self._set(row, definition=stored)
+        return self._set(row, definition=stored, changed_at=datetime.now(UTC))
 
     async def update_draft(
         self,
@@ -953,6 +1024,7 @@ class InMemoryAgentStore:
             submitted_by=submitted_by,
             submitted_at=datetime.now(UTC),
             definition_sha256=canonical_sha256(row.definition),
+            changed_at=datetime.now(UTC),
         )
 
     async def withdraw(
@@ -961,7 +1033,7 @@ class InMemoryAgentStore:
         row = self._find(tenant_id, agent_id, version)
         if row.status != PENDING:
             raise _wrong_status(agent_id, version, row.status, PENDING)
-        return self._set(row, status=DRAFT, definition_sha256=None)
+        return self._set(row, status=DRAFT, definition_sha256=None, changed_at=datetime.now(UTC))
 
     async def publish(
         self,

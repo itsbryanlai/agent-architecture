@@ -109,11 +109,20 @@
   {% elif not drive_connected %}
 <p class="muted">Google Drive is not connected. <a href="{{ base }}/settings">Connect it in Settings</a>, then share folders and files with the workspace's Drive address.</p>
   {% else %}
-<p class="muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before it reads it.</p>
+<p class="muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before anyone can use content through it.</p>
     {% if is_draft %}
 <div class="actions"><a href="{{ version_url }}/drive/pick"><button type="button">Choose from Google Drive</button></a> <a href="{{ version_url }}/drive/pick/template"><button type="button">Choose a template</button></a> <a href="{{ version_url }}/drive/pick/section"><button type="button">Choose a section</button></a></div>
     {% endif %}
   {% endif %}
+{% endif %}
+
+{% if reading %}
+<h2>Reading</h2>
+<table>
+  {% for label, line in reading %}
+  <tr><th>{{ label }}</th><td>{{ line }}</td></tr>
+  {% endfor %}
+</table>
 {% endif %}
 
 <h2>What this agent may do</h2>

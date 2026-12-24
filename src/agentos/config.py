@@ -688,9 +688,10 @@ _MARKER_SIGNATURE = re.compile(
     r"TITLE|SUBTITLE|HEADING_[1-6]|NORMAL_TEXT:(bold|underline|caps)(\+(bold|underline|caps)){0,2}"
 )
 DRIVE_GRANT_KINDS = ("folder", "file", "shared_drive", "sheet", "template", "section")
-# A Drive file, folder or shared-drive ID: letters, digits, - and _, at least 10 of them.
+# A Drive file, folder or shared-drive ID: letters, digits, - and _, 10 to 128 of them (real
+# ones are under 50; the bound keeps the workflow and schedule IDs built from one short).
 # The connector's link parser uses the same shape, so a grant and a resolved link agree.
-DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,}")
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,128}")
 # A sheet grant's header row is bounded so the approval card (Slack section fields) and
 # the Edit form (Slack modal blocks) always fit: at most 50 columns, each name at most 200
 # characters. The submit step refuses a wider header rather than store a card Slack rejects.
@@ -830,9 +831,7 @@ def _parse_drive_grant(agent_id: str, raw: dict[str, Any], kind: str, index: int
     _mapping(where, raw, _DRIVE_ITEM_KEYS)
     grant_id = _text(where, "id", _require(raw, "id", where))
     if not DRIVE_ID.fullmatch(grant_id):
-        raise ConfigError(
-            f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 or more)"
-        )
+        raise ConfigError(f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 to 128)")
     return DriveGrant(
         id=grant_id,
         name=_text(where, "name", _require(raw, "name", where)),
@@ -845,9 +844,7 @@ def _parse_drive_sheet(agent_id: str, raw: dict[str, Any], index: int = 0) -> Dr
     _mapping(where, raw, _DRIVE_SHEET_KEYS)
     grant_id = _text(where, "id", _require(raw, "id", where))
     if not DRIVE_ID.fullmatch(grant_id):
-        raise ConfigError(
-            f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 or more)"
-        )
+        raise ConfigError(f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 to 128)")
     columns_raw = raw.get("columns")
     columns: tuple[str, ...] = ()
     if columns_raw is not None:
@@ -884,13 +881,11 @@ def _parse_drive_template(agent_id: str, raw: dict[str, Any], index: int = 0) ->
     _mapping(where, raw, _DRIVE_TEMPLATE_KEYS)
     grant_id = _text(where, "id", _require(raw, "id", where))
     if not DRIVE_ID.fullmatch(grant_id):
-        raise ConfigError(
-            f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 or more)"
-        )
+        raise ConfigError(f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 to 128)")
     folder_id = _text(where, "folder_id", _require(raw, "folder_id", where))
     if not DRIVE_ID.fullmatch(folder_id):
         raise ConfigError(
-            f"{where}: 'folder_id' must be a Drive ID (letters, digits, - and _, 10 or more)"
+            f"{where}: 'folder_id' must be a Drive ID (letters, digits, - and _, 10 to 128)"
         )
     blanks_raw = raw.get("blanks")
     blanks: tuple[str, ...] = ()
@@ -911,7 +906,7 @@ def _parse_drive_template(agent_id: str, raw: dict[str, Any], index: int = 0) ->
         raise ConfigError(f"{where}: 'drive_id' must be text")
     if drive_id and not DRIVE_ID.fullmatch(drive_id):
         raise ConfigError(
-            f"{where}: 'drive_id' must be a Drive ID (letters, digits, - and _, 10 or more)"
+            f"{where}: 'drive_id' must be a Drive ID (letters, digits, - and _, 10 to 128)"
         )
     return DriveGrant(
         id=grant_id,
@@ -928,13 +923,11 @@ def _parse_drive_section(agent_id: str, raw: dict[str, Any], index: int = 0) -> 
     _mapping(where, raw, _DRIVE_SECTION_KEYS)
     grant_id = _text(where, "id", _require(raw, "id", where))
     if not DRIVE_ID.fullmatch(grant_id):
-        raise ConfigError(
-            f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 or more)"
-        )
+        raise ConfigError(f"{where}: 'id' must be a Drive ID (letters, digits, - and _, 10 to 128)")
     doc_id = _text(where, "doc_id", _require(raw, "doc_id", where))
     if not DRIVE_ID.fullmatch(doc_id):
         raise ConfigError(
-            f"{where}: 'doc_id' must be a Drive ID (letters, digits, - and _, 10 or more)"
+            f"{where}: 'doc_id' must be a Drive ID (letters, digits, - and _, 10 to 128)"
         )
     if doc_id != grant_id:
         raise ConfigError(f"{where}: 'doc_id' must be the same Doc as 'id'")

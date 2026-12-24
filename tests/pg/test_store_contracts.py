@@ -66,6 +66,13 @@ from agentos.feedback import (
 )
 from agentos.gateway.app import create_app
 from agentos.grant_picks import InMemoryGrantPickStore, PickedObject, PostgresGrantPickStore
+from agentos.knowledge.reads import (
+    FAILED,
+    READING,
+    InMemoryKnowledgeReadStore,
+    KnowledgeRead,
+    PostgresKnowledgeReadStore,
+)
 from agentos.members import (
     InMemoryMemberStore,
     MemberError,
@@ -414,6 +421,8 @@ async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refr
     assert mine[plain].picked_at == NOW + timedelta(days=1)
     assert await picks.for_agent(tenant, "bb") == {}
     assert await picks.for_agent(other_tenant, "aa") == {}
+    assert await picks.for_tenant(tenant) == {"aa": {plain}}
+    assert await picks.for_tenant(other_tenant) == {}
 
 
 # --- creator access -------------------------------------------------------------------
@@ -977,3 +986,97 @@ async def test_a_run_is_started_finished_and_the_newest_is_read_back(test_sets, 
     assert (await test_sets.latest_run(tenant, "aa", 1)).run_id == "r2"
     assert await test_sets.latest_run(tenant, "aa", 2) is None
     assert await test_sets.get_run(tenant, "gone") is None
+
+
+# --- knowledge reads and the versions read for ---------------------------------------
+
+
+async def test_a_read_row_is_replaced_recovered_once_ended_and_deleted_per_tenant(
+    store_pool, tenant: str, other_tenant: str
+):
+    """Fails if a second put adds a row, a recovery changes a row that did not fail, a
+    delete or a list crosses tenants, or a field is not read back."""
+    reads = twin(store_pool, InMemoryKnowledgeReadStore, PostgresKnowledgeReadStore)
+    going = KnowledgeRead(tenant, "s1", "notion", READING, NOW)
+    await reads.put(going)
+    await reads.put(KnowledgeRead(tenant, "s2", "drive", READING, NOW))
+    failed = KnowledgeRead(tenant, "s2", "drive", FAILED, NOW, NOW, 2, "ConnectorOff")
+    await reads.put(failed)
+    await reads.put(dataclasses.replace(going, tenant_id=other_tenant))
+    assert await reads.all(tenant) == {"s1": going, "s2": failed}
+
+    partly = KnowledgeRead(tenant, "s3", "drive", "done", NOW, NOW, 1)
+    await reads.put(partly)
+
+    later = NOW + timedelta(hours=1)
+    await reads.recovered(tenant, "s1", later)
+    await reads.recovered(tenant, "s2", later)
+    await reads.recovered(tenant, "s3", later, clean=False)
+    assert (await reads.all(tenant))["s1"] == going
+    assert (await reads.all(tenant))["s3"] == partly
+    await reads.recovered(tenant, "s3", later)
+    await reads.delete(tenant, "s1")
+
+    assert await reads.all(tenant) == {
+        "s2": KnowledgeRead(tenant, "s2", "drive", "done", NOW, later),
+        "s3": KnowledgeRead(tenant, "s3", "drive", "done", NOW, later),
+    }
+    assert list(await reads.all(other_tenant)) == ["s1"]
+
+
+async def test_a_pick_touches_only_the_open_versions_that_grant_the_page(store_pool, tenant: str):
+    """Fails if choosing a page moves no change time on a draft or pending version granting
+    it, or moves one on a version that does not grant it, a published one or another agent's."""
+    agents = twin(store_pool, InMemoryAgentStore, PostgresAgentStore)
+    page = "a" * 32
+    granting = helper_block()
+    granting["grants"]["notion"]["pages"] = [{"id": page, "name": "Wiki"}]
+    await agents.create_agent(tenant, "aa", granting, "u")
+    await agents.submit(tenant, "aa", 1, "u")
+    await agents.publish(tenant, "aa", 1, "admin")
+    await agents.create_draft(tenant, "aa", "u")
+    await agents.submit(tenant, "aa", 2, "u")
+    await agents.create_draft(tenant, "aa", "u")
+    await agents.create_draft(tenant, "aa", "u")
+    await agents.replace_draft(tenant, "aa", 4, helper_block())
+    await agents.create_agent(tenant, "bb", granting, "u")
+
+    async def changed() -> dict:
+        rows = await agents.versions(tenant, "aa") + await agents.versions(tenant, "bb")
+        return {(r.agent_id, r.version): r.changed_at for r in rows}
+
+    before = await changed()
+    await agents.touch_open_versions(tenant, "aa", {page})
+    after = await changed()
+
+    assert {key for key in after if after[key] != before[key]} == {("aa", 2), ("aa", 3)}
+
+
+async def test_open_versions_are_the_drafts_and_pending_versions_changed_since(
+    store_pool, tenant: str, other_tenant: str
+):
+    """Fails if a published or another tenant's version is listed as open, an unchanged one
+    past the cut-off is, or an edit, submit or withdraw does not move the change time."""
+    agents = twin(store_pool, InMemoryAgentStore, PostgresAgentStore)
+    await agents.create_agent(tenant, "aa", helper_block(), "u")
+    await agents.create_agent(tenant, "bb", helper_block(), "u")
+    await agents.create_agent(other_tenant, "cc", helper_block(), "u")
+    await agents.submit(tenant, "bb", 1, "u")
+    await agents.publish(tenant, "bb", 1, "admin")
+    since = datetime(2000, 1, 1, tzinfo=UTC)
+
+    async def changed() -> datetime:
+        [record] = await agents.open_versions(tenant, since)
+        assert (record.agent_id, record.version) == ("aa", 1)
+        return record.changed_at
+
+    created = await changed()
+    await agents.replace_draft(tenant, "aa", 1, helper_block())
+    edited = await changed()
+    await agents.submit(tenant, "aa", 1, "u")
+    submitted = await changed()
+    await agents.withdraw(tenant, "aa", 1)
+    withdrawn = await changed()
+
+    assert created < edited < submitted < withdrawn
+    assert await agents.open_versions(tenant, withdrawn + timedelta(seconds=1)) == []

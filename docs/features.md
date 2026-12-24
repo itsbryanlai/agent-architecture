@@ -32,13 +32,13 @@ Employees never open a console. They send the app a direct message, or @mention 
 
 ## What an agent can read
 
-An agent reads only what its creator gave it and an admin approved, whoever is asking.
+A published agent answers only from what its creator gave it and an admin approved, whoever is asking. Content is read as soon as it is chosen, so a draft's test run can use it before approval.
 
 | Source | What it reads | How fresh |
 |---|---|---|
-| Notion pages | A page and everything under it, including database rows | Nightly, or within about 30 seconds of an edit when the Notion webhook is set up |
+| Notion pages | A page and everything under it, including database rows | Read when chosen; then nightly, or within about 30 seconds of an edit when the Notion webhook is set up |
 | Notion databases | Searches items, and lists the asker's own | Live |
-| Google Drive | Docs and Slides as text, Sheets as tables: one file, a folder and everything in it, or a whole shared drive | Nightly |
+| Google Drive | Docs and Slides as text, Sheets as tables: one file, a folder and everything in it, or a whole shared drive | Read when chosen; then nightly |
 
 - Every page or file is checked again before it is cited. One that was deleted, moved out or unshared is left out at once.
 - Other file types, such as PDFs and Word files, are skipped.

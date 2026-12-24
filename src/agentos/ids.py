@@ -158,9 +158,11 @@ def audit_approval_closed_key(task: str, nonce: str) -> str:
     return f"{task}:audit:approval-closed:{nonce}"
 
 
-def audit_write_key(idem_key: str, outcome: str) -> str:
-    """``idem_key`` is the write's idempotency key, ``{task_id}:create`` or ``:comment``."""
-    return f"{idem_key}:audit:write:{outcome}"
+def audit_write_key(idem_key: str, outcome: str, nonce: str = "") -> str:
+    """``idem_key`` is the write's idempotency key, ``{task_id}:create`` or ``:comment``.
+    ``nonce`` names the approval, for a refusal that can happen once per approval."""
+    key = f"{idem_key}:audit:write:{outcome}"
+    return f"{key}:{nonce}" if nonce else key
 
 
 def audit_control_key(tenant: str, kind: str, nonce: str) -> str:

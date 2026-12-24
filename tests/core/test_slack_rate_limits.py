@@ -25,6 +25,11 @@ from agentos.slack_client import (
     SlackLookupError,
     post_metadata,
 )
+from agentos.slack_directory import (
+    HEARTBEAT_SECONDS,
+    InMemorySlackDirectoryStore,
+    SlackDirectoryActivities,
+)
 from agentos.stores import (
     InMemoryHistoryStore,
     InMemoryIdempotencyStore,
@@ -32,7 +37,7 @@ from agentos.stores import (
     InMemoryToolOutputStore,
 )
 from agentos.tenants import TenantRegistry, runtime_for
-from tests.conftest import ALICE, TENANT, make_fake_notion
+from tests.conftest import ALICE, TEAM, TENANT, make_fake_notion
 from tests.helpers.audience import THREAD, tenant_dict
 
 
@@ -157,6 +162,109 @@ async def test_workspace_read_waits_out_rate_limits_and_finishes(serve, no_waiti
 
     assert [u.id for u in users] == ["U1", "U2", "U3"]
     assert len(no_waiting) == 2 and all(7 <= w < 8 for w in no_waiting)
+
+
+async def test_five_thousand_people_are_stored_at_slacks_pace(serve, no_waiting):
+    """Fails if a workspace of 5,000 loses people between pages, takes more than Slack's 20
+    calls a minute without waiting as told, or starts over when it is told to wait."""
+
+    def page(number: int) -> tuple[int, None, dict]:
+        people = [
+            {"id": f"U{n:04}", "team_id": TEAM, "profile": {"display_name": f"Person {n:04}"}}
+            for n in range(number * 200, (number + 1) * 200)
+        ]
+        cursor = f"page{number + 1}" if number < 24 else ""
+        body = {"ok": True, "members": people, "response_metadata": {"next_cursor": cursor}}
+        return 200, None, body
+
+    server, url = await serve(
+        [*(page(n) for n in range(20)), RATE_LIMITED, *(page(n) for n in range(20, 25))]
+    )
+    config = parse_agents_config(tenant_dict({"dm": "everyone"}))
+    slack = RealSlackPoster("xoxb-test", TENANT, base_url=url)
+    store = InMemorySlackDirectoryStore()
+    acts = SlackDirectoryActivities(TenantRegistry({TENANT: runtime_for(config, slack)}), store)
+
+    counts = await ActivityEnvironment().run(acts.refresh_slack_directory, TENANT, "person")
+
+    assert (counts.seen, counts.removed) == (5000, 0)
+    assert len(await store.search(TENANT, "person", "", None, 6000)) == 5000
+    assert [sent.get("cursor") for sent in server.sent] == [
+        None,
+        *(f"page{n}" for n in range(1, 21)),
+        *(f"page{n}" for n in range(20, 25)),
+    ]
+    assert {str(sent["limit"]) for sent in server.sent} == {"200"}
+    # The heartbeat sleeps too; what is left is the one wait Slack asked for.
+    [waited] = [s for s in no_waiting if s != HEARTBEAT_SECONDS]
+    assert 7 <= waited < 8
+
+
+async def test_the_whole_channel_listing_never_holds_a_private_channel_the_app_is_not_in(serve):
+    """Fails if a public channel the app is not in is missing from the whole listing, a private
+    one it is not in is there, or a channel that does not say which it is counts as public."""
+    rows = [
+        {"id": "C1", "name": "general", "is_member": False, "is_private": False},
+        {"id": "C2", "name": "deal", "is_member": True, "is_private": True},
+        {"id": "C3", "name": "board", "is_member": False, "is_private": True},
+        {"id": "C4", "name": "odd", "is_member": True},
+    ]
+    _, url = await serve([(200, None, channel_page(rows, ""))])
+
+    listed = await RealSlackPoster("xoxb-test", TENANT, base_url=url).list_channels(
+        joined_only=False
+    )
+
+    assert [(c.id, c.is_private) for c in listed] == [("C1", False), ("C2", True), ("C4", True)]
+
+
+async def test_user_groups_are_read_by_name_over_the_wire(serve):
+    """Fails if the group listing calls another method or loses a group's name."""
+    groups = [{"id": "S1", "name": "IT team", "handle": "it"}]
+    server, url = await serve([(200, None, {"ok": True, "usergroups": groups})])
+
+    listed = await RealSlackPoster("xoxb-test", TENANT, base_url=url).list_usergroups()
+
+    assert server.requests == ["usergroups.list"]
+    assert [(g.id, g.name) for g in listed] == [("S1", "IT team")]
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda slack: slack.list_users(),
+        lambda slack: slack.list_channels(),
+        lambda slack: slack.list_usergroups(),
+        lambda slack: slack.private_channels_of("U1"),
+    ],
+    ids=["people", "channels", "groups", "a person's channels"],
+)
+async def test_an_ok_answer_without_its_list_is_a_failed_read(serve, read):
+    """Fails if an answer that leaves its list out reads as an empty workspace."""
+    _, url = await serve([(200, None, {"ok": True})])
+
+    with pytest.raises(SlackLookupError) as err:
+        await read(RealSlackPoster("xoxb-test", TENANT, base_url=url))
+
+    assert (err.value.code, err.value.transient) == ("no_list", True)
+
+
+async def test_a_persons_private_channels_are_read_over_the_wire(serve):
+    """Fails if the lookup asks about another person or other kinds of channel, or loses a page."""
+    server, url = await serve(
+        [
+            (200, None, channel_page([{"id": "C1"}], "c2")),
+            (200, None, channel_page([{"id": "C2"}], "")),
+        ]
+    )
+
+    found = await RealSlackPoster("xoxb-test", TENANT, base_url=url).private_channels_of("U1")
+
+    assert found == {"C1", "C2"}
+    assert server.requests == ["users.conversations"] * 2
+    assert {(s["user"], s["types"]) for s in server.sent} == {("U1", "private_channel")}
+    assert [s.get("cursor") for s in server.sent] == [None, "c2"]
+    assert {str(s["exclude_archived"]).lower() for s in server.sent} <= {"1", "true"}
 
 
 async def test_post_waits_out_one_rate_limit(serve, no_waiting):

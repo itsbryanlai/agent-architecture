@@ -98,6 +98,13 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
                 "vote, reason, at) VALUES (%s, 'c', 'a1', %s, 'aa', 1, 'down', 'why', %s)",
                 (tenant, voter, ago(at)),
             )
+        for person, at in [("U_GONE", 31), ("U_HERE", 29)]:
+            c.execute(
+                "INSERT INTO slack_directory "
+                "(tenant_id, kind, slack_id, name, search_name, seen_at) "
+                "VALUES (%s, 'person', %s, 'N', 'n', %s)",
+                (tenant, person, ago(at)),
+            )
         for asker, day in [
             ("long-ago", "2026-11-01"),
             ("yesterday", "2026-11-15"),
@@ -152,6 +159,7 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "threads": "SELECT thread_key FROM threads",
         "owner_pings": "SELECT asker_user_id FROM owner_pings",
         "answer_feedback": "SELECT voter FROM answer_feedback",
+        "slack_directory": "SELECT slack_id FROM slack_directory",
         "idempotency": "SELECT idem_key FROM idempotency_records",
         "sessions": "SELECT session_hash FROM sessions",
         "external_writes": "SELECT idem_key FROM external_writes",
@@ -184,6 +192,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["inbound_events"] == {"recent", "pending"}  # delivered long ago, edits too, go
     assert after["threads"] == {"active"} and after["owner_pings"] == {"yesterday", "today"}
     assert after["answer_feedback"] == {"young"}  # the old vote and its reason go with the row
+    assert after["slack_directory"] == {"U_HERE"}  # the other was not listed for 31 days
     assert after["idempotency"] == {"middle", "young"}  # younger than the longest task life
     assert after["sessions"] == {"just-expired", "valid"}
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
@@ -196,7 +205,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
         2,
     )
     assert (total.threads, total.owner_pings) == (1, 1)
-    assert total.answer_feedback == 1
+    assert total.answer_feedback == total.slack_directory == 1
     assert remaining(db, other_tenant) == before_other
 
 
@@ -332,7 +341,8 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
     assert remaining(db, tenant)["idempotency"] == {"middle", "young"}
     assert capsys.readouterr().out.strip() == (
         f"tenant_id={tenant} messages=2 tool_outputs=1 idempotency=1 sessions=1 tool_inputs=1 "
-        "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1"
+        "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
+        "slack_directory=1"
     )
 
 

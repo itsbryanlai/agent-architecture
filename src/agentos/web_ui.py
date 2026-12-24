@@ -392,6 +392,13 @@ def _bad_ids(*values: str) -> bool:
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Each picked Sheet costs one Sheets API read on the tab page and one on saving it, and Google
+# allows about 60 reads a minute per account: 20 keeps one round under that.
+MAX_SHEETS_PER_PICK = 20
+_TOO_MANY_SHEETS = (
+    f"Pick at most {MAX_SHEETS_PER_PICK} Sheets at a time. Nothing was added. Pick fewer, "
+    "add them, then choose from Google Drive again for the rest."
+)
 _NOT_A_DRIVE_ID = "That is not an item from the Drive list. Choose from Google Drive again."
 
 
@@ -1590,6 +1597,7 @@ class WebUI:
             folder=folder,
             location=location,
             page_url=f"{back}/drive/pick",
+            max_sheets=MAX_SHEETS_PER_PICK,
             base_sha256=base,
             extra=f"&base_sha256={base}",
             agent_id=agent_id,
@@ -1614,6 +1622,9 @@ class WebUI:
         chosen = [item for item in listing.items if item.id in ticked]
         sheets = [item for item in chosen if item.kind == "sheet"]
         others = [item for item in chosen if item.kind != "sheet"]
+        if len(sheets) > MAX_SHEETS_PER_PICK:
+            query = urlencode([("folder", folder), ("base_sha256", base)])
+            return self._choose_again(ctx, f"{back}/drive/pick?{query}", _TOO_MANY_SHEETS)
         if others:
             await ctx.plane.add_drive_grants(
                 ctx.tenant_id, ctx.user_id, agent_id, version, others, _form_request_id(ctx), base
@@ -1635,6 +1646,8 @@ class WebUI:
         wanted = request.query_params.getlist("sheet")
         if _bad_ids(folder, *wanted):
             return self._choose_again(ctx, back)
+        if len(wanted) > MAX_SHEETS_PER_PICK:
+            return self._choose_again(ctx, back, _TOO_MANY_SHEETS)
         try:
             listing = await ctx.plane.drive_picker_listing(ctx.tenant_id, ctx.principal, folder)
             sheets = []
@@ -1675,6 +1688,12 @@ class WebUI:
             sheet_ids.append(sheet_id)
         if _bad_ids(folder, *sheet_ids):
             return self._choose_again(ctx, back)
+        if len(sheet_ids) > MAX_SHEETS_PER_PICK:
+            return self._choose_again(ctx, back, _TOO_MANY_SHEETS)
+        if len(set(sheet_ids)) != len(sheet_ids):
+            return self._choose_again(
+                ctx, back, "A Sheet is listed twice. Choose from Google Drive again."
+            )
         try:
             listing = await ctx.plane.drive_picker_listing(ctx.tenant_id, ctx.principal, folder)
         except GoogleError as err:

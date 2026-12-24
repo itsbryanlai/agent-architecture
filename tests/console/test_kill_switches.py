@@ -862,11 +862,8 @@ async def test_an_admin_turns_switches_off_and_on_from_the_page(hs):
     assert agent.headers["location"] == f"{UI}/switches?done=switch-off"
     assert on.headers["location"] == f"{UI}/switches?done=switch-on"
     assert 'name="request_id"' in shown.text
-    rows = re.findall(r"<tr>.*?</tr>", shown.text, re.DOTALL)
-    (connector_row,) = [r for r in rows if "Connector: notion" in r]
-    (agent_row,) = [r for r in rows if "<td>mine</td>" in r]
-    assert '<span class="error">Off</span>' in connector_row
-    assert '<span class="error">Off</span>' in agent_row
+    off = re.findall(r'data-switch="([^"]+)"(?:(?!</li>).)*>Off</span>', shown.text, re.DOTALL)
+    assert off == ["connector:notion", "agent:mine"]
     assert [(s.scope, s.target) for s in await hs.switches.list(TENANT)] == [
         ("connector", "notion")
     ]
@@ -900,13 +897,15 @@ async def test_a_forged_switch_post_from_a_creator_is_refused_and_changes_nothin
     assert await hs.switches.list(TENANT) == [] and hs.audit.events == []
 
 
-async def test_the_switches_page_is_for_admins_and_linked_from_their_menu(hs):
+async def test_the_switches_page_is_for_admins_and_linked_from_their_settings(hs):
+    """Fails if a creator can open the switches or is offered them, or an admin finds no way
+    to them from Settings."""
     creator = await page(hs, OWNER, f"{UI}/switches")
-    admin_agents = await page(hs, ROOT, f"{UI}/agents")
+    settings = await page(hs, ROOT, f"{UI}/settings")
     creator_agents = await page(hs, OWNER, f"{UI}/agents")
 
     assert creator.status_code == 403
-    assert f'href="{UI}/switches"' in admin_agents.text
+    assert f'href="{UI}/switches"' in settings.text
     assert "/switches" not in creator_agents.text
 
 

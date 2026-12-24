@@ -851,9 +851,9 @@ async def test_audit_limit_is_capped(h):
     seen = {}
 
     class Spy(InMemoryAuditStore):
-        async def list(self, tenant_id, limit=50, before=None, before_seq=None):
+        async def list(self, tenant_id, limit=50, *page):
             seen["limit"] = limit
-            return await super().list(tenant_id, limit, before, before_seq)
+            return await super().list(tenant_id, limit, *page)
 
     spy = Spy()
     plane = ControlPlane(

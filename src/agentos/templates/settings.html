@@ -1,252 +1,222 @@
 {% extends "base.html" %}
-{% from "macros.html" import post_button, person %}
+{% set section, look = "settings", "narrow" %}
+{% from "macros.html" import button, confirm_step, error_box, hidden, person, post_button, state %}
 {% block title %}Settings{% endblock %}
+{% macro agent_options(chosen) %}{% for a in view.published %}<option value="{{ a.agent_id }}"{% if a.agent_id == chosen %} selected{% endif %}>{{ ctx.agent(a.agent_id) }}</option>{% endfor %}{% endmacro %}
+{% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. Agents can't change anything there until it works again.</p>{% endmacro %}
+{% macro google_signin(label) %}
+<div class="gap">{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, label) }}</div>
+<p class="small muted">Sign in as the agent's account, not as yourself.</p>
+{% endmacro %}
 {% block body %}
-<h1>Settings</h1>
-<p class="muted">Organisation settings, for admins. Every change is recorded in the audit log and picked up by every process on its next refresh, with no restart.</p>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<div class="head"><h1>Settings</h1><p>For the whole organisation. Each change is recorded in Activity.</p></div>
+{{ error_box(error) }}
 
 {% if not view.published %}
 <div class="warn">
-  <p><strong>This organisation is not set up yet.</strong> Slack messages get a fixed "not set up" reply until an agent is published. Steps left:</p>
+  <p><strong>No agent is answering yet.</strong> Until one is published, people in Slack are told this isn't set up. Steps left:</p>
   <ol>
-    <li><a href="{{ base }}/agents">Create an agent</a> (or ask a creator to).</li>
-    <li>Submit it, then publish it as an admin.</li>
-    <li>Connect Notion below, if the agent reads or writes Notion.</li>
+    <li><a href="{{ base }}/agents">Create an agent</a>, or ask a creator to.</li>
+    <li>Send it for approval, then publish it as an admin.</li>
+    <li>Connect Notion or Google Drive below, if the agent needs them.</li>
   </ol>
 </div>
 {% endif %}
 
-<h2>Default agent and channel routing</h2>
-<p class="muted">Direct messages and mentions in unmapped channels go to the default agent, or, when questions are passed on automatically, to whichever agent fits among those the asker may use. A mapped channel goes to its agent, which must list the channel in its audience — the same rule as the tenant file. Only published agents can be chosen.</p>
-<form method="post" action="{{ base }}/settings/routing">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <label for="default_agent">Default agent</label>
-  <select name="default_agent" id="default_agent">
-    <option value="">Pass questions to the right agent automatically</option>
-    {% for a in view.published %}
-    <option value="{{ a.agent_id }}" {% if a.agent_id == view.default_agent %}selected{% endif %}>{{ a.name }} ({{ a.agent_id }})</option>
-    {% endfor %}
-  </select>
-  {% if view.automatic_changes %}
-  <div class="warn">
-    <p>Passing questions to the right agent automatically would change this:</p>
-    <ul>{% for change in view.automatic_changes %}<li>{{ change }}</li>{% endfor %}</ul>
-    <label><input type="checkbox" name="checked_reach" value="yes"> I have checked who can reach each agent</label>
-  </div>
-  {% endif %}
-  {% if not view.published %}<p class="muted">No published agents yet. Create one on the <a href="{{ base }}/agents">Agents</a> page and publish it.</p>{% endif %}
-  <table>
-    <tr><th>Channel</th><th>Agent</th></tr>
-    {% for channel, agent_id in view.channels.items() %}
-    {% set matches = (view.slack_channels or []) | selectattr("id", "equalto", channel) | list %}
-    <tr>
-      <td>{% if matches %}<span title="{{ channel }}">#{{ matches[0].name }}</span>{% else %}<code>{{ channel }}</code>{% endif %}</td>
-      <td>
-        <select name="route_{{ channel }}">
-          <option value="">— remove —</option>
-          {% for a in view.published %}
-          <option value="{{ a.agent_id }}" {% if a.agent_id == agent_id %}selected{% endif %}>{{ a.name }} ({{ a.agent_id }})</option>
-          {% endfor %}
-        </select>
-      </td>
-    </tr>
-    {% else %}
-    <tr><td colspan="2" class="muted">No channels mapped.</td></tr>
-    {% endfor %}
-  </table>
-  <p class="muted">With questions passed on automatically, each agent answers in the other channels where its audience includes the channel.</p>
-  {% if view.slack_channels is not none %}
-  <label>Add a channel the app is in</label>
-  <select name="new_channel">
-    <option value="">— pick a channel —</option>
-    {% for c in view.slack_channels if c.id not in view.channels %}
-    <option value="{{ c.id }}">#{{ c.name }}</option>
-    {% endfor %}
-  </select>
-  <select name="new_agent">
-    <option value="">— pick an agent —</option>
-    {% for a in view.published %}
-    <option value="{{ a.agent_id }}">{{ a.name }} ({{ a.agent_id }})</option>
-    {% endfor %}
-  </select>
-  {% elif view.slack_problem %}
-  <p class="error">Couldn't read the workspace's channels: {{ view.slack_problem }}. Existing mappings can still be changed.</p>
-  {% endif %}
-  <div class="actions"><button type="submit">Save routing</button></div>
-</form>
+{% set health = {} %}
+{% for c in view.connections %}{% set _ = health.update({c.connector: c}) %}{% endfor %}
+{% set notion_broken = "notion" in health and health.notion.status == "broken" %}
+{% set drive_broken = "drive" in health and health.drive.status == "broken" %}
+<h2 class="part">Connections</h2>
+<ul class="list">
+  <li id="slack"><div class="line"><h3>Slack</h3>{% if view.slack_problem %}{{ state("Needs a look", "warn") }}{% else %}{{ state("Connected", "ok") }}{% endif %}</div>
+    {% if view.slack_problem %}<p class="error gap">Couldn't read the list of channels: {{ view.slack_problem }}.</p>{% endif %}</li>
 
-<h2>Approvals</h2>
-<p class="muted">Every write asks the requester to approve before it runs. Here you can turn approval off for a low-risk action — a comment on an item the requester filed, or a suggested edit to a section of a Doc, which the Doc's owner still accepts or rejects. It then runs without a card, and the thread line says no approval was needed; a comment on anyone else's item, and every other write, still shows its card. The default is requester approval, and each change is recorded in the audit log.</p>
-<table>
-  <tr><th>Action</th><th>Approval</th></tr>
-  {% for action, entry in view.approvals.items() %}
-  <tr>
-    <td>{{ entry.label }}</td>
-    <td>
-      <form method="post" action="{{ base }}/settings/approvals">
-        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-        <input type="hidden" name="request_id" value="{{ new_token() }}">
-        <input type="hidden" name="action" value="{{ action }}">
-        <select name="policy">
-          <option value="requester_approval"{% if entry.policy == "requester_approval" %} selected{% endif %}>Requester approval</option>
-          <option value="none"{% if entry.policy == "none" %} selected{% endif %}>No approval</option>
-        </select>
-        <button type="submit">Save</button>
-      </form>
-    </td>
-  </tr>
-  {% else %}
-  <tr><td colspan="2" class="muted">No low-risk actions are declared.</td></tr>
-  {% endfor %}
-</table>
-
-<h2>Agent health</h2>
-<p class="muted">Each published agent's Notion access, as the worker's last check found it. An unavailable agent answers with one fixed reply until a check passes; the reason names the grant and the problem. Read-only here: fix the grant in Notion or the agent's definition, and the next check marks it available again.</p>
-<table>
-  <tr><th>Agent</th><th>Status</th><th>Reason</th><th>Last checked</th></tr>
-  {% for a in view.published %}
-  {% set row = view.health.get(a.agent_id) %}
-  <tr>
-    <td>{{ a.name }} ({{ a.agent_id }})</td>
-    {% if row %}
-    <td>{% if row.status == "unavailable" %}<span class="error">unavailable</span>{% else %}available{% endif %}</td>
-    <td>{{ row.reason or "" }}</td>
-    <td>{{ row.checked_at | stamp }}</td>
+  <li id="notion"><div class="line"><h3>Notion</h3>
+    {%- if notion_broken %}{{ state("Not working", "bad") }}
+    {%- elif view.notion_connected or view.notion_env_var %}{{ state("Connected", "ok") }}
+    {%- else %}{{ state("Not connected") }}{% endif %}</div>
+    {% if notion_broken %}{{ problem(health.notion) }}{% endif %}
+    {% if not picker_enabled %}
+    <p class="muted">Connecting Notion isn't set up here. Whoever runs this service has to add its Notion settings (<code>NOTION_OAUTH_CLIENT_ID</code> and <code>NOTION_OAUTH_CLIENT_SECRET</code>).</p>
+    {% elif view.notion_connected %}
+    <p>{{ view.notion_workspace_name or view.notion_workspace_id }}</p>
+    {% if view.notion_connected_by %}<p class="small muted">Connected by {{ person(view.notion_connected_by, ctx.names) }}, {{ view.notion_connected_at | stamp }}.</p>{% endif %}
+    <div class="end gap">
+      {{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Reconnect", look="primary" if notion_broken else "") }}
+      {% call confirm_step("Disconnect", base ~ "/settings/notion/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Notion", look="quiet") %}Disconnect Notion? Agents stop reading and changing anything there until it is connected again.{% endcall %}
+    </div>
+    <p class="small muted gap">To reconnect, a Notion workspace admin signs in again.</p>
+    {% elif view.notion_env_var %}
+    <p class="muted">Set up by whoever runs this service, with <code>{{ view.notion_env_var }}</code> (not connected in the console). Connecting here replaces that.</p>
+    <div class="end gap">
+      {{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Connect Notion") }}
+      {{ post_button(base ~ "/settings/notion/disconnect", ctx.csrf, "Disconnect", {"request_id": new_token()}, look="quiet") }}
+    </div>
+    <p class="small muted gap">Nothing is stored here, so there is nothing to disconnect yet.</p>
     {% else %}
-    <td>never checked</td>
-    <td></td>
-    <td></td>
+    <p class="muted">A Notion workspace admin signs in once. Agents still see only the pages they are given.</p>
+    <div class="gap">{{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Connect Notion", look="primary") }}</div>
     {% endif %}
-  </tr>
-  {% else %}
-  <tr><td colspan="4" class="muted">No published agents yet.</td></tr>
-  {% endfor %}
-</table>
+    <details class="gap" id="webhook"{% if open_section == "webhook" or view.webhook_state == "pending" %} open{% endif %}>
+      <summary class="small muted">Faster updates from Notion (optional)</summary>
+      <div class="gap">
+      {% if view.webhook_state is none %}
+      <p class="small muted">Not set up. Without it, changes in Notion are still picked up, only later. To set it up, add a webhook subscription in the Notion integration with this service's address and the path <code>/notion/webhook/{{ ctx.tenant_id }}</code>. Notion then sends a verification token, which shows up here.</p>
+      {% elif view.webhook_state == "pending" %}
+      <p>A verification token is <strong>pending</strong>. Show it, paste it into the verify box in Notion, then confirm it here. Updates are accepted only after that.</p>
+      {% if webhook_token %}
+      <div class="copy"><code id="webhook-token">{{ webhook_token }}</code><button type="button" class="btn" data-copy="webhook-token">Copy</button></div>
+      <p class="small muted gap">Shown once. Reload the page and it is hidden again. Activity records that you looked, never the token.</p>
+      {% else %}
+      <div class="gap">{{ post_button(base ~ "/settings/webhook/reveal", ctx.csrf, "Show token", {"request_id": new_token()}) }}</div>
+      {% endif %}
+      <div class="end gap">
+        {{ post_button(base ~ "/settings/webhook/confirm", ctx.csrf, "Confirm", {"request_id": new_token()}) }}
+        {{ post_button(base ~ "/settings/webhook/clear", ctx.csrf, "Clear", {"request_id": new_token()}, look="quiet") }}
+      </div>
+      {% else %}
+      <p>The verification token is <strong>confirmed</strong>. Updates from Notion are accepted.</p>
+      <p class="small muted">To subscribe again, clear the token first. Notion then sends a new one.</p>
+      <div class="gap">{{ post_button(base ~ "/settings/webhook/clear", ctx.csrf, "Clear", {"request_id": new_token()}) }}</div>
+      {% endif %}
+      </div>
+    </details>
+  </li>
 
-{% if view.connections %}
-<h2>Connections</h2>
-<p class="muted">Each connector's own access, as the worker's last check found it. A broken connection refuses its writes in plain words until a check passes or an admin reconnects below; its reads still run. Read-only here: the cause says what broke and the one thing to do.</p>
-<table>
-  <tr><th>Connector</th><th>Status</th><th>Problem and fix</th><th>Since</th></tr>
-  {% for c in view.connections %}
-  <tr>
-    <td>{{ c.connector | capitalize }}</td>
-    {% if c.status == "broken" %}
-    <td><span class="error">broken</span></td>
-    <td>{{ c.text }} {{ c.fix }}</td>
-    <td>{{ c.since | stamp }}</td>
-    {% elif c.status == "not_connected" %}
-    <td>not connected</td>
-    <td></td>
-    <td></td>
-    {% else %}
-    <td>healthy</td>
-    <td></td>
-    <td></td>
+  <li id="drive"><div class="line"><h3>Google Drive</h3>
+    {%- if not view.drive_configured or view.drive is none %}{{ state("Not connected") }}
+    {%- elif drive_broken or view.drive_problem or view.drive.status == "error" %}{{ state("Not working", "bad") }}
+    {%- else %}{{ state("Connected", "ok") }}{% endif %}</div>
+    {% if drive_broken %}{{ problem(health.drive) }}{% endif %}
+    {% if not view.drive_configured %}
+    <p class="muted">Google Drive isn't set up here. Whoever runs this service has to add its Google settings (<code>GOOGLE_PROJECT_ID</code> and <code>GOOGLE_SERVICE_ACCOUNT_KEY</code>).</p>
+    {% elif view.drive is none %}
+    <p class="muted">You get an address. Share the folders and files your agents should use with it, and that's the whole setup.</p>
+    <div class="gap">{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Connect Google Drive", {"request_id": new_token()}, look="primary") }}</div>
+    {% if google_signin_enabled %}
+    <details class="gap"><summary class="small muted">Use an account in your own Google Workspace instead</summary>
+      <p class="small muted gap">Your Workspace admin first creates a user for the agent, such as <code>it-helper@yourcompany.com</code>, and allows this app.</p>
+      {{ google_signin("Sign in as the agent's Google account") }}
+    </details>
     {% endif %}
-  </tr>
-  {% endfor %}
-</table>
-{% endif %}
+    {% else %}
+    {% if view.drive_problem %}<p class="error gap">{{ view.drive_problem }}</p>{% endif %}
+    <p class="gap">{% if view.drive.kind == "user" %}The agent signs in to Google as this Workspace user:{% else %}Share the folders and files your agents should use with this address:{% endif %}</p>
+    <div class="copy"><code id="drive-address">{{ view.drive.service_account_email }}</code><button type="button" class="btn" data-copy="drive-address">Copy address</button></div>
+    <p class="small muted gap">Every agent creator here can use what is shared with it. An admin still approves each agent before anyone can use that content.</p>
+    <p class="small muted">Connected {{ view.drive.connected_at | stamp }}.{% if view.drive.checked_at %} Last checked {{ view.drive.checked_at | stamp }}.{% endif %}</p>
+    {% if view.drive.kind == "user" and google_signin_enabled and view.drive_reconnect %}{{ google_signin("Sign in again as the agent's Google account") }}{% endif %}
+    {% if view.drive_items is not none %}
+    {% if view.drive_items %}
+    <details class="gap"><summary class="small muted">What is shared with it now ({{ view.drive_items | length }}{{ " or more" if view.drive_more }})</summary>
+      <ul class="rows">{% for item in view.drive_items %}<li><a href="{{ item.link }}">{{ item.name }}</a></li>{% endfor %}</ul>
+      {% if view.drive_more %}<p class="small muted">These are the first 100.</p>{% endif %}
+    </details>
+    {% else %}
+    <p class="small muted">Nothing is shared with this address yet.</p>
+    {% endif %}
+    {% endif %}
+    {% if view.drive.kind == "user" or google_signin_enabled %}
+    <details class="gap"><summary class="small muted">Use a different account</summary>
+      {% if view.drive.kind == "user" %}
+      {% if google_signin_enabled and not view.drive_reconnect %}{{ google_signin("Sign in as a different Google account") }}{% endif %}
+      <p class="small muted gap">Switching back signs the agent out of this Google account and uses the built-in address again. Share the same files with that address. What each agent may use stays the same.</p>
+      <div class="gap">{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Switch back to the built-in address", {"request_id": new_token()}) }}</div>
+      {% else %}
+      <p class="small muted gap">The agent can be a user in your own Google Workspace. Create that user, such as <code>it-helper@yourcompany.com</code>, allow this app in your Workspace admin console, then sign in once as that user. Share the same files with the new address. What each agent may use stays the same.</p>
+      {{ google_signin("Sign in as the agent's Google account") }}
+      {% endif %}
+    </details>
+    {% endif %}
+    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/drive/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Drive") %}Disconnect Google Drive? {% if view.drive.kind == "user" %}This signs the agent out of its Google account{% else %}This deletes the address at Google{% endif %} and agents stop reading Drive. Files stay shared with the address until their owners remove it.{% endcall %}</div>
+    {% endif %}
+  </li>
+</ul>
 
-<h2>Notion</h2>
-{% if not picker_enabled %}
-<p class="muted">Connecting Notion is not set up on this console. The operator configures the public Notion integration (<code>NOTION_OAUTH_CLIENT_ID</code> and <code>NOTION_OAUTH_CLIENT_SECRET</code>); it is the same integration "Choose from Notion" uses.</p>
-{% elif view.notion_connected %}
-<p>Connected to <strong>{{ view.notion_workspace_name or view.notion_workspace_id }}</strong>.</p>
-{% if view.notion_connected_by %}<p class="muted">Connected by {{ person(view.notion_connected_by, ctx.names) }}, {{ view.notion_connected_at | stamp }}.</p>{% endif %}
-<div class="actions">
-  {{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Reconnect") }}
-  {{ post_button(base ~ "/settings/notion/disconnect", ctx.csrf, "Disconnect", {"request_id": new_token()}) }}
-</div>
-<p class="muted">Reconnect replaces the stored token (a workspace admin signs in again). Disconnect removes it: agents with Notion grants stop reading and writing until Notion is connected again. The token is stored encrypted for this organisation only, and is never shown.</p>
-{% elif view.notion_env_var %}
-<p class="muted">Using the <code>{{ view.notion_env_var }}</code> variable (not connected in the console). Connect Notion stores a workspace token for this organisation and takes over from the variable; Disconnect has nothing stored to remove.</p>
-<div class="actions">
-  {{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Connect Notion") }}
-  {{ post_button(base ~ "/settings/notion/disconnect", ctx.csrf, "Disconnect", {"request_id": new_token()}) }}
-</div>
-{% else %}
-<p class="muted">Not connected. A Notion workspace admin signs in and authorizes the integration for the workspace; the returned token is stored encrypted for this organisation only. Agents still use only the pages and databases they are granted.</p>
-{{ post_button(base ~ "/settings/notion/start", ctx.csrf, "Connect Notion") }}
-{% endif %}
+<h2 class="part">Everything else</h2>
+<ul class="list">
+  <li class="line"><span class="grow"><a class="go" href="{{ base }}/usage">Usage and budgets</a></span>
+    <span class="small muted">{% if budget %}{{ budget.spend | usd2 }}{% if budget.amount is not none %} of {{ budget.amount | usd2 }}{% endif %} this month{% endif %}</span></li>
 
-<h2>Notion webhook verification</h2>
-{% if view.webhook_state is none %}
-<p class="muted">No verification token yet. Add the webhook subscription in the Notion integration, pointing at this deployment's gateway (<code>POST /notion/webhook/{{ ctx.tenant_id }}</code>); the handshake stores a token here, pending confirmation. The webhook is optional: polling and the nightly index work without it.</p>
-{% elif view.webhook_state == "pending" %}
-<p>A verification token is <strong>pending</strong>. Reveal it, paste it into the Notion integration's verify box to finish subscribing, then confirm it here. Only a confirmed token accepts events; a pending one never does.</p>
-{% if webhook_token %}
-<pre id="webhook-token">{{ webhook_token }}</pre>
-<div class="actions"><button type="button" data-copy="webhook-token">Copy</button></div>
-<p class="muted">Shown once: reload the page and it is hidden again. The reveal is recorded in the audit log; the token itself never is.</p>
-{% else %}
-{{ post_button(base ~ "/settings/webhook/reveal", ctx.csrf, "Reveal token", {"request_id": new_token()}) }}
-{% endif %}
-<div class="actions">
-  {{ post_button(base ~ "/settings/webhook/confirm", ctx.csrf, "Confirm", {"request_id": new_token()}) }}
-  {{ post_button(base ~ "/settings/webhook/clear", ctx.csrf, "Clear", {"request_id": new_token()}) }}
-</div>
-{% else %}
-<p>The verification token is <strong>confirmed</strong>; signed events are accepted.</p>
-{{ post_button(base ~ "/settings/webhook/clear", ctx.csrf, "Clear", {"request_id": new_token()}) }}
-<p class="muted">To re-subscribe (a new subscription sends a new token), clear the token first, then let the new handshake arrive.</p>
-{% endif %}
+  <li id="approvals"><details class="fold"{% if open_section == "approval" %} open{% endif %}><summary class="line"><b class="grow">Approvals</b><span class="small muted">{% set unchecked = view.approvals.values() | selectattr("policy", "equalto", "none") | list | length %}{% if unchecked %}{{ unchecked }} kind{{ "" if unchecked == 1 else "s" }} of change without a check{% else %}People check every change{% endif %}</span></summary><div>
+    <p class="small muted">The person who asked checks each change before it happens. {% if view.approvals %}These can happen without a check. Without one, a comment still needs a check when the item is someone else's, and a suggested edit still waits for the document's owner.{% else %}No kind of change can skip that.{% endif %}</p>
+    <ul class="rows">
+    {% for action, entry in view.approvals.items() %}
+    <li><form method="post" action="{{ base }}/settings/approvals" class="line">
+      {{ hidden(ctx.csrf, {"request_id": new_token(), "action": action}) }}
+      <label class="grow" for="policy-{{ action }}">{{ entry.label }}</label>
+      <span class="end"><select name="policy" id="policy-{{ action }}">
+        <option value="requester_approval"{% if entry.policy == "requester_approval" %} selected{% endif %}>Check first</option>
+        <option value="none"{% if entry.policy == "none" %} selected{% endif %}>No check</option>
+      </select><button type="submit" class="btn">Save<span class="sr">: {{ entry.label }}</span></button></span>
+    </form></li>
+    {% endfor %}
+    </ul>
+  </div></details></li>
 
-<h2>Google Drive</h2>
-{% if not view.drive_configured %}
-<p class="muted">Google Drive is not set up on this deployment. The operator configures the deployment's Google service account (<code>GOOGLE_PROJECT_ID</code> and <code>GOOGLE_SERVICE_ACCOUNT_KEY</code>); see the operations guide.</p>
-{% elif view.drive is none %}
-<p class="muted">Not connected. Connecting creates this organisation's own Google account in the deployment's project. Share the folders and files your agents should use with its address — that is the whole setup.</p>
-{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Connect Google Drive", {"request_id": new_token()}) }}
-{% if google_signin_enabled %}
-<p class="muted">Or have the agent be a user in your own Google Workspace (for example <code>it-helper@yourcompany.com</code>). Your Workspace admin creates that user and allows this app first.</p>
-{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in as the agent's Google account") }}
-<p class="muted">Sign in as the agent's account, not as yourself.</p>
-{% endif %}
-{% else %}
-{% if view.drive.kind == "user" %}
-<p>The agent signs in to Google as the Workspace user: <code id="drive-address">{{ view.drive.service_account_email }}</code></p>
-{% else %}
-<p>Share the folders and files your agents should use with: <code id="drive-address">{{ view.drive.service_account_email }}</code></p>
-{% endif %}
-<div class="actions"><button type="button" data-copy="drive-address">Copy address</button></div>
-<p class="muted">Anything shared with this address is available to every agent creator in this workspace; an admin approves each agent before anyone can use content through it.</p>
-<p class="muted">Connected {{ view.drive.connected_at | stamp }}. Status: {{ view.drive.status }}{% if view.drive.checked_at %} (last checked {{ view.drive.checked_at | stamp }}){% endif %}.</p>
-{% if view.drive_problem %}<p class="error">{{ view.drive_problem }}</p>{% endif %}
-{% if view.drive.kind == "user" %}
-{% if google_signin_enabled %}
-{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in again as the agent's Google account" if view.drive_reconnect else "Sign in as a different Google account") }}
-<p class="muted">Sign in as the agent's account, not as yourself.</p>
-{% endif %}
-{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Switch back to the built-in address", {"request_id": new_token()}) }}
-<p class="muted">Switching back signs the agent out of this Google account and uses the built-in address again. Share the same files with the new address: the grants stay.</p>
-{% elif google_signin_enabled %}
-<p class="muted">To have the agent be a user in your own Google Workspace instead, create that user (for example <code>it-helper@yourcompany.com</code>), allow this app in your Workspace admin console, then sign in once as that user. Share the same files with the new address: the grants stay.</p>
-{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, "Sign in as the agent's Google account") }}
-<p class="muted">Sign in as the agent's account, not as yourself.</p>
-{% endif %}
-{% if view.drive_items is not none %}
-{% if view.drive_items %}
-<table>
-  <tr><th>Shared with this address now</th></tr>
-  {% for item in view.drive_items %}
-  <tr><td><a href="{{ item.link }}">{{ item.name }}</a></td></tr>
-  {% endfor %}
-</table>
-{% else %}
-<p class="muted">Nothing is shared with this address yet.</p>
-{% endif %}
-{% if view.drive_more %}<p class="muted">Showing the first 100 items shared with this address.</p>{% endif %}
-{% endif %}
-{{ post_button(base ~ "/settings/drive/disconnect", ctx.csrf, "Disconnect", {"request_id": new_token()}) }}
-{% if view.drive.kind == "user" %}
-<p class="muted">Disconnect signs the agent out of its Google account and removes this connection. Files shared with the address keep their sharing until their owners remove it.</p>
-{% else %}
-<p class="muted">Disconnect deletes the account at Google and removes this connection. Files shared with the address keep their sharing until their owners remove it.</p>
-{% endif %}
-{% endif %}
+  <li id="where"><details class="fold"{% if open_section == "routing" %} open{% endif %}><summary class="line"><b class="grow">Where agents answer</b><span class="small muted">{% if view.default_agent %}{{ ctx.agent(view.default_agent) }} answers first{% else %}Questions go to the right agent{% endif %}</span></summary><div>
+    <form method="post" action="{{ base }}/settings/routing">
+      {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+      <h3><label for="default_agent">Who answers first</label></h3>
+      <p class="small muted">For direct messages, and for channels not listed below.</p>
+      <div class="field"><select name="default_agent" id="default_agent">
+        <option value="">Pass questions to the right agent automatically</option>
+        {{ agent_options(view.default_agent) }}
+      </select></div>
+      {% if view.automatic_changes %}
+      <div class="warn gap">
+        <p>Passing questions on automatically would change this:</p>
+        <ul>{% for change in view.automatic_changes %}<li>{{ change }}</li>{% endfor %}</ul>
+        <label class="opt"><input type="checkbox" name="checked_reach" value="yes"><span>I have checked who can reach each agent</span></label>
+      </div>
+      {% endif %}
+      {% if not view.published %}<p class="small muted gap">No published agents yet. Create one under <a href="{{ base }}/agents">Agents</a> and publish it.</p>{% endif %}
+      <h3 class="sech">Channels with a fixed agent</h3>
+      <p class="small muted">Everywhere else, an agent answers where its own “who can use it” says so. An agent can be fixed only to a channel listed there.</p>
+      <ul class="rows">
+        {% for channel, agent_id in view.channels.items() %}
+        {% set matches = (view.slack_channels or []) | selectattr("id", "equalto", channel) | list %}
+        <li class="line"><label class="grow" for="route_{{ channel }}" title="{{ channel }}">{% if matches %}#{{ matches[0].name }}{% else %}{{ channel }}{% endif %}</label>
+          <select name="route_{{ channel }}" id="route_{{ channel }}"><option value="">No fixed agent</option>{{ agent_options(agent_id) }}</select></li>
+        {% else %}
+        <li class="muted">None.</li>
+        {% endfor %}
+      </ul>
+      {% if view.slack_channels is not none %}
+      <div class="filters">
+        <div class="field"><label for="new_channel">Add a channel</label><select name="new_channel" id="new_channel">
+          <option value="">Choose a channel</option>
+          {% for c in view.slack_channels if c.id not in view.channels %}<option value="{{ c.id }}">#{{ c.name }}</option>{% endfor %}
+        </select></div>
+        <div class="field"><label for="new_agent">Its agent</label><select name="new_agent" id="new_agent"><option value="">Choose an agent</option>{{ agent_options("") }}</select></div>
+      </div>
+      <p class="small muted">Only channels the app was added to in Slack are listed.</p>
+      {% elif view.slack_problem %}
+      <p class="error">Slack's channels couldn't be read, so none can be added now. Those above can still be changed.</p>
+      {% endif %}
+      <div class="actions gap">{{ button("Save where agents answer") }}</div>
+    </form>
+  </div></details></li>
+
+  <li id="health"><details class="fold"{% if failing %} open{% endif %}><summary class="line"><b class="grow">Agent health</b>{% if failing %}{{ state(failing ~ " not working", "bad") }}{% else %}<span class="small muted">No known problems</span>{% endif %}</summary><div>
+    <p class="small muted">Whether each published agent can still read what it was given. An agent that can't gives a fixed reply until a check passes. Fix its access in Notion or on the agent, and the next check clears it.</p>
+    <ul class="rows">
+      {% for a in health_agents %}
+      {% set row = view.health.get(a.agent_id) %}
+      <li class="line" data-agent="{{ a.agent_id }}"><div class="grow">{{ ctx.agent(a.agent_id) }}
+        <p class="small muted">{% if row %}{% if row.reason %}{{ row.reason }} {% endif %}Checked {{ row.checked_at | stamp }}.{% else %}Not checked yet.{% endif %}</p></div>
+        {% if row %}{% if row.status == "unavailable" %}{{ state("Not working", "bad") }}{% else %}{{ state("Working", "ok") }}{% endif %}{% endif %}</li>
+      {% else %}
+      <li class="muted">No published agents yet.</li>
+      {% endfor %}
+    </ul>
+    {% if unlisted %}<p class="small muted">And {{ unlisted }} more with no known problem.</p>{% endif %}
+  </div></details></li>
+
+  <li class="line"><span class="grow"><a class="go" href="{{ base }}/switches">Turn things off</a></span>
+    {% set off = ([switches.all_agents, switches.writes] + switches.connectors + switches.agents) | selectattr("off") | list | length %}
+    {% if switches.all_agents.off %}{{ state("All agents are off", "bad") }}{% elif off %}{{ state(off ~ " turned off", "warn") }}{% else %}<span class="small muted">Everything is on</span>{% endif %}</li>
+</ul>
 <script src="/static/console.js" defer></script>
 {% endblock %}

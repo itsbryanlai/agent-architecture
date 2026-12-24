@@ -1,9 +1,50 @@
-{% macro post_button(action, csrf, label, fields={}) -%}
-<form class="inline" method="post" action="{{ action }}">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  {% for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
-  <button type="submit">{{ label }}</button>
+{# The shared pieces of the console's look. Each works without script. #}
+{% macro hidden(csrf, fields={}) -%}
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{%- for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+{%- endmacro %}
+{# ``look`` is "", "primary" (one per page) or "quiet". #}
+{% macro button(label, look="") -%}
+<button type="submit" class="btn{{ " " ~ look if look }}">{{ label }}</button>
+{%- endmacro %}
+{% macro post_button(action, csrf, label, fields={}, look="") -%}
+<form class="inline" method="post" action="{{ action }}">{{ hidden(csrf, fields) }}{{ button(label, look) }}</form>
+{%- endmacro %}
+{# A button that asks first. The caller's block is the question and what follows from yes.
+   ``tick`` is the sentence of a box the server also insists on. #}
+{% macro confirm_step(label, action, csrf, yes, fields={}, tick="", about="", look="") -%}
+<details class="confirm"><summary class="btn{{ " " ~ look if look }}">{{ label }}{% if about %}<span class="sr">: {{ about }}</span>{% endif %}</summary>
+<form method="post" action="{{ action }}">{{ hidden(csrf, fields) }}
+<div>{{ caller() }}</div>
+{% if tick %}<label class="opt gap"><input type="checkbox" name="confirm" value="yes"><span>{{ tick }}</span></label>{% endif %}
+<div class="actions">{{ button(yes) }}</div>
+</form></details>
+{%- endmacro %}
+{# ``tone`` is "ok", "warn", "bad" or "" for neither good nor bad. #}
+{% macro state(words, tone="") -%}
+<span class="state{{ " " ~ tone if tone }}">{{ words }}</span>
+{%- endmacro %}
+{% macro notice_box(text) %}{% if text %}<p class="notice" role="status">{{ text }}</p>{% endif %}{% endmacro %}
+{% macro error_box(text) %}{% if text %}<p class="error">{{ text }}</p>{% endif %}{% endmacro %}
+{# A search of the page's own list; it asks the server, so every row is searched. #}
+{% macro search_field(action, label, listing, keep={}) -%}
+<form method="get" action="{{ action }}" class="search join" role="search">
+  {%- for name, value in keep.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+  <label class="sr" for="q">{{ label }}</label>
+  <input type="search" id="q" name="q" value="{{ listing.query }}" placeholder="{{ label }}" autocomplete="off">
+  <button type="submit" class="btn">Search</button>
 </form>
+{%- endmacro %}
+{% macro pager(action, listing, keep={}) -%}
+{% if listing.page > 1 or listing.more or listing.query %}
+{% macro to(page) %}{{ action }}?{{ dict(keep, q=listing.query, page=page) | urlencode }}{% endmacro %}
+<nav class="more" aria-label="Pages of the list">
+  <span class="muted">{% if listing.rows %}{{ (listing.page - 1) * page_size + 1 }} to {{ (listing.page - 1) * page_size + listing.rows | length }} of {{ listing.total }}{% endif %}</span>
+  {% if listing.page > 1 %}<a href="{{ to(listing.page - 1) }}">Previous</a>{% endif %}
+  {% if listing.more %}<a href="{{ to(listing.page + 1) }}">Next</a>{% endif %}
+  {% if listing.query %}<a href="{{ action }}{{ "?" ~ keep | urlencode if keep }}">Clear search</a>{% endif %}
+</nav>
+{% endif %}
 {%- endmacro %}
 {% macro person(user_id, names) -%}
 {%- if user_id == "import:yaml" %}<span title="import:yaml">Imported</span>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets as token_source
 from urllib.parse import parse_qs, urlsplit
 
@@ -46,6 +47,7 @@ WORKSPACE_ID = "ws-connected"
 WORKSPACE_NAME = "Acme HQ"
 CHANNEL = "C0REQUESTS"
 SETTINGS = f"/ui/{TENANT}/settings"
+NOTION_STATE = r'<h3>Notion</h3><span class="state[^>]*>([^<]+)<'
 CALLBACK = "/auth/notion/callback"
 
 
@@ -490,15 +492,15 @@ async def test_the_approvals_switch_is_admin_only_validated_and_audited(case, st
 
 
 @pytest.mark.parametrize(
-    ("case", "status_cell"),
+    ("case", "shown"),
     [
-        ("available", "<td>available</td>"),
-        ("unavailable", '<span class="error">unavailable</span>'),
-        ("never checked", "<td>never checked</td>"),
+        ("available", ">Working</span>"),
+        ("unavailable", ">Not working</span>"),
+        ("never checked", "Not checked yet."),
     ],
     ids=["available", "unavailable", "never-checked"],
 )
-async def test_the_settings_page_shows_each_published_agents_health(case, status_cell):
+async def test_the_settings_page_shows_each_published_agents_health(case, shown):
     """Fails if the settings page hides a published agent's health status, the reason an
     unavailable agent is down, or when it was last checked."""
     seen: dict = {}
@@ -515,7 +517,8 @@ async def test_the_settings_page_shows_each_published_agents_health(case, status
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(SETTINGS)).text
-    assert "Agent health" in page and status_cell in page
+    [row] = re.findall(r'<li[^>]*data-agent="it-helper".*?</li>', page, re.DOTALL)
+    assert shown in row
     if case == "unavailable":
         assert reason in page and "2026-11-14 12:00 UTC" in page
     else:
@@ -534,7 +537,7 @@ async def test_the_settings_page_shows_the_setup_banner_until_an_agent_is_publis
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(SETTINGS)).text
-    assert ("not set up yet" in page) is (not published)
+    assert ("No agent is answering yet" in page) is (not published)
     if not published:
         assert "Create an agent" in page and "publish" in page
 
@@ -608,17 +611,17 @@ async def test_the_notion_section_says_what_is_in_use_when_nothing_is_connected(
     async with using(admin):
         page = (await admin.get(SETTINGS)).text
         if case == "env only":
-            assert "Using the" in page and "NOTION_TOKEN_ACME" in page
+            assert "NOTION_TOKEN_ACME" in page
             assert "(not connected in the console)" in page
-            assert "Not connected." not in page
+            assert re.search(NOTION_STATE, page)[1] == "Connected"
             refused = await post(admin, f"{SETTINGS}/notion/disconnect", await csrf_token(admin))
             assert refused.status_code == 409
             assert "Nothing is stored to disconnect" in refused.text
             config = (await h.store.load(TENANT)).config
             assert await h.credentials.notion_token(config) == "ntn-env-fallback"
         else:
-            assert "Not connected." in page
-            assert "Using the" not in page
+            assert re.search(NOTION_STATE, page)[1] == "Not connected"
+            assert "NOTION_TOKEN_ACME" not in page
     assert await h.credential_store.get(TENANT, NOTION) is None
     assert [e for e in h.audit.events if e.kind == "connector"] == []
 

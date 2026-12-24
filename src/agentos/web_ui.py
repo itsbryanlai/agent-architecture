@@ -24,7 +24,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -39,7 +39,9 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from agentos import ids
 from agentos.access_diff import WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections
+from agentos.activity_view import CONNECTOR_NAMES, Namer, by_day, channels_in, describe, people_in
 from agentos.agent_feedback import FEEDBACK_DAYS
+from agentos.agent_health import UNAVAILABLE
 from agentos.agent_store import (
     DRAFT,
     PENDING,
@@ -56,7 +58,7 @@ from agentos.agent_store import (
 from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
-from agentos.config import ASSISTANT_ID, DRIVE_ID, ConfigError
+from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
@@ -79,7 +81,14 @@ from agentos.google_signin import (
 )
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
-from agentos.members import ADMIN, CREATOR, ROLES
+from agentos.members import (
+    ADMIN,
+    CREATOR,
+    ROLES,
+    InvalidMember,
+    MemberError,
+    MemberRecord,
+)
 from agentos.notion_picker import (
     NOTION_CALLBACK_PATH,
     Flow,
@@ -89,6 +98,7 @@ from agentos.notion_picker import (
     authorize_url as notion_authorize_url,
 )
 from agentos.sessions import SESSION_LIFETIME, session_hash
+from agentos.slack_directory import search_key
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_COOKIE,
@@ -127,6 +137,8 @@ log = logging.getLogger("agentos.web_ui")
 CONSOLE_FORM_PREFIXES = ("/ui/", "/logout")
 MAX_FORM_BYTES = 256 * 1024
 AUDIT_PAGE = 50
+# How many people or agents a page lists before it offers the next ones.
+LIST_PAGE = 20
 # Turning these off stops a whole organisation, so the form asks for a confirmation.
 CONFIRMED_SWITCHES = ("all_agents", "writes")
 
@@ -157,15 +169,15 @@ NOTICES = {
     "consent-revoked": "Your Notion sign-in is no longer kept. The nightly check will show "
     "your grants as cannot verify.",
     "resumed": "Resumed; the agent answers in that channel again.",
-    "member-added": "Member added.",
+    "member-added": "Added. They can sign in now.",
     "member-role": "Role changed.",
-    "member-removed": "Member removed.",
+    "member-removed": "Removed. They can't sign in any more.",
     "budget-set": "Budget saved.",
     "budget-removed": "Budget removed.",
-    "switch-off": "Turned off. It takes effect on the next step.",
+    "switch-off": "Turned off. Work already finished is not undone.",
     "switch-on": "Turned back on.",
-    "routing-saved": "Routing saved. Every process picks it up on its next refresh.",
-    "approval-policy-saved": "Approval policy saved. The next task reads it.",
+    "routing-saved": "Saved. Agents follow it within seconds.",
+    "approval-policy-saved": "Saved. It applies from the next request.",
     "notion-connected": "Notion connected.",
     "notion-disconnected": "Notion disconnected.",
     "drive-connected": "Google Drive connected. Share folders and files with the address on this page.",
@@ -196,6 +208,9 @@ REFUSED = {
 ALREADY_OPEN = "already-open"
 
 _TEMPLATES = Path(__file__).parent / "templates"
+CONSOLE_CSS = (Path(__file__).parent / "static" / "console.css").read_bytes()
+# In the stylesheet's address, so a page never meets the styles of another release.
+CSS_VERSION = hashlib.sha256(CONSOLE_CSS).hexdigest()[:12]
 _env = Environment(
     loader=FileSystemLoader(_TEMPLATES),
     autoescape=select_autoescape(default=True, default_for_string=True),
@@ -232,6 +247,11 @@ _env.filters["agent_label"] = lambda agent_id: (
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
+_env.globals["css_version"] = CSS_VERSION
+_env.globals["connector_name"] = lambda name: CONNECTOR_NAMES.get(name, name)
+_env.globals["page_size"] = LIST_PAGE
+_env.filters["day"] = lambda value: _day(value)
+_env.filters["initials"] = lambda name: "".join(word[0] for word in name.split()[:2]).upper()
 _env.filters["usd"] = _usd
 _env.filters["usd2"] = _usd2
 
@@ -328,10 +348,24 @@ class Ctx:
     now: datetime
     names: PageNames
     form: dict[str, str] = field(default_factory=dict)
+    # The name of each agent this page may show by name, by agent ID.
+    agent_names: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_admin(self) -> bool:
         return self.role == ADMIN
+
+    def agent(self, agent_id: str) -> str:
+        """The agent's name, or its ID while it has none."""
+        if agent_id == ASSISTANT_ID:
+            return ASSISTANT_NAME
+        return self.agent_names.get(agent_id, agent_id)
+
+    def person(self, user_id: str) -> str:
+        return self.names.users.get(user_id, user_id)
+
+    async def name_agents(self) -> None:
+        self.agent_names = await self.plane.agent_names(self.tenant_id, self.principal)
 
     def get(self, name: str) -> str:
         return self.form.get(name, "")
@@ -339,6 +373,43 @@ class Ctx:
     def getlist(self, name: str) -> list[str]:
         """Every value posted under a repeated field (a checkbox per item)."""
         return list(getattr(self.form, "lists", {}).get(name, []))
+
+
+@dataclass
+class Listing:
+    """One page of a list, and what was searched for."""
+
+    rows: list[Any]
+    query: str
+    page: int
+    total: int  # how many rows match, on every page
+
+    @property
+    def more(self) -> bool:
+        return self.page * LIST_PAGE < self.total
+
+    @classmethod
+    def of(cls, request: Request, rows: list[Any], words: Callable[[Any], str]) -> Listing:
+        """The rows whose words hold the page's ``q``, and of those the page asked for."""
+        query = _query_text(request, "q")
+        wanted = search_key(query)
+        found = [row for row in rows if wanted in search_key(words(row))] if wanted else rows
+        raw = request.query_params.get("page", "")
+        last = max(1, -(-len(found) // LIST_PAGE))
+        page = (
+            min(max(int(raw), 1), last) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
+        )
+        start = (page - 1) * LIST_PAGE
+        return cls(found[start : start + LIST_PAGE], query, page, len(found))
+
+
+@dataclass(frozen=True)
+class Person:
+    """Someone with access. ``record`` is None for an admin who is set outside the console."""
+
+    user_id: str
+    role: str
+    record: MemberRecord | None = None
 
 
 class Form(dict):
@@ -379,6 +450,17 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _NOT_A_DRIVE_ID = "That is not an item from the Drive list. Choose from Google Drive again."
 
 
+def _query_text(request: Request, name: str) -> str:
+    return request.query_params.get(name, "").strip()[:100]
+
+
+def _query_day(request: Request) -> date | None:
+    try:
+        return date.fromisoformat(request.query_params.get("day", ""))
+    except ValueError:
+        return None
+
+
 def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
 
@@ -396,7 +478,8 @@ def _page(template: str, status: int = 200, **values: Any) -> HTMLResponse:
 
 
 def _message(title: str, text: str, status: int, ctx: Ctx | None = None, back: str | None = None):
-    return _page("message.html", status, title=title, text=text, back=back, ctx=ctx)
+    tone = "error" if status >= 400 else "notice"
+    return _page("message.html", status, title=title, text=text, tone=tone, back=back, ctx=ctx)
 
 
 def _cookie_options(secure: bool) -> dict[str, Any]:
@@ -453,11 +536,13 @@ class WebUI:
         app.add_route(NOTION_CALLBACK_PATH, self.notion_callback, methods=["GET"])
         app.add_route(GOOGLE_CALLBACK_PATH, self.google_callback, methods=["GET"])
         self.route("POST", version + "/{action}", self.move_version)
-        self.route("GET", base + "/members", self.members)
+        self.route("GET", base + "/people", self.people)
+        self.route("GET", base + "/members", self.people)
         self.route("POST", base + "/members", self.add_member)
         self.route("POST", base + "/members/{user_id}/role", self.change_role)
         self.route("POST", base + "/members/{user_id}/remove", self.drop_member)
-        self.route("GET", base + "/audit", self.audit)
+        self.route("GET", base + "/activity", self.activity)
+        self.route("GET", base + "/audit", self.activity)
         self.route("GET", base + "/usage", self.usage)
         self.route("GET", base + "/usage.csv", self.usage_csv)
         self.route("POST", base + "/budgets", self.set_budget)
@@ -477,6 +562,7 @@ class WebUI:
         self.route("POST", base + "/settings/webhook/confirm", self.webhook_confirm)
         self.route("POST", base + "/settings/webhook/clear", self.webhook_clear)
         app.add_route("/static/console.js", self.console_js, methods=["GET"])
+        app.add_route("/static/console.css", self.console_css, methods=["GET"])
         if self.deps.console is not None:
             # Public pages: the install runs before any tenant (or session) exists.
             app.add_route(INSTALL_PATH, self.install_page, methods=["GET"])
@@ -1966,53 +2052,169 @@ class WebUI:
             return _redirect(self.version_url(ctx, agent_id, version) + "?refused=version-changed")
         return _redirect(self.version_url(ctx, agent_id, version, done))
 
-    async def members(self, request: Request, ctx: Ctx) -> Response:
-        rows = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
+    async def people(self, request: Request, ctx: Ctx) -> Response:
+        return await self.people_page(request, ctx, notice=self.notice(request))
+
+    async def people_page(
+        self,
+        request: Request,
+        ctx: Ctx,
+        status: int = 200,
+        error: str | None = None,
+        notice: str | None = None,
+    ) -> Response:
+        """Who has access, a page at a time, and people found in Slack to add.
+
+        A name search needs every person's name, so it looks all of them up; without one
+        only the people on the page are.
+        """
+        members = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
+        everyone = [Person(a, ADMIN) for a in ctx.config_admins]
+        everyone += [
+            Person(m.user_id, m.role, m) for m in members if m.user_id not in ctx.config_admins
+        ]
+        if _query_text(request, "q"):
+            await ctx.names.resolve(users=[p.user_id for p in everyone])
+        listing = Listing.of(request, everyone, lambda p: f"{ctx.person(p.user_id)} {p.user_id}")
+        shown = [p.user_id for p in listing.rows]
         await ctx.names.resolve(
-            users=[*ctx.config_admins, *(u for m in rows for u in (m.user_id, m.added_by))]
+            users=[*shown, *(p.record.added_by for p in listing.rows if p.record)]
         )
+        find = _query_text(request, "find")
+        found = None
+        if find:
+            found = await ctx.plane.find_in_slack(
+                ctx.tenant_id,
+                ctx.principal,
+                "person",
+                find,
+                request.query_params.get("after") or None,
+            )
         return _page(
-            "members.html",
+            "people.html",
+            status,
             ctx=ctx,
-            members=rows,
+            listing=listing,
+            find=find,
+            found=found,
+            have_access={p.user_id for p in everyone},
             roles=ROLES,
-            notice=self.notice(request),
+            error=error,
+            notice=notice,
             base=self.base(ctx),
         )
 
+    async def person_refused(
+        self, request: Request, ctx: Ctx, err: Exception, message: str | None = None
+    ) -> Response:
+        """A refused change to a person, on the People page."""
+
+        async def again(status: int, text: str) -> Response:
+            return await self.people_page(request, ctx, status, text)
+
+        return await self.failure(request, ctx, err, rerender=again, message=message)
+
     async def add_member(self, request: Request, ctx: Ctx) -> Response:
-        await ctx.plane.invite_member(
-            ctx.tenant_id,
-            ctx.user_id,
-            ctx.get("user_id").strip(),
-            ctx.get("role"),
-            request_id=_form_request_id(ctx),
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-added")
+        """Give access to everyone ticked, in turn. A refusal stops there and says who was
+        added before it."""
+        chosen = [u for u in dict.fromkeys(u.strip() for u in ctx.getlist("user_id")) if u]
+        request_id = _form_request_id(ctx)
+        added: list[str] = []
+        try:
+            if not chosen:
+                raise InvalidMember("Choose someone to add first.")
+            for user_id in chosen:
+                await ctx.plane.invite_member(
+                    ctx.tenant_id,
+                    ctx.user_id,
+                    user_id,
+                    ctx.get("role"),
+                    # One event per person, and still one per form sent twice.
+                    request_id=request_id and _sha256(f"{request_id}\n{user_id}"),
+                )
+                added.append(user_id)
+        except REFUSALS as err:
+            await ctx.names.resolve(users=chosen)
+            text = _console_refusal(err) or str(err)
+            if type(err) is MemberError:
+                text = f"{ctx.person(user_id)} is already a member."
+            if added:
+                text = f"Added: {', '.join(map(ctx.person, added))}. Then this stopped it: {text}"
+            return await self.person_refused(request, ctx, err, text)
+        return _redirect(self.base(ctx) + "/people?done=member-added")
 
     async def change_role(self, request: Request, ctx: Ctx, user_id: str) -> Response:
-        await ctx.plane.change_role(
-            ctx.tenant_id, ctx.user_id, user_id, ctx.get("role"), request_id=_form_request_id(ctx)
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-role")
+        try:
+            await ctx.plane.change_role(
+                ctx.tenant_id,
+                ctx.user_id,
+                user_id,
+                ctx.get("role"),
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            message = None
+            if type(err) is MemberError:
+                await ctx.names.resolve(users=[user_id])
+                message = f"{ctx.person(user_id)} already has that role."
+            return await self.person_refused(request, ctx, err, message)
+        return _redirect(self.base(ctx) + "/people?done=member-role")
 
     async def drop_member(self, request: Request, ctx: Ctx, user_id: str) -> Response:
-        await ctx.plane.drop_member(
-            ctx.tenant_id, ctx.user_id, user_id, request_id=_form_request_id(ctx)
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-removed")
+        try:
+            await ctx.plane.drop_member(
+                ctx.tenant_id, ctx.user_id, user_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.person_refused(request, ctx, err)
+        return _redirect(self.base(ctx) + "/people?done=member-removed")
 
-    async def audit(self, request: Request, ctx: Ctx) -> Response:
+    async def activity(self, request: Request, ctx: Ctx) -> Response:
+        """The audit log in plain words, newest first, for one agent or one UTC day if asked."""
         raw = request.query_params.get("before", "")
-        before = int(raw) if raw.isdigit() else None
+        before = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 19 else None
+        agent_id = request.query_params.get("agent", "")
+        if not AGENT_ID_PATTERN.fullmatch(agent_id):
+            agent_id = ""
+        day = _query_day(request)
+        start = None if day is None else datetime(day.year, day.month, day.day, tzinfo=UTC)
+        # One more than a page: whether there are earlier events. The last day there is
+        # has no next one.
         events = await ctx.plane.audit_log(
-            ctx.tenant_id, ctx.user_id, AUDIT_PAGE, before_seq=before
+            ctx.tenant_id,
+            ctx.user_id,
+            AUDIT_PAGE + 1,
+            None if start is None or day == date.max else start + timedelta(days=1),
+            before_seq=before,
+            agent_id=agent_id or None,
+            since=start,
         )
-        older = events[-1].seq if len(events) == AUDIT_PAGE else None
+        earlier = len(events) > AUDIT_PAGE
+        events = events[:AUDIT_PAGE]
+        await ctx.name_agents()
         await ctx.names.resolve(
-            users=[u for e in events for u in (e.requester_user_id, e.approver_user_id)]
+            users=[u for e in events for u in people_in(e)],
+            channels=[c for e in events for c in channels_in(e)],
         )
-        return _page("audit.html", ctx=ctx, events=events, older=older, base=self.base(ctx))
+        channels = ctx.names.channels
+        names = Namer(ctx.person, lambda c: f"#{channels[c]}" if c in channels else c, ctx.agent)
+        agents = {a.agent_id for a in await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)}
+        choices = sorted(agents | {ASSISTANT_ID} | ({agent_id} if agent_id else set()))
+        return _page(
+            "activity.html",
+            ctx=ctx,
+            days=[
+                (words, [(e, describe(e, names)) for e in group])
+                for words, group in by_day(events, ctx.now)
+            ],
+            agents=sorted(choices, key=lambda a: ctx.agent(a).casefold()),
+            agent_id=agent_id,
+            day="" if day is None else day.isoformat(),
+            filters=urlencode({k: v for k, v in (("agent", agent_id), ("day", day or "")) if v}),
+            earlier=events[-1].seq if earlier else None,
+            before=before,
+            base=self.base(ctx),
+        )
 
     async def usage(
         self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
@@ -2020,6 +2222,9 @@ class WebUI:
         month = request.query_params.get("month") or None
         report = await ctx.plane.usage_report(ctx.tenant_id, ctx.principal, month)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
+        await ctx.name_agents()
+        # The agents that spent most come first; the download has them all.
+        lines = sorted(budgets.agents, key=lambda x: (-x.spend, x.agent_id))
         return _page(
             "usage.html",
             status,
@@ -2027,6 +2232,8 @@ class WebUI:
             error=error,
             report=report,
             budgets=budgets,
+            listing=Listing.of(request, lines, lambda x: f"{ctx.agent(x.agent_id)} {x.agent_id}"),
+            rows_shown=LIST_PAGE,
             notice=self.notice(request),
             months=recent_months(ctx.now),
             no_team=NO_TEAM,
@@ -2073,13 +2280,18 @@ class WebUI:
         if not ctx.is_admin:
             raise RoleForbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
         view = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
-        lines = [view.all_agents, view.writes, *view.connectors, *view.agents]
+        await ctx.name_agents()
+        # What is off comes first.
+        agents = sorted(view.agents, key=lambda x: (not x.off, x.target))
+        listing = Listing.of(request, agents, lambda x: f"{ctx.agent(x.target)} {x.target}")
+        lines = [view.all_agents, view.writes, *view.connectors, *listing.rows]
         await ctx.names.resolve(users=[x.switch.turned_off_by for x in lines if x.off])
         return _page(
             "switches.html",
             status,
             ctx=ctx,
             view=view,
+            listing=listing,
             needs_confirm=CONFIRMED_SWITCHES,
             error=error,
             notice=self.notice(request),
@@ -2132,12 +2344,26 @@ class WebUI:
     ) -> Response:
         """The admin settings page. ``webhook_token`` is shown once, after a reveal."""
         view = await ctx.plane.tenant_settings(ctx.tenant_id, ctx.principal)
+        switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         await ctx.names.resolve(users=[view.notion_connected_by])
+        await ctx.name_agents()
+        # Every agent with a problem is listed, and only the first of the others.
+        failing, others = [], []
+        for agent in view.published:
+            row = view.health.get(agent.agent_id)
+            (failing if row and row.status == UNAVAILABLE else others).append(agent)
         return _page(
             "settings.html",
             status,
             ctx=ctx,
             view=view,
+            switches=switches,
+            budget=budgets.tenant,
+            health_agents=failing + others[:LIST_PAGE],
+            failing=len(failing),
+            unlisted=max(0, len(others) - LIST_PAGE),
+            open_section=_open_section(request),
             picker_enabled=self.deps.picker is not None,
             google_signin_enabled=self.deps.google_signin is not None,
             webhook_token=webhook_token,
@@ -2426,6 +2652,18 @@ class WebUI:
         which the Content-Security-Policy allows; the pages carry no inline script."""
         return Response(CONSOLE_JS, media_type="application/javascript; charset=utf-8")
 
+    async def console_css(self, request: Request) -> Response:
+        """The pages' styles. Kept by browsers only under the address of these exact styles:
+        during a release another version's address may reach this process."""
+        mine = request.query_params.get("v") == CSS_VERSION
+        return Response(
+            CONSOLE_CSS,
+            media_type="text/css; charset=utf-8",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable" if mine else "no-store"
+            },
+        )
+
     async def usage_csv(self, request: Request, ctx: Ctx) -> Response:
         """The page's aggregates as a download. It only reads, so it is a GET."""
         month = request.query_params.get("month") or None
@@ -2521,7 +2759,17 @@ def _form_request_id(ctx: Ctx) -> str | None:
     token = ctx.get("request_id").strip()
     if not (token.isalnum() and 16 <= len(token) <= 64):
         return None
-    return hashlib.sha256(f"{ctx.user_id}\n{token}".encode()).hexdigest()
+    return _sha256(f"{ctx.user_id}\n{token}")
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _open_section(request: Request) -> str | None:
+    """The folded part of Settings to show open: the one the form just sent belongs to."""
+    came_from = request.url.path.split("/settings")[-1] + request.query_params.get("done", "")
+    return next((x for x in ("routing", "approval", "webhook") if x in came_from), None)
 
 
 def _offers_latest(err: Exception) -> bool:

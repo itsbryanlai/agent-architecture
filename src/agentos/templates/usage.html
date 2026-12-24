@@ -1,108 +1,102 @@
 {% extends "base.html" %}
-{% from "macros.html" import post_button, budget_alerts, kind_split %}
-{% block title %}Usage{% endblock %}
+{% set section, look = "settings", "narrow" %}
+{% from "macros.html" import budget_alerts, button, error_box, hidden, kind_split, pager, post_button, search_field %}
+{% block title %}Usage and budgets{% endblock %}
 {% macro cost(t) -%}
   {%- if t.unpriced_calls and not t.cost %}no price
   {%- else %}{{ t.cost | usd }}{% if t.unpriced_calls %} <span class="muted">+ {{ t.unpriced_calls }} call{{ "" if t.unpriced_calls == 1 else "s" }} with no price</span>{% endif %}{% endif -%}
 {%- endmacro %}
-{% macro head(first) -%}
-  <tr><th>{{ first }}</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Cost</th></tr>
-{%- endmacro %}
 {% macro numbers(t) -%}
-  <td>{{ t.calls }}</td><td>{{ t.input_tokens }}</td><td>{{ t.output_tokens }}</td><td>{{ t.cache_read_tokens }}</td><td>{{ t.cache_write_tokens }}</td><td>{{ cost(t) }}</td>
+  <td>{{ cost(t) }}</td><td>{{ t.calls }}</td><td>{{ t.input_tokens }}</td><td>{{ t.output_tokens }}</td><td>{{ t.cache_read_tokens }}</td><td>{{ t.cache_write_tokens }}</td>
 {%- endmacro %}
+{% macro table(first, rows, empty) %}
+<div class="scroll" tabindex="0" role="region" aria-label="{{ first }}"><table>
+  <tr><th>{{ first }}</th><th>Cost</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th></tr>
+  {% for name, totals in rows %}<tr><td>{{ name }}</td>{{ numbers(totals) }}</tr>
+  {% else %}<tr><td colspan="7" class="muted">{{ empty }}</td></tr>{% endfor %}
+</table></div>
+{% endmacro %}
+{% macro fold(title, about) %}
+<li><details class="fold"><summary class="line"><b class="grow">{{ title }}</b><span class="small muted">{{ about }}</span></summary><div>{{ caller() }}</div></details></li>
+{% endmacro %}
+{% macro spent(line) %}{{ line.spend | usd }}{% if line.amount is not none %} of {{ line.amount | usd2 }} ({{ line.percent }}%){% endif %}{% endmacro %}
+{% macro budget_form(line, label, agent_id) %}
+<div class="end gap">
+  <form class="inline" method="post" action="{{ base }}/budgets">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "agent_id": agent_id}) }}
+    <input type="text" name="amount" size="10" inputmode="decimal" autocomplete="off" aria-label="Monthly budget in US dollars for {{ label }}" placeholder="Dollars" value="{% if line.amount is not none %}{{ line.amount }}{% endif %}">
+    {{ button("Change limit" if line.amount is not none else "Set limit") }}
+  </form>
+  {% if line.amount is not none %}{{ post_button(base ~ "/budgets/remove", ctx.csrf, "Remove limit", {"agent_id": agent_id, "request_id": new_token()}, look="quiet") }}{% endif %}
+</div>
+{% endmacro %}
 {% block body %}
-<h1>Usage</h1>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% set keep = {"month": report.month} %}
+{% if ctx.is_admin %}<p class="crumb"><a href="{{ base }}/settings">Settings</a> · Usage and budgets</p>{% endif %}
+<div class="head"><h1>Usage and budgets</h1><p>What agents cost, in US dollars.{% if not ctx.is_admin %} You see the agents you created.{% endif %} Never shown by person.</p></div>
+{{ error_box(error) }}
 {{ budget_alerts(budgets.tenant, "The organisation") }}
-{% for line in budgets.agents %}{{ budget_alerts(line, line.agent_id) }}{% endfor %}
-<form method="get" action="{{ base }}/usage" class="actions">
-  <label for="month">Month (UTC)</label>
-  <select id="month" name="month">
+{% for line in budgets.agents %}{{ budget_alerts(line, ctx.agent(line.agent_id)) }}{% endfor %}
+
+{% if budgets.tenant %}
+<div class="card" id="all">
+  <h2>This month, for all agents</h2>
+  <p class="gap"><strong>{{ spent(budgets.tenant) }}</strong>{% if budgets.tenant.amount is none %} <span class="muted">No limit set.</span>{% endif %}</p>
+  <p class="small muted">{{ kind_split(budgets.tenant) }}</p>
+  {% if ctx.is_admin %}{{ budget_form(budgets.tenant, "Whole organisation", "") }}{% endif %}
+  <p class="small muted gap">You're warned at 80%. At the limit, agents stop answering and new content isn't read.</p>
+</div>
+{% endif %}
+
+<h2 class="sech">Each agent, this month</h2>
+{{ search_field(base ~ "/usage", "Search agents", listing, keep) }}
+<ul class="list" id="agents">
+  {% for line in listing.rows %}
+  {% set name = ctx.agent(line.agent_id) %}
+  <li data-agent="{{ line.agent_id }}"><div class="line"><span class="grow">{{ name }}</span><span class="small">{{ spent(line) }}</span></div>
+    {% if ctx.is_admin %}<details><summary class="small muted">{{ "Change limit" if line.amount is not none else "Set a limit" }}<span class="sr"> for {{ name }}</span></summary>{{ budget_form(line, name, line.agent_id) }}</details>
+    {% elif line.amount is none %}<p class="small muted">No limit set.</p>{% endif %}</li>
+  {% else %}
+  <li class="muted">{% if listing.query %}No agent by that name.{% else %}No agents yet.{% endif %}</li>
+  {% endfor %}
+</ul>
+{{ pager(base ~ "/usage", listing, keep) }}
+<p class="small muted gap">An agent stops answering at its limit. {% if not ctx.is_admin %}An admin sets the limits. {% endif %}Months are in UTC.</p>
+
+<h2 class="part" id="month-title">One month in detail</h2>
+<form method="get" action="{{ base }}/usage" class="filters">
+  <div class="field"><label for="month">Month</label><select id="month" name="month">
     {% for m in months %}<option value="{{ m }}"{% if m == report.month %} selected{% endif %}>{{ m }}</option>{% endfor %}
     {% if report.month not in months %}<option value="{{ report.month }}" selected>{{ report.month }}</option>{% endif %}
-  </select>
-  <button type="submit">Show</button>
-  <a href="{{ base }}/usage.csv?month={{ report.month }}">Download CSV</a>
+  </select></div>
+  {{ button("Show") }}
+  <a class="link" href="{{ base }}/usage.csv?month={{ report.month }}">Download {{ report.month }} (CSV)</a>
 </form>
-<p class="muted">Tokens and US dollars. Cost is worked out when each call is recorded, from the price in effect that day. {% if not ctx.is_admin %}You see the agents you created.{% endif %} Usage is not broken down by person.</p>
-
-<h2>Total{% if ctx.is_admin %} (including embeddings){% endif %}</h2>
-<table>
-  {{ head("All") }}
-  <tr><td>{{ report.month }}</td>{{ numbers(report.total) }}</tr>
-</table>
-
-<h2>Budgets</h2>
-<p class="muted">Monthly limits in US dollars for {{ budgets.month }} (UTC), set by an admin. A warning shows from 80% and an agent stops answering at 100%. The organisation budget counts model calls and embeddings; an agent budget counts that agent's model calls. At 100% of the organisation budget, indexing pauses as well. A cost with no price cannot be counted against a budget.</p>
-{% macro budget_row(line, label, agent_id) %}
-  <tr>
-    <td>{{ label }}</td>
-    <td>{{ line.spend | usd }}<br><span class="muted">{{ kind_split(line) }}</span></td>
-    <td>{% if line.amount is none %}<span class="muted">no limit</span>{% else %}{{ line.amount | usd2 }}{% endif %}</td>
-    <td>{% if line.percent is none %}{% else %}{{ line.percent }}%{% endif %}</td>
-    {% if ctx.is_admin %}
-    <td>
-      <form class="inline" method="post" action="{{ base }}/budgets">
-        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-        <input type="hidden" name="request_id" value="{{ new_token() }}">
-        <input type="hidden" name="agent_id" value="{{ agent_id }}">
-        <input type="text" name="amount" size="10" inputmode="decimal" aria-label="Monthly budget in US dollars for {{ label }}" placeholder="dollars" value="{% if line.amount is not none %}{{ line.amount }}{% endif %}">
-        <button type="submit">{{ "Change" if line.amount is not none else "Set" }}</button>
-      </form>
-      {% if line.amount is not none %}{{ post_button(base ~ "/budgets/remove", ctx.csrf, "Remove", {"agent_id": agent_id, "request_id": new_token()}) }}{% endif %}
-    </td>
-    {% endif %}
-  </tr>
-{% endmacro %}
-<table>
-  <tr><th>Scope</th><th>Spent</th><th>Budget</th><th>Used</th>{% if ctx.is_admin %}<th></th>{% endif %}</tr>
-  {% if budgets.tenant %}{{ budget_row(budgets.tenant, "Whole organisation", "") }}{% endif %}
-  {% for line in budgets.agents %}{{ budget_row(line, line.agent_id, line.agent_id) }}{% else %}
-  <tr><td colspan="5" class="muted">No agents.</td></tr>
-  {% endfor %}
-</table>
-
-<h2>By agent</h2>
-<table>
-  <tr><th>Agent</th><th>Team</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Cost</th></tr>
-  {% for line in report.by_agent %}
-  <tr><td>{{ line.name | agent_label }}</td><td>{{ line.team or no_team }}</td>{{ numbers(line.totals) }}</tr>
-  {% else %}
-  <tr><td colspan="8" class="muted">No usage this month.</td></tr>
-  {% endfor %}
-</table>
-
-<h2>By team</h2>
-<table>
-  {{ head("Team") }}
-  {% for line in report.by_team %}
-  <tr><td>{{ line.name or no_team }}</td>{{ numbers(line.totals) }}</tr>
-  {% else %}
-  <tr><td colspan="7" class="muted">No usage this month.</td></tr>
-  {% endfor %}
-</table>
-
-<h2>By model</h2>
-<table>
-  {{ head("Model") }}
-  {% for line in report.by_model %}
-  <tr><td>{{ line.name }}</td>{{ numbers(line.totals) }}</tr>
-  {% else %}
-  <tr><td colspan="7" class="muted">No usage this month.</td></tr>
-  {% endfor %}
-</table>
-
-{% if ctx.is_admin %}
-<h2>Embeddings</h2>
-<p class="muted">Indexing pages for agent knowledge. Billed to the organisation, not to an agent.</p>
-<table>
-  {{ head("Embeddings") }}
-  {% if report.embedding %}
-  <tr><td>{{ report.month }}</td>{{ numbers(report.embedding) }}</tr>
-  {% else %}
-  <tr><td colspan="7" class="muted">No embedding usage this month.</td></tr>
+{{ table("Total", [(report.month, report.total)], "") }}
+<p class="small muted gap">Input, output and cache are counted in tokens. The cost uses the price on the day of each call.</p>
+{% set empty = "Nothing used this month." %}
+<ul class="list gap">
+  {% call fold("By agent", "The top " ~ rows_shown if report.by_agent | length > rows_shown else "") %}
+  {% set rows = [] %}
+  {% for line in (report.by_agent | sort(attribute="totals.cost", reverse=true))[:rows_shown] %}{% set _ = rows.append((ctx.agent(line.name) ~ " (" ~ (line.team or no_team) ~ ")", line.totals)) %}{% endfor %}
+  {{ table("Agent and team", rows, empty) }}
+  {% if report.by_agent | length > rows_shown %}<p class="small muted gap">{{ report.by_agent | length - rows_shown }} more are in the download.</p>{% endif %}
+  {% endcall %}
+  {% call fold("By team", "") %}
+  {% set rows = [] %}
+  {% for line in report.by_team %}{% set _ = rows.append((line.name or no_team, line.totals)) %}{% endfor %}
+  {{ table("Team", rows, empty) }}
+  {% endcall %}
+  {% call fold("By model", "") %}
+  {% set rows = [] %}
+  {% for line in report.by_model %}{% set _ = rows.append((line.name, line.totals)) %}{% endfor %}
+  {{ table("Model", rows, empty) }}
+  {% endcall %}
+  {% if ctx.is_admin %}
+  {% call fold("Reading content", "Not part of any agent's cost") %}
+  <p class="small muted">Preparing pages and files so agents can search them (embeddings). Counts towards the limit for all agents.</p>
+  {{ table("Embeddings", [(report.month, report.embedding)] if report.embedding else [], empty) }}
+  {% endcall %}
   {% endif %}
-</table>
-{% endif %}
+</ul>
 {% endblock %}

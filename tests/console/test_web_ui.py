@@ -26,6 +26,7 @@ from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
+from agentos.slack_directory import DirectoryEntry
 from agentos.web_ui import SKELETON, definition_text, parse_definition
 from tests.conftest import (
     DB_ID,
@@ -116,10 +117,11 @@ async def admin_page(h, path):
 
 
 async def test_the_agents_page_links_the_admin_pages_and_offers_a_new_agent(h):
-    """Fails if an admin's agent list leaves out the agent, the members and audit links, or New agent, or the new-agent form carries no request token."""
+    """Fails if an admin's agent list leaves out the agent, a menu entry, or New agent, or the new-agent form carries no request token."""
     page = await admin_page(h, f"{UI}/agents")
     assert page.status_code == 200 and "it-helper" in page.text
-    assert f'href="{UI}/members"' in page.text and f'href="{UI}/audit"' in page.text
+    for entry in ("agents", "people", "activity", "settings"):
+        assert f'<a class="item" href="{UI}/{entry}"' in page.text, entry
     assert "New agent" in page.text
     assert 'name="request_id"' in page.text
 
@@ -159,17 +161,17 @@ async def test_the_members_page_lists_members_and_their_source(h):
     """Fails if the members page does not show the tenant-file admin as such, the creator, or the add form, or a form carries no request token."""
     page = await admin_page(h, f"{UI}/members")
     assert page.status_code == 200
-    assert ROOT in page.text and "set in the tenant file" in page.text
-    assert OWNER in page.text and "Add a member" in page.text
+    assert ROOT in page.text and "Always an admin" in page.text
+    assert OWNER in page.text and "Add people" in page.text
     assert 'name="request_id"' in page.text
 
 
-async def test_the_audit_page_lists_events_with_shortened_hashes(h):
-    """Fails if the audit page leaves out an event kind, or shows a hash that is not a shortened one."""
+async def test_the_audit_page_lists_events_with_their_hashes(h):
+    """Fails if the audit page leaves out an event kind or an event's full hash."""
     page = await admin_page(h, f"{UI}/audit")
     assert page.status_code == 200
     assert "agent_create" in page.text and "agent_submit" in page.text
-    assert re.search(r"<code title=\"[0-9a-f]{64}\">[0-9a-f]{12}</code>", page.text)
+    assert all(f"<dd>{e.input_sha256}</dd>" in page.text for e in h.audit.events)
 
 
 async def test_a_creator_sees_their_own_agent_with_editing_controls_only(h):
@@ -178,8 +180,8 @@ async def test_a_creator_sees_their_own_agent_with_editing_controls_only(h):
     async with using(c):
         agents = await c.get(f"{UI}/agents")
         assert agents.status_code == 200 and "it-helper" in agents.text
-        assert f'href="{UI}/members"' not in agents.text
-        assert f'href="{UI}/audit"' not in agents.text
+        menu = re.findall(r'<a class="item" href="([^"]+)"', agents.text)
+        assert menu == [f"{UI}/agents", f"{UI}/usage"]
 
         draft = await c.get(VERSION)
         assert f'action="{VERSION}/submit"' in draft.text
@@ -245,7 +247,7 @@ async def test_the_admin_pages_are_refused_to_a_creator_by_the_control_plane(h):
     """Fails if a role refusal on a page shows raw IDs, or the JSON API's text changes."""
     c = await h.signed_in(OWNER)
     async with using(c):
-        for path in ("/members", "/audit", "/settings"):
+        for path in ("/members", "/people", "/audit", "/activity", "/settings", "/switches"):
             response = await c.get(UI + path)
             assert response.status_code == 403
             assert NO_PERMISSION in html.unescape(response.text)
@@ -746,6 +748,7 @@ async def test_a_notice_comes_only_from_a_fixed_key_never_from_the_url(h):
 
 
 async def test_pages_load_nothing_from_outside_and_run_no_script(h):
+    """Fails if a page loads anything but the console's own stylesheet, or runs a script."""
     await make_pending(h)
     c = await h.signed_in(ROOT)
     async with using(c):
@@ -755,7 +758,9 @@ async def test_pages_load_nothing_from_outside_and_run_no_script(h):
         pages.append(await c.get(VERSION))
     for page in pages:
         assert page.status_code == 200
-        assert "<script" not in page.text and "<link" not in page.text
+        assert "<script" not in page.text and "<style" not in page.text
+        [sheet] = re.findall(r"<link [^>]*>", page.text)
+        assert 'href="/static/console.css?v=' in sheet
         assert not re.search(r'(src|href)="https?:', page.text)
 
 
@@ -974,22 +979,80 @@ async def test_another_creator_cannot_submit_or_edit_an_agent_they_do_not_own(h)
     assert await status_of_version(h) == "draft"
 
 
-async def test_the_audit_view_is_newest_first_and_paged_by_seq(h):
+def listed(page) -> list[int]:
+    """The numbers of the events an activity page lists, in its order."""
+    return [int(n) for n in re.findall(r'data-event="(\d+)"', page.text)]
+
+
+async def test_activity_is_newest_first_and_paged_within_the_chosen_agent_and_day(h):
+    """Fails if a page of activity skips, repeats or misorders events, or shows events of
+    another agent or day than the one chosen."""
+    day = datetime(2026, 11, 14, tzinfo=UTC)
     for i in range(60):
-        await h.plane.invite_member(TENANT, ROOT, f"U_BULK{i:02}", "creator")
+        seed_event(h, "answer", at=day + timedelta(minutes=i))
+    seed_event(h, "answer", at=day - timedelta(seconds=1))
+    seed_event(h, "answer", at=day + timedelta(days=1))
+    seed_event(h, "answer", at=day)
+    h.audit.events[-1] = replace(h.audit.events[-1], agent_id="other")
     c = await h.signed_in(ROOT)
     async with using(c):
-        first = await c.get(f"{UI}/audit")
-        seqs = [int(n) for n in re.findall(r"<tr>\s*<td>(\d+)</td>", first.text)]
-        assert len(seqs) == 50 and seqs == sorted(seqs, reverse=True)
-        link = re.search(r'href="([^"]*audit\?before=\d+)"', first.text)
-        assert link and link.group(1) == f"{UI}/audit?before={seqs[-1]}"
-        second = await c.get(link.group(1))
-        older = [int(n) for n in re.findall(r"<tr>\s*<td>(\d+)</td>", second.text)]
-        assert len(older) == 10 and max(older) < min(seqs)
-        assert "Older events" not in second.text
-        junk = await c.get(f"{UI}/audit", params={"before": "x"})
-        assert junk.status_code == 200
+        everything = listed(await c.get(f"{UI}/activity"))
+        first = await c.get(f"{UI}/activity?agent=it-helper&day=2026-11-14")
+        link = re.search(r'href="([^"]*before=\d+)"', first.text)[1]
+        second = await c.get(html.unescape(link))
+        junk = await c.get(f"{UI}/activity?before=x&day=x&agent=X!")
+    assert len(everything) == 50 and listed(junk) == everything
+    wanted = [e.seq for e in h.audit.events[:60]]
+    assert listed(first) == wanted[:9:-1]
+    assert listed(second) == wanted[9::-1]
+    assert "before=" not in second.text
+
+
+@pytest.mark.parametrize("old, new", [("members", "people"), ("audit", "activity")])
+async def test_an_old_address_still_leads_to_the_same_page(h, old, new):
+    """Fails if a bookmark from before the new menu no longer opens the page it named."""
+    await make_pending(h)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        was, now = await c.get(f"{UI}/{old}"), await c.get(f"{UI}/{new}")
+    assert was.status_code == now.status_code == 200
+    heading = re.compile("<h1>.*?</h1>")
+    assert heading.findall(was.text) == heading.findall(now.text) != []
+
+
+async def test_the_stylesheet_is_kept_only_under_the_address_of_its_version(h):
+    """Fails if the stylesheet needs a session or has the wrong type, is fetched anew for
+    every page, or an address of another version is remembered with this one's styles."""
+    signed_in = await h.signed_in(ROOT)
+    async with using(signed_in):
+        page = (await signed_in.get(f"{UI}/agents")).text
+    async with h.client() as c:
+        current = await c.get(re.search(r'href="(/static/console.css[^"]*)"', page)[1])
+        other = await c.get("/static/console.css?v=another")
+    assert current.status_code == 200
+    assert current.headers["content-type"].startswith("text/css")
+    assert "immutable" in current.headers["cache-control"]
+    assert other.headers["cache-control"] == "no-store"
+
+
+async def test_people_found_in_slack_are_added_together_and_a_refusal_names_who_was_added(h):
+    """Fails if someone ticked is left out or recorded twice by a form sent twice, or a
+    refusal part way hides who already has access."""
+    people = [DirectoryEntry("U_NEW", "Nora New"), DirectoryEntry("U_NEXT", "Ned Next")]
+    await h.slack_directory.replace(TENANT, "person", people, h.clock())
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        found = await c.get(f"{UI}/people?find=n")
+        ticks = re.findall(r'name="user_id" value="([^"]+)"', found.text)
+        form = {"user_id": ticks, "role": "creator", "request_id": "a" * 32}
+        added = await post(c, f"{UI}/members", await csrf_token(c), **form)
+        again = await post(c, f"{UI}/members", await csrf_token(c), **form)
+        form = {"user_id": ["U_LAST", OWNER], "role": "creator", "request_id": "b" * 32}
+        partly = await post(c, f"{UI}/members", await csrf_token(c), **form)
+    assert (added.status_code, again.status_code, partly.status_code) == (303, 409, 409)
+    assert "Added: U_LAST." in partly.text and f"{OWNER} is already a member" in partly.text
+    events = [e.target for e in h.audit.events if e.kind == "member_add"]
+    assert sorted(events) == ["U_LAST", "U_NEW", "U_NEXT"]
 
 
 async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
@@ -999,7 +1062,7 @@ async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
     async with using(c):
         page = strip((await c.get(f"{UI}/audit")).text)
     assert "agent_publish" in page and "it-helper v1" in page
-    assert f"<td>{ROOT}</td>" in page and f"<td>{OWNER}</td>" in page
+    assert f"<dd>{ROOT}</dd>" in page and f"<dd>{OWNER}</dd>" in page
     assert "user:" + ROOT in page
     assert helper_block()["system_prompt"] not in page
 
@@ -1022,7 +1085,7 @@ async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, page):
     c = await h.signed_in(ROOT)
     async with using(c):
         shown = strip((await c.get(f"{UI}/{page}")).text)
-    assert "<td>Assistant" in shown and f"<td>{ASSISTANT_ID}" not in shown
+    assert re.search("<t?dd?>Assistant", shown) and f">{ASSISTANT_ID}" not in shown
 
 
 async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_checked(h):
@@ -1081,7 +1144,7 @@ async def test_a_refused_budget_stays_on_the_usage_page(h, path, fields, status,
     async with using(c):
         refused = await post(c, f"{UI}/{path}", await csrf_token(c), **fields)
     assert refused.status_code == status
-    assert "<h1>Usage</h1>" in refused.text
+    assert "<h1>Usage and budgets</h1>" in refused.text
     assert message in re.search(r'<p class="error">(.*?)</p>', refused.text).group(1)
 
 
@@ -1700,7 +1763,7 @@ async def test_a_page_renders_with_ids_when_slack_cannot_name_people(failure):
         async with asyncio.timeout(10):
             page = await c.get(f"{UI}/members")
     assert page.status_code == 200
-    assert f"<td>{OWNER}</td>" in page.text
+    assert f'<div class="grow">{OWNER}' in page.text
     assert "Olive Owner" not in page.text
 
 

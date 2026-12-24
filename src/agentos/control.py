@@ -126,6 +126,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -800,6 +801,18 @@ class ControlPlane:
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         return [a for a in await self._agents.list_agents(tenant_id) if who.sees(a.agent_id)]
 
+    async def agent_names(self, tenant_id: str, actor: Actor) -> dict[str, str]:
+        """The name of each published agent this person may see, by agent ID.
+
+        Two agents may share a name; those carry their ID too, so a page never makes one
+        look like the other.
+        """
+        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
+        published = await self._agents.published_all(tenant_id)
+        names = {i: a.name for i, a in published.items() if who.sees(i)}
+        shared = Counter(names.values())
+        return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}
+
     async def agent_health(self, tenant_id: str, actor: Actor) -> dict[str, AgentHealth]:
         """The health rows of the agents this person may read, by agent ID.
 
@@ -861,9 +874,11 @@ class ControlPlane:
         limit: int = 50,
         before: datetime | None = None,
         before_seq: int | None = None,
+        agent_id: str | None = None,
+        since: datetime | None = None,
     ) -> list[AuditEvent]:
         await self._require_role(tenant_id, actor, ADMIN)
-        return await self._audit.list(tenant_id, limit, before, before_seq)
+        return await self._audit.list(tenant_id, limit, before, before_seq, agent_id, since)
 
     async def usage_report(
         self, tenant_id: str, actor: Actor, month: str | None = None

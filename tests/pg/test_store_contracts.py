@@ -138,7 +138,8 @@ def audit(store_pool):
 
 
 async def test_audit_log_records_once_and_pages_newest_first(audit, tenant: str):
-    """Fails if a repeated event key stores a second row, or paging skips or repeats an event."""
+    """Fails if a repeated event key stores a second row, or paging skips or repeats an event
+    or ignores the agent or the time asked for."""
     for n in range(5):
         await audit.record(audit_event(tenant, f"e{n}"))
     await audit.record(dataclasses.replace(audit_event(tenant, "e0"), outcome="error"))
@@ -152,7 +153,11 @@ async def test_audit_log_records_once_and_pages_newest_first(audit, tenant: str)
     assert [e.outcome for e in page1 + page2].count("error") == 0
     assert page1[0].at is not None
     assert await audit.list(tenant, before=datetime(2000, 1, 1, tzinfo=UTC)) == []
-    assert len(await audit.list(tenant, before=datetime.now(UTC) + timedelta(hours=1))) == 6
+    soon = datetime.now(UTC) + timedelta(hours=1)
+    assert len(await audit.list(tenant, before=soon)) == 6
+    assert await audit.list(tenant, since=soon) == []
+    recent = await audit.list(tenant, limit=2, agent_id="aa", since=soon - timedelta(hours=2))
+    assert [e.event_key for e in recent] == ["e4", "e3"]
 
 
 async def test_the_same_event_key_in_two_tenants_is_two_events(

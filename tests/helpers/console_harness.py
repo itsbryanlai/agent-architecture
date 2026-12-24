@@ -210,6 +210,7 @@ class ConsoleHarness:
                 InMemoryExternalWriteStore(self.clock),
                 look_interval=0,
             ),
+            console_url=console_url,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

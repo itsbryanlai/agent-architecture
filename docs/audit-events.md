@@ -300,7 +300,7 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
 
 | Kind | Written when | Requester / approver | Agent / version | target | Event key |
 |---|---|---|---|---|---|
-| `widening_confirm` | An admin publishes a version that widens access (new grant, other properties, new channel, wider direct messages, guests; a first publish always widens) and acknowledges it. Written with `agent_publish` in the same transaction. | the submitter / the admin | The published version | `<N> widening change(s)` | Control key |
+| `widening_confirm` | An admin publishes a version that widens access (new grant, other properties, new channel, wider direct messages, guests, a specialist that will answer in more places; a first publish always widens) and acknowledges it. Written with `agent_publish` in the same transaction. | the submitter / the admin | The published version | `<N> widening change(s)` | Control key |
 | `grant_pick` | A creator chooses content from their own Notion in the console, or a request list is made for them (D-60). A page's grant is an `agent_edit` in the same transaction. | the creator / - | The version being edited | The picked object IDs, comma-separated, cut at 300 characters | Control key |
 
 ## What the log never holds

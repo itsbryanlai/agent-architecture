@@ -932,6 +932,11 @@ async def _real_lifespan(app: FastAPI):
             knowledge_reads=PostgresKnowledgeReadStore(pool),
             slack_directory=PostgresSlackDirectoryStore(pool),
             request_lists=RequestLists(notion_for, PostgresExternalWriteStore(pool)),
+            console_url=(
+                None
+                if app.state.deps.console is None
+                else app.state.deps.console.sign_in.console_url
+            ),
         )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:
@@ -956,6 +961,8 @@ async def _real_lifespan(app: FastAPI):
                         ),
                     )
         yield
+        # An approval message still being sent needs the pool and the credentials.
+        await app.state.deps.plane.review_notices.drain()
     finally:
         if key_refresh is not None:
             key_refresh.cancel()

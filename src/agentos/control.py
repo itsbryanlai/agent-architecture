@@ -143,7 +143,12 @@ from cryptography.exceptions import InvalidTag
 from psycopg.errors import UniqueViolation
 
 from agentos import ids
-from agentos.access_diff import AccessDiff, WideningNotAcknowledged, diff_access
+from agentos.access_diff import (
+    AccessDiff,
+    WideningNotAcknowledged,
+    diff_access,
+    handover_reach,
+)
 from agentos.agent_feedback import (
     FEEDBACK_DAYS,
     AgentFeedbackStore,
@@ -294,6 +299,7 @@ from agentos.request_lists import (
     RequestLists,
     clean_title,
 )
+from agentos.review_notices import ReviewNotices
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.slack_directory import (
     InMemorySlackDirectoryStore,
@@ -639,6 +645,7 @@ class ControlPlane:
         knowledge_reads: KnowledgeReadStore | None = None,
         slack_directory: SlackDirectoryStore | None = None,
         request_lists: RequestLists | None = None,
+        console_url: str | None = None,
     ):
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
@@ -673,6 +680,8 @@ class ControlPlane:
         directory = InMemorySlackDirectoryStore() if slack_directory is None else slack_directory
         self._names = SlackNames(slack_for, clock, name_lookup_seconds, directory)
         self._finder = SlackFinder(directory, slack_for, name_lookup_seconds, clock)
+        # Tells admins a version waits for them, and its submitter what was decided.
+        self.review_notices = ReviewNotices(slack_for, self._admin_ids, self.role_of, console_url)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -724,6 +733,11 @@ class ControlPlane:
     async def _config_admins(self, tenant_id: str) -> tuple[str, ...]:
         config = await self._tenants.get(tenant_id)
         return () if config is None else config.admins
+
+    async def _admin_ids(self, tenant_id: str) -> list[str]:
+        members = await self._members.list_members(tenant_id)
+        stored = [m.user_id for m in members if m.role == ADMIN]
+        return [*await self._config_admins(tenant_id), *stored]
 
     async def role_of(self, tenant_id: str, user_id: str) -> str | None:
         """The user's role: a configured admin is an admin, else the members row, else None."""
@@ -994,6 +1008,9 @@ class ControlPlane:
         old_audience = None if published is None else await self._effective(tenant_id, published)
         diff = diff_access(published, new, old_audience, await self._effective(tenant_id, new))
         diff.published = "none" if published is None else str(published.version)
+        config = await self._tenants.get(tenant_id)
+        if config is not None and new.specialists:
+            diff.changes += handover_reach(new, config, await self._agents.published_all(tenant_id))
         return diff
 
     async def audience_view(
@@ -1474,6 +1491,7 @@ class ControlPlane:
             await self._record(
                 "agent_submit", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
+        self.review_notices.submitted(record, actor)
         return record
 
     async def _sheet_columns(
@@ -2046,6 +2064,7 @@ class ControlPlane:
             await self._record(
                 "agent_reject", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
+        self.review_notices.decided(record, actor, approved=False)
         return record
 
     async def publish_version(
@@ -2144,6 +2163,7 @@ class ControlPlane:
                     request_id=request_id,
                     conn=conn,
                 )
+        self.review_notices.decided(record, actor, approved=True)
         return record
 
     # --- test sets -------------------------------------------------------------

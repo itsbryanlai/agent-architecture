@@ -3,7 +3,8 @@
 An admin approves a version knowing what it adds. ``diff_access`` lists the grants and
 audience that were added, removed or changed, and says whether the version *widens*
 access: any new grant, a grant pointed at other properties, a new channel, direct
-messages opened wider, guests let in. A widening publish needs the approver's
+messages opened wider, guests let in, or an agent it may hand over to
+answering in more places (``handover_reach``). A widening publish needs the approver's
 acknowledgement (``ControlPlane.publish_version``), which names the published version the
 diff was computed against. With no published version to compare with, everything the version
 grants and every place it answers is new, so a first publish widens whenever it grants or
@@ -11,17 +12,20 @@ reaches anything. An audience that closes direct messages to nobody says so plai
 the way to keep them open; that is a narrowing, not a widening.
 
 It also lists the other settings that change what the agent does (its name, instructions,
-limits and timers), which never widen access, and compares the instructions line by line.
+limits and timers), which never widen access by themselves, and compares the instructions
+line by line.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import cached_property
 from typing import Any
 
-from agentos.audience import EffectiveAudience
-from agentos.config import AgentVersion, Grants, effective_actions
+from agentos.audience import EffectiveAudience, effective_audience
+from agentos.config import AgentsConfig, AgentVersion, Grants, effective_actions
 from agentos.connectors.manifest import selectable_actions
 from agentos.connectors.notion import normalize_id
 
@@ -45,13 +49,17 @@ class AccessChange:
 
 
 @dataclass(frozen=True)
-class InstructionLine:
-    """One line of the comparison of instructions: ``kind`` is ``added``, ``removed``,
-    ``same``, or ``skipped`` for a stretch of unchanged lines left out (``text`` says how
+class InstructionBlock:
+    """Neighbouring lines of the comparison of instructions: ``kind`` is ``added``,
+    ``removed``, ``same``, or ``skipped`` for unchanged lines left out (``text`` says how
     many)."""
 
     kind: str
     text: str
+
+
+# Unchanged lines shown on each side of a change.
+CONTEXT_LINES = 3
 
 
 @dataclass
@@ -60,9 +68,14 @@ class AccessDiff:
     # The published version number this was computed against, or "none". A publish names it.
     published: str = "none"
     changes: list[AccessChange] = field(default_factory=list)
-    # The instructions compared with the published ones; empty when they are the same or
-    # nothing is published.
-    instructions: list[InstructionLine] = field(default_factory=list)
+    # The published and the new instructions; the same when nothing is published.
+    prompts: tuple[str, str] = ("", "")
+
+    @cached_property
+    def instructions(self) -> list[InstructionBlock]:
+        """The instructions compared with the published ones, empty when they are the same or
+        nothing is published. Worked out when a page shows it, not for a publish."""
+        return diff_instructions(*self.prompts)
 
     @property
     def widens(self) -> bool:
@@ -79,70 +92,134 @@ _DRIVE_KIND_LABELS = {
 }
 
 
-def _grants(agent: AgentVersion) -> dict[str, tuple[str, str, tuple]]:
-    """Normalised ID -> (kind, label, mapping) of every Notion and Drive grant."""
-    found: dict[str, tuple[str, str, tuple]] = {}
+# What a grant is pointed at: what an approver calls each part -> (what identifies it, its name).
+_Mapping = dict[str, tuple[str, str]]
+
+
+def _grants(agent: AgentVersion) -> dict[tuple[str, str], tuple[str, _Mapping]]:
+    """(kind, normalised ID) -> (label, mapping) of every Notion and Drive grant."""
+    found: dict[tuple[str, str], tuple[str, _Mapping]] = {}
     for db in agent.grants.notion_databases:
-        mapping = (
-            db.title_prop_id or db.title_prop,
-            db.status_prop_id or db.status_prop,
-            db.requested_by_prop_id or db.requested_by_prop,
-            db.request_id_prop_id or db.request_id_prop,
-            db.assignee_prop_id or db.assignee_prop,
-        )
-        found[normalize_id(db.id)] = ("database", db.name, mapping)
+        # A property is identified by its ID, so a renamed column is no change.
+        columns = {
+            "title column": (db.title_prop_id, db.title_prop),
+            "status column": (db.status_prop_id, db.status_prop),
+            "requested-by column": (db.requested_by_prop_id, db.requested_by_prop),
+            "request ID column": (db.request_id_prop_id, db.request_id_prop),
+            "assignee column": (db.assignee_prop_id, db.assignee_prop),
+        }
+        mapping = {part: (prop_id or name, name) for part, (prop_id, name) in columns.items()}
+        found["database", normalize_id(db.id)] = (db.name, mapping)
     for page in agent.grants.notion_pages:
-        found[normalize_id(page.id)] = ("page", page.name, ())
+        found["page", normalize_id(page.id)] = (page.name, {})
     for grant in agent.grants.drive:
-        # A sheet's mapping is its tab and columns: pointing the append at another tab or
-        # other columns reads as "uses other properties", a widening the approver sees.
-        # A template's mapping is its folder, shared drive and blanks: another folder,
-        # drive or blanks reads the same way. A section's mapping is its Doc and heading:
-        # another Doc or heading reads the same way (D-50).
+        # Pointing a write elsewhere (another tab, folder, blank or heading) is a widening
+        # the approver sees (D-50).
+        parts: dict[str, str] = {}
         if grant.kind == "sheet":
-            mapping = (grant.tab, *grant.columns)
+            parts = {"tab": grant.tab, "columns": ", ".join(grant.columns)}
         elif grant.kind == "template":
-            mapping = (grant.folder_id, grant.drive_id, *grant.blanks)
+            parts = {
+                "folder": grant.folder_id,
+                "shared drive": grant.drive_id,
+                "blanks": ", ".join(grant.blanks),
+            }
         elif grant.kind == "section":
-            mapping = (grant.doc_id, grant.heading)
-        else:
-            mapping = ()
-        found[grant.id] = (_DRIVE_KIND_LABELS[grant.kind], grant.name, mapping)
+            parts = {"heading": grant.heading}
+        mapping = {part: (value, value) for part, value in parts.items()}
+        found[_DRIVE_KIND_LABELS[grant.kind], grant.id] = (grant.name, mapping)
     return found
 
 
-def diff_instructions(old: str, new: str) -> list[InstructionLine]:
+def _mapping_changes(old: _Mapping, new: _Mapping) -> str:
+    """The parts that are pointed elsewhere, in words; empty when there are none."""
+    changes = []
+    for part, (key, name) in new.items():
+        old_key, old_name = old[part]
+        if key == old_key:
+            continue
+        if name == old_name:
+            changes.append(f"{part} is another '{name}' (ID {key}, was {old_key})")
+        else:
+            changes.append(f"{part} is '{name or 'none'}' (was '{old_name or 'none'}')")
+    return ", ".join(changes)
+
+
+# About how many steps one comparison may take: 0.1 s at most, so a page never waits on it.
+MAX_COMPARE_STEPS = 4_000_000
+
+
+def _too_much_work(before: list[str], after: list[str]) -> bool:
+    """Whether comparing these lines could take long. ``SequenceMatcher`` looks at every pair
+    of equal lines once per block it finds, so many repeated lines cost far more than their
+    number. It skips the very common lines of a long text, so those are not counted."""
+    counts = Counter(after)
+    if len(after) >= 200:
+        common = len(after) // 100 + 1
+        counts = Counter({line: n for line, n in counts.items() if n <= common})
+    pairs = sum(counts[line] for line in before)
+    return min(len(before), len(after)) * (len(before) + pairs) > MAX_COMPARE_STEPS
+
+
+def _opcodes(before: list[str], after: list[str]) -> list[tuple[str, int, int, int, int]]:
+    """How ``before`` becomes ``after``, as ``SequenceMatcher.get_opcodes`` says it, in bounded
+    time: past the limit, all between the common start and end is replaced."""
+    most = min(len(before), len(after))
+    start = 0
+    while start < most and before[start] == after[start]:
+        start += 1
+    end = 0
+    while end < most - start and before[-1 - end] == after[-1 - end]:
+        end += 1
+    old, new = before[start : len(before) - end], after[start : len(after) - end]
+    if _too_much_work(old, new):
+        middle = [("replace", 0, len(old), 0, len(new))]
+    else:
+        middle = SequenceMatcher(None, old, new).get_opcodes()
+    codes = [
+        (tag, i1 + start, i2 + start, j1 + start, j2 + start) for tag, i1, i2, j1, j2 in middle
+    ]
+    codes.insert(0, ("equal", 0, start, 0, start))
+    codes.append(("equal", len(before) - end, len(before), len(after) - end, len(after)))
+    return codes
+
+
+def diff_instructions(old: str, new: str) -> list[InstructionBlock]:
     """Every added and removed line, with three unchanged lines around each change."""
     if old == new:
         return []
     # Split on line feeds only, so a change to any other character shows as a changed line.
     before, after = old.split("\n"), new.split("\n")
-    lines: list[InstructionLine] = []
+    blocks: list[InstructionBlock] = []
 
-    def skip(count: int) -> None:
-        if count:
-            what = "1 unchanged line" if count == 1 else f"{count} unchanged lines"
-            lines.append(InstructionLine("skipped", what))
+    def show(kind: str, lines: list[str]) -> None:
+        if lines:
+            blocks.append(InstructionBlock(kind, "\n".join(lines)))
 
-    shown = 0  # how far into ``before`` the comparison has got
-    for group in SequenceMatcher(None, before, after).get_grouped_opcodes(3):
-        skip(group[0][1] - shown)
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                lines += [InstructionLine("same", text) for text in before[i1:i2]]
-            else:
-                lines += [InstructionLine("removed", text) for text in before[i1:i2]]
-                lines += [InstructionLine("added", text) for text in after[j1:j2]]
-        shown = group[-1][2]
-    skip(len(before) - shown)
-    return lines
+    codes = [code for code in _opcodes(before, after) if code[1] < code[2] or code[3] < code[4]]
+    for n, (tag, i1, i2, j1, j2) in enumerate(codes):
+        if tag != "equal":
+            show("removed", before[i1:i2])
+            show("added", after[j1:j2])
+            continue
+        head = CONTEXT_LINES if n > 0 else 0
+        tail = CONTEXT_LINES if n < len(codes) - 1 else 0
+        left_out = i2 - i1 - head - tail
+        if left_out <= 0:
+            show("same", before[i1:i2])
+            continue
+        show("same", before[i1 : i1 + head])
+        what = "1 unchanged line" if left_out == 1 else f"{left_out} unchanged lines"
+        blocks.append(InstructionBlock("skipped", what))
+        show("same", before[i2 - tail : i2])
+    return blocks
 
 
-def _settings(agent: AgentVersion) -> dict[str, Any]:
+def _settings(agent: AgentVersion) -> dict[Any, tuple[str, Any]]:
     """What an approver calls each setting that changes what the agent does, and its value.
     The grants, actions and audience are compared on their own; ``team`` only labels cost."""
     follow_up, approval = agent.follow_up, agent.approval
-    return {
+    values = {
         "name": agent.name,
         "what it is for": agent.description,
         "agents it may hand over to": ", ".join(agent.specialists),
@@ -156,43 +233,71 @@ def _settings(agent: AgentVersion) -> dict[str, Any]:
         "offers to nudge the assignee": "yes" if follow_up.nudge else "no",
         "most nudges for one request": follow_up.max_nudges,
     }
-
-
-def _grant_settings(agent: AgentVersion) -> dict[str, tuple[str, str]]:
-    """Per grant, a setting that is not part of what the grant reaches: (label, value)."""
-    found = {}
+    settings: dict[Any, tuple[str, Any]] = {label: (label, v) for label, v in values.items()}
+    # Settings of one grant that are not what it is pointed at.
     for db in agent.grants.notion_databases:
-        found[normalize_id(db.id)] = (
-            f"statuses that count as done in '{db.name}'",
-            ", ".join(db.done_values),
-        )
+        label = f"statuses that count as done in '{db.name}'"
+        settings["done", normalize_id(db.id)] = (label, ", ".join(db.done_values))
     for grant in agent.grants.drive:
         if grant.kind == "sheet":
             # A grant from before the place was recorded means row 1, column A.
             place = f"{grant.first_column or 'A'}{grant.header_row or 1}"
-            found[grant.id] = (f"where the header of sheet '{grant.name}' starts", place)
-    return found
+            settings["header", grant.id] = (
+                f"where the header of sheet '{grant.name}' starts",
+                place,
+            )
+        elif grant.kind == "section":
+            label = f"style that marks the heading of section '{grant.name}'"
+            settings["marker", grant.id] = (label, grant.marker)
+    return settings
 
 
-def _setting_changes(old: AgentVersion, new: AgentVersion) -> list[AccessChange]:
+def _setting_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:
+    """The settings that differ, or that come with a new grant; all of them for a first
+    version (``old`` None)."""
     changes = []
-    if old.system_prompt != new.system_prompt:
+    if old is not None and old.system_prompt != new.system_prompt:
         changes.append(AccessChange("changed", "what it is told to do (its instructions)", False))
-    pairs = [
-        (label, was, now)
-        for (label, was), now in zip(_settings(old).items(), _settings(new).values(), strict=True)
-    ]
-    before = _grant_settings(old)
-    pairs += [
-        (label, before[grant_id][1], now)
-        for grant_id, (label, now) in _grant_settings(new).items()
-        if grant_id in before
-    ]
-    changes += [
-        AccessChange("changed", f"{label}: now {now or 'none'} (was {was or 'none'})", False)
-        for label, was, now in pairs
-        if was != now
-    ]
+    before = {} if old is None else _settings(old)
+    for key, (label, now) in _settings(new).items():
+        if key not in before:
+            if now not in ("", None):
+                changes.append(AccessChange("added", f"{label}: {now}", False))
+        elif before[key][1] != now:
+            was = before[key][1]
+            text = f"{label}: now {_or_none(now)} (was {_or_none(was)})"
+            changes.append(AccessChange("changed", text, False))
+    return changes
+
+
+def _or_none(value: Any) -> Any:
+    return "none" if value == "" else value
+
+
+def handover_reach(
+    new: AgentVersion, config: AgentsConfig, published: dict[str, AgentVersion]
+) -> list[AccessChange]:
+    """Where agents ``new`` may hand over to will also answer once it is published.
+
+    An agent with no audience of its own answers wherever a front door that lists it does, so
+    publishing the front door widens that agent without a version of its own to approve."""
+    changes = []
+    then = {**published, new.agent_id: new}
+    for specialist_id in dict.fromkeys(new.specialists):
+        specialist = published.get(specialist_id)
+        if specialist is None or specialist_id == new.agent_id:
+            continue  # the publish refuses it
+        now = effective_audience(specialist, config, published)
+        after = effective_audience(specialist, config, then)
+        who = f"agent '{specialist_id}', which this one may hand over to, will also answer in"
+        changes += [
+            AccessChange("added", f"{who} channel {channel}", True, channel)
+            for channel in sorted(set(after.channels) - set(now.channels))
+        ]
+        if after.any_unmapped_channel and not now.any_unmapped_channel:
+            changes.append(
+                AccessChange("added", f"{who} every channel the tenant file does not map", True)
+            )
     return changes
 
 
@@ -209,21 +314,26 @@ def diff_access(
         old_audience = EffectiveAudience(True, (), False, (), False)
     changes: list[AccessChange] = []
     before, after = _grants(old), _grants(new)
-    for nid, (kind, label, mapping) in after.items():
-        if nid not in before:
+    for key, (label, mapping) in after.items():
+        kind, nid = key
+        if key not in before:
             changes.append(AccessChange("added", f"{kind} grant '{label}' ({nid})", True))
-        elif before[nid][2] != mapping:
+            continue
+        old_label, old_mapping = before[key]
+        if moved := _mapping_changes(old_mapping, mapping):
+            changes.append(
+                AccessChange("changed", f"{kind} grant '{label}' ({nid}): {moved}", True)
+            )
+        if old_label != label:
             changes.append(
                 AccessChange(
-                    "changed", f"{kind} grant '{label}' ({nid}) uses other properties", True
+                    "changed",
+                    f"{kind} grant ({nid}) is now labelled '{label}' (was '{old_label}')",
+                    False,
                 )
             )
-        elif before[nid][1] != label:
-            changes.append(
-                AccessChange("changed", f"{kind} grant ({nid}) is now labelled '{label}'", False)
-            )
-    for nid, (kind, label, _) in before.items():
-        if nid not in after:
+    for (kind, nid), (label, _) in before.items():
+        if (kind, nid) not in after:
             changes.append(AccessChange("removed", f"{kind} grant '{label}' ({nid})", False))
 
     # Compared as effective actions, so a legacy version and an explicit list equal to what
@@ -280,9 +390,7 @@ def diff_access(
                 new_audience.guests,
             )
         )
-    changes += _setting_changes(old, new)
+    changes += _setting_changes(old if baseline else None, new)
     return AccessDiff(
-        baseline=baseline,
-        changes=changes,
-        instructions=diff_instructions(old.system_prompt, new.system_prompt),
+        baseline=baseline, changes=changes, prompts=(old.system_prompt, new.system_prompt)
     )

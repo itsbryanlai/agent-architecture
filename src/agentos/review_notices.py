@@ -6,8 +6,8 @@ rejects it. A message names the person and the agent, never the instructions.
 
 The control plane calls this after the change has committed, and only the request that made
 the change gets that far: a retry finds the version already moved and is refused, so nobody
-is told twice. The sending runs in the background, one attempt per person, so a slow or
-failing Slack neither delays nor fails the change. It lives in this process only: a console
+is told twice. The sending runs in the background, a few people at a time, with one attempt and
+a time limit per person, so a slow or failing Slack neither delays nor fails the change. It lives in this process only: a console
 that is killed right after the commit loses the message, and the version still shows as
 pending. ``drain`` lets an orderly stop finish what is being sent.
 """
@@ -21,12 +21,23 @@ from urllib.parse import quote
 
 from agentos.agent_store import AgentVersionRecord
 from agentos.audience_watch import _is_user_id
+from agentos.hidden_text import mark_hidden
 from agentos.slack_client import SlackPoster
 from agentos.slack_format import escape_slack
 
 log = logging.getLogger("agentos.review_notices")
 
 DRAIN_SECONDS = 10.0
+# Below DRAIN_SECONDS, so an orderly stop outlasts a person Slack never answers for.
+PERSON_SECONDS = 8.0
+AT_ONCE = 5
+
+
+def _agent_name(record: AgentVersionRecord) -> str:
+    """The agent's name as code, on one line: Slack turns no address in code into a link, and
+    a name cannot pass itself off as more of the message."""
+    name = mark_hidden(" ".join(record.agent().name.split()))
+    return f"`{escape_slack(name.replace('`', chr(39)))}`"
 
 
 def _person(user_id: str) -> str:
@@ -34,18 +45,23 @@ def _person(user_id: str) -> str:
 
 
 class ReviewNotices:
-    """``admins_for`` gives a tenant's admins, configured and stored. Without ``slack_for``
+    """``admins_for`` gives a tenant's admins, configured and stored; ``role_of`` a person's
+    role, None once they have none. Without ``slack_for``
     nothing is sent; without ``console_url`` (no console pages) a message has no link."""
 
     def __init__(
         self,
         slack_for: Callable[[str], Awaitable[SlackPoster]] | None,
         admins_for: Callable[[str], Awaitable[Iterable[str]]],
+        role_of: Callable[[str, str], Awaitable[str | None]],
         console_url: str | None = None,
+        person_seconds: float = PERSON_SECONDS,
     ):
         self._slack_for = slack_for
         self._admins_for = admins_for
+        self._role_of = role_of
         self._console_url = console_url
+        self._person_seconds = person_seconds
         self._sending: set[asyncio.Task] = set()
 
     def submitted(self, record: AgentVersionRecord, submitter: str) -> None:
@@ -60,7 +76,8 @@ class ReviewNotices:
             return
 
         async def people() -> list[str]:
-            return [submitter]
+            # Someone removed since they submitted learns nothing more about the agent.
+            return [submitter] if await self._role_of(record.tenant_id, submitter) else []
 
         text = (
             f"{_person(admin)} approved {{agent}}. It is published."
@@ -92,18 +109,22 @@ class ReviewNotices:
             recipients = [p for p in dict.fromkeys(await people()) if _is_user_id(p)]
             if not recipients:
                 return
-            # One line, so a name cannot pass itself off as more of the message.
-            name = " ".join(record.agent().name.split())
-            message = text.replace("{agent}", escape_slack(name)) + self._link(record)
+            message = text.replace("{agent}", _agent_name(record)) + self._link(record)
             slack = await self._slack_for(record.tenant_id)
         except Exception as err:  # noqa: BLE001 - the change stands whatever happens here
             self._failed(record, err)
             return
-        for person in recipients:
-            try:
-                await slack.post_message(await slack.open_dm(person), message)
-            except Exception as err:  # noqa: BLE001 - the others are still told
-                self._failed(record, err)
+        slots = asyncio.Semaphore(AT_ONCE)
+
+        async def tell(person: str) -> None:
+            async with slots:
+                try:
+                    async with asyncio.timeout(self._person_seconds):
+                        await slack.post_message(await slack.open_dm(person), message)
+                except Exception as err:  # noqa: BLE001 - the others are still told
+                    self._failed(record, err)
+
+        await asyncio.gather(*(tell(person) for person in recipients))
 
     def _link(self, record: AgentVersionRecord) -> str:
         if self._console_url is None:

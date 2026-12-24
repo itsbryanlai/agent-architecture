@@ -2,7 +2,7 @@
 {% from "macros.html" import post_button, paused_channels, person, channel %}
 {% block title %}{{ record.agent_id }} v{{ record.version }}{% endblock %}
 {% block body %}
-{% macro change_what(c) %}{% if c.channel %}channel {{ channel(c.channel, ctx.names) }}{% else %}{{ c.what }}{% endif %}{% endmacro %}
+{% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ c.what | reveal }}{% endif %}{% endmacro %}
 <p><a href="{{ base }}/agents">Agents</a> / <a href="{{ agent_url }}">{{ record.agent_id }}</a></p>
 <h1>{{ record.agent_id }} version {{ record.version }} <span class="status">{{ record.status }}</span></h1>
 <table>
@@ -12,11 +12,13 @@
   {% if record.definition_sha256 %}<tr><th>Definition hash</th><td colspan="3"><code title="{{ record.definition_sha256 }}">{{ record.definition_sha256[:12] }}</code> <span class="muted">Publishing approves exactly this definition; if it changes you are asked to reload.</span></td></tr>{% endif %}
 </table>
 
-{% if error %}<p class="error">{{ error }}{% if stale %} <a href="{{ version_url }}">Show the latest</a>{% endif %}</p>{% endif %}
+{% if error %}<p class="error">{{ error | reveal }}{% if stale %} <a href="{{ version_url }}">Show the latest</a>{% endif %}</p>{% endif %}
 
 {% if newer %}
 <p class="warn">{% if can_go_live %}{{ newer_by }} started a newer change. This one can't go live once that one does.{% else %}A newer version is already live, so this one can't go live.{% endif %} <a href="{{ newer_url }}">{% if newer.status == "published" %}Open the live version{% else %}Open the newer change{% endif %}</a></p>
 {% endif %}
+{% if hidden_labels %}<p class="error">This version's name, description, grants or other settings contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
+{% if hidden_instructions %}<p class="error">These instructions contain hidden characters: see <a href="#instructions">What it is told to do</a>.</p>{% endif %}
 <div class="actions">
   {% if editor and newer %}
     {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}
@@ -82,9 +84,9 @@
   <tr><th>Creator's label</th><th>Kind</th><th>Notion ID</th>{% if review and review.reports %}<th>Live title in Notion</th><th>Parent</th>{% endif %}{% if picker_enabled %}<th>Chosen from Notion</th><th>Creator access</th>{% endif %}</tr>
   {% for g in grant_rows %}
   <tr>
-    <td>{{ g.label }}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
+    <td>{{ g.label | reveal }}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
     {% if review and review.reports %}
-    <td>{% if g.live and g.live.live_title is not none %}{{ g.live.live_title }}{% if g.live.label_differs %} <span class="error">The label does not match the live title: check this is the object you mean to give the agent.</span>{% endif %}{% else %}<span class="muted">not readable</span>{% endif %}</td>
+    <td>{% if g.live and g.live.live_title is not none %}{{ g.live.live_title | reveal }}{% if g.live.label_differs %} <span class="error">The label does not match the live title: check this is the object you mean to give the agent.</span>{% endif %}{% else %}<span class="muted">not readable</span>{% endif %}</td>
     <td>{% if g.live and g.live.parent %}{{ g.live.parent }}{% endif %}</td>
     {% endif %}
     {% if picker_enabled %}<td>{% if g.pick %}{{ person(g.pick.picked_by, ctx.names) }}, {{ g.pick.picked_at | stamp }}{% else %}<span class="muted">no</span>{% endif %}</td>
@@ -101,8 +103,8 @@
   <tr><th>Creator's label</th><th>Kind</th><th>Drive ID</th><th>Tab / columns / blanks / heading</th>{% if editor and is_draft %}<th></th>{% endif %}</tr>
   {% for g in drive_grants %}
   <tr>
-    <td>{{ g.name }}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
-    <td>{% if g.kind == "sheet" %}{{ g.tab }}{% if g.columns %}: {{ g.columns|join(", ") }}{% endif %}{% elif g.kind == "template" %}folder <code>{{ g.folder_id }}</code>{% if g.blanks %}: {{ g.blanks|join(", ") }}{% endif %}{% elif g.kind == "section" %}heading "{{ g.heading }}"{% endif %}</td>
+    <td>{{ g.name | reveal }}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
+    <td>{% if g.kind == "sheet" %}{{ g.tab | reveal }}{% if g.columns %}: {{ g.columns|join(", ") | reveal }}{% endif %}{% elif g.kind == "template" %}folder <code>{{ g.folder_id }}</code>{% if g.blanks %}: {{ g.blanks|join(", ") | reveal }}{% endif %}{% elif g.kind == "section" %}heading "{{ g.heading | reveal }}"{% endif %}</td>
     {% if editor and is_draft %}<td>{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}) }}</td>{% endif %}
   </tr>
   {% endfor %}
@@ -161,19 +163,20 @@
 <ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ change_what(c) }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
-<h2>What it is told to do</h2>
+<h2 id="instructions">What it is told to do</h2>
+{% if hidden_instructions %}<p class="error">These instructions contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
 {% if review and review.diff and review.diff.instructions %}
 <p>Compared with the published version:</p>
 <table class="compare">
   {% for line in review.diff.instructions %}
-  <tr class="{{ line.kind }}"><th>{% if line.kind in ("added", "removed") %}{{ line.kind }}{% endif %}</th><td>{% if line.kind == "skipped" %}<span class="muted">({{ line.text }})</span>{% else %}{{ line.text }}{% endif %}</td></tr>
+  <tr class="{{ line.kind }}"><th>{% if line.kind in ("added", "removed") %}{{ line.kind }}{% endif %}</th><td>{% if line.kind == "skipped" %}<span class="muted">({{ line.text }})</span>{% else %}{{ line.text | reveal }}{% endif %}</td></tr>
   {% endfor %}
 </table>
 <p>In full:</p>
 {% elif review and review.diff and review.diff.baseline %}
 <p class="muted">The same as in the published version.</p>
 {% endif %}
-<div class="instructions">{{ instructions }}</div>
+<div class="instructions">{{ instructions | reveal }}</div>
 
 {% if reports is not none %}
 <h2>Grant check: {% if grants_ok %}no problems{% else %}problems found{% endif %}</h2>
@@ -182,7 +185,7 @@
   <tr><th>Grant</th><th>Kind</th><th>Notion ID</th><th>Problems</th><th>Notes</th></tr>
   {% for r in reports %}
   <tr>
-    <td>{{ r.grant }}</td><td>{{ r.kind }}</td><td><code>{{ r.database_id }}</code></td>
+    <td>{{ r.grant | reveal }}</td><td>{{ r.kind }}</td><td><code>{{ r.database_id }}</code></td>
     <td>{% if r.detail %}{% for p in r.problems %}<div class="error">{{ p }}</div>{% else %}none{% endfor %}{% elif r.reason %}<div class="error">{{ r.reason }}</div>{% else %}ok{% endif %}</td>
     <td>{% for n in r.notes %}<div class="muted">{{ n }}</div>{% else %}{% endfor %}</td>
   </tr>
@@ -331,6 +334,6 @@
 <p><label for="typed">What you typed, not saved</label>
 <textarea id="typed" readonly spellcheck="false">{{ typed }}</textarea></p>
 {% endif %}
-<pre>{{ definition }}</pre>
+<pre>{{ definition | reveal }}</pre>
 {% endif %}
 {% endblock %}

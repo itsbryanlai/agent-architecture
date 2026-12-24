@@ -136,7 +136,12 @@ from cryptography.exceptions import InvalidTag
 from psycopg.errors import UniqueViolation
 
 from agentos import ids
-from agentos.access_diff import AccessDiff, WideningNotAcknowledged, diff_access
+from agentos.access_diff import (
+    AccessDiff,
+    WideningNotAcknowledged,
+    diff_access,
+    handover_reach,
+)
 from agentos.agent_feedback import (
     FEEDBACK_DAYS,
     AgentFeedbackStore,
@@ -631,7 +636,7 @@ class ControlPlane:
         self._names = SlackNames(slack_for, clock, name_lookup_seconds, directory)
         self._finder = SlackFinder(directory, slack_for, name_lookup_seconds, clock)
         # Tells admins a version waits for them, and its submitter what was decided.
-        self.review_notices = ReviewNotices(slack_for, self._admin_ids, console_url)
+        self.review_notices = ReviewNotices(slack_for, self._admin_ids, self.role_of, console_url)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -958,6 +963,9 @@ class ControlPlane:
         old_audience = None if published is None else await self._effective(tenant_id, published)
         diff = diff_access(published, new, old_audience, await self._effective(tenant_id, new))
         diff.published = "none" if published is None else str(published.version)
+        config = await self._tenants.get(tenant_id)
+        if config is not None and new.specialists:
+            diff.changes += handover_reach(new, config, await self._agents.published_all(tenant_id))
         return diff
 
     async def audience_view(

@@ -14,7 +14,7 @@ import pytest
 
 from agentos.access_diff import WideningNotAcknowledged, diff_access
 from agentos.audience import EffectiveAudience
-from agentos.config import LEGACY_ACTIONS, DriveGrant, NotionPageGrant
+from agentos.config import LEGACY_ACTIONS, ApprovalPolicy, DriveGrant, NotionPageGrant
 from agentos.connectors.notion import normalize_id
 from agentos.control_api import create_app
 from agentos.creator_access import (
@@ -178,6 +178,7 @@ BASE = EffectiveAudience(True, ("C111",), False, (), False)
         ("remove_database", BASE, False),
         ("relabel", BASE, False),
         ("none", replace(BASE, channels=()), False),
+        ("specialist_named", BASE, False),
         ("none", BASE, False),
     ],
 )
@@ -250,6 +251,8 @@ def test_which_changes_widen_access(grant_change, audience, widens):
                 DRIVE_SECTION, "VPN guide", "section", doc_id=DRIVE_SECTION, heading="Overview"
             )
         )
+    elif grant_change == "specialist_named":
+        new.specialists = ["hr"]  # where the specialist answers is judged on its own
     elif grant_change == "add_action":
         old.actions, new.actions = frozenset(), frozenset({"create_item"})
     elif grant_change == "remove_action":
@@ -263,6 +266,140 @@ def test_which_changes_widen_access(grant_change, audience, widens):
     elif grant_change == "relabel":
         new.grants.notion_databases[0].name = "Tickets"
     assert diff_access(old, new, BASE, audience).widens is widens
+
+
+def _set_database(**changes):
+    def change(agent):
+        agent.grants.notion_databases[0] = replace(agent.grants.notion_databases[0], **changes)
+
+    return change
+
+
+def _with_drive(kind, **changes):
+    """The version with one Drive grant, its settings ``changes``."""
+    ids = {"sheet": DRIVE_SHEET, "section": DRIVE_SECTION}
+    base = {"sheet": {"tab": "Q1"}, "section": {"doc_id": DRIVE_SECTION, "heading": "Status"}}
+
+    def change(agent):
+        agent.grants.drive = [DriveGrant(ids[kind], "Roster", kind, **base[kind] | changes)]
+
+    return change
+
+
+def _set(name, value):
+    return lambda agent: setattr(agent, name, value)
+
+
+GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "old_audience", "audience", "line"),
+    [
+        (None, _set("specialists", ["hr"]), BASE, BASE, "agents it may hand over to: now hr"),
+        (None, _set("description", "Pays"), BASE, BASE, "what it is for: now Pays (was none)"),
+        (
+            None,
+            _set("approval", ApprovalPolicy(expires_after_hours=5)),
+            BASE,
+            BASE,
+            "an unanswered approval expires: now 5 (was 72)",
+        ),
+        (
+            None,
+            _set_database(done_values=["Done", "Won't do"]),
+            BASE,
+            BASE,
+            "count as done in 'IT requests': now Done, Won't do (was Done)",
+        ),
+        (
+            _with_drive("sheet"),
+            _with_drive("sheet", header_row=3, first_column="B"),
+            BASE,
+            BASE,
+            "where the header of sheet 'Roster' starts: now B3 (was A1)",
+        ),
+        (
+            _with_drive("section", marker="HEADING_1"),
+            _with_drive("section", marker="HEADING_2"),
+            BASE,
+            BASE,
+            "heading of section 'Roster': now HEADING_2 (was HEADING_1)",
+        ),
+        (
+            None,
+            _set_database(status_prop_id="p-new", status_prop="State"),
+            BASE,
+            BASE,
+            "status column is 'State' (was 'Status')",
+        ),
+        (
+            _set_database(status_prop_id="p-old"),
+            _set_database(status_prop_id="p-new"),
+            BASE,
+            BASE,
+            "status column is another 'Status' (ID p-new, was p-old)",
+        ),
+        (
+            None,
+            _set("name", "IT helper"),
+            GROUPS,
+            replace(BASE, dm_user_groups=("S1",)),
+            "removed: direct messages for user group S2",
+        ),
+        (
+            None,
+            _set("name", "IT helper"),
+            replace(BASE, any_unmapped_channel=True),
+            BASE,
+            "removed: every channel the tenant file does not map",
+        ),
+    ],
+)
+def test_a_changed_setting_is_listed(before, after, old_audience, audience, line):
+    """Fails if a setting that changes what the agent does, or a place it no longer answers,
+    is missing from what the approver is shown, or does not say what it was."""
+    old = parse_agents_config(agents_dict()).agents["it-helper"]
+    if before is not None:
+        before(old)
+    new = copy.deepcopy(old)
+    after(new)
+
+    [change] = diff_access(old, new, old_audience, audience).changes
+
+    assert line in change.text()
+
+
+@pytest.mark.parametrize(
+    ("hr_audience", "front_specialists", "grows"),
+    [
+        (None, ["hr"], True),
+        ({"dm": "everyone"}, ["hr"], False),
+        (None, [], False),
+    ],
+)
+async def test_naming_a_specialist_that_then_answers_in_more_places_needs_the_tick(
+    h, hr_audience, front_specialists, grows
+):
+    """Fails if listing an agent with no audience of its own under the default agent, which
+    lets it answer wherever that one does, publishes without the acknowledgement or does not
+    say where; or if a specialist whose reach stays the same asks for it."""
+    await publish_first(h)
+    hr = helper_block() | {"description": "HR questions", "actions": []}
+    if hr_audience is not None:
+        hr["audience"] = hr_audience
+    await h.plane.add_agent(TENANT, OWNER, "hr", hr)
+    await h.plane.submit_version(TENANT, OWNER, "hr", 1)
+    await h.plane.publish_version(TENANT, ROOT, "hr", 1, acknowledge_widening=True)
+    version = await second_version(h, lambda d: d.update(specialists=front_specialists))
+
+    if grows:
+        words = "agent 'hr', .* will also answer in every channel the tenant file does not map"
+        with pytest.raises(WideningNotAcknowledged, match=words):
+            await h.plane.publish_version(TENANT, ROOT, "it-helper", version)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", version, acknowledge_widening=grows)
+
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
 
 
 async def test_a_first_publish_needs_the_acknowledgement(h):

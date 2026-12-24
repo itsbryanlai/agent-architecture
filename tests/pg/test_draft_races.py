@@ -1,0 +1,126 @@
+"""Two changes to one draft at the same moment, against the real lock."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from psycopg_pool import AsyncConnectionPool
+
+from agentos.agent_store import DraftChanged, PostgresAgentStore, WaitingForApproval
+from agentos.audit import PostgresAuditStore, canonical_sha256
+from agentos.config import TenantsConfig, parse_agents_config
+from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
+from agentos.control import ControlPlane
+from agentos.drive_connections import InMemoryDriveConnectionStore
+from agentos.grant_checker import NotionGrantChecker
+from agentos.members import PostgresMemberStore
+from agentos.switches import PostgresSwitchStore
+from agentos.unit_of_work import PostgresUnitOfWork
+from tests.conftest import agents_dict, make_fake_notion
+from tests.helpers.agents import helper_block
+from tests.helpers.drive import DRIVE_DOC, DRIVE_SHEET, serve_sheet, sheet_definition
+from tests.pg.conftest import TestDatabase
+
+ROOT = "U_ROOT"
+
+
+def drive_plane(pool, tenant: str) -> tuple[ControlPlane, FakeGoogleAccounts]:
+    raw = agents_dict() | {"tenant_id": tenant, "admins": [ROOT]}
+    google = FakeGoogleAccounts()
+    plane = ControlPlane(
+        PostgresAgentStore(pool),
+        PostgresMemberStore(pool),
+        PostgresAuditStore(pool),
+        TenantsConfig.of(parse_agents_config(raw)),
+        NotionGrantChecker(lambda tenant_id: make_fake_notion()),
+        switches=PostgresSwitchStore(pool),
+        unit_of_work=PostgresUnitOfWork(pool),
+        drive=InMemoryDriveConnectionStore(),
+        google=google,
+    )
+    return plane, google
+
+
+async def queued(conn, count: int) -> None:
+    """Return once ``count`` transactions of this database wait for an advisory lock."""
+    async with asyncio.timeout(10):
+        while True:
+            cur = await conn.execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            )
+            if (await cur.fetchone())[0] == count:
+                return
+
+
+@pytest.mark.parametrize(
+    "first, second, refusal, status, prompt, grants",
+    [
+        (
+            "submit",
+            "edit",
+            WaitingForApproval,
+            "pending",
+            "as created",
+            {DRIVE_SHEET: ("name", "role")},
+        ),
+        ("edit", "submit", DraftChanged, "draft", "edited", {DRIVE_SHEET: ()}),
+        (
+            "add",
+            "edit",
+            DraftChanged,
+            "draft",
+            "as created",
+            {DRIVE_SHEET: (), DRIVE_DOC: ()},
+        ),
+    ],
+    ids=["submit then edit", "edit then submit", "add then edit"],
+)
+async def test_the_second_of_two_changes_at_once_is_refused_and_the_first_is_kept(
+    pool, tenant, first, second, refusal, status, prompt, grants
+):
+    """Fails if two changes made from one page and waiting for one lock both land, or the
+    later one overwrites or mixes with the earlier one."""
+    plane, google = drive_plane(pool, tenant)
+    await plane.connect_drive(tenant, ROOT)
+    serve_sheet(google, ["name", "role"])
+    created = sheet_definition() | {"system_prompt": "as created"}
+    seen = await plane.add_agent(tenant, ROOT, "it-helper", created)
+    target = (tenant, ROOT, "it-helper", 1)
+    edited = seen.definition | {"system_prompt": "edited"}
+    calls = {
+        "submit": lambda: plane.submit_version(*target, base_sha256=seen.base_sha256),
+        "edit": lambda: plane.edit_draft(*target, edited, base_sha256=seen.base_sha256),
+        "add": lambda: plane.add_drive_grants(*target, [DriveItem(DRIVE_DOC, "Guide", "", "file")]),
+    }
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        tasks = []
+        for name in (first, second):
+            tasks.append(asyncio.create_task(calls[name]()))
+            await queued(conn, len(tasks))
+    kept, refused = await asyncio.gather(*tasks, return_exceptions=True)
+
+    now = await plane.get_version(*target)
+    assert kept == now
+    assert type(refused) is refusal
+    assert (now.status, now.definition["system_prompt"]) == (status, prompt)
+    assert {g.id: g.columns for g in now.agent().grants.drive} == grants
+    frozen = canonical_sha256(now.definition) if status == "pending" else None
+    assert now.definition_sha256 == frozen
+
+
+async def test_opening_a_draft_needs_one_connection(db: TestDatabase, tenant):
+    """Fails if a new draft asks the pool for a second connection while it holds one, which
+    stops every request once enough people do it at once."""
+    async with AsyncConnectionPool(
+        db.app_url, min_size=1, max_size=1, timeout=2, open=False
+    ) as pool:
+        plane, _ = drive_plane(pool, tenant)
+        await plane.add_agent(tenant, ROOT, "it-helper", helper_block())
+        await plane.submit_version(tenant, ROOT, "it-helper", 1)
+        await plane.publish_version(tenant, ROOT, "it-helper", 1)
+
+        made, created = await plane.open_draft(tenant, ROOT, "it-helper")
+
+    assert (made.version, created) == (2, True)

@@ -101,8 +101,8 @@ random and a retry records again. A refused action (wrong role, bad state) write
 | Kind | Written when | Requester / approver | Notes |
 |---|---|---|---|
 | `agent_create` | An admin or creator creates an agent (its first draft) | actor / - | |
-| `agent_draft` | A new draft is made from a version | actor / - | A retried `new_draft` with the same request ID returns the draft the first attempt made |
-| `agent_edit` | A draft's definition is replaced | actor / - | Hash is of the edited definition |
+| `agent_draft` | A new draft is made from a version | actor / - | `target` is `replaces=<version>` when it took the place of an open version. A retried `new_draft` with the same request ID returns the draft the first attempt made |
+| `agent_edit` | A draft's definition is replaced | actor / - | Hash is of the edited definition. A repeated save that changes nothing is not recorded |
 | `agent_submit` | A draft is submitted for review | actor / - | Hash is the one the admin will be asked to review |
 | `agent_withdraw` | A pending version is withdrawn by its editor | actor / - | |
 | `agent_reject` | An admin rejects a pending version | actor / - | Admin only |

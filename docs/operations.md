@@ -593,8 +593,8 @@ directly as `grants.drive.sheets` with the file's ID, a label and the tab name
 creator names no columns: when the version is submitted, the platform reads the
 tab's header row once (row 1 only) and stores it as the grant's `columns`, so
 the admin approves the columns the agent will write and the version page shows
-them; a header with a duplicate column name is refused, and an edit made while
-the header is read survives the submit. The card previews the row as a
+them; a header with a duplicate column name is refused, and so is the submit when
+the draft was edited while the header was read (the edit is kept). The card previews the row as a
 two-column table (column, value) with the Sheet's name, link and tab; Edit shows
 one input per column (empty for a cell the row left out), may clear a cell, and
 needs a fresh approval. Cells land exactly as approved: text stays text — a
@@ -1683,6 +1683,10 @@ Migration `046_knowledge_reads.sql` adds when each agent version last changed an
 `knowledge_reads` table (content is read when chosen, D-56). Apply it as the owner role before
 starting the new worker and console; it starts no reading of content already stored.
 
+Migration `047_draft_changed_by.sql` adds who last changed each agent version (D-58). Apply it
+as the owner role before starting the new console; it changes no existing row, and the previous
+release keeps working beside it.
+
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything
 the webhook misses.
@@ -1801,9 +1805,10 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `GET /tenants/{t}/me` | your user ID and role |
 | `GET`, `POST /tenants/{t}/agents` | list agents; create one as a draft (`{agent_id, definition}`) |
 | `GET /tenants/{t}/agents/{a}/versions[/{v}]` | versions, newest first; one version |
-| `POST /tenants/{t}/agents/{a}/drafts` | new draft (`{from_version?}`) |
-| `PUT /tenants/{t}/agents/{a}/versions/{v}` | replace a draft (`{definition}`) |
-| `POST .../versions/{v}/submit`, `withdraw`, `reject`, `publish` | lifecycle |
+| `POST /tenants/{t}/agents/{a}/drafts` | new draft (`{from_version?, replaces?}`): 201, or 200 with the version already open. `replaces` (`{version, base_sha256}` of that open version) makes a new draft in its place; 409 if it changed since |
+| `PUT /tenants/{t}/agents/{a}/versions/{v}` | replace a draft (`{definition, base_sha256}`, the hash from the version you read); 409 with `changed_by` and `changed_at` if it changed since |
+| `POST .../versions/{v}/submit` | submit a draft (`{base_sha256}`, the hash from the version you read); 409 as above if it changed since |
+| `POST .../versions/{v}/withdraw`, `reject`, `publish` | lifecycle |
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
 | `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own) |
@@ -2188,8 +2193,8 @@ A question's text is shown only while retention keeps the stored message, and on
 a row whose turn stored one; otherwise the row keeps its count, date and agent version.
 Each stored question row carries the question's reference (conversation and message)
 beside the version, and a **Make a test case** button: one click adds the question to
-the agent's next draft — its newest draft, or one made from the published version when
-none exists — with the expected behaviour left for the creator to choose on the version
+the agent's next draft — its open draft, or one made from the published version when
+none exists (refused while a change waits for approval) — with the expected behaviour left for the creator to choose on the version
 page. Only this agent's own stored user question qualifies: a question retention has
 purged, another agent's conversation, or an assistant message cannot become a case.
 The reads are one indexed

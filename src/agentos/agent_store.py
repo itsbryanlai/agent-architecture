@@ -15,7 +15,14 @@ A version is approved by its content, not by its number. Submit stores the SHA-2
 the canonical JSON of the definition as ``definition_sha256`` (withdraw clears it), and
 a publish names the hash the approver was shown: when the version now carries another
 (it was withdrawn, edited and submitted again under the same number) the publish is
-refused with ``VersionChanged``. Submit, withdraw, edit and publish take the tenant's
+refused with ``VersionChanged``.
+
+An edit works the same way: it names the hash of the definition the person was looking at
+(``AgentVersionRecord.base_sha256``) and is refused with ``DraftChanged`` when the draft
+holds another. An agent has one open version at a time, the newest draft or pending one
+numbered above the published version: ``open_draft`` returns it instead of making a second,
+unless the person names it as the one to replace (``Replaces``). A lower one can never be
+published, so it is only history. Submit, withdraw, edit and publish take the tenant's
 lock, so none of them lands between another one's read and update.
 
 Each write method takes an optional ``conn``. The control plane passes the connection of
@@ -105,6 +112,38 @@ class VersionChanged(AgentStoreError):
     """The version is not the one the approver was shown: its content changed since."""
 
 
+class DraftChanged(AgentStoreError):
+    """The definition is not the one the person edited from; nothing was written.
+
+    Carries who changed the version last (None on a row from before that was recorded)
+    and when."""
+
+    def __init__(self, changed_by: str | None, changed_at: datetime | None):
+        self.changed_by, self.changed_at = changed_by, changed_at
+        super().__init__(
+            f"{changed_by or 'someone'} changed this agent since you opened it. "
+            "Your changes were not saved; read it again and redo them."
+        )
+
+
+class WaitingForApproval(AgentStoreError):
+    """An edit of a version that is submitted, which is withdrawn first, or a second
+    submit of it."""
+
+    def __init__(
+        self, message: str = "This change is waiting for approval. Withdraw it to edit it."
+    ) -> None:
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class Replaces:
+    """The open version a new draft takes the place of, as the person was shown it."""
+
+    version: int
+    base_sha256: str
+
+
 @dataclass(frozen=True)
 class AgentVersionRecord:
     """One stored version of an agent, with its lifecycle."""
@@ -122,6 +161,12 @@ class AgentVersionRecord:
     published_at: datetime | None = None
     definition_sha256: str | None = None  # set by submit; None while a draft
     changed_at: datetime | None = None  # last definition change, submit or withdraw
+    changed_by: str | None = None  # who made that change; None when it was not recorded
+
+    @property
+    def base_sha256(self) -> str:
+        """The hash an edit made from this definition names, whatever the status."""
+        return canonical_sha256(self.definition)
 
     def agent(self) -> AgentVersion:
         """The definition parsed and validated like a YAML agent block.
@@ -166,7 +211,9 @@ class ImportResult:
 class AgentStore(Protocol):
     # --- reads ---------------------------------------------------------------
 
-    async def published(self, tenant_id: str, agent_id: str) -> AgentVersion | None:
+    async def published(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentVersion | None:
         """The agent's published version, or None when it has none."""
         ...
 
@@ -187,9 +234,14 @@ class AgentStore(Protocol):
         ...
 
     async def touch_open_versions(
-        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        page_ids: set[str],
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> None:
-        """Set ``changed_at`` on the agent's draft and pending versions that grant one of
+        """Set ``changed_at`` and ``changed_by`` on the agent's draft and pending versions that grant one of
         these Notion pages (normalised IDs). Nothing else of a version changes."""
         ...
 
@@ -220,7 +272,28 @@ class AgentStore(Protocol):
         from_version: int | None = None,
         conn: Any = None,
     ) -> AgentVersionRecord:
-        """A new draft copied from ``from_version``, or from the published version."""
+        """A new draft copied from ``from_version``, or from the published version.
+
+        It is made whether or not another version is open; ``open_draft`` is what a person's
+        request goes through."""
+        ...
+
+    async def open_draft(
+        self,
+        tenant_id: str,
+        agent_id: str,
+        created_by: str,
+        from_version: int | None = None,
+        conn: Any = None,
+        replaces: Replaces | None = None,
+    ) -> tuple[AgentVersionRecord, bool]:
+        """The agent's open version (the newest draft or pending one above the published
+        version), or a new draft when none is open, and whether this call made it. Decided
+        under a lock, so two requests at once get the same one.
+
+        With ``replaces`` a new draft is made although a version is open: it is newer, so it
+        is the open one from then on, and the earlier one is left as it is. ``DraftChanged``
+        when the open version is not the one named, or holds another definition."""
         ...
 
     async def replace_draft(
@@ -230,8 +303,16 @@ class AgentStore(Protocol):
         version: int,
         definition: dict[str, Any],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
-        """Replace a draft's definition. Any other status is refused."""
+        """Replace a draft's definition. Any other status is refused.
+
+        ``base_sha256`` is the hash of the definition the new one was made from; the write
+        is refused with ``DraftChanged`` when the version holds another. A version that
+        already holds the new definition is returned as it is, so a repeated request is not
+        refused for its own first attempt. Without it nothing is compared: only for a caller
+        that no person's page stands behind."""
         ...
 
     async def update_draft(
@@ -239,21 +320,36 @@ class AgentStore(Protocol):
         tenant_id: str,
         agent_id: str,
         version: int,
-        change: Callable[[dict[str, Any]], dict[str, Any]],
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
-        """Replace a draft's definition with ``change(current definition)``, the read and
-        the write under one lock, so a concurrent edit is never overwritten."""
+        """Replace a draft's definition with ``change(current version)``, the read and
+        the write under one lock, so a concurrent edit is never overwritten.
+        ``base_sha256`` is checked as in ``replace_draft``."""
         ...
 
     async def submit(
-        self, tenant_id: str, agent_id: str, version: int, submitted_by: str, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        submitted_by: str,
+        conn: Any = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
-        """Draft to pending, storing the hash of the definition submitted."""
+        """Draft to pending, storing the hash of the definition submitted. ``DraftChanged``
+        when that is not ``base_sha256``, the one the submitter was looking at."""
         ...
 
     async def withdraw(
-        self, tenant_id: str, agent_id: str, version: int, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> AgentVersionRecord:
         """Pending back to draft: the submitter withdraws it or an approver rejects it."""
         ...
@@ -360,6 +456,70 @@ def version_changed(agent_id: str, version: int) -> VersionChanged:
     )
 
 
+def live_version(rows: list[AgentVersionRecord]) -> AgentVersionRecord | None:
+    """The published one of an agent's versions."""
+    return next((r for r in rows if r.status == PUBLISHED), None)
+
+
+def open_version(rows: list[AgentVersionRecord]) -> AgentVersionRecord | None:
+    """The open one of an agent's versions, given newest first: the newest draft or pending
+    one numbered above the published version."""
+    live = live_version(rows)
+    floor = 0 if live is None else live.version
+    return next((r for r in rows if r.status in (DRAFT, PENDING) and r.version > floor), None)
+
+
+def draft_changed(record: AgentVersionRecord) -> DraftChanged:
+    """The refusal naming who last changed the version: its approver once it is published."""
+    if record.published_at is not None:
+        return DraftChanged(record.approved_by, record.published_at)
+    return DraftChanged(record.changed_by, record.changed_at)
+
+
+def _already_holds(
+    current: AgentVersionRecord, definition: dict[str, Any], base_sha256: str | None
+) -> bool:
+    """Whether a draft edited from ``base_sha256`` already holds ``definition``, so there is
+    nothing to write. ``DraftChanged`` when it holds neither that nor the base."""
+    if base_sha256 is None or current.base_sha256 == base_sha256:
+        return False
+    if current.base_sha256 == canonical_sha256(definition):
+        return True
+    raise draft_changed(current)
+
+
+def _require_draft(current: AgentVersionRecord, base_sha256: str | None = None) -> None:
+    """Refuse an edit of a version that is not a draft, in the words that say what to do."""
+    if current.status == DRAFT:
+        return
+    if current.status == PENDING:
+        raise WaitingForApproval()
+    if base_sha256 is not None and current.base_sha256 != base_sha256:
+        raise draft_changed(current)
+    raise _wrong_status(current.agent_id, current.version, current.status, DRAFT)
+
+
+def _check_submit(current: AgentVersionRecord, base_sha256: str | None) -> None:
+    if current.status == PENDING:
+        raise WaitingForApproval("This change is already waiting for approval.")
+    if current.status != DRAFT:
+        raise _wrong_status(current.agent_id, current.version, current.status, DRAFT)
+    if base_sha256 is not None and current.base_sha256 != base_sha256:
+        raise draft_changed(current)
+
+
+def _check_replaces(
+    current: AgentVersionRecord | None, named: AgentVersionRecord | None, replaces: Replaces
+) -> None:
+    """Refuse to replace an open version other than the one the person was shown.
+    ``named`` is that version as it is now; it is no longer open when ``current`` is not it."""
+    if current is None or current.version != replaces.version:
+        moved = current or named
+        raise DraftChanged(None, None) if moved is None else draft_changed(moved)
+    if current.base_sha256 != replaces.base_sha256:
+        raise draft_changed(current)
+
+
 def _wrong_status(agent_id: str, version: int, status: str, wanted: str) -> AgentStoreError:
     return AgentStoreError(
         f"agent '{agent_id}' version {version} is {status}; this change needs {wanted}"
@@ -370,7 +530,8 @@ def _wrong_status(agent_id: str, version: int, status: str, wanted: str) -> Agen
 
 _COLUMNS = (
     "tenant_id, agent_id, version, status, definition, created_by, created_at, "
-    "submitted_by, submitted_at, approved_by, published_at, definition_sha256, changed_at"
+    "submitted_by, submitted_at, approved_by, published_at, definition_sha256, changed_at, "
+    "changed_by"
 )
 _COLUMN_NAMES = [c.strip() for c in _COLUMNS.split(",")]
 _AGENT_COLUMNS = "tenant_id, agent_id, created_by, created_at"
@@ -384,9 +545,11 @@ class PostgresAgentStore:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
-    async def published(self, tenant_id: str, agent_id: str) -> AgentVersion | None:
-        async with tenant_transaction(self._pool, tenant_id) as conn:
-            cur = await conn.execute(
+    async def published(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentVersion | None:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
                 f"""
                 SELECT {_COLUMNS} FROM agent_versions
                 WHERE tenant_id = %s AND agent_id = %s AND status = 'published'
@@ -456,7 +619,12 @@ class PostgresAgentStore:
             return [_record(row) for row in await cur.fetchall()]
 
     async def touch_open_versions(
-        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        page_ids: set[str],
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await self._lock(db, tenant_id)
@@ -471,11 +639,11 @@ class PostgresAgentStore:
                 if _grants_a_page(record, page_ids):
                     await db.execute(
                         """
-                        UPDATE agent_versions SET changed_at = now()
+                        UPDATE agent_versions SET changed_at = now(), changed_by = %s
                         WHERE tenant_id = %s AND agent_id = %s AND version = %s
                           AND status IN ('draft', 'pending')
                         """,
-                        (tenant_id, agent_id, record.version),
+                        (changed_by, tenant_id, agent_id, record.version),
                     )
 
     async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
@@ -518,11 +686,11 @@ class PostgresAgentStore:
             cur = await db.execute(
                 f"""
                 INSERT INTO agent_versions (tenant_id, agent_id, version, status, definition,
-                                            created_by)
-                VALUES (%s, %s, 1, 'draft', %s, %s)
+                                            created_by, changed_by)
+                VALUES (%s, %s, 1, 'draft', %s, %s, %s)
                 RETURNING {_COLUMNS}
                 """,
-                (tenant_id, agent_id, Jsonb(stored), created_by),
+                (tenant_id, agent_id, Jsonb(stored), created_by, created_by),
             )
             return _record(await cur.fetchone())
 
@@ -539,11 +707,11 @@ class PostgresAgentStore:
             cur = await db.execute(
                 f"""
                 INSERT INTO agent_versions (tenant_id, agent_id, version, status, definition,
-                                            created_by)
+                                            created_by, changed_by)
                 SELECT %s, %s,
                        (SELECT COALESCE(MAX(version), 0) + 1 FROM agent_versions
                         WHERE tenant_id = %s AND agent_id = %s),
-                       'draft', definition, %s
+                       'draft', definition, %s, %s
                 FROM agent_versions
                 WHERE tenant_id = %s AND agent_id = %s
                   AND CASE WHEN %s::integer IS NULL THEN status = 'published'
@@ -555,6 +723,7 @@ class PostgresAgentStore:
                     agent_id,
                     tenant_id,
                     agent_id,
+                    created_by,
                     created_by,
                     tenant_id,
                     agent_id,
@@ -569,6 +738,39 @@ class PostgresAgentStore:
                 raise _no_such(agent_id, from_version)
             return _record(row)
 
+    async def open_draft(
+        self,
+        tenant_id: str,
+        agent_id: str,
+        created_by: str,
+        from_version: int | None = None,
+        conn: Any = None,
+        replaces: Replaces | None = None,
+    ) -> tuple[AgentVersionRecord, bool]:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            await self._lock(db, tenant_id)
+            cur = await db.execute(
+                f"""
+                SELECT {_COLUMNS} FROM agent_versions
+                WHERE tenant_id = %s AND agent_id = %s AND status IN ('draft', 'pending')
+                  AND version > COALESCE(
+                    (SELECT MAX(version) FROM agent_versions
+                     WHERE tenant_id = %s AND agent_id = %s AND status = 'published'), 0)
+                ORDER BY version DESC LIMIT 1
+                """,
+                (tenant_id, agent_id, tenant_id, agent_id),
+            )
+            row = await cur.fetchone()
+            current = None if row is None else _record(row)
+            if replaces is not None:
+                named = await self._get(db, tenant_id, agent_id, replaces.version)
+                _check_replaces(current, named, replaces)
+            elif current is not None:
+                return current, False
+            return await self.create_draft(
+                tenant_id, agent_id, created_by, from_version, conn=db
+            ), True
+
     async def replace_draft(
         self,
         tenant_id: str,
@@ -576,17 +778,25 @@ class PostgresAgentStore:
         version: int,
         definition: dict[str, Any],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         stored = _validated(agent_id, definition)
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await self._lock(db, tenant_id)
+            current = await self._get(db, tenant_id, agent_id, version)
+            if current is None:
+                raise _no_such(agent_id, version)
+            _require_draft(current, base_sha256)
+            if _already_holds(current, stored, base_sha256):
+                return current
             cur = await db.execute(
                 f"""
-                UPDATE agent_versions SET definition = %s, changed_at = now()
+                UPDATE agent_versions SET definition = %s, changed_at = now(), changed_by = %s
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'draft'
                 RETURNING {_COLUMNS}
                 """,
-                (Jsonb(stored), tenant_id, agent_id, version),
+                (Jsonb(stored), changed_by, tenant_id, agent_id, version),
             )
             return await self._moved(db, cur, tenant_id, agent_id, version, DRAFT)
 
@@ -595,40 +805,53 @@ class PostgresAgentStore:
         tenant_id: str,
         agent_id: str,
         version: int,
-        change: Callable[[dict[str, Any]], dict[str, Any]],
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await self._lock(db, tenant_id)
             current = await self._get(db, tenant_id, agent_id, version)
             if current is None:
                 raise _no_such(agent_id, version)
-            if current.status != DRAFT:
-                raise _wrong_status(agent_id, version, current.status, DRAFT)
+            _require_draft(current, base_sha256)
             return await self.replace_draft(
-                tenant_id, agent_id, version, change(current.definition), conn=db
+                tenant_id,
+                agent_id,
+                version,
+                change(current),
+                conn=db,
+                changed_by=changed_by,
+                base_sha256=base_sha256,
             )
 
     async def submit(
-        self, tenant_id: str, agent_id: str, version: int, submitted_by: str, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        submitted_by: str,
+        conn: Any = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await self._lock(db, tenant_id)
             target = await self._get(db, tenant_id, agent_id, version)
             if target is None:
                 raise _no_such(agent_id, version)
-            if target.status != DRAFT:
-                raise _wrong_status(agent_id, version, target.status, DRAFT)
+            _check_submit(target, base_sha256)
             cur = await db.execute(
                 f"""
                 UPDATE agent_versions
                 SET status = 'pending', submitted_by = %s, submitted_at = now(), changed_at = now(),
-                    definition_sha256 = %s
+                    changed_by = %s, definition_sha256 = %s
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'draft'
                   AND definition = %s
                 RETURNING {_COLUMNS}
                 """,
                 (
+                    submitted_by,
                     submitted_by,
                     canonical_sha256(target.definition),
                     tenant_id,
@@ -640,18 +863,24 @@ class PostgresAgentStore:
             return await self._moved(db, cur, tenant_id, agent_id, version, DRAFT)
 
     async def withdraw(
-        self, tenant_id: str, agent_id: str, version: int, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> AgentVersionRecord:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await self._lock(db, tenant_id)
             cur = await db.execute(
                 f"""
                 UPDATE agent_versions
-                SET status = 'draft', definition_sha256 = NULL, changed_at = now()
+                SET status = 'draft', definition_sha256 = NULL, changed_at = now(),
+                    changed_by = %s
                 WHERE tenant_id = %s AND agent_id = %s AND version = %s AND status = 'pending'
                 RETURNING {_COLUMNS}
                 """,
-                (tenant_id, agent_id, version),
+                (changed_by, tenant_id, agent_id, version),
             )
             return await self._moved(db, cur, tenant_id, agent_id, version, PENDING)
 
@@ -882,7 +1111,9 @@ class InMemoryAgentStore:
         rows[rows.index(row)] = new
         return new
 
-    async def published(self, tenant_id: str, agent_id: str) -> AgentVersion | None:
+    async def published(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentVersion | None:
         for row in self._rows(tenant_id, agent_id):
             if row.status == PUBLISHED:
                 return row.agent()
@@ -918,11 +1149,16 @@ class InMemoryAgentStore:
         ]
 
     async def touch_open_versions(
-        self, tenant_id: str, agent_id: str, page_ids: set[str], conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        page_ids: set[str],
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> None:
         for row in list(self._rows(tenant_id, agent_id)):
             if row.status in (DRAFT, PENDING) and _grants_a_page(row, page_ids):
-                self._set(row, changed_at=datetime.now(UTC))
+                self._set(row, changed_at=datetime.now(UTC), changed_by=changed_by)
 
     async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
         rows = self._rows(tenant_id, agent_id)
@@ -952,6 +1188,7 @@ class InMemoryAgentStore:
             created_by,
             now,
             changed_at=now,
+            changed_by=created_by,
         )
         rows.append(row)
         return row
@@ -987,6 +1224,24 @@ class InMemoryAgentStore:
             source = published[0]
         return self._add(tenant_id, agent_id, source.definition, created_by)
 
+    async def open_draft(
+        self,
+        tenant_id: str,
+        agent_id: str,
+        created_by: str,
+        from_version: int | None = None,
+        conn: Any = None,
+        replaces: Replaces | None = None,
+    ) -> tuple[AgentVersionRecord, bool]:
+        rows = await self.versions(tenant_id, agent_id)
+        current = open_version(rows)
+        if replaces is not None:
+            named = next((r for r in rows if r.version == replaces.version), None)
+            _check_replaces(current, named, replaces)
+        elif current is not None:
+            return current, False
+        return await self.create_draft(tenant_id, agent_id, created_by, from_version), True
+
     async def replace_draft(
         self,
         tenant_id: str,
@@ -994,30 +1249,50 @@ class InMemoryAgentStore:
         version: int,
         definition: dict[str, Any],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         stored = _validated(agent_id, definition)
         row = self._find(tenant_id, agent_id, version)
-        if row.status != DRAFT:
-            raise _wrong_status(agent_id, version, row.status, DRAFT)
-        return self._set(row, definition=stored, changed_at=datetime.now(UTC))
+        _require_draft(row, base_sha256)
+        if _already_holds(row, stored, base_sha256):
+            return row
+        return self._set(
+            row, definition=stored, changed_at=datetime.now(UTC), changed_by=changed_by
+        )
 
     async def update_draft(
         self,
         tenant_id: str,
         agent_id: str,
         version: int,
-        change: Callable[[dict[str, Any]], dict[str, Any]],
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
         conn: Any = None,
+        changed_by: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         row = self._find(tenant_id, agent_id, version)
-        return await self.replace_draft(tenant_id, agent_id, version, change(row.definition))
+        _require_draft(row, base_sha256)
+        return await self.replace_draft(
+            tenant_id,
+            agent_id,
+            version,
+            change(row),
+            changed_by=changed_by,
+            base_sha256=base_sha256,
+        )
 
     async def submit(
-        self, tenant_id: str, agent_id: str, version: int, submitted_by: str, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        submitted_by: str,
+        conn: Any = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         row = self._find(tenant_id, agent_id, version)
-        if row.status != DRAFT:
-            raise _wrong_status(agent_id, version, row.status, DRAFT)
+        _check_submit(row, base_sha256)
         return self._set(
             row,
             status=PENDING,
@@ -1025,15 +1300,27 @@ class InMemoryAgentStore:
             submitted_at=datetime.now(UTC),
             definition_sha256=canonical_sha256(row.definition),
             changed_at=datetime.now(UTC),
+            changed_by=submitted_by,
         )
 
     async def withdraw(
-        self, tenant_id: str, agent_id: str, version: int, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        version: int,
+        conn: Any = None,
+        changed_by: str | None = None,
     ) -> AgentVersionRecord:
         row = self._find(tenant_id, agent_id, version)
         if row.status != PENDING:
             raise _wrong_status(agent_id, version, row.status, PENDING)
-        return self._set(row, status=DRAFT, definition_sha256=None, changed_at=datetime.now(UTC))
+        return self._set(
+            row,
+            status=DRAFT,
+            definition_sha256=None,
+            changed_at=datetime.now(UTC),
+            changed_by=changed_by,
+        )
 
     async def publish(
         self,

@@ -27,7 +27,7 @@ from agentos.creator_access import (
 from agentos.grant_picks import GrantNotPicked
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from tests.conftest import DB_ID, TENANT, agents_dict, parse_agents_config
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
@@ -90,11 +90,14 @@ async def publish_first(h):
 
 
 async def second_version(h, change):
-    """Version 2 of it-helper with ``change`` applied to the definition, submitted."""
-    draft = await h.plane.new_draft(TENANT, OWNER, "it-helper")
+    """The next version of it-helper with ``change`` applied to the definition, submitted.
+
+    Made in the store: a test may need two open at once, as data from before one open
+    version per agent holds."""
+    draft = await h.agents.create_draft(TENANT, "it-helper", OWNER)
     definition = copy.deepcopy(draft.definition)
     change(definition)
-    await h.plane.edit_draft(TENANT, OWNER, "it-helper", draft.version, definition)
+    await edit_now(h.plane, OWNER, draft.version, definition)
     await h.plane.submit_version(TENANT, OWNER, "it-helper", draft.version)
     return draft.version
 

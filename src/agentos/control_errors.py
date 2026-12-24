@@ -5,7 +5,7 @@ status and show its message, so the mapping lives here once.
 """
 
 from agentos.access_diff import WideningNotAcknowledged
-from agentos.agent_store import AgentNotFound, AgentStoreError
+from agentos.agent_store import AgentNotFound, AgentStoreError, DraftChanged, WaitingForApproval
 from agentos.audience import AudienceCheckUnavailable, AudienceError
 from agentos.audience_pauses import NotPaused
 from agentos.budgets import BudgetError, BudgetNotFound, InvalidBudget
@@ -30,6 +30,8 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
     InvalidSwitch: 422,
     SwitchError: 409,
     AgentStoreError: 409,
+    DraftChanged: 409,
+    WaitingForApproval: 409,
     MemberError: 409,
     ConfigError: 422,
     GrantProblems: 409,

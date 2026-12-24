@@ -646,6 +646,33 @@ async def test_tasks_list_open_first_then_newest_and_at_most_ten(tasks, tenant: 
     ]
 
 
+async def test_an_untracked_task_is_stored_and_listed_between_open_and_finished(tasks, tenant: str):
+    """Fails if the database refuses the untracked state, or lists a finished task above it."""
+    for task_id, state, hours in (("open", "watching", 0), ("lost", "untracked", 1)):
+        await tasks.record(
+            task_record(tenant, task_id, state=state, updated_at=NOW + timedelta(hours=hours))
+        )
+    await tasks.record(
+        task_record(tenant, "finished", state="done", updated_at=NOW + timedelta(hours=2))
+    )
+
+    listed = await tasks.list_for_requester(tenant, "u1")
+
+    assert [r.task_id for r in listed] == ["open", "lost", "finished"]
+
+
+async def test_a_requested_health_recheck_is_stored_and_survives_the_next_check(
+    health, tenant: str
+):
+    """Fails if the request is not read back, or a later check of the agent erases it."""
+    await health.record(AgentHealth(tenant, "aa", 1, AVAILABLE, None, NOW))
+
+    await health.request_recheck(tenant, "aa", NOW + timedelta(minutes=1))
+    await health.record(AgentHealth(tenant, "aa", 1, AVAILABLE, None, NOW + timedelta(minutes=2)))
+
+    assert (await health.get(tenant, "aa")).recheck_at == NOW + timedelta(minutes=1)
+
+
 async def test_the_thread_lookup_finds_the_askers_newest_watching_task(tasks, tenant: str):
     """Fails if the thread lookup returns another user's task, a closed task, another thread's, or an older watching one."""
     older = task_record(tenant, "k1", updated_at=NOW)

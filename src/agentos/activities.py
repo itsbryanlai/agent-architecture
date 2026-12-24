@@ -140,7 +140,7 @@ from agentos.connectors.manifest import (
     screen,
     selectable_action_names,
 )
-from agentos.connectors.notion import normalize_id, nudge_comment_text
+from agentos.connectors.notion import is_unreachable, normalize_id, nudge_comment_text
 from agentos.connectors.registry import connector_for, error_classes
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
@@ -259,7 +259,7 @@ from agentos.threads import (
     OwnerPingStore,
     ThreadStore,
 )
-from agentos.usage import UsageRecorder
+from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import ACTIVITY_TIMEOUT, WRITE_LEASE_SECONDS
 
 log = logging.getLogger("agentos.activities")
@@ -3964,6 +3964,19 @@ class AgentActivities:
                 items = await connector.read("get_item", {"page_id": page_id})
             return items[0]
         except ConnectorError as err:
+            cause = err.__cause__
+            if cause is not None and is_unreachable(cause):
+                with connector.bulk_priority():
+                    readable = await self._databases_readable(tenant_id, agent_id)
+                if not readable:
+                    # The page and its database: access is lost, not the item. The poll
+                    # fails retryably and the worker checks the agent's grants again.
+                    await self.health.request_recheck(tenant_id, agent_id, utcnow())
+                    raise ApplicationError(
+                        "The agent can no longer read the database it watches.",
+                        type="AccessLost",
+                        category=ApplicationErrorCategory.BENIGN,
+                    ) from None
             raise _non_retryable(err) from err
         except Exception as err:
             cause = classify(NOTION, err)
@@ -3980,6 +3993,19 @@ class AgentActivities:
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
+
+    async def _databases_readable(self, tenant_id: str, agent_id: str) -> bool:
+        """Whether every database the agent is granted can be read: only then does a
+        not-found item mean the item itself is gone. Any failed read, transient ones
+        included, means it is not proven."""
+        api = self._runtime(tenant_id).notion_api
+        agent = await self._agent(tenant_id, agent_id)
+        for grant in agent.grants.notion_databases:
+            try:
+                await api.retrieve_schema(grant.id)
+            except Exception:  # noqa: BLE001 - unreadable for any reason is not proof
+                return False
+        return True
 
     @activity.defn(name="record_task_state")
     async def record_task_state(

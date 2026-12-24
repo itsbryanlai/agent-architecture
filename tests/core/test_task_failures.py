@@ -16,25 +16,34 @@ import pytest
 from notion_client.errors import APIResponseError
 
 from agentos import ids
+from agentos.agent_health import UNAVAILABLE, AgentHealthChecker, refresh_health_once
 from agentos.config import TASK_QUEUE
 from agentos.connectors.notion import FakeNotFound, normalize_id
+from agentos.members import InMemoryMemberStore
 from agentos.models import ApprovalDecision, EditRequest, TaskSpec, TurnContext
+from agentos.usage import utcnow
 from agentos.workflows.task import TaskWorkflow
 from tests.conftest import ALICE, DB_ID, TENANT, eventually
+from tests.helpers.agents import republish
 
 NONCE = "n-1"
 SECRET = "details-that-must-not-reach-history"
 
 
-def _spec() -> TaskSpec:
-    ctx = TurnContext(TENANT, "it-helper", 1, ALICE, "C_GENERAL", "1700000000.000100", "channel")
+def _spec(version: int = 1) -> TaskSpec:
+    ctx = TurnContext(
+        TENANT, "it-helper", version, ALICE, "C_GENERAL", "1700000000.000100", "channel"
+    )
     payload = {"title": "New monitor", "details": SECRET, "database_id": DB_ID}
     return TaskSpec(ctx, "create_item", payload, NONCE)
 
 
-async def _start(h):
+async def _start(h, version: int = 1):
     handle = await h.client.start_workflow(
-        TaskWorkflow.run, _spec(), id=ids.task_id(TENANT, str(uuid.uuid4())), task_queue=TASK_QUEUE
+        TaskWorkflow.run,
+        _spec(version),
+        id=ids.task_id(TENANT, str(uuid.uuid4())),
+        task_queue=TASK_QUEUE,
     )
     await _state(handle, "awaiting_approval")
     return handle
@@ -47,8 +56,8 @@ async def _state(handle, expected: str):
     await eventually(check, timeout=20)
 
 
-async def _watching(h):
-    handle = await _start(h)
+async def _watching(h, version: int = 1):
+    handle = await _start(h, version)
     await handle.signal(TaskWorkflow.decision, ApprovalDecision(NONCE, ALICE, True))
     await _state(handle, "watching")
     return handle, h.notion.all_pages(DB_ID)[0]["id"]
@@ -127,6 +136,72 @@ async def test_watch_poll_sends_ids_not_details(harness):
             polls.append(b"".join(p.data for p in attrs.input.payloads))
     assert len(polls) >= 3
     assert all(SECRET.encode() not in raw for raw in polls)
+
+
+@pytest.mark.parametrize("database", ["unreadable", "readable"])
+async def test_a_not_found_item_is_gone_only_when_its_database_can_be_read(harness, database):
+    """Fails if a connection that lost the database ends the watch as though the item were
+    deleted, leaves the agent available, or a deleted item keeps being watched."""
+    h = harness
+    handle, _ = await _watching(h)
+    checker = AgentHealthChecker(
+        h.acts.registry,
+        h.agent_store,
+        h.acts.health,
+        h.audit,
+        h.idem,
+        InMemoryMemberStore(),
+    )
+    await checker.check_tenant(TENANT, await h.agent_store.published_all(TENANT))
+    reads = h.notion.retrieve_page, h.notion.retrieve_schema
+    page_id = h.notion.all_pages(DB_ID)[0]["id"]
+    _fail(h.notion, "retrieve_page", FakeNotFound("page"))
+    if database == "unreadable":
+        _fail(h.notion, "retrieve_schema", FakeNotFound("database"))
+
+    await h.wf_env.sleep(timedelta(minutes=16))
+
+    if database == "readable":
+        await _state(handle, "done")
+        assert len(_thread(h, "stopped watching")) == 1
+        return
+    async for event in handle.fetch_history_events():
+        if event.HasField("activity_task_failed_event_attributes"):
+            break
+    else:
+        pytest.fail("no poll failed")
+    assert await handle.query(TaskWorkflow.state) == "watching"
+    await refresh_health_once(checker, h.acts.registry, h.agent_store, h.acts.health, utcnow())
+    assert (await h.acts.health.get(TENANT, "it-helper")).status == UNAVAILABLE
+
+    h.notion.retrieve_page, h.notion.retrieve_schema = reads
+    await checker.check_tenant(TENANT, await h.agent_store.published_all(TENANT))
+    h.notion.set_status(page_id, "Status", "Done")
+    await h.wf_env.sleep(timedelta(hours=1))
+
+    assert await handle.result() == "done"
+    assert len(_thread(h, "was marked Done")) == 1
+    assert _thread(h, "stopped watching") == []
+
+
+@pytest.mark.parametrize(
+    ("ending", "listed"),
+    [("unreadable", "untracked"), ("watch-limit", "untracked"), ("done", "done")],
+)
+async def test_a_watch_that_ends_without_the_item_done_is_listed_untracked(harness, ending, listed):
+    """Fails if a watch that gave up is listed as done, or a finished item as untracked."""
+    h = harness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(follow_up={"max_watch_days": 1}))
+    handle, page_id = await _watching(h, version=2)
+    if ending == "unreadable":
+        _fail(h.notion, "retrieve_page", FakeNotFound("page"))
+    elif ending == "done":
+        h.notion.set_status(page_id, "Status", "Done")
+
+    await h.wf_env.sleep(timedelta(days=1, minutes=16))
+
+    assert await handle.result() == "done"
+    assert (await h.acts.tasks.get(TENANT, handle.id)).state == listed
 
 
 def _refuse_token(h):

@@ -1260,6 +1260,15 @@ agent keeps polling and reports the status change once the agent recovers; a
 write whose agent becomes unavailable between the pre-write check and the write
 stops with the same fixed reply on the card — nothing changed, no failure line.
 
+After a Notion reconnect (or a broken connector recovering) the worker checks that
+tenant's agents once more, within about twenty seconds; if Notion cannot be read
+just then, it tries again a minute later. A Drive reconnect checks nothing: agent
+health reads only Notion grants. If the new connection cannot read a
+granted database, for example because its page was not ticked, the agent becomes
+unavailable: the admins get the DM and Settings shows the reason. Open watches go
+on. A watched item that answers not-found while its database is unreadable is
+treated as lost access, not as deleted.
+
 Recovery needs no restart: an unavailable agent is re-checked at most once
 every five minutes, a newly published version is checked at once, and a passing
 check marks the agent available again (audited, and the creator is told). Fix
@@ -1879,14 +1888,15 @@ through an idempotent upsert by task ID, behind the `task-record` patch marker: 
 that was already running when the change deployed keeps its old shape and simply has
 no row, so it is invisible to `my_tasks` until it ends and a new task records itself.
 The row holds the item's title and link, its last known status, the listed state
-(awaiting approval, filed, watching, done, failed, cancelled), when the task last
+(awaiting approval, filed, watching, done, failed, cancelled, untracked: the watch
+ended without the item being done, so its status may be out of date), when the task last
 reported, and the thread it lives in — short metadata, never conversation text.
 
 The tool is offered only to an agent with a write grant (a Notion database or a Drive
 scope) and a write action chosen (D-52), and both are checked again when the call runs:
 a call the model invents for an agent without them is a tool error and lists nothing. It takes no input and lists the asker's
 own tasks made through any agent in the workspace: the requester comes from the
-runtime, open tasks first, then newest, at most 10. A connector switch stops only that
+runtime, open tasks first, then untracked ones, then newest, at most 10. A connector switch stops only that
 connector's tools, so turning Notion off does not refuse `my_tasks` (the platform's
 own read); an agent switch and agent health still stop it. A question asked in the
 task's own thread refreshes the task at most once per turn: the first `my_tasks` call

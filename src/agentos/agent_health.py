@@ -13,7 +13,9 @@ Health lives in ``agent_health``, one row per tenant and agent, written by the
 worker's check and read by the gate on every step. The check runs at start-up,
 on the directory refresh for agents that are due (an unavailable agent at most
 once every few minutes; a newly published version at once), and a passing check
-marks the agent available again. A transient Notion failure (network error,
+marks the agent available again. An available agent is checked again when its tenant's
+Notion credential is stored anew or a connector recovers, and when a watched item and its
+database both stop being readable (``recheck_at``). A transient Notion failure (network error,
 rate limit, server error) is not a grant problem: it changes no health, and the
 next check tries again. A check that cannot run never stops the pass: a permanent
 connector problem (a granted database with no data source) marks its agent
@@ -42,9 +44,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
@@ -53,8 +55,10 @@ from agentos import ids
 from agentos.agent_store import AgentStore
 from agentos.audit import AuditStore, canonical_sha256
 from agentos.config import AgentVersion
+from agentos.connector_health import HEALTHY, ConnectorHealthStore
 from agentos.connectors.notion import ConnectorError, normalize_id
 from agentos.creator_access import LOST, CreatorAccessStore, InMemoryCreatorAccessStore
+from agentos.credentials import TenantCredentials
 from agentos.grant_checker import GrantCheckUnavailable, NotionGrantChecker
 from agentos.members import ADMIN, MemberStore
 from agentos.models import AuditEvent
@@ -74,6 +78,31 @@ IDENTITY = "system:agent-health"
 # An unavailable agent is re-checked at most this often, however often the directory
 # refresh runs. A newly published version is checked at once, without waiting.
 HEALTH_RECHECK_SECONDS = 300.0
+
+# After a connection changes, the check waits this long so that the worker's tenant sync
+# has rebuilt the tenant's client; a check made sooner is repeated once.
+HEALTH_SETTLE_SECONDS = 15.0
+
+# After a check that recorded nothing (Notion could not be read), the refresh leaves the
+# agent alone this long. A newly published version does not wait.
+HEALTH_RETRY_SECONDS = 60.0
+
+# The latest time a tenant's connections changed, or None.
+ConnectionChanges = Callable[[str], Awaitable[datetime | None]]
+
+
+def connection_changes(
+    credentials: TenantCredentials, connectors: ConnectorHealthStore
+) -> ConnectionChanges:
+    """When the tenant's Notion credential was last stored, or a connector last recovered,
+    from the rows already kept."""
+
+    async def changed_at(tenant_id: str) -> datetime | None:
+        times = [await credentials.notion_stored_at(tenant_id)]
+        times += [r.checked_at for r in await connectors.list(tenant_id) if r.status == HEALTHY]
+        return max((t for t in times if t is not None), default=None)
+
+    return changed_at
 
 
 def agent_unavailable_text(agent_name: str) -> str:
@@ -108,6 +137,9 @@ class AgentHealth:
     status: str
     reason: str | None
     checked_at: datetime
+    # When a watched item last gave a reason to doubt the agent's access; a check older
+    # than this is due again. Only ``request_recheck`` sets it.
+    recheck_at: datetime | None = None
 
 
 class HealthStore(Protocol):
@@ -117,6 +149,11 @@ class HealthStore(Protocol):
 
     async def list(self, tenant_id: str) -> list[AgentHealth]:
         """Every health row of the tenant, by agent ID."""
+        ...
+
+    async def request_recheck(self, tenant_id: str, agent_id: str, at: datetime) -> None:
+        """Make the agent due for the next health pass. An agent with no row is due
+        already."""
         ...
 
     async def record(self, health: AgentHealth, conn: Any = None) -> bool:
@@ -150,14 +187,21 @@ class InMemoryAgentHealthStore:
             key=lambda h: h.agent_id,
         )
 
+    async def request_recheck(self, tenant_id: str, agent_id: str, at: datetime) -> None:
+        row = self._rows.get((tenant_id, agent_id))
+        if row is not None:
+            self._rows[(tenant_id, agent_id)] = replace(row, recheck_at=at)
+
     async def record(self, health: AgentHealth, conn: Any = None) -> bool:
         key = (health.tenant_id, health.agent_id)
         old = self._rows.get(key)
+        if old is not None:
+            health = replace(health, recheck_at=old.recheck_at)
         self._rows[key] = health
         return (old.status if old is not None else AVAILABLE) != health.status
 
 
-_COLUMNS = "tenant_id, agent_id, agent_version, status, reason, checked_at"
+_COLUMNS = "tenant_id, agent_id, agent_version, status, reason, checked_at, recheck_at"
 
 
 class PostgresAgentHealthStore:
@@ -180,6 +224,13 @@ class PostgresAgentHealthStore:
                 (tenant_id,),
             )
             return [AgentHealth(*row) for row in await cur.fetchall()]
+
+    async def request_recheck(self, tenant_id: str, agent_id: str, at: datetime) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                "UPDATE agent_health SET recheck_at = %s WHERE tenant_id = %s AND agent_id = %s",
+                (at, tenant_id, agent_id),
+            )
 
     async def record(self, health: AgentHealth, conn: Any = None) -> bool:
         async with joined_transaction(self._pool, health.tenant_id, conn) as db:
@@ -274,18 +325,32 @@ class AgentHealthChecker:
         self._creator_access = (
             InMemoryCreatorAccessStore() if creator_access is None else creator_access
         )
+        # The checks that have not recorded a result: (tenant, agent) to (version, start).
+        self._unrecorded: dict[tuple[str, str], tuple[int, datetime]] = {}
+
+    def backing_off(self, tenant_id: str, agent: AgentVersion, now: datetime) -> bool:
+        """Whether this version's last check recorded nothing too recently to try again."""
+        last = self._unrecorded.get((tenant_id, agent.agent_id))
+        if last is None or last[0] != agent.version:
+            return False
+        return (now - last[1]).total_seconds() < HEALTH_RETRY_SECONDS
 
     async def check_tenant(self, tenant_id: str, agents: dict[str, AgentVersion]) -> None:
         """Check each given published agent of the tenant and record its health.
 
         One agent's check or record failing never skips the rest: the failure is
         logged with IDs and the error type, and the pass goes on.
+
+        Every agent of the pass is stamped with the time its client was taken, so a
+        connection that changes during the pass is newer than the check.
         """
+        started = self._clock()
         runtime = self._registry.get(tenant_id)
         checker = NotionGrantChecker(lambda _t: runtime.notion_api)
         for agent in agents.values():
+            self._unrecorded[(tenant_id, agent.agent_id)] = (agent.version, started)
             try:
-                await self._check_one(tenant_id, runtime, checker, agent)
+                await self._check_one(tenant_id, runtime, checker, agent, started)
             except Exception as err:  # noqa: BLE001 - one agent never stops the pass
                 log.error(
                     "tenant_id=%s agent_id=%s health check failed error_type=%s",
@@ -294,11 +359,13 @@ class AgentHealthChecker:
                     type(err).__name__,
                 )
 
-    async def _check_one(self, tenant_id, runtime, checker, agent: AgentVersion) -> None:
+    async def _check_one(
+        self, tenant_id, runtime, checker, agent: AgentVersion, at: datetime
+    ) -> None:
         grants = agent.grants.notion_databases or agent.grants.notion_pages
         if runtime.notion_api is None and grants:
             reason = "the tenant has no Notion token; connect Notion or remove the grants"
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, reason)
+            await self._record(tenant_id, runtime, agent, UNAVAILABLE, reason, at)
             return
         try:
             reports = await checker.check(tenant_id, agent)
@@ -315,7 +382,7 @@ class AgentHealthChecker:
             # A permanent problem with the granted object (a database with no data
             # source): the grant cannot work until an admin fixes it. The connector's
             # message names the problem and is fixed text, never document content.
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, str(err))
+            await self._record(tenant_id, runtime, agent, UNAVAILABLE, str(err), at)
             return
         except Exception as err:  # noqa: BLE001 - an unexpected error is no statement about the grants
             log.error(
@@ -339,11 +406,11 @@ class AgentHealthChecker:
             reason = unavailable_reason(reports)
             if creator_reason:
                 reason = f"{reason}; {creator_reason}"
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, reason)
+            await self._record(tenant_id, runtime, agent, UNAVAILABLE, reason, at)
         elif creator_reason:
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, creator_reason)
+            await self._record(tenant_id, runtime, agent, UNAVAILABLE, creator_reason, at)
         else:
-            await self._record(tenant_id, runtime, agent, AVAILABLE, None)
+            await self._record(tenant_id, runtime, agent, AVAILABLE, None, at)
 
     async def _creator_lost_reason(self, tenant_id: str, agent: AgentVersion) -> str | None:
         """One line per granted object the nightly check found its creator can no longer read.
@@ -359,8 +426,10 @@ class AgentHealthChecker:
         ]
         return "; ".join(lost) or None
 
-    async def _record(self, tenant_id, runtime, agent: AgentVersion, status, reason) -> None:
-        row = AgentHealth(tenant_id, agent.agent_id, agent.version, status, reason, self._clock())
+    async def _record(
+        self, tenant_id, runtime, agent: AgentVersion, status, reason, at: datetime
+    ) -> None:
+        row = AgentHealth(tenant_id, agent.agent_id, agent.version, status, reason, at)
         async with self._uow.begin(tenant_id) as conn:
             changed = await self._health.record(row, conn=conn)
             if changed:
@@ -380,6 +449,7 @@ class AgentHealthChecker:
                     ),
                     conn=conn,
                 )
+        self._unrecorded.pop((tenant_id, agent.agent_id), None)
         if not changed:
             return
         log.info(
@@ -449,18 +519,30 @@ class AgentHealthChecker:
 
 
 def health_due(
-    row: AgentHealth | None, agent: AgentVersion, now: datetime, recheck_after: float
+    row: AgentHealth | None,
+    agent: AgentVersion,
+    now: datetime,
+    recheck_after: float,
+    changed_at: datetime | None = None,
 ) -> bool:
     """Whether the refresh should check this agent now.
 
     An agent no check has recorded is checked once. A new published version is
     checked at once. An unavailable agent is re-checked after ``recheck_after``
-    seconds; an available one is left alone until its version changes.
+    seconds; an available one is left alone until its version changes, a recheck is
+    requested, or a connection changes (``changed_at``), which is checked once the change
+    has settled.
     """
     if row is None:
         return True
     if row.agent_version != agent.version:
         return True
+    if row.recheck_at is not None and row.recheck_at > row.checked_at:
+        return True
+    if changed_at is not None:
+        settled = changed_at + timedelta(seconds=HEALTH_SETTLE_SECONDS)
+        if row.checked_at < settled <= now:
+            return True
     return row.status == UNAVAILABLE and (now - row.checked_at).total_seconds() >= recheck_after
 
 
@@ -471,6 +553,7 @@ async def refresh_health_once(
     health: HealthStore,
     now: datetime,
     recheck_after: float = HEALTH_RECHECK_SECONDS,
+    changes: ConnectionChanges | None = None,
 ) -> None:
     """One refresh pass: check the agents of every served tenant that are due.
 
@@ -481,10 +564,12 @@ async def refresh_health_once(
         try:
             published = await agents.published_all(tenant_id)
             rows = {h.agent_id: h for h in await health.list(tenant_id)}
+            changed_at = None if changes is None else await changes(tenant_id)
             due = {
                 agent_id: agent
                 for agent_id, agent in published.items()
-                if health_due(rows.get(agent_id), agent, now, recheck_after)
+                if health_due(rows.get(agent_id), agent, now, recheck_after, changed_at)
+                and not checker.backing_off(tenant_id, agent, now)
             }
             if due:
                 await checker.check_tenant(tenant_id, due)
@@ -501,11 +586,12 @@ async def run_health_refresh(
     health: HealthStore,
     interval_seconds: float,
     clock: Callable[[], datetime] = utcnow,
+    changes: ConnectionChanges | None = None,
 ) -> None:
     """Refresh forever on the directory cadence. A failed pass is logged, not fatal."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await refresh_health_once(checker, registry, agents, health, clock())
+            await refresh_health_once(checker, registry, agents, health, clock(), changes=changes)
         except Exception as err:  # noqa: BLE001 - the loop must outlive one failed pass
             log.error("agent health refresh failed: %s", type(err).__name__)

@@ -178,6 +178,14 @@ def _is_grant_problem(err: Exception) -> bool:
     return isinstance(getattr(err, "status", None), int) and not is_transient(err)
 
 
+def unreadable_database_problem(name: str, err: Exception) -> str | None:
+    """The problem line for a database Notion refused to show, or None when the failure
+    is not a grant problem (a transient one, or a bug)."""
+    if not _is_grant_problem(err):
+        return None
+    return f"database '{name}' cannot be read with this token"
+
+
 class _ReadErrors:
     """Wraps a Notion client and remembers the errors ``retrieve_page`` raised.
 
@@ -236,15 +244,15 @@ class NotionGrantChecker:
             try:
                 result = await check_grant(api, grant, require_ids=True)
             except Exception as err:
-                if not _is_grant_problem(err):
+                problem = unreadable_database_problem(grant.name, err)
+                if problem is None:
                     raise
                 _log_notion_error(tenant_id, err)
-                what = f"database '{grant.name}' cannot be read with this token"
                 reports.append(
                     GrantReport(
                         grant.name,
                         grant.id,
-                        problems=[what],
+                        problems=[problem],
                         reason=_reason_of(err),
                     )
                 )

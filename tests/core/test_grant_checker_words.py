@@ -29,6 +29,10 @@ async def test_a_grant_problem_names_no_exception_class_but_the_log_does(caplog)
     """Fails if an exception class name is shown to people, or is lost from the log."""
     [report] = await NotionGrantChecker(lambda _tenant: Refusing()).check(TENANT, VERSION)
 
-    assert report.problems == ["page 'Handbook' cannot be read with this token"]
+    problem = (
+        "page 'Handbook' cannot be read: open the page in Notion and check that this app is "
+        "under ••• > Connections"
+    )
+    assert report.problems == [problem]
     assert f"tenant_id={TENANT}" in caplog.text
     assert "error_type=APIResponseError" in caplog.text

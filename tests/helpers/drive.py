@@ -10,7 +10,7 @@ from agentos.connectors.google_iam import (
     FakeGoogleAccounts,
 )
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
-from tests.helpers.agents import republish
+from tests.helpers.agents import helper_block, republish
 
 DRIVE_FOLDER = "drive-folder-0001"
 DRIVE_DOC = "drive-doc-0001"
@@ -269,3 +269,18 @@ async def grant_section(h) -> int:
     )
     add_section_doc(h.google)
     return record.version
+
+
+def sheet_definition() -> dict:
+    """A draft naming the Roster's Q1 tab, with no columns: the creator names none."""
+    definition = helper_block()
+    definition["grants"]["drive"] = {
+        "sheets": [{"id": DRIVE_SHEET, "name": "Roster", "tab": SHEET_TAB}]
+    }
+    return definition
+
+
+def serve_sheet(google: FakeGoogleAccounts, header: list[str]) -> None:
+    google.add_drive_folder(DRIVE_FOLDER, "Team folder")
+    google.add_drive_file(DRIVE_SHEET, "Roster", MIME_SHEET, DRIVE_FOLDER, [])
+    google.add_sheet_tab(DRIVE_SHEET, SHEET_TAB, header, [["alice", "engineer"]] if header else [])

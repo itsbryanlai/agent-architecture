@@ -9,7 +9,13 @@ from dataclasses import replace
 import pytest
 
 from agentos import ids
-from agentos.agent_store import AgentStoreError, InMemoryAgentStore, PostgresAgentStore
+from agentos.agent_store import (
+    AgentStoreError,
+    DraftChanged,
+    InMemoryAgentStore,
+    PostgresAgentStore,
+    Replaces,
+)
 from agentos.audit import InMemoryAuditStore, PostgresAuditStore, canonical_sha256
 from agentos.config import ConfigError, agent_definition, parse_agent, parse_agents_config
 from tests.conftest import agents_dict
@@ -112,6 +118,103 @@ async def test_new_draft_copies_the_published_version_or_a_given_one(world: Worl
     assert from_published.status == from_first.status == "draft"
 
 
+@pytest.mark.parametrize("submitted", [False, True], ids=["draft", "pending"])
+async def test_opening_a_draft_returns_the_newest_open_version_when_there_is_one(
+    world: World, submitted: bool
+):
+    """Fails if opening a draft makes a second open version, or picks an older extra one."""
+    s, t = world.store, world.tenant
+    await make_published(world)
+    made, created = await s.open_draft(t, "it-helper", EDITOR)
+    assert (made.version, made.status, created) == (2, "draft", True)
+    await s.create_draft(t, "it-helper", EDITOR)  # an extra open version from before the rule
+    if submitted:
+        await s.submit(t, "it-helper", 3, EDITOR)
+
+    again, created = await s.open_draft(t, "it-helper", ADMIN, from_version=1)
+
+    assert (again.version, again.created_by, created) == (3, EDITOR, False)
+    assert [v.version for v in await s.versions(t, "it-helper")] == [3, 2, 1]
+
+
+async def test_a_draft_older_than_the_published_version_is_not_open(world: World):
+    """Fails if a leftover draft that can never be published stops the agent from changing."""
+    s, t = world.store, world.tenant
+    await make_published(world)
+    await s.create_draft(t, "it-helper", EDITOR)
+    await republish(world, "Third")
+
+    made, created = await s.open_draft(t, "it-helper", EDITOR)
+
+    assert (made.version, made.definition["name"], created) == (4, "Third", True)
+
+
+@pytest.mark.parametrize(
+    "named, stale, replaced",
+    [(2, False, True), (2, True, False), (1, False, False)],
+    ids=["the open one", "changed since", "not the open one"],
+)
+async def test_a_new_draft_replaces_only_the_open_version_it_names(
+    world: World, named: int, stale: bool, replaced: bool
+):
+    """Fails if a new draft cannot take the place of the open version, changes it, or takes
+    the place of one the person was not shown."""
+    s, t = world.store, world.tenant
+    await make_published(world)
+    await s.open_draft(t, "it-helper", EDITOR)
+    shown = await s.get_version(t, "it-helper", named)
+    if stale:
+        await s.replace_draft(t, "it-helper", 2, {**helper_block(), "name": "Newer"})
+    before = await s.versions(t, "it-helper")
+    call = s.open_draft(
+        t, "it-helper", ADMIN, from_version=1, replaces=Replaces(named, shown.base_sha256)
+    )
+
+    if not replaced:
+        with pytest.raises(DraftChanged):
+            await call
+        assert await s.versions(t, "it-helper") == before
+        return
+    made, created = await call
+    assert (made.version, created) == (3, True)
+    assert (await s.versions(t, "it-helper"))[1:] == before
+    assert await s.open_draft(t, "it-helper", EDITOR) == (made, False)
+
+
+async def test_a_submit_of_an_older_definition_is_refused(world: World):
+    """Fails if a draft is submitted although it is not the one the submitter saw."""
+    s, t = world.store, world.tenant
+    seen = await s.create_agent(t, "it-helper", helper_block(), EDITOR)
+    now = await s.replace_draft(t, "it-helper", 1, {**helper_block(), "name": "Newer"})
+
+    with pytest.raises(DraftChanged):
+        await s.submit(t, "it-helper", 1, EDITOR, base_sha256=seen.base_sha256)
+
+    assert await s.get_version(t, "it-helper", 1) == now
+    sent = await s.submit(t, "it-helper", 1, EDITOR, base_sha256=now.base_sha256)
+    assert sent.status == "pending"
+
+
+async def test_a_change_made_from_an_older_definition_is_refused_and_writes_nothing(world: World):
+    """Fails if a stale edit overwrites a newer one, does not name who made it, or if the
+    same edit sent twice is refused for its own first attempt."""
+    s, t = world.store, world.tenant
+    base = (await s.create_agent(t, "it-helper", helper_block(), EDITOR)).base_sha256
+    theirs = {**helper_block(), "name": "Theirs"}
+    for _ in range(2):  # the second is a retry whose first answer was lost
+        saved = await s.replace_draft(t, "it-helper", 1, theirs, changed_by=ADMIN, base_sha256=base)
+        assert saved.definition["name"] == "Theirs"
+
+    mine = {**helper_block(), "name": "Mine"}
+    with pytest.raises(DraftChanged) as whole:
+        await s.replace_draft(t, "it-helper", 1, mine, changed_by=EDITOR, base_sha256=base)
+    with pytest.raises(DraftChanged):
+        await s.update_draft(t, "it-helper", 1, lambda v: mine, changed_by=EDITOR, base_sha256=base)
+
+    assert (whole.value.changed_by, whole.value.changed_at) == (ADMIN, saved.changed_at)
+    assert await s.get_version(t, "it-helper", 1) == saved
+
+
 async def test_withdraw_returns_a_pending_version_to_draft_and_it_can_be_edited_again(
     world: World,
 ):
@@ -124,7 +227,9 @@ async def test_withdraw_returns_a_pending_version_to_draft_and_it_can_be_edited_
     assert (await s.withdraw(t, "it-helper", 1)).status == "draft"
     again = await s.replace_draft(t, "it-helper", 1, {**helper_block(), "name": "Edited"})
     assert again.definition["name"] == "Edited"
-    changed = await s.update_draft(t, "it-helper", 1, lambda d: {**d, "actions": ["create_item"]})
+    changed = await s.update_draft(
+        t, "it-helper", 1, lambda v: {**v.definition, "actions": ["create_item"]}
+    )
     assert (changed.definition["name"], changed.definition["actions"]) == (
         "Edited",
         ["create_item"],
@@ -147,7 +252,7 @@ async def test_illegal_moves_and_edits_are_refused(world: World):
     with pytest.raises(AgentStoreError):  # a pending version is not edited
         await s.replace_draft(t, "it-helper", 1, block)
     with pytest.raises(AgentStoreError):  # nor changed in place
-        await s.update_draft(t, "it-helper", 1, lambda d: d)
+        await s.update_draft(t, "it-helper", 1, lambda v: v.definition)
     await s.publish(t, "it-helper", 1, ADMIN)
     with pytest.raises(AgentStoreError):  # a published version is not edited
         await s.replace_draft(t, "it-helper", 1, block)

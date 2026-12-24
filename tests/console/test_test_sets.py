@@ -38,7 +38,7 @@ from agentos.test_sets import (
 )
 from agentos.usage import utcnow
 from tests.conftest import DB_ID, ROOT_A, TENANT, make_fake_notion
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
     ADMIN2,
     OTHER,
@@ -333,6 +333,8 @@ async def test_a_new_draft_carries_the_source_versions_cases():
     ]
 
     await plane.add_test_case(TENANT, OWNER, "it-helper", 2, "q two", REFUSE)
+    await plane.submit_version(TENANT, OWNER, "it-helper", 2)
+    await plane.publish_version(TENANT, ROOT, "it-helper", 2)
     older = await plane.new_draft(TENANT, OWNER, "it-helper", from_version=1)
     assert [c.question for c in await sets.cases(TENANT, "it-helper", older.version)] == ["q one"]
 
@@ -384,7 +386,7 @@ async def test_the_submit_view_shows_the_latest_run_and_warns_when_missing_or_st
         await h.plane.withdraw_version(TENANT, OWNER, "it-helper", 1)
         block = helper_block() | {"actions": []}
         block["system_prompt"] = "Edited after the run."
-        await h.plane.edit_draft(TENANT, OWNER, "it-helper", 1, block)
+        await edit_now(h.plane, OWNER, 1, block)
         await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
     if state == "cases":
         # The definition is untouched; only the case set changes after the run.
@@ -457,7 +459,7 @@ async def test_a_run_is_stale_after_an_edit_and_not_after_a_submit_alone(edit, s
     if edit is not None:
         definition = copy.deepcopy((await h.agents.get_version(TENANT, "it-helper", 1)).definition)
         edit(definition)
-        await h.plane.edit_draft(TENANT, OWNER, "it-helper", 1, definition)
+        await edit_now(h.plane, OWNER, 1, definition)
     await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
     review = await h.plane.test_run_review(TENANT, ADMIN2, "it-helper", 1)
     assert review.stale is stale
@@ -470,18 +472,36 @@ async def test_a_run_is_stale_after_an_edit_and_not_after_a_submit_alone(edit, s
         ("created", "it-helper", "user", True),
         ("created", "hr-helper", "user", False),
         ("created", "it-helper", "assistant", False),
+        ("pending", "it-helper", "user", False),
+        ("leftover", "it-helper", "user", True),
     ],
-    ids=["existing draft", "draft created", "another agent's conversation", "an assistant message"],
+    ids=[
+        "existing draft",
+        "draft created",
+        "another agent's conversation",
+        "an assistant message",
+        "a change waiting for approval",
+        "a draft older than the published version",
+    ],
 )
 async def test_make_a_test_case_takes_only_this_agents_stored_question(
     h, draft, tie, role, accepted
 ):
-    """Fails if the feedback button adds a question that is not this agent's stored user message, or does not add one that is."""
+    """Fails if the feedback button adds a question that is not this agent's stored user message, or adds one
+    to a version waiting for approval, or does not add one that is."""
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
     await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
-    if draft == "existing":
+    if draft in ("existing", "pending"):
         await h.plane.new_draft(TENANT, OWNER, "it-helper")
+    if draft == "leftover":
+        for _ in range(2):
+            await h.agents.create_draft(TENANT, "it-helper", OWNER)
+        await h.plane.submit_version(TENANT, OWNER, "it-helper", 3)
+        await h.plane.publish_version(TENANT, ROOT, "it-helper", 3)
+    target = 4 if draft == "leftover" else 2
+    if draft == "pending":
+        await h.plane.submit_version(TENANT, OWNER, "it-helper", 2)
     question = "how do I reset my password"
     await h.history.append(TENANT, "c1", "c1:msg", role, [{"type": "text", "text": question}])
     h.audit.events.append(
@@ -515,10 +535,10 @@ async def test_make_a_test_case_takes_only_this_agents_stored_question(
     after = len(await h.plane.versions(TENANT, OWNER, "it-helper"))
     if accepted:
         assert response.status_code == 303
-        assert response.headers["location"].endswith("/versions/2?done=case-added")
-        cases = await h.plane.test_cases(TENANT, OWNER, "it-helper", 2)
+        assert response.headers["location"].endswith(f"/versions/{target}?done=case-added")
+        cases = await h.plane.test_cases(TENANT, OWNER, "it-helper", target)
         assert [(x.question, x.expect) for x in cases] == [(question, "")]
-        assert (after == before + 1) is (draft == "created")
+        assert (after == before + 1) is (draft != "existing")
     else:
         assert response.status_code == 409
         assert after == before  # no draft was made for a refused question

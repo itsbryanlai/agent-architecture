@@ -49,6 +49,12 @@ records one event. The store's own state check refuses a retried change, except 
 draft, which has no state to refuse it: a retried ``new_draft`` finds the event its first
 attempt recorded and returns that draft instead of creating a second one.
 
+An agent has one open version at a time: ``new_draft`` returns the one already open, whoever
+started it, unless they choose to start again from another version (``Replaces``). An edit
+or a submit names the definition it was made from (``base_sha256``) and is refused
+with ``DraftChanged`` when the draft has moved on, so nobody overwrites anybody. Adding or
+removing one Drive grant is applied to the draft as it is now instead.
+
 Approving is approving a content. A version carries the SHA-256 of the definition it was
 submitted with (``definition_sha256``). ``publish_version`` takes the hash the approver was
 shown (``reviewed_sha256``) and refuses with ``VersionChanged`` when the version carries
@@ -147,6 +153,8 @@ from agentos.agent_store import (
     AgentStore,
     AgentStoreError,
     AgentVersionRecord,
+    Replaces,
+    draft_changed,
     version_changed,
 )
 from agentos.approval_policy import (
@@ -1170,7 +1178,28 @@ class ControlPlane:
         from_version: int | None = None,
         request_id: str | None = None,
     ) -> AgentVersionRecord:
-        """A new draft copied from ``from_version``, or from the published version.
+        """The agent's open version, or a new draft (see ``open_draft``)."""
+        record, _ = await self.open_draft(tenant_id, actor, agent_id, from_version, request_id)
+        return record
+
+    async def open_draft(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        from_version: int | None = None,
+        request_id: str | None = None,
+        replaces: Replaces | None = None,
+    ) -> tuple[AgentVersionRecord, bool]:
+        """The version to work on, and whether this request made it.
+
+        When the agent has an open version (draft or pending) that one is returned, nothing
+        is made and nothing is audited. Otherwise it is a new draft copied from
+        ``from_version``, or from the published version.
+
+        ``replaces`` names the open version the person was shown and chose to start again
+        without: a new draft is made and takes its place as the open one, and the event
+        records which it replaced. ``DraftChanged`` when that version moved on.
 
         With a ``request_id`` the call is idempotent: a retry finds the event the first
         attempt recorded and returns that draft, so it never makes a second one.
@@ -1190,15 +1219,17 @@ class ControlPlane:
                     )
                     if first is None:
                         raise AgentStoreError("this request ID was used for another change")
-                    return first
-            record = await self._agents.create_draft(
-                tenant_id, agent_id, actor, from_version, conn=conn
+                    return first, True
+            record, created = await self._agents.open_draft(
+                tenant_id, agent_id, actor, from_version, conn=conn, replaces=replaces
             )
+            if not created:
+                return record, False
             # The new draft carries the source version's test cases, as it carries its
-            # definition. create_draft found a source, so there is one to copy from.
+            # definition. open_draft found a source, so there is one to copy from.
             source = from_version
             if source is None:
-                published = await self._agents.published(tenant_id, agent_id)
+                published = await self._agents.published(tenant_id, agent_id, conn=conn)
                 source = None if published is None else published.version
             if source is not None:
                 await self._test_sets.copy_cases(
@@ -1216,11 +1247,18 @@ class ControlPlane:
                         "actions": sorted(effective_actions(record.agent())),
                     },
                     conn=conn,
+                    changed_by=actor,
                 )
             await self._record(
-                "agent_draft", tenant_id, actor, version=record, request_id=request_id, conn=conn
+                "agent_draft",
+                tenant_id,
+                actor,
+                version=record,
+                target=None if replaces is None else f"replaces={replaces.version}",
+                request_id=request_id,
+                conn=conn,
             )
-        return record
+        return record, True
 
     async def edit_draft(
         self,
@@ -1230,7 +1268,11 @@ class ControlPlane:
         version: int,
         definition: dict[str, Any],
         request_id: str | None = None,
+        *,
+        base_sha256: str,
     ) -> AgentVersionRecord:
+        """Replace a draft's definition. ``base_sha256`` is the hash of the definition the
+        actor was looking at; ``DraftChanged`` when the draft holds another."""
         await self._require_editor(tenant_id, actor, agent_id)
         if definition.get("actions") is None:
             # Only the YAML tenant file and stored versions may leave it out (D-52): an edit
@@ -1238,14 +1280,9 @@ class ControlPlane:
             raise ConfigError(
                 "Keep the actions line: list what this agent may do, or [] for nothing."
             )
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+        return await self._change_draft(
+            tenant_id, actor, agent_id, version, lambda _: definition, request_id, base_sha256
+        )
 
     async def set_draft_actions(
         self,
@@ -1255,21 +1292,61 @@ class ControlPlane:
         version: int,
         actions: list[str],
         request_id: str | None = None,
+        *,
+        base_sha256: str,
     ) -> AgentVersionRecord:
-        """Set which actions a draft may use, leaving the rest of its definition as it is."""
+        """Set which actions a draft may use, leaving the rest of its definition as it is.
+
+        The list replaces the whole list, so it is refused with ``DraftChanged`` when the
+        draft is not the one the actor ticked from (``base_sha256``)."""
         await self._require_editor(tenant_id, actor, agent_id)
+        return await self._change_draft(
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            lambda current: {**current.definition, "actions": sorted(set(actions))},
+            request_id,
+            base_sha256,
+        )
+
+    async def _change_draft(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
+        request_id: str | None,
+        base_sha256: str | None = None,
+    ) -> AgentVersionRecord:
+        """One change to the draft as it is under the store's lock, with its event. A repeat
+        of a save that already landed writes nothing, so it records nothing."""
+        before: list[AgentVersionRecord] = []
+
+        def changed(current: AgentVersionRecord) -> dict[str, Any]:
+            before.append(current)
+            return change(current)
+
         async with self._uow.begin(tenant_id) as conn:
-            # Read and replaced under the store's lock, so an edit made meanwhile is kept.
             record = await self._agents.update_draft(
                 tenant_id,
                 agent_id,
                 version,
-                lambda current: {**current, "actions": sorted(set(actions))},
+                changed,
                 conn=conn,
+                changed_by=actor,
+                base_sha256=base_sha256,
             )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
+            if record not in before:
+                await self._record(
+                    "agent_edit",
+                    tenant_id,
+                    actor,
+                    version=record,
+                    request_id=request_id,
+                    conn=conn,
+                )
         return record
 
     async def submit_version(
@@ -1279,45 +1356,67 @@ class ControlPlane:
         agent_id: str,
         version: int,
         request_id: str | None = None,
+        *,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
+        """Submit a draft for approval. ``base_sha256`` is the hash of the definition the
+        actor was looking at; ``DraftChanged`` when the draft holds another. Without it the
+        draft is submitted as it is now (a caller that showed nobody a page)."""
         await self._require_editor(tenant_id, actor, agent_id)
+        read = await self._agents.get_version(tenant_id, agent_id, version)
+        if read is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if read.status == DRAFT and base_sha256 not in (None, read.base_sha256):
+            raise draft_changed(read)
         await self._require_picked(tenant_id, agent_id, version)
         # A sheet grant's header row and a template grant's blanks and destination drive are
         # read once here, as the definition is frozen for the admin's review, and stored as
         # its columns / blanks / drive_id (D-48, D-49): the creator names none of them, and
         # the admin approves what the agent will write. The Google reads run outside the unit
-        # of work; inside it the draft is re-read and only those fields merged, so an edit
-        # made during the reads survives, and the merged definition and the submit commit
-        # together — the hash the admin reviews covers them.
-        columns = await self._sheet_columns(tenant_id, agent_id, version)
-        template_reads = await self._template_reads(tenant_id, agent_id, version)
-        markers = await self._section_reads(tenant_id, agent_id, version)
+        # of work, so inside it the draft must still be the one they were made for: columns
+        # read from one tab are never submitted for another. The merged definition and the
+        # submit commit together, so the hash the admin reviews covers them.
+        columns = await self._sheet_columns(tenant_id, read)
+        template_reads = await self._template_reads(tenant_id, read)
+        markers = await self._section_reads(tenant_id, read)
+        looked_up = columns is not None or template_reads is not None or markers is not None
+
+        def with_reads(current: AgentVersionRecord) -> dict[str, Any]:
+            if current.base_sha256 != read.base_sha256:
+                raise draft_changed(current)
+            definition = agent_definition(current.agent())
+            drive_block = definition.get("grants", {}).get("drive", {})
+            for entry in drive_block.get("sheets", []):
+                if columns is not None and entry["id"] in columns:
+                    entry.update(columns[entry["id"]])
+            for entry in drive_block.get("templates", []):
+                if template_reads is not None and entry["id"] in template_reads:
+                    entry.update(template_reads[entry["id"]])
+            for entry in drive_block.get("sections", []):
+                if markers is not None and entry["id"] in markers:
+                    entry["marker"] = markers[entry["id"]]
+            return definition
+
         async with self._uow.begin(tenant_id) as conn:
-            if columns is not None or template_reads is not None or markers is not None:
-                fresh = await self._agents.get_version(tenant_id, agent_id, version, conn=conn)
-                if fresh is not None and fresh.status == "draft":
-                    definition = agent_definition(fresh.agent())
-                    drive_block = definition.get("grants", {}).get("drive", {})
-                    for entry in drive_block.get("sheets", []):
-                        if columns is not None and entry["id"] in columns:
-                            entry.update(columns[entry["id"]])
-                    for entry in drive_block.get("templates", []):
-                        if template_reads is not None and entry["id"] in template_reads:
-                            entry.update(template_reads[entry["id"]])
-                    for entry in drive_block.get("sections", []):
-                        if markers is not None and entry["id"] in markers:
-                            entry["marker"] = markers[entry["id"]]
-                    await self._agents.replace_draft(
-                        tenant_id, agent_id, version, definition, conn=conn
-                    )
-            record = await self._agents.submit(tenant_id, agent_id, version, actor, conn=conn)
+            if looked_up:
+                await self._agents.update_draft(
+                    tenant_id, agent_id, version, with_reads, conn=conn, changed_by=actor
+                )
+            record = await self._agents.submit(
+                tenant_id,
+                agent_id,
+                version,
+                actor,
+                conn=conn,
+                base_sha256=None if looked_up else read.base_sha256,
+            )
             await self._record(
                 "agent_submit", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
         return record
 
     async def _sheet_columns(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
         """Each granted sheet's live header by sheet ID — its columns and where they start
         (``header_row``, ``first_column``) — or None when there is nothing to read (no sheet
@@ -1329,8 +1428,7 @@ class ControlPlane:
         reads the header again just before appending, so a column changed after this still
         refuses the append.
         """
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         sheets = [g for g in record.agent().grants.drive if g.kind == "sheet"]
         if not sheets:
@@ -1380,7 +1478,7 @@ class ControlPlane:
         return columns
 
     async def _template_reads(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
         """Each granted template's ``{{field name}}`` blanks and destination folder's shared
         drive by template ID, or None when there is nothing to read (no template grant, or
@@ -1393,8 +1491,7 @@ class ControlPlane:
         the blanks the definition froze here and refuses a folder whose live shared drive is
         not the one recorded here.
         """
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         templates = [g for g in record.agent().grants.drive if g.kind == "template"]
         if not templates:
@@ -1437,7 +1534,7 @@ class ControlPlane:
         return reads
 
     async def _section_reads(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, str] | None:
         """Check each granted section's heading exists exactly once in its Doc and the section
         holds only text, horizontal lines and tables (D-50), reading the Doc's metadata
@@ -1449,8 +1546,7 @@ class ControlPlane:
         Doc is not an untrashed Google Doc, the heading is missing or appears more than once, or
         the section holds an image. The heading is the creator's, frozen as typed (stripped of
         surrounding whitespace at parse). None when there is nothing to read."""
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         sections = [g for g in record.agent().grants.drive if g.kind == "section"]
         if not sections:
@@ -1571,7 +1667,11 @@ class ControlPlane:
             await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
             # A version that had gone stale is read again once one of its pages is chosen.
             await self._agents.touch_open_versions(
-                tenant_id, agent_id, {normalize_id(o.id) for o in objects}, conn=conn
+                tenant_id,
+                agent_id,
+                {normalize_id(o.id) for o in objects},
+                conn=conn,
+                changed_by=actor,
             )
             await self._record(
                 "grant_pick",
@@ -1593,7 +1693,9 @@ class ControlPlane:
     ) -> AgentVersionRecord:
         await self._require_editor(tenant_id, actor, agent_id)
         async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.withdraw(tenant_id, agent_id, version, conn=conn)
+            record = await self._agents.withdraw(
+                tenant_id, agent_id, version, conn=conn, changed_by=actor
+            )
             await self._record(
                 "agent_withdraw",
                 tenant_id,
@@ -1615,7 +1717,9 @@ class ControlPlane:
         """Send a pending version back to draft. Only an admin."""
         await self._require_role(tenant_id, actor, ADMIN)
         async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.withdraw(tenant_id, agent_id, version, conn=conn)
+            record = await self._agents.withdraw(
+                tenant_id, agent_id, version, conn=conn, changed_by=actor
+            )
             await self._record(
                 "agent_reject", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -1974,8 +2078,9 @@ class ControlPlane:
     ) -> AgentVersionRecord:
         """Add a stored feedback question to the agent's next draft, expectation unset.
 
-        The next draft is the agent's newest one; with none, a draft is made from the
-        published version, carrying its cases forward. The question is read from stored
+        The next draft is the agent's open one; with none open, a draft is made from the
+        published version, carrying its cases forward. A change waiting for approval is the
+        agent's one open version and cannot be edited, so it is refused. The question is read from stored
         history: a user message of a conversation an audit row ties to this agent. One
         retention has purged, another agent's conversation, or a message that is not the
         asker's is refused. Returns the draft the case landed on.
@@ -1990,10 +2095,12 @@ class ControlPlane:
         )
         if not question:
             raise TestSetError("that question is no longer stored, so it cannot become a test case")
-        versions = await self._agents.versions(tenant_id, agent_id)
-        draft = next((v for v in versions if v.status == DRAFT), None)
-        if draft is None:
-            draft = await self.new_draft(tenant_id, actor, agent_id, request_id=request_id)
+        draft = await self.new_draft(tenant_id, actor, agent_id, request_id=request_id)
+        if draft.status == PENDING:
+            raise TestSetError(
+                "This agent has a change waiting for approval. Withdraw it, then make the "
+                "test case."
+            )
         await self.add_test_case(
             tenant_id, actor, agent_id, draft.version, question, request_id=request_id
         )
@@ -2774,21 +2881,24 @@ class ControlPlane:
         version: int,
         items: list[DriveItem],
         request_id: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         """Add the picked folders/files/shared drives/sheets/templates to the draft's Drive
         grants. ``items`` come from a listing of the workspace's account (the picker matches
         them), so only what is shared with the address is granted. A sheet carries the tab its
         picker step chose; a template carries the destination folder its picker step chose;
-        their columns / blanks are read at submit. An item already granted is not added twice."""
+        their columns / blanks are read at submit. An item already granted is not added twice.
+
+        The grants are added to the draft as it is now, so two people adding different items
+        both succeed. ``base_sha256`` is the hash of the draft when the picking began: if it
+        changed since, and an item is now granted another way (another tab, folder or
+        heading), the pick is refused with ``DraftChanged`` rather than dropped."""
         await self._require_editor(tenant_id, actor, agent_id)
         record = await self._agents.get_version(tenant_id, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         if not items:
             return record
-        definition = agent_definition(record.agent())
-        drive_block = definition["grants"].setdefault("drive", {})
-        existing = {g.id for g in record.agent().grants.drive}
         keys = {
             "folder": "folders",
             "file": "files",
@@ -2797,27 +2907,32 @@ class ControlPlane:
             "template": "templates",
             "section": "sections",
         }
-        for item in items:
-            if item.id in existing:
-                continue
-            entry = {"id": item.id, "name": item.name}
-            if item.kind == "sheet":
-                entry["tab"] = item.tab
-            if item.kind == "template":
-                entry["folder_id"] = item.folder_id
-            if item.kind == "section":
-                entry["doc_id"] = item.id
-                entry["heading"] = item.heading
-            drive_block.setdefault(keys[item.kind], []).append(entry)
-            existing.add(item.id)
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+
+        def added(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            definition = agent_definition(agent)
+            drive_block = definition["grants"].setdefault("drive", {})
+            existing = {g.id: (g.kind, g.tab, g.folder_id, g.heading) for g in agent.grants.drive}
+            moved_on = base_sha256 is not None and current.base_sha256 != base_sha256
+            for item in items:
+                wanted = (item.kind, item.tab, item.folder_id, item.heading)
+                if item.id in existing:
+                    if moved_on and existing[item.id] != wanted:
+                        raise draft_changed(current)
+                    continue
+                entry = {"id": item.id, "name": item.name}
+                if item.kind == "sheet":
+                    entry["tab"] = item.tab
+                if item.kind == "template":
+                    entry["folder_id"] = item.folder_id
+                if item.kind == "section":
+                    entry["doc_id"] = item.id
+                    entry["heading"] = item.heading
+                drive_block.setdefault(keys[item.kind], []).append(entry)
+                existing[item.id] = wanted
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)
 
     async def remove_drive_grant(
         self,
@@ -2828,26 +2943,21 @@ class ControlPlane:
         grant_id: str,
         request_id: str | None = None,
     ) -> AgentVersionRecord:
-        """Remove one Drive grant from the draft. Removing what is not granted changes nothing."""
+        """Remove one Drive grant from the draft as it is now, keeping every other change.
+        Removing what is not granted changes nothing."""
         await self._require_editor(tenant_id, actor, agent_id)
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None:
-            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
-        definition = agent_definition(record.agent())
-        drive_block = definition.get("grants", {}).get("drive")
-        if drive_block is not None:
-            for key in ("folders", "files", "shared_drives", "sheets", "templates", "sections"):
-                drive_block[key] = [g for g in drive_block.get(key, []) if g["id"] != grant_id]
-            if not any(drive_block.values()):
-                del definition["grants"]["drive"]
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            definition = agent_definition(current.agent())
+            drive_block = definition.get("grants", {}).get("drive")
+            if drive_block is not None:
+                for key in ("folders", "files", "shared_drives", "sheets", "templates", "sections"):
+                    drive_block[key] = [g for g in drive_block.get(key, []) if g["id"] != grant_id]
+                if not any(drive_block.values()):
+                    del definition["grants"]["drive"]
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
 
     async def creator_consent(self, tenant_id: str, actor: Actor) -> bool:
         """Whether the actor's Notion sign-in is kept for the nightly check. Reads no token."""

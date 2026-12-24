@@ -22,6 +22,7 @@
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <input type="hidden" name="folder" value="{{ folder }}">
+  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
   <p>
     <label for="template">Template Doc here</label>
     <select name="template" id="template">
@@ -36,6 +37,7 @@
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <input type="hidden" name="folder" value="{{ folder }}">
+  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
   <input type="hidden" name="template" value="{{ chosen_template.id }}">
   <p><button type="submit" name="here" value="yes">Put new Docs in this folder</button></p>
 </form>
@@ -45,6 +47,7 @@
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <input type="hidden" name="folder" value="{{ folder }}">
+  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
   <input type="hidden" name="template" value="{{ chosen_template.id }}">
   <p>
     <label for="dest">Destination folder here (in a shared drive)</label>

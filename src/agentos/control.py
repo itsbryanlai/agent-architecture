@@ -141,6 +141,7 @@ from agentos.agent_health import AgentHealth, HealthStore
 from agentos.agent_store import (
     DRAFT,
     PENDING,
+    SUPERSEDED,
     AgentNotFound,
     AgentRecord,
     AgentStore,
@@ -247,6 +248,13 @@ from agentos.grant_picks import (
     PickedObject,
     PickRecord,
 )
+from agentos.knowledge.reads import (
+    InMemoryKnowledgeReadStore,
+    KnowledgeReadStore,
+    read_line,
+)
+from agentos.knowledge.store import InMemoryKnowledgeStore, KnowledgeStore
+from agentos.knowledge.wanted import OPEN_VERSION_AGE
 from agentos.members import (
     ADMIN,
     CREATOR,
@@ -262,6 +270,7 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
+from agentos.slack_names import LOOKUP_SECONDS, PageNames, SlackNames
 from agentos.switches import (
     CONNECTORS,
     DRIVE,
@@ -320,6 +329,11 @@ def _log_unread_doc(tenant_id: str, err: GoogleError) -> None:
 
 class Forbidden(Exception):
     """The actor's role does not allow the action."""
+
+
+class RoleForbidden(Forbidden):
+    """The actor's role is not one the action needs. The text names IDs for the API and the
+    log; the console says it in its own words."""
 
 
 @dataclass(frozen=True)
@@ -395,6 +409,20 @@ class ConnectionStatus:
     since: datetime | None = None
 
 
+def automatic_changes(published: dict[str, AgentVersion]) -> list[str]:
+    """What turning a default agent off would change about who reaches which agent, in words."""
+    changes = []
+    for agent in sorted(published.values(), key=lambda a: a.agent_id):
+        if agent.specialists:
+            changes.append(f"{agent.name} will no longer be offered; its agents will be")
+        elif agent.audience is None:
+            changes.append(
+                f"{agent.name} will answer everyone by direct message, and no longer in "
+                "channels unless you choose them under who can use it"
+            )
+    return changes
+
+
 @dataclass
 class TenantSettingsView:
     """What the admin settings page shows: routing, the Notion connection, the webhook token.
@@ -402,8 +430,7 @@ class TenantSettingsView:
     ``published`` are the agents a default or a channel may name. ``slack_channels`` is
     None when Slack could not be read (``slack_problem`` says why); the page still renders.
     ``notion_connected_by``/``at`` come from the tenant's newest ``connector`` connect
-    event; ``notion_connected_by_name`` is that user's Slack name, None when Slack could
-    not say. ``notion_env_var`` names the environment variable in use when no credential
+    event. ``notion_env_var`` names the environment variable in use when no credential
     is connected; None when Notion is connected or the tenant has no token at all.
     ``health`` holds the worker's last check of each published agent, by agent ID.
     ``approvals`` holds, for each low-risk action by name, its manifest label and the tenant's
@@ -414,7 +441,8 @@ class TenantSettingsView:
     ``drive_more`` when more than the first 100 items are shared, and ``drive_problem``
     the plain words for the failed live check or the row's last error. ``connections``
     holds each connector's own health (D-55): healthy, or broken with the cause's words,
-    the fix and when it broke. The GET writes nothing (D-45).
+    the fix and when it broke. The GET writes nothing (D-45). ``automatic_changes`` is what
+    passing questions on automatically would change, empty once that is the setting.
     """
 
     default_agent: str | None
@@ -426,7 +454,6 @@ class TenantSettingsView:
     notion_workspace_id: str | None = None
     notion_workspace_name: str | None = None
     notion_connected_by: str | None = None
-    notion_connected_by_name: str | None = None
     notion_connected_at: datetime | None = None
     notion_env_var: str | None = None
     webhook_state: str | None = None
@@ -443,6 +470,7 @@ class TenantSettingsView:
     # Each connector's own health (D-55), by connector name: healthy, or broken with the
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
+    automatic_changes: list[str] = field(default_factory=list)
 
 
 def _slack_problem(err: Exception) -> str:
@@ -550,7 +578,12 @@ class ControlPlane:
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
         connector_health: ConnectorHealthChecker | None = None,
+        name_lookup_seconds: float = LOOKUP_SECONDS,
+        knowledge: KnowledgeStore | None = None,
+        knowledge_reads: KnowledgeReadStore | None = None,
     ):
+        self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
+        self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
         self._policies = InMemoryApprovalPolicyStore() if policies is None else policies
         self._test_sets = InMemoryTestSetStore() if test_sets is None else test_sets
@@ -576,6 +609,8 @@ class ControlPlane:
         self._tenant_store = tenant_store
         self._webhook_tokens = webhook_tokens
         self._slack_for = slack_for
+        # Names for the console's pages; without a Slack client they show IDs.
+        self._names = SlackNames(slack_for, clock, name_lookup_seconds)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -608,6 +643,11 @@ class ControlPlane:
             if unit_of_work is None
             else unit_of_work
         )
+
+    def page_names(self, tenant_id: str) -> PageNames:
+        """Slack names for one page of the console. Display only: it grants nothing, and
+        the caller shows them only beside what the reader's role already let it read."""
+        return self._names.page(tenant_id)
 
     # --- roles ---------------------------------------------------------------
 
@@ -642,14 +682,14 @@ class ControlPlane:
     async def _principal(self, tenant_id: str, actor: Actor) -> Principal:
         if isinstance(actor, Principal):
             if actor.tenant_id != tenant_id:
-                raise Forbidden(f"'{actor.user_id}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor.user_id}' may not do this in tenant '{tenant_id}'")
             return actor
         return await self.principal(tenant_id, actor)
 
     async def _require(self, tenant_id: str, actor: Actor, *allowed: str) -> Principal:
         who = await self._principal(tenant_id, actor)
         if who.role not in allowed:
-            raise Forbidden(f"'{who.user_id}' may not do this in tenant '{tenant_id}'")
+            raise RoleForbidden(f"'{who.user_id}' may not do this in tenant '{tenant_id}'")
         return who
 
     async def _require_role(self, tenant_id: str, actor: Actor, *allowed: str) -> str:
@@ -1512,6 +1552,10 @@ class ControlPlane:
             return
         async with self._uow.begin(tenant_id) as conn:
             await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
+            # A version that had gone stale is read again once one of its pages is chosen.
+            await self._agents.touch_open_versions(
+                tenant_id, agent_id, {normalize_id(o.id) for o in objects}, conn=conn
+            )
             await self._record(
                 "grant_pick",
                 tenant_id,
@@ -2136,13 +2180,6 @@ class ControlPlane:
                 event = await self._audit.latest(tenant_id, "connector", "connect")
                 if event is not None:
                     connected_by, connected_at = event.requester_user_id, event.at
-        connected_by_name: str | None = None
-        if connected_by and slack is not None:
-            # A read for this view only; the ID stays on the page when Slack cannot say.
-            try:
-                connected_by_name = (await slack.user_info(connected_by)).display_name or None
-            except SlackLookupError:
-                pass
         env_var = config.secrets.notion_token_env
         notion_env_var = None if connected or not read_secret(env_var) else env_var
         webhook_state = (
@@ -2207,13 +2244,17 @@ class ControlPlane:
             default_agent=config.default_agent,
             channels=dict(config.channels),
             published=published,
+            automatic_changes=(
+                []
+                if config.default_agent is None
+                else automatic_changes({a.agent_id: a for a in published})
+            ),
             slack_channels=slack_channels,
             slack_problem=slack_problem,
             notion_connected=connected,
             notion_workspace_id=config.notion_workspace_id,
             notion_workspace_name=config.notion_workspace_name,
             notion_connected_by=connected_by,
-            notion_connected_by_name=connected_by_name,
             notion_connected_at=connected_at,
             notion_env_var=notion_env_var,
             webhook_state=webhook_state,
@@ -2246,6 +2287,7 @@ class ControlPlane:
         default_agent: str | None,
         channels: dict[str, str],
         request_id: str | None = None,
+        acknowledge_automatic: bool = False,
     ) -> None:
         """Set the default agent and the channel map. Only an admin.
 
@@ -2253,6 +2295,11 @@ class ControlPlane:
         published version, and a mapped channel must be inside its agent's audience.
         Setting what is already in force changes nothing and records nothing. The
         directory refresh picks the change up without a restart.
+
+        Turning a default agent off (``default_agent`` None) is refused with
+        ``WideningNotAcknowledged`` when it changes who reaches an agent (see
+        ``automatic_changes``) unless ``acknowledge_automatic`` is true; the
+        event's target then says how many changes were acknowledged.
         """
         await self._require_role(tenant_id, actor, ADMIN)
         if self._tenant_store is None:
@@ -2277,7 +2324,17 @@ class ControlPlane:
             raise ConfigError(problems[0])
         if default_agent == config.default_agent and channels == config.channels:
             return
+        changes = []
+        if default_agent is None and config.default_agent is not None:
+            changes = automatic_changes(published)
+        if changes and not acknowledge_automatic:
+            raise WideningNotAcknowledged(
+                "Passing questions on automatically changes who reaches your agents: "
+                + "; ".join(changes)
+                + ". Tick 'I have checked who can reach each agent' and save again."
+            )
         mapping = ",".join(f"{c}->{a}" for c, a in sorted(channels.items()))
+        checked = f"reach_checked={len(changes)}; " if changes else ""
         async with self._uow.begin(tenant_id) as conn:
             await self._tenant_store.set_routing(tenant_id, default_agent, channels, conn=conn)
             await self._record(
@@ -2285,7 +2342,7 @@ class ControlPlane:
                 tenant_id,
                 actor,
                 tool="routing",
-                target=f"default={default_agent or '-'}; {mapping}"[:300],
+                target=f"default={default_agent or '-'}; {checked}{mapping}"[:300],
                 request_id=request_id,
                 conn=conn,
             )
@@ -2862,6 +2919,63 @@ class ControlPlane:
         await self._require_editor(tenant_id, actor, agent_id)
         return await self._creator_access.for_agent(tenant_id, agent_id)
 
+    async def read_progress(
+        self, tenant_id: str, actor: Actor, agent_id: str, version: int, can_pick: bool = True
+    ) -> list[tuple[str, str]]:
+        """How far each page, folder or file a version grants has been read, as (label,
+        line). An editor or an admin. A superseded version has none.
+
+        A Notion page of an open version that was not chosen from Notion, and that no
+        published version grants, says only that: nothing about it is read for this agent,
+        so nothing another agent's read holds is shown either. ``can_pick`` is False where
+        this console has no Notion picker, so the line does not ask for one.
+        """
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if record.status == SUPERSEDED:
+            return []
+        is_open = record.status in (DRAFT, PENDING)
+        published = await self._agents.published(tenant_id, agent_id)
+        approved = set() if published is None else set(_all_grant_ids(published))
+        approved_drive = (
+            set() if published is None else {ids.drive_scope(g.id) for g in published.grants.drive}
+        )
+        picked = await self._picks.for_agent(tenant_id, agent_id)
+        rows = await self._reads.all(tenant_id)
+        stale = (
+            is_open
+            and record.changed_at is not None
+            and record.changed_at < self._clock() - OPEN_VERSION_AGE
+        )
+
+        async def line(scope: str, is_approved: bool, noun: str) -> str:
+            if scope not in rows and stale and not is_approved:
+                return "Not read: this version has not changed for 7 days."
+            stored = len(await self._knowledge.page_hashes(tenant_id, scope))
+            return read_line(rows.get(scope), stored, noun)
+
+        lines = []
+        agent = record.agent()
+        for grant in agent.grants.notion_pages:
+            nid = normalize_id(grant.id)
+            if is_open and nid not in approved and nid not in picked:
+                unread = (
+                    "Not read yet. Choose it from Notion first."
+                    if can_pick
+                    else "Read once an admin publishes it"
+                )
+                lines.append((grant.name, unread))
+            else:
+                scope = ids.knowledge_scope(grant.id)
+                lines.append((grant.name, await line(scope, nid in approved, "page")))
+        for grant in agent.grants.drive:
+            if grant.kind != "template":
+                scope = ids.drive_scope(grant.id)
+                lines.append((grant.name, await line(scope, scope in approved_drive, "file")))
+        return lines
+
     def _require_webhook_tokens(self) -> WebhookTokens:
         if self._webhook_tokens is None:
             raise ConfigError("the webhook token cannot be managed on this console")
@@ -2992,7 +3106,7 @@ class ControlPlane:
         async with self._uow.begin(tenant_id) as conn:
             # Under the tenant's lock: who may act, the count and the change are one decision.
             if await self._role(tenant_id, actor, configured, conn) != ADMIN:
-                raise Forbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
             current = await self._protected_member(tenant_id, user_id, configured, conn)
             if current.role == role:
                 raise MemberError(f"'{user_id}' already has the role {role}")
@@ -3016,7 +3130,7 @@ class ControlPlane:
         configured = await self._config_admins(tenant_id)
         async with self._uow.begin(tenant_id) as conn:
             if await self._role(tenant_id, actor, configured, conn) != ADMIN:
-                raise Forbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
+                raise RoleForbidden(f"'{actor}' may not do this in tenant '{tenant_id}'")
             current = await self._protected_member(tenant_id, user_id, configured, conn)
             if current.role == ADMIN and await self._admin_count(tenant_id, configured, conn) <= 1:
                 raise Forbidden("the tenant's last admin cannot be removed")

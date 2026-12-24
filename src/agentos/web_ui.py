@@ -40,12 +40,19 @@ from agentos.access_diff import WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_store import PENDING, AgentNotFound, VersionChanged
+from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
-from agentos.config import DRIVE_ID, ConfigError
+from agentos.config import ASSISTANT_ID, DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
-from agentos.control import ControlPlane, DriveLocation, Forbidden, Principal
+from agentos.control import (
+    ControlPlane,
+    DriveLocation,
+    Forbidden,
+    Principal,
+    RoleForbidden,
+)
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
 from agentos.google_signin import (
@@ -82,6 +89,7 @@ from agentos.slack_install import (
 from agentos.slack_install import (
     authorize_url as install_authorize_url,
 )
+from agentos.slack_names import PageNames
 from agentos.slack_signin import (
     CALLBACK_PATH,
     LOGIN_COOKIE,
@@ -192,6 +200,9 @@ def _usd2(value: Decimal) -> str:
 
 
 _env.filters["stamp"] = _stamp
+_env.filters["agent_label"] = lambda agent_id: (
+    ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
+)
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
@@ -289,6 +300,7 @@ class Ctx:
     plane: ControlPlane
     config_admins: tuple[str, ...]
     now: datetime
+    names: PageNames
     form: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -493,7 +505,13 @@ class WebUI:
             plane=deps.plane,
             config_admins=config.admins,
             now=deps.console.clock(),
+            names=deps.plane.page_names(tenant_id),
         )
+        # The header names the signed-in user. A form post asks Slack nothing for it.
+        if post:
+            ctx.names.recall([ctx.user_id])
+        else:
+            await ctx.names.resolve(users=[ctx.user_id])
         if post:
             form = await self.read_form(request, session.csrf_secret, ctx)
             if isinstance(form, Response):
@@ -553,7 +571,7 @@ class WebUI:
         if status is None:
             log.error("console error: %s", type(err).__name__)
             return _message("Something went wrong", "Internal error.", 500, ctx, back)
-        text = str(err) if message is None else message
+        text = message if message is not None else _console_refusal(err) or str(err)
         if rerender is not None:
             try:
                 return await rerender(status, text)
@@ -750,6 +768,7 @@ class WebUI:
         notice: str | None = None,
     ) -> Response:
         agents = await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)
+        await ctx.names.resolve(users=[a.created_by for a in agents])
         return _page(
             "agents.html",
             status,
@@ -804,6 +823,11 @@ class WebUI:
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
         can_edit = self.can_edit(ctx, owner)
+        paused = await self.paused_of(ctx, agent_id) if can_edit else []
+        await ctx.names.resolve(
+            users=[u for v in versions for u in (v.created_by, v.submitted_by, v.approved_by)],
+            channels=[v.pause.channel for v in paused],
+        )
         return _page(
             "agent.html",
             status,
@@ -814,7 +838,7 @@ class WebUI:
             writes_off=switches.writes.off,
             versions=versions,
             can_edit=can_edit,
-            paused=await self.paused_of(ctx, agent_id) if can_edit else [],
+            paused=paused,
             error=error,
             notice=notice,
             base=self.base(ctx),
@@ -903,6 +927,7 @@ class WebUI:
         notice: str | None = None,
         text: str | None = None,
         reports: list | None = None,
+        case_form: dict[str, str] | None = None,
     ) -> Response:
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
@@ -941,6 +966,24 @@ class WebUI:
             drive_configured, drive_connected = await ctx.plane.drive_connection_state(
                 ctx.tenant_id, ctx.principal
             )
+        paused = await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else []
+        reading = (
+            await ctx.plane.read_progress(
+                ctx.tenant_id, ctx.principal, agent_id, version, can_pick=picker is not None
+            )
+            if editor or ctx.is_admin
+            else []
+        )
+        run = run_review.run if run_review else None
+        await ctx.names.resolve(
+            users=[record.created_by, record.submitted_by, record.approved_by]
+            + ([run.started_by] if run else [])
+            + [pick.picked_by for pick in (review.picks.values() if review else [])],
+            channels=[*audience.effective.channels]
+            + [p.place for p in (audience.summary.places if audience.summary else [])]
+            + [v.pause.channel for v in paused]
+            + [c.channel for c in (review.diff.changes if review and review.diff else [])],
+        )
         return _page(
             "version.html",
             status,
@@ -957,7 +1000,8 @@ class WebUI:
             widens=bool(review and review.diff and review.diff.widens),
             picker_enabled=picker is not None,
             creator_consented=creator_consented,
-            paused=await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else [],
+            paused=paused,
+            reading=reading,
             definition=text if text is not None else definition_text(record.definition),
             editor=editor,
             is_draft=record.status == "draft",
@@ -971,6 +1015,7 @@ class WebUI:
             expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
             case_reason=CASE_REASON_TEXT,
+            case_form=case_form or {},
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
             version_url=self.version_url(ctx, agent_id, version),
@@ -1019,21 +1064,24 @@ class WebUI:
     # --- test sets --------------------------------------------------------------------
 
     async def add_test_case(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        typed = {name: ctx.get(name) for name in ("question", "expect", "target")}
         try:
             await ctx.plane.add_test_case(
                 ctx.tenant_id,
                 ctx.user_id,
                 agent_id,
                 version,
-                ctx.get("question"),
-                ctx.get("expect"),
-                ctx.get("target"),
+                typed["question"],
+                typed["expect"],
+                typed["target"],
                 request_id=_form_request_id(ctx),
             )
         except REFUSALS as err:
 
             async def again(status: int, message: str) -> Response:
-                return await self.version_page(request, ctx, agent_id, version, status, message)
+                return await self.version_page(
+                    request, ctx, agent_id, version, status, message, case_form=typed
+                )
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "case-added"))
@@ -1197,7 +1245,7 @@ class WebUI:
             try:
                 await self.deps.plane.store_creator_consent(flow.tenant_id, flow.user_id, token)
             except Forbidden as err:
-                return _message("Not allowed", str(err), 403, back=back)
+                return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
             except ConfigError as err:
                 return _message("Not possible now", str(err), 409, back=back)
             except TenantKeyError:
@@ -1216,7 +1264,7 @@ class WebUI:
                 if await self.deps.plane.creator_consent(flow.tenant_id, flow.user_id):
                     await self.deps.plane.revoke_creator_consent(flow.tenant_id, flow.user_id)
             except Forbidden as err:
-                return _message("Not allowed", str(err), 403, back=back)
+                return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
             except ConfigError as err:
                 return _message("Not possible now", str(err), 409, back=back)
         picker.sessions.store(flow, objects, now)
@@ -1709,6 +1757,9 @@ class WebUI:
 
     async def members(self, request: Request, ctx: Ctx) -> Response:
         rows = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
+        await ctx.names.resolve(
+            users=[*ctx.config_admins, *(u for m in rows for u in (m.user_id, m.added_by))]
+        )
         return _page(
             "members.html",
             ctx=ctx,
@@ -1747,15 +1798,22 @@ class WebUI:
             ctx.tenant_id, ctx.user_id, AUDIT_PAGE, before_seq=before
         )
         older = events[-1].seq if len(events) == AUDIT_PAGE else None
+        await ctx.names.resolve(
+            users=[u for e in events for u in (e.requester_user_id, e.approver_user_id)]
+        )
         return _page("audit.html", ctx=ctx, events=events, older=older, base=self.base(ctx))
 
-    async def usage(self, request: Request, ctx: Ctx) -> Response:
+    async def usage(
+        self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
+    ) -> Response:
         month = request.query_params.get("month") or None
         report = await ctx.plane.usage_report(ctx.tenant_id, ctx.principal, month)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         return _page(
             "usage.html",
+            status,
             ctx=ctx,
+            error=error,
             report=report,
             budgets=budgets,
             notice=self.notice(request),
@@ -1767,33 +1825,50 @@ class WebUI:
     async def set_budget(self, request: Request, ctx: Ctx) -> Response:
         """An empty agent field is the tenant-wide budget."""
         agent_id = ctx.get("agent_id").strip() or None
-        await ctx.plane.set_budget(
-            ctx.tenant_id,
-            ctx.user_id,
-            agent_id,
-            ctx.get("amount"),
-            request_id=_form_request_id(ctx),
-        )
+        try:
+            await ctx.plane.set_budget(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                ctx.get("amount"),
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
         return _redirect(self.base(ctx) + "/usage?done=budget-set")
 
     async def remove_budget(self, request: Request, ctx: Ctx) -> Response:
         agent_id = ctx.get("agent_id").strip() or None
-        await ctx.plane.remove_budget(
-            ctx.tenant_id, ctx.user_id, agent_id, request_id=_form_request_id(ctx)
-        )
+        try:
+            await ctx.plane.remove_budget(
+                ctx.tenant_id, ctx.user_id, agent_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
         return _redirect(self.base(ctx) + "/usage?done=budget-removed")
+
+    def usage_again(self, request: Request, ctx: Ctx) -> Callable[[int, str], Awaitable[Response]]:
+        """The Usage page again, for a refused budget form."""
+
+        async def again(status: int, message: str) -> Response:
+            return await self.usage(request, ctx, status, message)
+
+        return again
 
     async def switches(
         self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
     ) -> Response:
         """The kill switches, for admins. A creator reads an agent's state on its own page."""
         if not ctx.is_admin:
-            raise Forbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
+            raise RoleForbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
+        view = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        lines = [view.all_agents, view.writes, *view.connectors, *view.agents]
+        await ctx.names.resolve(users=[x.switch.turned_off_by for x in lines if x.off])
         return _page(
             "switches.html",
             status,
             ctx=ctx,
-            view=await ctx.plane.switches(ctx.tenant_id, ctx.principal),
+            view=view,
             needs_confirm=CONFIRMED_SWITCHES,
             error=error,
             notice=self.notice(request),
@@ -1846,6 +1921,7 @@ class WebUI:
     ) -> Response:
         """The admin settings page. ``webhook_token`` is shown once, after a reveal."""
         view = await ctx.plane.tenant_settings(ctx.tenant_id, ctx.principal)
+        await ctx.names.resolve(users=[view.notion_connected_by])
         return _page(
             "settings.html",
             status,
@@ -1883,6 +1959,7 @@ class WebUI:
                 ctx.get("default_agent").strip() or None,
                 channels,
                 request_id=_form_request_id(ctx),
+                acknowledge_automatic=ctx.get("checked_reach") == "yes",
             )
         except REFUSALS as err:
 
@@ -1952,7 +2029,7 @@ class WebUI:
         try:
             await self.deps.plane.connect_notion(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
-            return _message("Not allowed", str(err), 403, back=back)
+            return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
         except ConfigError as err:
             return _message("Not possible now", str(err), 409, back=back)
         except TenantKeyError as err:
@@ -2062,7 +2139,7 @@ class WebUI:
         try:
             await self.deps.plane.connect_drive_user(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
-            return _message("Not allowed", str(err), 403, back=back)
+            return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
         except ConfigError as err:
             return _message("Not possible now", str(err), 409, back=back)
         except TenantKeyError as err:
@@ -2183,11 +2260,14 @@ _TITLES = {
 
 
 def _console_refusal(err: Exception) -> str | None:
-    """The console's own sentence for a refused audience confirmation, or None.
+    """The console's own sentence for a missing role or a refused audience confirmation,
+    or None.
 
-    Rendered from the refusal's structured counts and place, never by rewriting the
-    API's message; every other refusal keeps the control plane's text.
+    Chosen by the refusal's type and structured counts, never by rewriting the API's
+    message; every other refusal keeps the control plane's text.
     """
+    if isinstance(err, RoleForbidden):
+        return "You don't have permission to do this. Ask an admin."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None
     c = err.counts

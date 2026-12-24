@@ -113,6 +113,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `knowledge/embedder.py` | Embeddings behind one interface for any OpenAI-compatible endpoint, and a deterministic fake | `knowledge/test_embed_endpoint.py`, `knowledge/test_knowledge_sync.py` |
 | `llm.py` | The LLM client (Claude or Qwen); history is stored in one format whichever provider runs | `core/test_llm.py`, `core/test_llm_errors.py` |
 | `slack_client.py` | Posting to Slack, and the lookups the audience checks, the channel picker and the nudge's email-to-user match use | `core/test_slack_rate_limits.py`, `core/test_client_timeouts.py` |
+| `slack_names.py` | Slack people and channels by name for the console's pages: one time limit per page, a small expiring per-tenant cache of user names, never stored or logged; what cannot be named shows as its ID | `console/test_web_ui.py` |
 | `slack_format.py` | Markdown to Slack mrkdwn out, Slack's encoding decoded in; text the runtime did not write is escaped | `core/test_slack_format.py`, `core/test_slack_escaping.py` |
 
 ## Encryption

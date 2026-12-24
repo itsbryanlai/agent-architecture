@@ -279,14 +279,14 @@ async def test_settings_names_who_connected_notion(slack_reads):
     fails to render (or drops who connected) when Slack cannot be read."""
     h = await build_harness({})
     h.directory.users[ROOT] = SlackUser(ROOT, TEAM, display_name="Robin Root")
+    if not slack_reads:
+        h.directory.fail_lookups(SlackLookupError("ratelimited", transient=True))
     admin = await h.signed_in(ROOT)
     async with using(admin):
         assert (await connect_flow(admin)).status_code == 303
-        if not slack_reads:
-            h.directory.fail_lookups(SlackLookupError("ratelimited", transient=True))
         page = await admin.get(SETTINGS)
     assert page.status_code == 200
-    expected = "Robin Root" if slack_reads else ROOT
+    expected = f'<span title="{ROOT}">Robin Root</span>' if slack_reads else ROOT
     assert f"Connected by {expected}, " in page.text
 
 
@@ -322,7 +322,8 @@ def published_definition(**over) -> dict:
     definition = agents_dict()["agents"]["it-helper"]
     definition["audience"] = {"channels": [CHANNEL], "dm": "everyone"}
     definition.update(over)
-    return definition
+    # ``audience=None`` means a definition with no audience line at all.
+    return {k: v for k, v in definition.items() if v is not None}
 
 
 async def publish_helper(h, agent_id: str = "it-helper", **over) -> None:
@@ -343,26 +344,45 @@ async def publish_helper(h, agent_id: str = "it-helper", **over) -> None:
     ("case", "status"),
     [
         ("valid", 303),
+        ("automatic", 303),
+        ("automatic, not ticked", 409),
+        ("automatic, nothing changes", 303),
         ("unpublished default", 422),
         ("unknown channel agent", 422),
         ("channel outside audience", 422),
         ("bad channel id", 422),
         ("non-admin", 403),
     ],
-    ids=["valid", "unpublished", "unknown-agent", "outside-audience", "bad-channel", "non-admin"],
+    ids=[
+        "valid",
+        "automatic",
+        "automatic-unticked",
+        "automatic-nothing-changes",
+        "unpublished",
+        "unknown-agent",
+        "outside-audience",
+        "bad-channel",
+        "non-admin",
+    ],
 )
 async def test_routing_is_validated_like_the_yaml_import_and_audited(case, status):
     """Fails if an unpublished agent or a channel outside its agent's audience can be saved,
     a valid change is not audited, or a non-admin can change routing."""
     seen: dict = {}
     h = await build_harness(seen)
-    await publish_helper(h)
+    # With no audience line, passing on automatically changes who reaches the agent.
+    unlisted = case in ("automatic", "automatic, not ticked")
+    await publish_helper(h, **({"audience": None} if unlisted else {}))
     await h.plane.add_agent(TENANT, ROOT, "draft-only", published_definition())
-    await h.store.set_routing(TENANT, None, {})
+    automatic = case.startswith("automatic")
+    await h.store.set_routing(TENANT, "it-helper" if automatic else None, {})
     actor = OWNER if case == "non-admin" else ROOT
     c = await h.signed_in(actor)
     fields = {
         "valid": {"default_agent": "it-helper", "new_channel": CHANNEL, "new_agent": "it-helper"},
+        "automatic": {"default_agent": "", "checked_reach": "yes"},
+        "automatic, not ticked": {"default_agent": ""},
+        "automatic, nothing changes": {"default_agent": ""},
         "unpublished default": {"default_agent": "draft-only"},
         "unknown channel agent": {
             "default_agent": "it-helper",
@@ -394,8 +414,16 @@ async def test_routing_is_validated_like_the_yaml_import_and_audited(case, statu
         events = [e for e in h.audit.events if e.kind == "tenant_settings"]
         assert [(e.tool, e.identity) for e in events] == [("routing", f"user:{ROOT}")]
     else:
-        assert (config.default_agent, config.channels) == (None, {})
-        assert [e for e in h.audit.events if e.kind == "tenant_settings"] == []
+        refused = case == "automatic, not ticked"
+        assert (config.default_agent, config.channels) == ("it-helper" if refused else None, {})
+        changed = [e.identity for e in h.audit.events if e.kind == "tenant_settings"]
+        assert changed == ([f"user:{ROOT}"] if status == 303 else [])
+        targets = [e.target for e in h.audit.events if e.kind == "tenant_settings"]
+        assert [("reach_checked=1" in t) for t in targets] == (
+            [case == "automatic"] if status == 303 else []
+        )
+        if refused:
+            assert "will answer everyone by direct message" in response.text
 
 
 @pytest.mark.parametrize(
@@ -494,22 +522,20 @@ async def test_the_settings_page_shows_each_published_agents_health(case, status
         assert reason not in page
 
 
-@pytest.mark.parametrize("default_set", [False, True], ids=["not set up", "set up"])
-async def test_the_settings_page_shows_the_setup_banner_until_a_default_agent_is_set(default_set):
-    """Fails if a tenant with no default agent is not told what is left, or a set-up tenant
-    still sees the banner."""
+@pytest.mark.parametrize("published", [False, True], ids=["not set up", "set up"])
+async def test_the_settings_page_shows_the_setup_banner_until_an_agent_is_published(published):
+    """Fails if a tenant with no published agent is not told what is left, or one that has an
+    agent and passes questions on automatically is told it is not set up."""
     seen: dict = {}
     h = await build_harness(seen)
-    if default_set:
+    if published:
         await publish_helper(h)
-        await h.store.set_routing(TENANT, "it-helper", {})
-    else:
-        await h.store.set_routing(TENANT, None, {})
+    await h.store.set_routing(TENANT, None, {})
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(SETTINGS)).text
-    assert ("not set up yet" in page) is (not default_set)
-    if not default_set:
+    assert ("not set up yet" in page) is (not published)
+    if not published:
         assert "Create an agent" in page and "publish" in page
 
 

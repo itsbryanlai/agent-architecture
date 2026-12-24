@@ -1,4 +1,4 @@
-{% from "macros.html" import post_button %}
+{% from "macros.html" import post_button, person %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -20,6 +20,7 @@
   th { color: var(--muted); font-weight: 500; }
   textarea, input[type=text], select { font: inherit; padding: .3rem .5rem; box-sizing: border-box; }
   textarea { width: 100%; min-height: 22rem; font-family: ui-monospace, monospace; font-size: 13px; }
+  #case-question { min-height: 0; }
   pre { background: #8881; padding: .75rem; overflow-x: auto; font-size: 13px; }
   button { font: inherit; padding: .3rem .8rem; cursor: pointer; }
   form.inline { display: inline; margin: 0; }
@@ -49,7 +50,7 @@
     {% endif %}
   </nav>
   <div class="who">
-    <span>{{ ctx.user_id }} ({{ ctx.role }})</span>
+    <span>{{ person(ctx.user_id, ctx.names) }} ({{ ctx.role }})</span>
     {{ post_button("/logout", ctx.csrf, "Sign out") }}
   </div>
   {% endif %}

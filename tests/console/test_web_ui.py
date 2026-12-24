@@ -3,23 +3,41 @@
 Everything is in memory: the stores, a fake Notion and a fake Slack sign-in.
 """
 
+import asyncio
 import html
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
+from agentos import ids
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_health import AVAILABLE, UNAVAILABLE, AgentHealth
 from agentos.audit import canonical_sha256
-from agentos.config import parse_agent
+from agentos.config import ASSISTANT_ID, parse_agent
+from agentos.control import Forbidden
 from agentos.feedback import AnswerFeedback
+from agentos.grant_picks import PickedObject
+from agentos.knowledge.reads import KnowledgeRead
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
+from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
+from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.web_ui import SKELETON, definition_text, parse_definition
-from tests.conftest import DB_ID, GLOBEX, TENANT, default_schema
+from tests.conftest import (
+    DB_ID,
+    GLOBEX,
+    ROOT_A,
+    TEAM,
+    TENANT,
+    default_schema,
+    knowledge_agents_dict,
+)
 from tests.helpers.agents import helper_block
+from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
     CONSOLE_URL,
@@ -29,12 +47,14 @@ from tests.helpers.console_harness import (
     ConsoleHarness,
     csrf_in,
     csrf_token,
+    fake_slack_for,
     post,
     using,
 )
 
 UI = f"/ui/{TENANT}"
 VERSION = f"{UI}/agents/it-helper/versions/1"
+NO_PERMISSION = "You don't have permission to do this. Ask an admin."
 
 
 @pytest.fixture
@@ -211,13 +231,17 @@ async def test_before_sign_in_an_unknown_tenant_and_a_real_one_answer_alike(h):
 
 
 async def test_the_admin_pages_are_refused_to_a_creator_by_the_control_plane(h):
+    """Fails if a role refusal on a page shows raw IDs, or the JSON API's text changes."""
     c = await h.signed_in(OWNER)
     async with using(c):
         for path in ("/members", "/audit", "/settings"):
             response = await c.get(UI + path)
             assert response.status_code == 403
-            assert "may not do this" in response.text
+            assert NO_PERMISSION in html.unescape(response.text)
+            assert f"'{OWNER}'" not in response.text
             assert OTHER not in response.text  # no member data in the refusal
+        api = await c.get(f"/tenants/{TENANT}/members")
+        assert api.json()["error"] == f"'{OWNER}' may not do this in tenant '{TENANT}'"
 
 
 async def test_pages_need_a_session(h):
@@ -672,7 +696,7 @@ async def test_a_creator_cannot_drive_the_admin_forms(h):
         ]:
             response = await post(c, path, token, **fields)
             assert response.status_code == 403, path
-            assert "may not do this" in response.text
+            assert NO_PERMISSION in html.unescape(response.text)
     assert await status_of_version(h) == "pending"
     assert await h.members.get_member(TENANT, "U_NEW") is None
     assert (await h.members.get_member(TENANT, OTHER)).role == "creator"
@@ -726,6 +750,27 @@ async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
     assert helper_block()["system_prompt"] not in page
 
 
+@pytest.mark.parametrize("page", ["usage", "audit"])
+async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, page):
+    """Fails if the usage or audit page shows the built-in assistant's reserved ID."""
+    await h.usage.record(usage_row("chose", agent=ASSISTANT_ID, at=h.clock()))
+    await h.audit.record(
+        AuditEvent(
+            tenant_id=TENANT,
+            event_key="k1",
+            kind="notice",
+            agent_id=ASSISTANT_ID,
+            agent_version=1,
+            requester_user_id=OWNER,
+            identity=f"user:{OWNER}",
+        )
+    )
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        shown = strip((await c.get(f"{UI}/{page}")).text)
+    assert "<td>Assistant" in shown and f"<td>{ASSISTANT_ID}" not in shown
+
+
 async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_checked(h):
     """Fails if the actions a creator ticks are not saved on the draft, the page does not show
     them checked after reload, or it does not flag a ticked Sheet action that has no Sheet."""
@@ -742,6 +787,43 @@ async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_che
     assert 'value="create_item" checked' in page and 'value="append_row" checked' in page
     assert 'value="search_items" checked' not in page
     assert 'data-hint="append_row"' in page
+
+
+async def test_a_refused_test_case_keeps_what_was_typed(h):
+    """Fails if a refused test case comes back with the question, expectation or target gone."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        refused = await post(
+            c,
+            f"{VERSION}/test-cases",
+            await csrf_token(c),
+            question="How do I reset my VPN?",
+            expect="cite",
+            target="not a source id",
+        )
+    assert refused.status_code == 409
+    assert ">How do I reset my VPN?</textarea>" in refused.text
+    assert '<option value="cite" selected>' in refused.text
+    assert 'value="not a source id"' in refused.text
+
+
+@pytest.mark.parametrize(
+    "path, fields, status, message",
+    [
+        ("budgets", {"agent_id": "", "amount": "lots"}, 422, "amount"),
+        ("budgets/remove", {"agent_id": ""}, 404, "no budget is set for the organisation"),
+    ],
+    ids=["set", "remove"],
+)
+async def test_a_refused_budget_stays_on_the_usage_page(h, path, fields, status, message):
+    """Fails if a refused budget form leaves the Usage page or loses its status or message."""
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        refused = await post(c, f"{UI}/{path}", await csrf_token(c), **fields)
+    assert refused.status_code == status
+    assert "<h1>Usage</h1>" in refused.text
+    assert message in re.search(r'<p class="error">(.*?)</p>', refused.text).group(1)
 
 
 # --- forms: CSRF and origin ---------------------------------------------------------
@@ -1278,3 +1360,247 @@ async def test_the_feedback_window_is_one_of_the_fixed_choices(h, raw, days):
     assert f'<option value="{days}" selected>' in page
     total = 2 if days >= 90 else 1
     assert f'<span class="muted">({total})</span>' in page
+
+
+# --- people and channels by name ------------------------------------------------------
+
+NAMES = {ROOT: "Robin Root", ADMIN2: "Ada Admin", OWNER: "Olive Owner"}
+
+
+def directory(names=NAMES, cls=FakeSlack) -> FakeSlack:
+    slack = cls()
+    slack.users = {u: SlackUser(u, TEAM, display_name=n) for u, n in names.items()}
+    return slack
+
+
+async def named_harness(slack, **options) -> ConsoleHarness:
+    harness = ConsoleHarness(slack_for=fake_slack_for(slack), **options)
+    await harness.seed_members()
+    return harness
+
+
+def looked_up(slack) -> list[str]:
+    return [kw["user_id"] for name, kw in slack.calls if name == "user_info"]
+
+
+def named(user_id: str) -> str:
+    return f'<span title="{user_id}">{NAMES[user_id]}</span>'
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("agents", [named(OWNER)]),
+        ("agents/it-helper", [named(OWNER), named(ROOT)]),
+        ("agents/it-helper/versions/1", [named(OWNER), named(ROOT)]),
+        ("members", [named(ROOT), named(OWNER)]),
+        ("switches", [named(ROOT)]),
+        (
+            "audit",
+            [
+                f'Olive Owner <small class="muted">{OWNER}</small>',
+                f'Robin Root <small class="muted">{ROOT}</small>',
+            ],
+        ),
+    ],
+    ids=["agents", "agent", "version", "members", "switches", "audit"],
+)
+async def test_a_page_names_the_people_on_it_and_keeps_their_ids_in_reach(path, expected):
+    """Fails if a page shows a person, or the signed-in user, as a bare Slack ID when
+    Slack can name them, or drops the ID altogether."""
+    h = await named_harness(directory())
+    await make_pending(h)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
+    await h.plane.turn_off(TENANT, ROOT, "writes")
+    seed_event(h, "write", approver=ROOT)
+    h.audit.events[-1] = replace(h.audit.events[-1], requester_user_id=OWNER)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = await c.get(f"{UI}/{path}")
+    assert page.status_code == 200
+    assert named(ADMIN2) in page.text  # the signed-in user, in the header
+    for fragment in expected:
+        assert fragment in page.text, fragment
+
+
+class HangingSlack(FakeSlack):
+    async def user_info(self, user_id):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("failure", ["error", "hang"])
+async def test_a_page_renders_with_ids_when_slack_cannot_name_people(failure):
+    """Fails if a Slack error, or a lookup that never returns, breaks or stalls a page
+    instead of leaving the IDs."""
+    slack = directory(cls=HangingSlack if failure == "hang" else FakeSlack)
+    if failure == "error":
+        slack.fail_lookups(SlackLookupError("ratelimited", transient=True))
+    h = await named_harness(slack, name_lookup_seconds=0.05)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        async with asyncio.timeout(10):
+            page = await c.get(f"{UI}/members")
+    assert page.status_code == 200
+    assert f"<td>{OWNER}</td>" in page.text
+    assert "Olive Owner" not in page.text
+
+
+async def test_a_name_is_looked_up_once_until_it_expires():
+    """Fails if a second page view inside the expiry asks Slack again, or a view after it
+    keeps the old name."""
+    slack = directory()
+    h = await named_harness(slack)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        await c.get(f"{UI}/members")
+        await c.get(f"{UI}/members")
+        assert looked_up(slack).count(OWNER) == 1
+        slack.users[OWNER] = SlackUser(OWNER, TEAM, display_name="Olive Renamed")
+        h.clock.advance(minutes=11)
+        page = await c.get(f"{UI}/members")
+    assert "Olive Renamed" in page.text
+    assert looked_up(slack).count(OWNER) == 2
+
+
+async def test_a_cached_name_never_reaches_another_tenant():
+    """Fails if a name cached for one tenant is shown for the same user ID in another."""
+    theirs = {TENANT: directory({OWNER: "Acme Name"}), GLOBEX: directory({OWNER: "Globex Name"})}
+
+    async def slack_for(tenant_id):
+        return theirs[tenant_id]
+
+    h = ConsoleHarness(slack_for=slack_for)
+    seen = {}
+    for tenant in (TENANT, GLOBEX):
+        names = h.plane.page_names(tenant)
+        await names.resolve(users=[OWNER])
+        seen[tenant] = names.users
+    assert seen == {TENANT: {OWNER: "Acme Name"}, GLOBEX: {OWNER: "Globex Name"}}
+
+
+async def test_a_yaml_import_reads_imported_and_is_never_sent_to_slack():
+    """Fails if "import:yaml" is looked up in Slack or shown raw."""
+    slack = directory()
+    h = await named_harness(slack)
+    await h.members.add_member(TENANT, "U_SEEDED", "creator", "import:yaml")
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(f"{UI}/members")).text
+    assert '<span title="import:yaml">Imported</span>' in page
+    assert "U_SEEDED" in looked_up(slack)  # the page's people were looked up
+    assert "import:yaml" not in looked_up(slack)
+
+
+@pytest.mark.parametrize("path", ["agents/it-helper", "agents/it-helper/versions/1"])
+async def test_a_channel_the_app_can_list_shows_by_name_and_another_keeps_its_id(path):
+    """Fails if a channel the app is in shows as a bare ID, or one it cannot list loses it."""
+    slack = directory()
+    slack.channels = {"C_OPS": "ops"}
+    h = await named_harness(slack)
+    definition = helper_block() | {"audience": {"channels": ["C_OPS", "C_PRIVATE"]}}
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+    await h.pauses.open_pause(TENANT, "it-helper", "C_OPS", "guest_joined", h.clock())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(f"{UI}/{path}")).text
+    assert '<code title="C_OPS">#ops</code>' in page
+    if "versions" in path:
+        assert "<code>C_PRIVATE</code>" in page
+
+
+async def test_an_admin_reads_a_channel_change_by_name():
+    """Fails if either list of changes an admin reviews names a listed channel by its ID."""
+    slack = directory()
+    slack.channels = {"C_OPS": "ops"}
+    h = await named_harness(slack)
+    definition = helper_block() | {"audience": {"channels": ["C_OPS"]}}
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+    await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+    shown_as = 'channel <code title="C_OPS">#ops</code>'
+    assert f"<li>{shown_as} (added)</li>" in page  # what the approver ticks
+    assert f"<li>added: {shown_as} <strong>" in page  # the list of changes
+
+
+# --- how far each granted page has been read ----------------------------------------
+
+
+async def make_page_draft(h):
+    """An owner's draft of an agent granted one Notion page."""
+    block = knowledge_agents_dict()["agents"]["it-helper"]
+    block["grants"]["notion"]["databases"] = []
+    await h.agents.create_agent(TENANT, "it-helper", block, OWNER)
+
+
+NOT_CHOSEN = "Not read yet. Choose it from Notion first."
+
+
+def unused_picker() -> Picker:
+    """A console with "Choose from Notion"; rendering a version page calls Notion nowhere."""
+    config = PickerConfig("made-up-client", "made-up-secret")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(404))
+    return Picker(config, HttpNotionOAuth(config, transport))
+
+
+@pytest.mark.parametrize(
+    ("picker", "picked", "state", "pages", "failed", "age_days", "line"),
+    [
+        (True, False, "done", 2, 0, 0, NOT_CHOSEN),
+        (True, True, None, 0, 0, 0, "Waiting to start"),
+        (True, True, None, 0, 0, 8, "Not read: this version has not changed for 7 days."),
+        (True, True, "reading", 14, 0, 0, "Reading… 14 pages so far"),
+        (True, True, "done", 1, 0, 0, "Read: 1 page"),
+        (True, True, "done", 22, 1, 0, "Read: 22 pages, 1 could not be read"),
+        (True, True, "failed", 0, 0, 0, "Couldn't be read. It will be tried again tonight."),
+        (False, False, "done", 2, 0, 0, "Read once an admin publishes it"),
+    ],
+    ids=[
+        "typed-not-chosen",
+        "waiting",
+        "gone-stale",
+        "reading",
+        "read",
+        "partly",
+        "failed",
+        "no-picker",
+    ],
+)
+async def test_a_version_page_says_how_far_each_granted_page_is_read(
+    picker, picked, state, pages, failed, age_days, line
+):
+    """Fails if a page's line is wrong for its state, a scope ID is shown, or a page typed
+    into a draft and never chosen shows anything of another read of it."""
+    h = ConsoleHarness(picker=unused_picker() if picker else None)
+    await h.seed_members()
+    await make_page_draft(h)
+    scope = ids.knowledge_scope(ROOT_A)
+    if picked:
+        await h.plane.record_grant_picks(
+            TENANT, OWNER, "it-helper", 1, [PickedObject(ROOT_A, "page")]
+        )
+    if state:
+        await h.knowledge_reads.put(
+            KnowledgeRead(TENANT, scope, "notion", state, h.clock(), failed_items=failed)
+        )
+    for n in range(pages):
+        await h.knowledge.replace_page(TENANT, scope, f"p{n}", "T", "u", "h", [])
+    if age_days:
+        h.clock.now = datetime.now(UTC) + timedelta(days=age_days)
+
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = html.unescape((await c.get(VERSION)).text)
+
+    reading = page.split("<h2>Reading</h2>")[1].split("</table>")[0]
+    assert f"<th>IT wiki</th><td>{line}</td>" in reading
+    assert scope not in page
+
+
+async def test_read_progress_is_refused_to_a_creator_of_another_agent(h):
+    """Fails if a creator can ask how far another creator's granted pages are read."""
+    await make_page_draft(h)
+
+    with pytest.raises(Forbidden):
+        await h.plane.read_progress(TENANT, OTHER, "it-helper", 1)

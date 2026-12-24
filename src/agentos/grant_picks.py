@@ -65,6 +65,10 @@ class GrantPickStore(Protocol):
         """The agent's picks by normalised Notion ID."""
         ...
 
+    async def for_tenant(self, tenant_id: str) -> dict[str, set[str]]:
+        """Every agent's picked Notion IDs (normalised), by agent ID."""
+        ...
+
 
 class InMemoryGrantPickStore:
     def __init__(self) -> None:
@@ -83,6 +87,13 @@ class InMemoryGrantPickStore:
             for key, row in self._rows.items()
             if key[0] == tenant_id and key[1] == agent_id
         }
+
+    async def for_tenant(self, tenant_id) -> dict[str, set[str]]:
+        found: dict[str, set[str]] = {}
+        for tenant, agent_id, notion_id in self._rows:
+            if tenant == tenant_id:
+                found.setdefault(agent_id, set()).add(notion_id)
+        return found
 
     def snapshot(self) -> dict:
         return copy.copy(self._rows)
@@ -121,3 +132,14 @@ class PostgresGrantPickStore:
             )
             rows = await cur.fetchall()
         return {row[2]: PickRecord(*row) for row in rows}
+
+    async def for_tenant(self, tenant_id) -> dict[str, set[str]]:
+        async with joined_transaction(self._pool, tenant_id, None) as joined:
+            cur = await joined.execute(
+                "SELECT agent_id, notion_id FROM grant_picks WHERE tenant_id = %s", (tenant_id,)
+            )
+            rows = await cur.fetchall()
+        found: dict[str, set[str]] = {}
+        for agent_id, notion_id in rows:
+            found.setdefault(agent_id, set()).add(notion_id)
+        return found

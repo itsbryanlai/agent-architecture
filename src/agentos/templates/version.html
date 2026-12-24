@@ -1,13 +1,14 @@
 {% extends "base.html" %}
-{% from "macros.html" import post_button, paused_channels %}
+{% from "macros.html" import post_button, paused_channels, person, channel %}
 {% block title %}{{ record.agent_id }} v{{ record.version }}{% endblock %}
 {% block body %}
+{% macro change_what(c) %}{% if c.channel %}channel {{ channel(c.channel, ctx.names) }}{% else %}{{ c.what }}{% endif %}{% endmacro %}
 <p><a href="{{ base }}/agents">Agents</a> / <a href="{{ agent_url }}">{{ record.agent_id }}</a></p>
 <h1>{{ record.agent_id }} version {{ record.version }} <span class="status">{{ record.status }}</span></h1>
 <table>
-  <tr><th>Created by</th><td>{{ record.created_by }}</td><th>Created</th><td>{{ record.created_at | stamp }}</td></tr>
-  <tr><th>Submitted by</th><td>{{ record.submitted_by or "" }}</td><th>Submitted</th><td>{{ record.submitted_at | stamp }}</td></tr>
-  <tr><th>Approved by</th><td>{{ record.approved_by or "" }}</td><th>Published</th><td>{{ record.published_at | stamp }}</td></tr>
+  <tr><th>Created by</th><td>{{ person(record.created_by, ctx.names) }}</td><th>Created</th><td>{{ record.created_at | stamp }}</td></tr>
+  <tr><th>Submitted by</th><td>{{ person(record.submitted_by, ctx.names) }}</td><th>Submitted</th><td>{{ record.submitted_at | stamp }}</td></tr>
+  <tr><th>Approved by</th><td>{{ person(record.approved_by, ctx.names) }}</td><th>Published</th><td>{{ record.published_at | stamp }}</td></tr>
   {% if record.definition_sha256 %}<tr><th>Definition hash</th><td colspan="3"><code title="{{ record.definition_sha256 }}">{{ record.definition_sha256[:12] }}</code> <span class="muted">Publishing approves exactly this definition; if it changes you are asked to reload.</span></td></tr>{% endif %}
 </table>
 
@@ -30,7 +31,7 @@
       <input type="hidden" name="reviewed_published" value="{{ review.diff.published if review and review.diff else 'unknown' }}">
       {% if widens %}
       <div class="error"><strong>This version widens access.</strong>
-        <ul>{% for c in review.diff.changes if c.widens %}<li>{{ c.what }} ({{ c.kind }})</li>{% endfor %}</ul>
+        <ul>{% for c in review.diff.changes if c.widens %}<li>{{ change_what(c) }} ({{ c.kind }})</li>{% endfor %}</ul>
         <label><input type="checkbox" name="widening" value="yes"> I have seen what this version adds and approve it</label>
       </div>
       {% endif %}
@@ -79,7 +80,7 @@
     <td>{% if g.live and g.live.live_title is not none %}{{ g.live.live_title }}{% if g.live.label_differs %} <span class="error">The label does not match the live title: check this is the object you mean to give the agent.</span>{% endif %}{% else %}<span class="muted">not readable</span>{% endif %}</td>
     <td>{% if g.live and g.live.parent %}{{ g.live.parent }}{% endif %}</td>
     {% endif %}
-    {% if picker_enabled %}<td>{% if g.pick %}{{ g.pick.picked_by }}, {{ g.pick.picked_at | stamp }}{% else %}<span class="muted">no</span>{% endif %}</td>
+    {% if picker_enabled %}<td>{% if g.pick %}{{ person(g.pick.picked_by, ctx.names) }}, {{ g.pick.picked_at | stamp }}{% else %}<span class="muted">no</span>{% endif %}</td>
     <td>{% if g.access %}{% if g.access.status == "lost" %}<span class="error">lost</span>{% elif g.access.status == "cannot_verify" %}cannot verify (no consent){% else %}verified {{ g.access.checked_at | stamp }}{% endif %}{% else %}<span class="muted">not checked yet</span>{% endif %}</td>{% endif %}
   </tr>
   {% endfor %}
@@ -108,11 +109,20 @@
   {% elif not drive_connected %}
 <p class="muted">Google Drive is not connected. <a href="{{ base }}/settings">Connect it in Settings</a>, then share folders and files with the workspace's Drive address.</p>
   {% else %}
-<p class="muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before it reads it.</p>
+<p class="muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before anyone can use content through it.</p>
     {% if is_draft %}
 <div class="actions"><a href="{{ version_url }}/drive/pick"><button type="button">Choose from Google Drive</button></a> <a href="{{ version_url }}/drive/pick/template"><button type="button">Choose a template</button></a> <a href="{{ version_url }}/drive/pick/section"><button type="button">Choose a section</button></a></div>
     {% endif %}
   {% endif %}
+{% endif %}
+
+{% if reading %}
+<h2>Reading</h2>
+<table>
+  {% for label, line in reading %}
+  <tr><th>{{ label }}</th><td>{{ line }}</td></tr>
+  {% endfor %}
+</table>
 {% endif %}
 
 <h2>What this agent may do</h2>
@@ -139,7 +149,7 @@
 {% if review and review.diff and review.diff.changes %}
 <h2>Changes against the published version</h2>
 {% if not review.diff.baseline %}<p class="muted">Nothing is published yet, so all of it is new.</p>{% endif %}
-<ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ c.what }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
+<ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ change_what(c) }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
 {% endif %}
 
 {% if reports is not none %}
@@ -193,13 +203,13 @@
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <p><label for="case-question">Question</label><br>
-  <textarea id="case-question" name="question" rows="2"></textarea></p>
+  <textarea id="case-question" name="question" rows="2">{{ case_form.get("question", "") }}</textarea></p>
   <p><label for="case-expect">Expected behaviour</label>
   <select id="case-expect" name="expect">
     <option value="">choose later</option>
-    {% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}
+    {% for k in expect_kinds %}<option value="{{ k }}"{% if k == case_form.get("expect") %} selected{% endif %}>{{ expect_labels[k] }}</option>{% endfor %}
   </select>
-  <input type="text" name="target" placeholder="page, database, Drive file or folder ID, or agent ID">
+  <input type="text" name="target" value="{{ case_form.get("target", "") }}" placeholder="page, database, Drive file or folder ID, or agent ID">
   <button type="submit">Add case</button></p>
 </form>
 {{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}
@@ -226,7 +236,7 @@
   {%- if run.count("not_run") %} · {{ run.count("not_run") }} not run{% endif %}
   {%- if run.count("error") %} · {{ run.count("error") }} errored{% endif %}
   — {{ run.started_at | stamp }}, spend {{ run.spend_usd | usd }}
-  <span class="muted">run by {{ run.started_by }}</span>
+  <span class="muted">run by {{ person(run.started_by, ctx.names) }}</span>
 </p>
 {% if run.status == "running" %}<p class="muted">The run is still going; reload this page to see its results.</p>{% endif %}
 {% if run.status == "failed" %}<p class="error">This run could not start.</p>{% endif %}
@@ -254,7 +264,7 @@
 {% if not eff.explicit %}<p class="muted">default (no audience set): every full member by direct message, the channels the tenant file maps to this agent, no guests.</p>{% endif %}
 <table>
   <tr><th>Channels</th><td>
-    {% for c in eff.channels %}<code>{{ c }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+    {% for c in eff.channels %}{{ channel(c, ctx.names) }}{% if not loop.last %}, {% endif %}{% endfor %}
     {% if not eff.channels and not eff.any_unmapped_channel %}none{% endif %}
     {% if eff.any_unmapped_channel %}{% if eff.channels %}, and {% endif %}any channel the tenant file does not map (this is the default agent){% endif %}
   </td></tr>
@@ -274,7 +284,7 @@
 <table>
   <tr><th>Where</th><th>People</th><th>Guests</th><th>From another workspace</th></tr>
   {% for p in sm.places %}
-  <tr><td>{% if p.place == "dm" %}Direct messages{% else %}<code>{{ p.place }}</code>{% endif %}</td><td>{{ p.total }}</td><td>{{ p.guests }}</td><td>{{ p.external }}</td></tr>
+  <tr><td>{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</td><td>{{ p.total }}</td><td>{{ p.guests }}</td><td>{{ p.external }}</td></tr>
   {% endfor %}
 </table>
 <p class="muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
@@ -282,7 +292,7 @@
 <p class="error">Could not count the people who can reach this agent: {{ audience.problem }}.</p>
 {% endif %}
 
-{{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf) }}
+{{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf, ctx.names) }}
 
 <h2>Definition</h2>
 {% if editor and is_draft %}

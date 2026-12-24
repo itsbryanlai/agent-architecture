@@ -2,7 +2,7 @@
 
 A platform for Slack agents that *do work*: they answer from the sources their creator granted, take actions only after the requester approves by default (an admin's policy may let a low-risk comment on the requester's own item, or a suggested edit to a Doc section, run without it), and follow up for days until the work is done. It is built on Temporal (Python SDK), Postgres, Slack and Notion.
 
-The product is in [`docs/product.md`](docs/product.md), the design in [`docs/architecture.md`](docs/architecture.md), the reasons in [`docs/decisions.md`](docs/decisions.md). What is built and what is not is in [`docs/status.md`](docs/status.md). Setup, configuration and every command are in [`docs/operations.md`](docs/operations.md), and a map of the code is in [`docs/modules.md`](docs/modules.md).
+The product is in [`docs/product.md`](docs/product.md), the design in [`docs/architecture.md`](docs/architecture.md), the reasons in [`docs/decisions.md`](docs/decisions.md). What is built and what is not is in [`docs/status.md`](docs/status.md). The features a customer gets are in [`docs/features.md`](docs/features.md), and what a customer does to set up is in [`docs/setup.md`](docs/setup.md). Hosting, configuration and every command are in [`docs/operations.md`](docs/operations.md), and a map of the code is in [`docs/modules.md`](docs/modules.md).
 
 ## What it does
 

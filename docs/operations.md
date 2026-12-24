@@ -151,6 +151,18 @@ event from any other Notion workspace is ignored (200, no action).
 
 ## Front door and channels
 
+A tenant with no `default_agent` needs none of the YAML below: the built-in
+assistant passes each question to one of the published agents the asker may use
+there ([architecture.md §3](architecture.md#3-workflow-model), D-57). It has no
+grants. A guest reaches it only when such an agent admits guests.
+
+Older code does not know the built-in assistant. Before rolling back past the
+release that added it, set a default agent for every tenant; and choose
+"Pass questions to the right agent automatically" only once every worker and
+gateway runs the new version.
+
+To define a front door of your own instead:
+
 An agent whose config lists `specialists` is a **front door**. It answers what
 it can and hands a question that belongs to one of those agents over with the
 `hand_off` tool, which names only its own specialists. Each specialist needs a
@@ -275,10 +287,11 @@ uv run python -m agentos.tenant_store import
   worker no longer runs its activities, and the console refuses its sign-ins
   and sessions. Re-enabling it brings it back the same way.
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
-  served tenant's index schedules (03:00 UTC, one per granted scope), retention
+  served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
+  published grants and recently changed drafts' chosen content), retention
   schedule (04:00 UTC) and creator-access schedule (05:00 UTC) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
-  page grant. An unchanged tenant causes no schedule call. A failure is logged
+  wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
   serving the tenant. A disabled tenant's schedules are left as they are (its
   runs end cleanly); a reinstall re-ensures. The `--schedule` commands of
@@ -332,8 +345,8 @@ key stay as they are, and every process rebuilds that tenant's Slack client
 from the new token on its next read.
 
 **A tenant with no agents yet.** An installed tenant has no agents and no
-Notion. Its `default_agent` is NULL until an admin sets one; until then the
-gateway answers every DM and mention with one fixed reply — "<app name> is
+Notion. Its `default_agent` is NULL, which means the built-in assistant (below);
+until an agent is published the gateway answers every DM and mention with one fixed reply — "<app name> is
 installed but not set up yet. An admin can finish setup at
 `<AGENTOS_CONSOLE_URL>`." — with no model call and no Notion call. The app
 name is `display_information.name` from `slack/app-manifest.yaml` ("This app"
@@ -528,7 +541,7 @@ account everywhere.
 
 **Drive knowledge (read, D-46).** Anything shared with this address is
 available to every agent creator in this workspace; an admin approves each
-agent before it reads it. A creator grants a folder, file, shared drive or
+agent before anyone can use content through it. A creator grants a folder, file, shared drive or
 Sheet by picking it from what the account can see on the agent's version page —
 one click adds it (a Sheet asks for its tab next), one click removes it; there
 is no per-creator Google sign-in.
@@ -1629,11 +1642,11 @@ uv run python -m agentos.index_knowledge --confirm-gone  # see "A page that cann
 Indexing calls the embeddings endpoint, so it **spends embedding credit**;
 pages and files whose content has not changed since the last run are not
 embedded again. Two agents granted the same page or Drive folder share one run.
-The worker ensures one nightly schedule (03:00 UTC) per granted scope
-automatically, at start-up and on its refresh when a tenant's grants change
+The worker ensures one nightly schedule (03:00 UTC) per wanted scope (D-56)
+automatically, at start-up and on its refresh when a tenant's wanted scopes change
 (D-42); `--schedule` is a manual repair that creates or updates one schedule per
-granted scope, Notion and Drive alike, and deletes the schedules of scopes that
-are no longer granted. Pages removed from the tree or trashed are removed from
+wanted scope, Notion and Drive alike, and deletes the schedules and stored pages
+of scopes that are no longer wanted. Pages removed from the tree or trashed are removed from
 the index on the next run; the Drive walk's rules are in "Drive knowledge"
 above.
 
@@ -1677,6 +1690,10 @@ docker compose exec -T postgres psql -U agentos -d agentos < scripts/migrations/
 ```
 
 ### Keeping the index fresh
+
+Migration `046_knowledge_reads.sql` adds when each agent version last changed and the
+`knowledge_reads` table (content is read when chosen, D-56). Apply it as the owner role before
+starting the new worker and console; it starts no reading of content already stored.
 
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything
@@ -2033,8 +2050,11 @@ cards, the not-set-up reply and the fixed off / unavailable / budget replies car
   that answered; a click naming another tenant's conversation is refused.
 - A 👎 opens a small modal for an optional one-line reason (at most 300 characters). Submitting
   or dismissing keeps the vote; a reason attaches only while the vote is still a 👎.
-- The vote is acknowledged to the voter alone ("Thanks — noted.", an ephemeral message);
-  nothing is posted in the thread. Every click is audited as its own `feedback` event — the vote
+- The vote is acknowledged to the voter alone ("Thanks — noted."). In a direct message the
+  answer itself is updated: the chosen button is highlighted and the line appears under the
+  buttons, both of which stay usable. In a channel, where others see the answer, it is an
+  ephemeral message, which is also the fallback when the update fails. Nothing is posted in
+  the thread. Every click is audited as its own `feedback` event — the vote
   and the agent, never the reason text — and the vote and its event commit in one transaction, so
   a failed audit write leaves no vote behind and the clicker is told to try again.
 - No model call and no connector call: the gateway records the vote in `answer_feedback`
@@ -2133,8 +2153,10 @@ process on its next directory refresh, with no restart.
   agents, and map channels — picked from the channels the app is in — to agents. The same
   rules as the tenant file apply: the default and every mapped agent need a published
   version, and a mapped channel must be in its agent's audience. Audited as
-  `tenant_settings`. A tenant with no default agent sees a "not set up" banner with the
-  steps left (create an agent, publish it, choose it here).
+  `tenant_settings`. The default may also be "Pass questions to the right agent
+  automatically" (the built-in assistant, and the state of a new tenant). A tenant with
+  no published agent sees a "not set up" banner with the steps left (create an agent,
+  publish it).
 - **Approvals.** Each low-risk action the manifests declare (today `add_comment`, a
   comment on an item the requester filed, and `suggest_edit`, a suggested edit to a
   Doc section) with a switch: requester approval (the default) or no approval. With no

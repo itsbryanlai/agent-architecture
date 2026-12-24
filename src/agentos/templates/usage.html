@@ -13,6 +13,7 @@
 {%- endmacro %}
 {% block body %}
 <h1>Usage</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
 {{ budget_alerts(budgets.tenant, "The organisation") }}
 {% for line in budgets.agents %}{{ budget_alerts(line, line.agent_id) }}{% endfor %}
 <form method="get" action="{{ base }}/usage" class="actions">
@@ -66,7 +67,7 @@
 <table>
   <tr><th>Agent</th><th>Team</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Cost</th></tr>
   {% for line in report.by_agent %}
-  <tr><td>{{ line.name }}</td><td>{{ line.team or no_team }}</td>{{ numbers(line.totals) }}</tr>
+  <tr><td>{{ line.name | agent_label }}</td><td>{{ line.team or no_team }}</td>{{ numbers(line.totals) }}</tr>
   {% else %}
   <tr><td colspan="8" class="muted">No usage this month.</td></tr>
   {% endfor %}

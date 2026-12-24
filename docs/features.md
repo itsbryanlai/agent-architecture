@@ -1,0 +1,131 @@
+# Features in v1
+
+Last updated 2026-12-24.
+
+Everything a customer gets in v1, by who uses it. It says what each feature does and where it stops. The code behind each one, and what is only partly built, is in [status.md](status.md); how to set it up is in [setup.md](setup.md).
+
+- [In Slack, for everyone](#in-slack-for-everyone)
+- [What an agent can read](#what-an-agent-can-read)
+- [What an agent can do](#what-an-agent-can-do)
+- [Building an agent, for creators](#building-an-agent-for-creators)
+- [Running it, for admins](#running-it-for-admins)
+- [Security and reliability](#security-and-reliability)
+- [Not in v1](#not-in-v1)
+- [Built but not yet proven live](#built-but-not-yet-proven-live)
+
+## In Slack, for everyone
+
+Employees never open a console. They send the app a direct message, or @mention it in a channel it has been added to.
+
+| Feature | What it does |
+|---|---|
+| Ask a question | The agent answers in the thread from the sources it was given, and lists them as numbered links. |
+| Honest "I don't know" | When its sources don't have the answer, it says so. If it searched but used nothing, it shows what it searched. If a source couldn't be checked, it says that too. |
+| Progress | While it works, the message says what it is doing, such as reading Notion. |
+| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can approve. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both). |
+| Follow-up | After filing a Notion request, the agent watches it and posts in the same thread when it is done. It watches for 30 days by default. |
+| Nudge | If a request hasn't moved for 3 days, the agent offers to nudge the assignee: a comment on the item and a direct message, both shown for approval first. Two nudges per request by default. |
+| "Where is my request?" | Lists the asker's own requests, open ones first, with their status and links. |
+| "My" questions | "My open requests" always means the person asking. The platform supplies who that is, not the AI. |
+| Hand-off | People message one app. Each question goes to the right agent among those they may use, which says it took over. Nobody keeps a list. The thread stays with that agent. |
+| Feedback | 👍 or 👎 on any answer. A 👎 can carry a short reason. A vote can be changed. |
+
+## What an agent can read
+
+A published agent answers only from what its creator gave it and an admin approved, whoever is asking. Content is read as soon as it is chosen, so a draft's test run can use it before approval.
+
+| Source | What it reads | How fresh |
+|---|---|---|
+| Notion pages | A page and everything under it, including database rows | Read when chosen; then nightly, or within about 30 seconds of an edit when the Notion webhook is set up |
+| Notion databases | Searches items, and lists the asker's own | Live |
+| Google Drive | Docs and Slides as text, Sheets as tables: one file, a folder and everything in it, or a whole shared drive | Read when chosen; then nightly |
+
+- Every page or file is checked again before it is cited. One that was deleted, moved out or unshared is left out at once.
+- Other file types, such as PDFs and Word files, are skipped.
+- Notion text nested more than five levels deep is not read.
+
+## What an agent can do
+
+Nothing is on until the creator ticks it, and an admin approves the list when the agent is published.
+
+| Action | Needs | Approval |
+|---|---|---|
+| Create a Notion item | A database given to the agent | Always |
+| Comment on a Notion item | A database given to the agent | By default. An admin can turn it off for comments on the requester's own request |
+| Comment on a Drive file | Commenter access or higher | Always |
+| Add a row to a Sheet | Editor access. The columns are fixed when the agent is published | Always |
+| Create a Doc from a template | A template with `{{blanks}}`, and Content manager access to the shared drive that holds the destination folder | Always |
+| Replace a section of a Doc | Editor access and a section chosen by its heading | Always |
+| Suggest an edit to a section of a Doc | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
+
+- **What was approved is what runs.** If the Doc, the Sheet's columns or the template changed after the card was sent, nothing is written and the agent says why.
+- **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
+- Changes appear under the app's name in Notion and under the agent's Google address in Drive, not under the requester's name.
+- A section can hold text, tables and horizontal lines. One with an image is refused.
+- If a connection is lost after approval, the agent offers the same change again once it is back.
+
+## Building an agent, for creators
+
+A creator is someone an admin has given the creator role. They work in the web console, signed in with Slack.
+
+| Feature | What it does |
+|---|---|
+| Drafts and versions | Changes are made on a draft. The published version stays live, and never changes, until an admin publishes the next one. An older version can be copied into a new draft. |
+| Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. |
+| Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
+| Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
+| Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |
+| Test cases | Questions with an expected result: cites a source, drafts a change, refuses, or hands off. A run writes nothing, posts nothing to Slack and costs at most $0.20. |
+| Feedback page | Unanswered questions, failed replies, declined approvals and 👎 reasons, without names. One click turns a question into a test case. |
+| Nightly access check | If the creator agrees, checks each night that they can still see what they gave the agent. If not, the agent is paused and they are told. |
+
+Creators see only their own agents.
+
+## Running it, for admins
+
+| Feature | What it does |
+|---|---|
+| Install | **Add to Slack** creates the organisation. The person who installs it becomes the first admin. |
+| Connections | Connect Notion or Google Drive with one click each, see whether they work, and reconnect. |
+| Roles | Add admins and creators, change roles, remove people. |
+| Approve and publish | See exactly what a new version adds, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
+| Routing | Questions are passed to the right agent automatically. Optionally choose a default agent instead, or send a channel to a particular agent. |
+| Approval policy | Turn approval off for the two low-risk actions above. |
+| Usage and cost | Tokens and dollars per month by agent, team and model, with a CSV download. Never by person. |
+| Budgets | Monthly limits for the organisation and each agent: a warning from 80%, and the agent stops at 100%. |
+| Switches | Turn off one agent, all agents, a connector or all writes. It applies from the next step, and covers changes that were approved but haven't run. |
+| Audit log | Who asked, which agent, whose access was used, what was read or changed, and who approved. |
+| Health notices | Admins get one direct message when a connection breaks and one when it is back. While it is broken, changes are refused with a plain reason. |
+| Shared-channel guard | If a channel is shared with another company, the agent pauses there until its owner resumes it. |
+
+## Security and reliability
+
+- **The agent has its own access.** It never borrows the access of the person asking.
+- **Organisations are kept apart** in every table by the database itself, not only by the application.
+- **Secrets are encrypted** with a separate key for each organisation, and never shown. The built-in Google connection stores no key per organisation.
+- **People and pages are never identified by the AI.** Who is asking, and what an agent may reach, come from the platform.
+- **The audit log holds no message text,** only references and fingerprints, and rows can't be edited.
+- **Old content is deleted nightly.** Conversations go a year after the last message; tool results and feedback after 90 days. The audit log, usage records and the list of filed requests (title, link and status) are kept.
+- **Work survives restarts.** Approvals and follow-ups can wait for days, through restarts and releases.
+- **Uninstalling stops everything.** The app's Slack access is deleted and pending work is cancelled; reinstalling brings the agents back.
+
+## Not in v1
+
+- Microsoft Teams, Telegram, email or web chat
+- Jira, Confluence, ServiceNow, Google Calendar or custom connectors
+- PDFs and Office files as sources
+- Approval by someone other than the requester, such as a manager
+- Agents that run on a schedule or start by themselves
+- Agents built by every employee
+- Exporting the audit log, or changing how long data is kept, from the console
+- Running it on the customer's own servers
+
+## Built but not yet proven live
+
+These pass automated tests but have not been used with the real services:
+
+- Pausing in a channel shared with another company
+- Installing into a new workspace, uninstalling and reinstalling
+- Two organisations side by side on one deployment
+- The agent as its own Google user in the customer's Workspace, instead of the built-in address
+- A second agent answering while the first is unavailable, and the front door handing a question to a specialist

@@ -1,5 +1,10 @@
 {% extends "base.html" %}
+{% from "macros.html" import person %}
 {% block title %}Audit{% endblock %}
+{# An audit reader needs the exact identity, so the ID is shown beside the name. #}
+{% macro identified(user_id, names) -%}
+{% if user_id in names.users %}{{ names.users[user_id] }} <small class="muted">{{ user_id }}</small>{% else %}{{ person(user_id, names) }}{% endif %}
+{%- endmacro %}
 {% block body %}
 <h1>Audit log</h1>
 <p class="muted">Newest first. Hashes stand for content that is never stored here.</p>
@@ -11,11 +16,11 @@
     <td>{{ e.at | stamp }}</td>
     <td>{{ e.kind }}</td>
     <td>{{ e.outcome }}</td>
-    <td>{{ e.requester_user_id }}</td>
+    <td>{{ identified(e.requester_user_id, ctx.names) }}</td>
     <td>{{ e.identity }}</td>
-    <td>{% if e.agent_id %}{{ e.agent_id }}{% if e.agent_version is not none %} v{{ e.agent_version }}{% endif %}{% endif %}</td>
-    <td>{{ e.approver_user_id or "" }}</td>
-    <td>{{ e.tool or "" }} {{ e.target or "" }}</td>
+    <td>{% if e.agent_id %}{{ e.agent_id | agent_label }}{% if e.agent_version is not none %} v{{ e.agent_version }}{% endif %}{% endif %}</td>
+    <td>{{ identified(e.approver_user_id, ctx.names) }}</td>
+    <td>{{ e.tool or "" }} {{ e.target | agent_label if e.target else "" }}</td>
     <td>{% if e.input_sha256 %}<code title="{{ e.input_sha256 }}">{{ e.input_sha256[:12] }}</code>{% endif %}</td>
     <td>{% if e.output_sha256 %}<code title="{{ e.output_sha256 }}">{{ e.output_sha256[:12] }}</code>{% endif %}</td>
   </tr>

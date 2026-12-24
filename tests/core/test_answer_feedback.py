@@ -186,6 +186,90 @@ async def test_a_click_records_the_signed_voters_vote_and_acknowledges_it(
         assert slack.views() == []
 
 
+DM = "D0123456789"
+
+
+def answer_click(action_id: str, channel: str, message: dict | None = None) -> dict:
+    """A click on a posted answer, carrying the message as Slack sends it in the payload."""
+    payload = click_payload(action_id)
+    if message is None:
+        message = {
+            "ts": ANSWER_TS,
+            "thread_ts": THREAD,
+            "text": "Report it.",
+            "blocks": answer_blocks("Report it.", CONV, ANSWER_TS, "it-helper", 1),
+        }
+    return payload | {"channel": {"id": channel}, "message": message}
+
+
+def shown(blocks: list[dict]) -> tuple[dict, list[str]]:
+    """The style of each vote button, and the context lines under the buttons."""
+    [actions] = [b for b in blocks if b["type"] == "actions"]
+    styles = {e["action_id"]: e.get("style") for e in actions["elements"]}
+    after = blocks[blocks.index(actions) + 1 :]
+    return styles, [e["text"] for b in after if b["type"] == "context" for e in b["elements"]]
+
+
+UP_CHOSEN = {"answer_feedback_up": "primary", "answer_feedback_down": None}
+DOWN_CHOSEN = {"answer_feedback_up": None, "answer_feedback_down": "primary"}
+
+
+@pytest.mark.parametrize(
+    "channel,votes,styles",
+    [
+        (DM, ["up"], UP_CHOSEN),
+        (DM, ["down"], DOWN_CHOSEN),
+        (DM, ["up", "down"], DOWN_CHOSEN),
+        (CHANNEL, ["up"], None),
+    ],
+    ids=["dm thumbs-up", "dm thumbs-down", "dm vote changed", "channel"],
+)
+async def test_a_vote_is_shown_on_a_dm_answer_and_told_privately_in_a_channel(
+    agents, channel, votes, styles
+):
+    """Fails if a DM vote is not highlighted on the answer with one thanks line (or is also
+    sent as an ephemeral, or changes the answer), or a channel answer shows one person's vote."""
+    client, sec, _, _, slack = feedback_gateway(agents)
+
+    message = None
+    for vote in votes:
+        payload = answer_click(f"answer_feedback_{vote}", channel, message)
+        assert post_interaction(client, sec, payload).status_code == 200
+        if slack.updates():
+            last = slack.updates()[-1]
+            message = payload["message"] | {"text": last["text"], "blocks": last["blocks"]}
+
+    if styles is None:
+        assert slack.updates() == []
+        [thanks] = slack.ephemerals()
+        assert (thanks["user_id"], thanks["text"], thanks["channel"]) == (ALICE, THANKS, channel)
+        return
+    assert slack.ephemerals() == []
+    update = slack.updates()[-1]
+    assert (update["channel"], update["ts"], update["text"]) == (DM, ANSWER_TS, "Report it.")
+    original = answer_blocks("Report it.", CONV, ANSWER_TS, "it-helper", 1)
+    assert update["blocks"][:-2] == original[:-1]
+    assert shown(update["blocks"]) == (styles, [THANKS])
+
+
+@pytest.mark.parametrize("cause", ["update refused", "no blocks in the payload"])
+async def test_a_dm_vote_that_cannot_be_shown_on_the_answer_is_still_acknowledged(agents, cause):
+    """Fails if a DM click whose answer cannot be updated loses the vote, fails the click or
+    leaves the voter without the ephemeral thanks."""
+    client, sec, store, _, slack = feedback_gateway(agents)
+    payload = answer_click("answer_feedback_up", DM)
+    if cause == "update refused":
+        slack.fail_next_update(RuntimeError("cant_update_message"))
+    else:
+        del payload["message"]["blocks"]
+
+    assert post_interaction(client, sec, payload).status_code == 200
+
+    assert (await store.get(TENANT, CONV, ANSWER_TS, ALICE)).vote == "up"
+    assert slack.updates() == []
+    assert [t["text"] for t in slack.ephemerals()] == [THANKS]
+
+
 class TickingClock:
     """A clock that advances one second per read, so each click gets its own vote time."""
 

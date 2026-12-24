@@ -1,11 +1,11 @@
 {% extends "base.html" %}
-{% from "macros.html" import post_button %}
+{% from "macros.html" import post_button, person %}
 {% block title %}Switches{% endblock %}
-{% macro row(line, label, what) %}
+{% macro row(line, label, what, names) %}
   <tr>
     <td>{{ label }}</td>
     <td>{% if line.off %}<span class="error">Off</span>{% else %}On{% endif %}</td>
-    <td class="muted">{% if line.off %}turned off by {{ line.switch.turned_off_by }}, {{ line.switch.turned_off_at | stamp }}{% else %}{{ what }}{% endif %}</td>
+    <td class="muted">{% if line.off %}turned off by {{ person(line.switch.turned_off_by, names) }}, {{ line.switch.turned_off_at | stamp }}{% else %}{{ what }}{% endif %}</td>
     <td>
       {% if line.off %}
       {{ post_button(base ~ "/switches/on", ctx.csrf, "Turn on", {"scope": line.scope, "target": line.target, "request_id": new_token()}) }}
@@ -29,9 +29,9 @@
 <h2>The whole organisation</h2>
 <table>
   <tr><th>Switch</th><th>State</th><th></th><th></th></tr>
-  {{ row(view.all_agents, "All agents", "Every agent answers.") }}
-  {{ row(view.writes, "All writes", "Agents may draft, and approved writes run.") }}
-  {% for c in view.connectors %}{{ row(c, "Connector: " ~ c.target, "Tool calls, search and indexing run.") }}{% endfor %}
+  {{ row(view.all_agents, "All agents", "Every agent answers.", ctx.names) }}
+  {{ row(view.writes, "All writes", "Agents may draft, and approved writes run.", ctx.names) }}
+  {% for c in view.connectors %}{{ row(c, "Connector: " ~ c.target, "Tool calls, search and indexing run.", ctx.names) }}{% endfor %}
 </table>
 <p class="muted">All agents: every agent replies that it is turned off, and no model is called. All writes: drafting still works, but Submit is refused and an approved write that has not run is refused too. Connector: tool calls return an error, search is refused, and indexing and follow-up polling wait.</p>
 
@@ -41,7 +41,7 @@
   {% for line in view.agents %}
   {% if view.stopped_by.get(line.target) == "all_agents" and not line.off %}
   <tr><td>{{ line.target }}</td><td><span class="error">Off</span></td><td class="muted">all agents are turned off</td><td>{{ post_button(base ~ "/switches/off", ctx.csrf, "Turn off", {"scope": line.scope, "target": line.target, "request_id": new_token()}) }}</td></tr>
-  {% else %}{{ row(line, line.target, "Answering.") }}{% endif %}
+  {% else %}{{ row(line, line.target, "Answering.", ctx.names) }}{% endif %}
   {% else %}
   <tr><td colspan="4" class="muted">No agents.</td></tr>
   {% endfor %}

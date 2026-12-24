@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from agentos.config import AgentVersion, effective_actions
-from agentos.connectors.manifest import selectable_actions
+from agentos.connectors.manifest import request_list_actions, selectable_actions
 from agentos.connectors.registry import held_grant_kinds
 
 
@@ -41,6 +41,22 @@ def action_sections(agent: AgentVersion) -> list[ActionSection]:
         ActionSection(service, [ActionRow(s.name, s.label, s.name in chosen) for s in specs])
         for service, specs in selectable_actions().items()
     ]
+
+
+# What an agent with a request list is for: filing a request and finding the ones there.
+_LIST_DEFAULTS = ("create_item", "search_items")
+
+
+def list_action_rows(agent: AgentVersion, chosen: list[str] | None = None) -> list[ActionRow]:
+    """The actions to offer where a person adds or creates a request list, without those the
+    version has. ``chosen`` is what they ticked so far; None ticks the first two."""
+    ticked = _LIST_DEFAULTS if chosen is None else chosen
+    offered = set(request_list_actions()) - effective_actions(agent)
+    rows = [row for section in action_sections(agent) for row in section.rows]
+    return sorted(
+        (ActionRow(r.name, r.label, r.name in ticked) for r in rows if r.name in offered),
+        key=lambda r: _LIST_DEFAULTS.index(r.name) if r.name in _LIST_DEFAULTS else 9,
+    )
 
 
 def action_hints(agent: AgentVersion) -> list[ActionHint]:

@@ -43,6 +43,11 @@ class PickRecord:
     kind: str
     picked_by: str
     picked_at: datetime
+    # Who chose it before ``picked_by``, the last one to.
+    earlier_pickers: tuple[str, ...] = ()
+
+    def chosen_by(self, user_id: str) -> bool:
+        return user_id == self.picked_by or user_id in self.earlier_pickers
 
 
 class GrantPickStore(Protocol):
@@ -56,7 +61,7 @@ class GrantPickStore(Protocol):
         conn: Any = None,
     ) -> None:
         """Remember that ``picked_by`` chose these objects for the agent. Choosing one again
-        refreshes who and when."""
+        refreshes who and when, and keeps who chose it before."""
         ...
 
     async def for_agent(
@@ -77,8 +82,11 @@ class InMemoryGrantPickStore:
     async def record(self, tenant_id, agent_id, objects, picked_by, at, conn=None) -> None:
         for obj in objects:
             key = normalize_id(obj.id)
+            held = self._rows.get((tenant_id, agent_id, key))
+            before = () if held is None else (*held.earlier_pickers, held.picked_by)
+            earlier = tuple(p for p in dict.fromkeys(before) if p != picked_by)
             self._rows[(tenant_id, agent_id, key)] = PickRecord(
-                tenant_id, agent_id, key, obj.kind, picked_by, at
+                tenant_id, agent_id, key, obj.kind, picked_by, at, earlier
             )
 
     async def for_agent(self, tenant_id, agent_id, conn=None) -> dict[str, PickRecord]:
@@ -116,7 +124,11 @@ class PostgresGrantPickStore:
                     VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, agent_id, notion_id)
                     DO UPDATE SET kind = EXCLUDED.kind, picked_by = EXCLUDED.picked_by,
-                                  picked_at = EXCLUDED.picked_at
+                                  picked_at = EXCLUDED.picked_at,
+                                  earlier_pickers = array_remove(
+                                    array_remove(grant_picks.earlier_pickers, grant_picks.picked_by)
+                                      || grant_picks.picked_by,
+                                    EXCLUDED.picked_by)
                     """,
                     (tenant_id, agent_id, normalize_id(obj.id), obj.kind, picked_by, at),
                 )
@@ -125,13 +137,13 @@ class PostgresGrantPickStore:
         async with joined_transaction(self._pool, tenant_id, conn) as joined:
             cur = await joined.execute(
                 """
-                SELECT tenant_id, agent_id, notion_id, kind, picked_by, picked_at
+                SELECT tenant_id, agent_id, notion_id, kind, picked_by, picked_at, earlier_pickers
                 FROM grant_picks WHERE tenant_id = %s AND agent_id = %s
                 """,
                 (tenant_id, agent_id),
             )
             rows = await cur.fetchall()
-        return {row[2]: PickRecord(*row) for row in rows}
+        return {row[2]: PickRecord(*row[:6], tuple(row[6])) for row in rows}
 
     async def for_tenant(self, tenant_id) -> dict[str, set[str]]:
         async with joined_transaction(self._pool, tenant_id, None) as joined:

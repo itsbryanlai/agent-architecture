@@ -418,7 +418,7 @@ def picks(store_pool):
 async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refreshes_it(
     picks, tenant: str, other_tenant: str
 ):
-    """Fails if a repeated pick adds a second row, keeps the first chooser, or shows another agent's or tenant's pick."""
+    """Fails if a repeated pick adds a second row, forgets who chose it first, or shows another agent's or tenant's pick."""
     dashed = "11111111-2222-3333-4444-555555555555"
     plain = dashed.replace("-", "")
     await picks.record(tenant, "aa", [PickedObject(dashed, "database")], "U1", NOW)
@@ -431,6 +431,7 @@ async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refr
     assert list(mine) == [plain]
     assert (mine[plain].kind, mine[plain].picked_by) == ("database", "U2")
     assert mine[plain].picked_at == NOW + timedelta(days=1)
+    assert [mine[plain].chosen_by(user) for user in ("U1", "U2", "U3")] == [True, True, False]
     assert await picks.for_agent(tenant, "bb") == {}
     assert await picks.for_agent(other_tenant, "aa") == {}
     assert await picks.for_tenant(tenant) == {"aa": {plain}}

@@ -14,6 +14,7 @@ from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
 from agentos.control import ControlPlane
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.grant_checker import NotionGrantChecker
+from agentos.grant_picks import PickedObject, PostgresGrantPickStore
 from agentos.members import PostgresMemberStore
 from agentos.switches import PostgresSwitchStore
 from agentos.unit_of_work import PostgresUnitOfWork
@@ -38,6 +39,7 @@ def drive_plane(pool, tenant: str) -> tuple[ControlPlane, FakeGoogleAccounts]:
         unit_of_work=PostgresUnitOfWork(pool),
         drive=InMemoryDriveConnectionStore(),
         google=google,
+        grant_picks=PostgresGrantPickStore(pool),
     )
     return plane, google
 
@@ -108,6 +110,42 @@ async def test_the_second_of_two_changes_at_once_is_refused_and_the_first_is_kep
     assert {g.id: g.columns for g in now.agent().grants.drive} == grants
     frozen = canonical_sha256(now.definition) if status == "pending" else None
     assert now.definition_sha256 == frozen
+
+
+HANDBOOK = PickedObject("cccccccc000000000000000000000001", "page", "Handbook")
+RULES = PickedObject("cccccccc000000000000000000000002", "page", "Rules")
+
+
+@pytest.mark.parametrize(
+    ("first", "granted", "picked"),
+    [("choose", ["Rules", "Handbook"], {RULES.id, HANDBOOK.id}), ("submit", [], set())],
+    ids=["another page chosen", "submitted"],
+)
+async def test_a_chosen_page_and_its_pick_land_together_after_what_came_first(
+    pool, tenant, first, granted, picked
+):
+    """Fails if one of two people choosing pages at once loses theirs, or a choice the draft
+    refuses still leaves its pick."""
+    plane, _ = drive_plane(pool, tenant)
+    await plane.invite_member(tenant, ROOT, "U_SECOND", "admin")
+    block = helper_block()
+    block["grants"]["notion"] = {"databases": [], "pages": []}
+    await plane.add_agent(tenant, ROOT, "it-helper", block)
+    calls = {
+        "choose": lambda: plane.choose_notion(tenant, "U_SECOND", "it-helper", 1, [RULES]),
+        "submit": lambda: plane.submit_version(tenant, ROOT, "it-helper", 1),
+    }
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        earlier = asyncio.create_task(calls[first]())
+        await queued(conn, 1)
+        later = asyncio.create_task(plane.choose_notion(tenant, ROOT, "it-helper", 1, [HANDBOOK]))
+        await queued(conn, 2)
+    _, outcome = await asyncio.gather(earlier, later, return_exceptions=True)
+
+    assert isinstance(outcome, WaitingForApproval) == (first == "submit")
+    now = await plane.get_version(tenant, ROOT, "it-helper", 1)
+    assert [g.name for g in now.agent().grants.notion_pages] == granted
+    assert set(await PostgresGrantPickStore(pool).for_agent(tenant, "it-helper")) == picked
 
 
 async def test_opening_a_draft_needs_one_connection(db: TestDatabase, tenant):

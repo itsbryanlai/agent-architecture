@@ -33,12 +33,13 @@ from urllib.parse import parse_qs, quote, urlencode
 import yaml
 from fastapi import FastAPI
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from markupsafe import Markup, escape
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
 from agentos.access_diff import WideningNotAcknowledged
-from agentos.actions_view import action_hints, action_sections
+from agentos.actions_view import action_hints, action_sections, list_action_rows
 from agentos.activity_view import (
     CONNECTOR_NAMES,
     Namer,
@@ -90,6 +91,7 @@ from agentos.google_signin import (
 )
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
+from agentos.hidden_text import has_hidden, mark_hidden
 from agentos.members import (
     ADMIN,
     CREATOR,
@@ -107,7 +109,16 @@ from agentos.notion_picker import (
 from agentos.notion_picker import (
     authorize_url as notion_authorize_url,
 )
+from agentos.request_lists import (
+    NO_COLUMN,
+    TITLE_MAX,
+    Answers,
+    ListPlan,
+    RequestListRefused,
+    mapping_words,
+)
 from agentos.sessions import SESSION_LIFETIME, session_hash
+from agentos.setup_tools import SetupTools
 from agentos.slack_directory import search_key
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
@@ -146,6 +157,9 @@ log = logging.getLogger("agentos.web_ui")
 
 CONSOLE_FORM_PREFIXES = ("/ui/", "/logout")
 MAX_FORM_BYTES = 256 * 1024
+# A repeated row (route_<channel>=<agent>&) is 16 bytes or more, so this bound does not
+# cut off a form that fits the size limit, and it caps the parsing work on the event loop.
+MAX_FORM_FIELDS = MAX_FORM_BYTES // 16
 AUDIT_PAGE = 50
 # How many people or agents a page lists before it offers the next ones.
 LIST_PAGE = 20
@@ -175,7 +189,11 @@ NOTICES = {
     "withdrawn": "Withdrawn; the version is a draft again.",
     "rejected": "Rejected; the version is a draft again.",
     "published": "Published.",
-    "picked": "Recorded. The objects you chose can now be granted in the definition.",
+    "picked": "Added to this draft.",
+    "actions-added": "This draft already had what you chose. The actions you ticked were added.",
+    "already-there": "This draft already has what you chose. Nothing changed.",
+    "list-created": "Your request list is in Notion, and this draft uses it.",
+    "grant-removed": "Removed from this draft. Nothing changed in Notion.",
     "consent-revoked": "Your Notion sign-in is no longer kept. The nightly check will show "
     "your grants as cannot verify.",
     "resumed": "Resumed; the agent answers in that channel again.",
@@ -260,6 +278,17 @@ def _ago(then: datetime, now: datetime) -> str:
 
 
 _env.filters["stamp"] = _stamp
+
+
+def _reveal(value: Any) -> Markup:
+    """Text someone else wrote, escaped, with hidden characters set apart as their codes."""
+    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1")
+    # No NUL or SOH is left in the text itself: both are hidden characters.
+    marked = str(escape(text)).replace("\0", '<mark title="hidden characters">')
+    return Markup(marked.replace("\1", "</mark>"))
+
+
+_env.filters["reveal"] = _reveal
 _env.filters["agent_label"] = lambda agent_id: (
     ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
 )
@@ -346,9 +375,69 @@ def grant_rows(agent, review, creator_access=None) -> list[dict[str, Any]]:
                 "pick": picks.get(key),
                 "live": live.get(key),
                 "access": access.get(key),
+                "words": mapping_words(
+                    grant.status_prop,
+                    grant.done_values,
+                    grant.requested_by_prop,
+                    grant.assignee_prop,
+                )
+                if kind == "database"
+                else [],
             }
         )
     return rows
+
+
+# Reading one list takes a few Notion requests, so a page sets up this many at a time.
+LISTS_AT_ONCE = 5
+_LIST_ROLES = ("status", "requested_by", "assignee")
+_NONE = "none"  # the form's "None of these"; a column's name is sent after "="
+
+
+@dataclass
+class ListSetup:
+    """One chosen Notion list on its way into the draft, as the page shows it."""
+
+    database: str
+    title: str
+    plan: ListPlan | None = None
+    error: str | None = None
+    # The form fields already answered, carried by the next form.
+    answered: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _list_answers(ctx: Ctx) -> dict[str, str | list[str]]:
+    """What a list's form says about its columns. A question left open is left out."""
+    answers: dict[str, str | list[str]] = {}
+    for role in _LIST_ROLES:
+        value = ctx.get(f"role_{role}")
+        if value:
+            answers[role] = NO_COLUMN if value == _NONE else value.removeprefix("=")
+    if finished := ctx.getlist("finished"):
+        answers["finished"] = finished
+    return answers
+
+
+def _answer_fields(answers: Answers) -> list[tuple[str, str, str]]:
+    """The form fields that say ``answers`` again: the role, the field and its value."""
+    fields = []
+    for role in _LIST_ROLES:
+        if role in answers:
+            value = f"={answers[role]}" if answers[role] else _NONE
+            fields.append((role, f"role_{role}", value))
+    return fields + [("finished", "finished", value) for value in answers.get("finished", ())]
+
+
+def _list_actions(request: Request, ctx: Ctx) -> list[str] | None:
+    """The actions ticked for a list so far, or None before the person was asked."""
+    if request.method == "GET":
+        carried = request.query_params.get("actions")
+        return None if carried is None else _ids(carried)
+    return ctx.getlist("action") if ctx.get("list_actions") == "yes" else None
+
+
+def _ids(raw: str) -> list[str]:
+    return [part for part in raw.split(",") if part]
 
 
 # --- one request -----------------------------------------------------------------------
@@ -469,6 +558,13 @@ def _bad_ids(*values: str) -> bool:
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+# Each picked Sheet costs one Sheets API read on the tab page and one on saving it, and Google
+# allows about 60 reads a minute per account: 20 keeps one round under that.
+MAX_SHEETS_PER_PICK = 20
+_TOO_MANY_SHEETS = (
+    f"Pick at most {MAX_SHEETS_PER_PICK} Sheets at a time. Nothing was added. Pick fewer, "
+    "add them, then choose from Google Drive again for the rest."
+)
 _NOT_A_DRIVE_ID = "That is not an item from the Drive list. Choose from Google Drive again."
 
 
@@ -542,7 +638,10 @@ class WebUI:
         self.route("POST", version + "/pick/start", self.pick_start)
         self.route("GET", version + "/pick", self.pick_page)
         self.route("POST", version + "/pick/choose", self.pick_choose)
+        self.route("POST", version + "/pick/list", self.pick_list)
+        self.route("POST", version + "/pick/create", self.pick_create)
         self.route("POST", version + "/pick/revoke", self.pick_revoke)
+        self.route("POST", version + "/notion/remove", self.notion_remove)
         self.route("GET", version + "/drive/pick", self.drive_pick_page)
         self.route("POST", version + "/drive/pick/choose", self.drive_pick_choose)
         self.route("GET", version + "/drive/pick/tabs", self.drive_tab_page)
@@ -675,7 +774,7 @@ class WebUI:
         if len(body) > MAX_FORM_BYTES:
             return _message("Too large", "That form is too large.", 413, ctx)
         try:
-            parsed = parse_qs(body.decode(), keep_blank_values=True, max_num_fields=50)
+            parsed = parse_qs(body.decode(), keep_blank_values=True, max_num_fields=MAX_FORM_FIELDS)
         except ValueError:
             return _message("Bad request", "That form could not be read.", 400, ctx)
         fields = Form({name: values[0] for name, values in parsed.items()})
@@ -1235,6 +1334,17 @@ class WebUI:
         if notice is None and request.query_params.get("done") == ALREADY_OPEN:
             who = ctx.names.users.get(record.created_by, record.created_by)
             notice = f"There is already an open change, started by {who}."
+        # Lists this person chose that the draft does not use, such as one left half set up.
+        unused_lists = []
+        if picker is not None and editor and review and record.status == DRAFT:
+            held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
+            unused_lists = [
+                pick.notion_id
+                for pick in review.picks.values()
+                if pick.kind == "database"
+                and pick.chosen_by(ctx.user_id)
+                and pick.notion_id not in held
+            ]
         sections = action_sections(record.agent())
         ticked = None
         if actions is not None and record.status != DRAFT:
@@ -1253,6 +1363,7 @@ class WebUI:
             audience=audience,
             review=review,
             grant_rows=grant_rows(record.agent(), review, creator_access),
+            unused_lists=unused_lists,
             drive_grants=record.agent().grants.drive,
             action_sections=sections,
             ticked=ticked,
@@ -1277,6 +1388,11 @@ class WebUI:
             typed=text,
             definition_base=record.base_sha256 if text is None else typed_base,
             stale=stale,
+            instructions=record.agent().system_prompt,
+            hidden_instructions=has_hidden(record.agent().system_prompt),
+            hidden_labels=has_hidden(
+                {k: v for k, v in record.definition.items() if k != "system_prompt"}
+            ),
             editor=editor,
             is_draft=record.status == "draft",
             is_pending=record.status == PENDING,
@@ -1572,40 +1688,222 @@ class WebUI:
             f"/ui/{flow.tenant_id}/agents/{quote(flow.agent_id, safe='')}/versions/{flow.version}"
         )
 
-    async def pick_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
+    def tools(self, ctx: Ctx) -> SetupTools:
+        return SetupTools(ctx.plane, ctx.tenant_id, ctx.user_id)
+
+    def picked_listing(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """What this person's own Notion listed, or None when it is gone."""
         picker = self.deps.picker
         flow = self.picker_flow(request, ctx, agent_id, version)
-        objects = None if picker is None else picker.sessions.listing(flow, ctx.now)
+        return None if picker is None else picker.sessions.listing(flow, ctx.now)
+
+    def drop_listing(self, request: Request, ctx: Ctx, agent_id: str, version: int) -> None:
+        self.deps.picker.sessions.drop(self.picker_flow(request, ctx, agent_id, version))
+
+    def listing_gone(self, ctx: Ctx, agent_id: str, version: int) -> Response:
+        return _message(
+            "Choose again",
+            "Your list from Notion has expired. Choose from Notion again.",
+            409,
+            ctx,
+            back=self.version_url(ctx, agent_id, version),
+        )
+
+    async def pick_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
+        waiting = _ids(request.query_params.get("list", ""))
+        if waiting:
+            return await self.lists_page(request, ctx, agent_id, version, waiting)
+        return await self.choose_page(request, ctx, agent_id, version)
+
+    async def choose_page(
+        self,
+        request: Request,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        status: int = 200,
+        error: str | None = None,
+    ) -> Response:
+        """The person's own listing, to choose from or to put a new list under. After a
+        refusal it gives back what the new list's form held."""
+        return await self._pick_html(
+            request,
+            ctx,
+            agent_id,
+            version,
+            status,
+            error=error,
+            objects=self.picked_listing(request, ctx, agent_id, version),
+        )
+
+    async def _pick_html(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, status: int, **values
+    ) -> Response:
+        draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        ticked = _list_actions(request, ctx)
+        shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
         return _page(
             "pick.html",
+            status,
             ctx=ctx,
-            objects=objects,
+            title_max=TITLE_MAX,
+            list_actions=[] if draft is None else list_action_rows(draft.agent(), ticked),
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
             version_url=self.version_url(ctx, agent_id, version),
+            **shown,
+        )
+
+    def lists_url(
+        self,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        waiting: list[str],
+        actions: list[str] | None,
+        done: str = "picked",
+    ) -> str:
+        """Where to go on: the lists still to set up, with the actions ticked for them, or the
+        version, saying what was ``done``, when there are none."""
+        if not waiting:
+            return self.version_url(ctx, agent_id, version, done)
+        ticked = {} if actions is None else {"actions": ",".join(actions)}
+        query = urlencode({"list": ",".join(waiting), **ticked})
+        return f"{self.version_url(ctx, agent_id, version)}/pick?{query}"
+
+    async def lists_page(
+        self,
+        request: Request,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        waiting: list[str],
+        shown: ListSetup | None = None,
+        status: int = 200,
+    ) -> Response:
+        """The chosen lists that need an answer or a column first. ``shown`` is the one a
+        form was just sent for; without it the first of ``waiting`` are read from Notion."""
+        listing = self.picked_listing(request, ctx, agent_id, version) or []
+        titles = {normalize_id(o.id): o.title for o in listing}
+        setups = [] if shown is None else [shown]
+        if shown is None:
+            for database in waiting[:LISTS_AT_ONCE]:
+                setup = ListSetup(database, "")
+                try:
+                    setup.plan = await self.tools(ctx).read_request_list(
+                        agent_id, version, database
+                    )
+                except (RequestListRefused, GrantCheckUnavailable) as err:
+                    setup.error = str(err)
+                setups.append(setup)
+        for setup in setups:
+            named = setup.plan.title if setup.plan else titles.get(normalize_id(setup.database))
+            setup.title = named or "The list you chose"
+        return await self._pick_html(
+            request, ctx, agent_id, version, status, setups=setups, waiting=waiting
         )
 
     async def pick_choose(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        picker = self.deps.picker
-        flow = self.picker_flow(request, ctx, agent_id, version)
-        objects = None if picker is None else picker.sessions.listing(flow, ctx.now)
+        """Give the draft what was ticked: pages at once, and each list whose columns are
+        clear. The other lists are asked about next."""
+        objects = self.picked_listing(request, ctx, agent_id, version)
         if objects is None:
-            return _message(
-                "Choose again",
-                "Your list from Notion has expired. Choose from Notion again.",
-                409,
-                ctx,
-                back=self.version_url(ctx, agent_id, version),
-            )
+            return self.listing_gone(ctx, agent_id, version)
         # Only a position in the listing the creator's own token produced can be chosen.
         chosen = [obj for i, obj in enumerate(objects) if ctx.get(f"pick_{i}") == "yes"]
-        await ctx.plane.record_grant_picks(
-            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx)
+        if not chosen:
+            await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
+            return await self.choose_page(
+                request, ctx, agent_id, version, 422, "Tick at least one page or list."
+            )
+        tools, form, actions = self.tools(ctx), _form_request_id(ctx), _list_actions(request, ctx)
+        before = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        record = await tools.choose_content(agent_id, version, chosen, form)
+        held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
+        databases = [o.id for o in chosen if o.kind == "database"]
+        # A list the draft has only gets the ticked actions, which reads nothing from Notion.
+        known = [d for d in databases if normalize_id(d) in held]
+        lists = [d for d in databases if normalize_id(d) not in held]
+        waiting = []
+        for database in known + lists[:LISTS_AT_ONCE]:
+            try:
+                plan = await tools.use_request_list(
+                    agent_id, version, database, request_id=form, actions=actions or ()
+                )
+            except (RequestListRefused, GrantCheckUnavailable):
+                waiting.append(database)  # its page reads it again and says why
+                continue
+            if not plan.in_use:
+                waiting.append(database)
+        waiting += lists[LISTS_AT_ONCE:]
+        done = "picked"
+        if not waiting:
+            self.drop_listing(request, ctx, agent_id, version)
+            after = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if after.definition == before.definition:
+                done = "already-there"
+            elif after.agent().grants == before.agent().grants:
+                done = "actions-added"
+        return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions, done))
+
+    async def pick_list(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """One list's form: the answers, or the yes to its missing columns."""
+        database, answers = ctx.get("database"), _list_answers(ctx)
+        waiting = [d for d in _ids(ctx.get("waiting")) if d != database]
+        setup, actions = ListSetup(database, ""), _list_actions(request, ctx)
+        status = 200
+        try:
+            if ctx.get("add") == "yes":
+                answers = await self.tools(ctx).add_missing_columns(
+                    agent_id, version, database, ctx.getlist("column"), answers
+                )
+            setup.plan = await self.tools(ctx).use_request_list(
+                agent_id, version, database, answers, _form_request_id(ctx), actions or ()
+            )
+        except (RequestListRefused, GrantCheckUnavailable) as err:
+            setup.error, status = str(err), page_status(status_of(err) or 409)
+        if setup.plan is not None:
+            if setup.plan.in_use:
+                return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions))
+            asked = {q.role for q in setup.plan.questions}
+            setup.answered = [
+                (name, value) for role, name, value in _answer_fields(answers) if role not in asked
+            ]
+        return await self.lists_page(request, ctx, agent_id, version, waiting, setup, status)
+
+    async def pick_create(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Create a request list for me: a new Notion list under a page of the person's own."""
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
+        objects = self.picked_listing(request, ctx, agent_id, version)
+        if objects is None:
+            return self.listing_gone(ctx, agent_id, version)
+        page = next(
+            (o for i, o in enumerate(objects) if o.kind == "page" and ctx.get("page") == str(i)),
+            None,
         )
-        picker.sessions.drop(flow)
-        return _redirect(self.version_url(ctx, agent_id, version, "picked"))
+        tools, form, actions = self.tools(ctx), _form_request_id(ctx), _list_actions(request, ctx)
+        try:
+            if page is None:
+                raise RequestListRefused("Choose the page to put the list under.")
+            await tools.choose_parent_page(agent_id, version, page, form)
+            plan = await tools.create_request_list(
+                agent_id, version, page.id, ctx.get("title"), form, actions or ()
+            )
+        except (RequestListRefused, GrantCheckUnavailable) as err:
+            status = page_status(status_of(err) or 409)
+            return await self.choose_page(request, ctx, agent_id, version, status, str(err))
+        if not plan.in_use:
+            return _redirect(self.lists_url(ctx, agent_id, version, [plan.database], actions))
+        self.drop_listing(request, ctx, agent_id, version)
+        return _redirect(self.version_url(ctx, agent_id, version, "list-created"))
+
+    async def notion_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        await self.tools(ctx).remove_content(
+            agent_id, version, "notion", ctx.get("grant_id"), _form_request_id(ctx)
+        )
+        return _redirect(self.version_url(ctx, agent_id, version, "grant-removed"))
 
     async def pick_revoke(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """Stop keeping the signed-in creator's Notion sign-in; the token is deleted."""
@@ -1686,6 +1984,7 @@ class WebUI:
             folder=folder,
             location=location,
             page_url=f"{back}/drive/pick",
+            max_sheets=MAX_SHEETS_PER_PICK,
             base_sha256=base,
             extra=f"&base_sha256={base}",
             agent_id=agent_id,
@@ -1710,6 +2009,9 @@ class WebUI:
         chosen = [item for item in listing.items if item.id in ticked]
         sheets = [item for item in chosen if item.kind == "sheet"]
         others = [item for item in chosen if item.kind != "sheet"]
+        if len(sheets) > MAX_SHEETS_PER_PICK:
+            query = urlencode([("folder", folder), ("base_sha256", base)])
+            return self._choose_again(ctx, f"{back}/drive/pick?{query}", _TOO_MANY_SHEETS)
         if others:
             await ctx.plane.add_drive_grants(
                 ctx.tenant_id, ctx.user_id, agent_id, version, others, _form_request_id(ctx), base
@@ -1731,6 +2033,8 @@ class WebUI:
         wanted = request.query_params.getlist("sheet")
         if _bad_ids(folder, *wanted):
             return self._choose_again(ctx, back)
+        if len(wanted) > MAX_SHEETS_PER_PICK:
+            return self._choose_again(ctx, back, _TOO_MANY_SHEETS)
         try:
             listing = await ctx.plane.drive_picker_listing(ctx.tenant_id, ctx.principal, folder)
             sheets = []
@@ -1771,6 +2075,12 @@ class WebUI:
             sheet_ids.append(sheet_id)
         if _bad_ids(folder, *sheet_ids):
             return self._choose_again(ctx, back)
+        if len(sheet_ids) > MAX_SHEETS_PER_PICK:
+            return self._choose_again(ctx, back, _TOO_MANY_SHEETS)
+        if len(set(sheet_ids)) != len(sheet_ids):
+            return self._choose_again(
+                ctx, back, "A Sheet is listed twice. Choose from Google Drive again."
+            )
         try:
             listing = await ctx.plane.drive_picker_listing(ctx.tenant_id, ctx.principal, folder)
         except GoogleError as err:

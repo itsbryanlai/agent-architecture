@@ -35,6 +35,9 @@ In the Notion integration's settings, enable the **Read comments** and
 **Insert comments** capabilities (both are off by default). The agent needs
 them to comment on items.
 
+Creators don't need the following: a list chosen with **Choose from Notion** gets its
+property IDs from the console. It is for a grant written by hand in the YAML file.
+
 After the wizard and the import, with `NOTION_TOKEN` exported, check the Notion grant
 of the agent's draft and get the stable property IDs (paste the `property_ids` block into
 the definition before publishing; the worker will not start on a published agent without it):
@@ -1722,6 +1725,10 @@ Migration `047_draft_changed_by.sql` adds who last changed each agent version (D
 as the owner role before starting the new console; it changes no existing row, and the previous
 release keeps working beside it.
 
+Migration `049_earlier_pickers.sql` keeps everyone who chose a Notion page or list for an agent,
+not only the last (D-60). Apply it as the owner role before starting the new worker and console;
+the previous release keeps working beside it.
+
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything
 the webhook misses.
@@ -2145,12 +2152,15 @@ a message naming the variable, until Notion is connected. The console also serve
 public "Add to Slack" page when the install is configured — see
 [Slack OAuth install](#slack-oauth-install-pilot).
 
-**Choose from Notion (optional).** A creator may grant only what their own Notion account
-can see. With the picker on, "Choose from Notion" on a draft signs the creator in to
-Notion, lists what their token can search, and records their picks (migration `020`; a new
-install gets the table from `scripts/init_db.sql`). Submit then refuses a grant that is new
-since the published version and was not picked. The creator's Notion token is used once to
-list and is never stored.
+**Choose from Notion (optional).** A creator may grant only what their own Notion
+account can see. With the picker on, "Choose from Notion" on a draft signs the creator
+in to Notion, lists what their token can search, records their picks (migrations `020` and
+`049`; a new install gets the table from `scripts/init_db.sql`) and adds them to the draft. A
+page is granted at once; a database is set up as a request list, with questions only
+where its columns are unclear (D-60). Adding a missing column or creating a list uses
+the workspace's connection, which needs the **Insert content** and **Update content**
+capabilities. Submit then refuses a grant that is new since the published version and
+was not picked. The creator's Notion token is used once to list and is never stored.
 
 1. In Notion (notion.so/profile/integrations), create a **public** integration. Under
    OAuth Domain & URIs add the redirect URI `<AGENTOS_CONSOLE_URL>/auth/notion/callback`.

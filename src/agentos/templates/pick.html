@@ -1,6 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Choose from Notion{% endblock %}
 {% block body %}
+{% macro actions_for_lists() %}
+{% if list_actions %}
+  <fieldset><legend>What this agent may do with a list</legend>
+    <input type="hidden" name="list_actions" value="yes">
+    {% for a in list_actions %}<div><label><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}> {{ a.label }}</label></div>{% endfor %}
+  </fieldset>
+{% endif %}
+{% endmacro %}
 <p><a href="{{ version_url }}">{{ agent_id }} version {{ version }}</a></p>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% if setups is not none %}
@@ -35,6 +43,7 @@
   </select></label></p>
   {% endif %}
   {% endfor %}
+  {{ actions_for_lists() }}
   {% if s.plan.questions %}
   <p><button type="submit">Continue</button></p>
   {% elif s.plan.missing %}
@@ -69,6 +78,7 @@
     <tr><td><input type="checkbox" name="pick_{{ loop.index0 }}" value="yes" aria-label="{{ o.title or "(untitled)" }}"></td><td>{{ o.title or "(untitled)" }}</td><td>{{ "list" if o.kind == "database" else "page" }}</td></tr>
     {% endfor %}
   </table>
+  {% if objects | selectattr("kind", "equalto", "database") | list %}{{ actions_for_lists() }}{% endif %}
   <p><button type="submit">Add to this agent</button></p>
 </form>
 {% if objects | selectattr("kind", "equalto", "page") | list %}
@@ -84,6 +94,7 @@
   </select></p>
   <p><label for="list-title">Title</label>
   <input type="text" id="list-title" name="title" maxlength="{{ title_max }}" value="{{ ctx.get("title") }}" required></p>
+  {{ actions_for_lists() }}
   <p><button type="submit">Create a request list for me</button></p>
 </form>
 {% endif %}

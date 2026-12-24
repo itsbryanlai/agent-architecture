@@ -38,7 +38,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
 from agentos.access_diff import WideningNotAcknowledged
-from agentos.actions_view import action_hints, action_sections
+from agentos.actions_view import action_hints, action_sections, list_action_rows
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_store import (
     DRAFT,
@@ -91,6 +91,7 @@ from agentos.notion_picker import (
 from agentos.request_lists import (
     NO_COLUMN,
     TITLE_MAX,
+    Answers,
     ListPlan,
     RequestListRefused,
     mapping_words,
@@ -357,6 +358,24 @@ def _list_answers(ctx: Ctx) -> dict[str, str | list[str]]:
     if finished := ctx.getlist("finished"):
         answers["finished"] = finished
     return answers
+
+
+def _answer_fields(answers: Answers) -> list[tuple[str, str, str]]:
+    """The form fields that say ``answers`` again: the role, the field and its value."""
+    fields = []
+    for role in _LIST_ROLES:
+        if role in answers:
+            value = f"={answers[role]}" if answers[role] else _NONE
+            fields.append((role, f"role_{role}", value))
+    return fields + [("finished", "finished", value) for value in answers.get("finished", ())]
+
+
+def _list_actions(request: Request, ctx: Ctx) -> list[str] | None:
+    """The actions ticked for a list so far, or None before the person was asked."""
+    if request.method == "GET":
+        carried = request.query_params.get("actions")
+        return None if carried is None else _ids(carried)
+    return ctx.getlist("action") if ctx.get("list_actions") == "yes" else None
 
 
 def _ids(raw: str) -> list[str]:
@@ -1181,7 +1200,7 @@ class WebUI:
                 pick.notion_id
                 for pick in review.picks.values()
                 if pick.kind == "database"
-                and pick.picked_by == ctx.user_id
+                and pick.chosen_by(ctx.user_id)
                 and pick.notion_id not in held
             ]
         sections = action_sections(record.agent())
@@ -1548,9 +1567,9 @@ class WebUI:
         waiting = _ids(request.query_params.get("list", ""))
         if waiting:
             return await self.lists_page(request, ctx, agent_id, version, waiting)
-        return self.choose_page(request, ctx, agent_id, version)
+        return await self.choose_page(request, ctx, agent_id, version)
 
-    def choose_page(
+    async def choose_page(
         self,
         request: Request,
         ctx: Ctx,
@@ -1561,7 +1580,8 @@ class WebUI:
     ) -> Response:
         """The person's own listing, to choose from or to put a new list under. After a
         refusal it gives back what the new list's form held."""
-        return self._pick_html(
+        return await self._pick_html(
+            request,
             ctx,
             agent_id,
             version,
@@ -1570,13 +1590,18 @@ class WebUI:
             objects=self.picked_listing(request, ctx, agent_id, version),
         )
 
-    def _pick_html(self, ctx: Ctx, agent_id: str, version: int, status: int, **values) -> Response:
+    async def _pick_html(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, status: int, **values
+    ) -> Response:
+        draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        ticked = _list_actions(request, ctx)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
         return _page(
             "pick.html",
             status,
             ctx=ctx,
             title_max=TITLE_MAX,
+            list_actions=[] if draft is None else list_action_rows(draft.agent(), ticked),
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -1584,11 +1609,20 @@ class WebUI:
             **shown,
         )
 
-    def lists_url(self, ctx: Ctx, agent_id: str, version: int, waiting: list[str]) -> str:
-        """Where to go on: the lists still to set up, or the version when there are none."""
+    def lists_url(
+        self,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        waiting: list[str],
+        actions: list[str] | None,
+    ) -> str:
+        """Where to go on: the lists still to set up, with the actions ticked for them, or the
+        version when there are none."""
         if not waiting:
             return self.version_url(ctx, agent_id, version, "picked")
-        query = urlencode({"list": ",".join(waiting)})
+        ticked = {} if actions is None else {"actions": ",".join(actions)}
+        query = urlencode({"list": ",".join(waiting), **ticked})
         return f"{self.version_url(ctx, agent_id, version)}/pick?{query}"
 
     async def lists_page(
@@ -1619,7 +1653,9 @@ class WebUI:
         for setup in setups:
             named = setup.plan.title if setup.plan else titles.get(normalize_id(setup.database))
             setup.title = named or "The list you chose"
-        return self._pick_html(ctx, agent_id, version, status, setups=setups, waiting=waiting)
+        return await self._pick_html(
+            request, ctx, agent_id, version, status, setups=setups, waiting=waiting
+        )
 
     async def pick_choose(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """Give the draft what was ticked: pages at once, and each list whose columns are
@@ -1631,17 +1667,19 @@ class WebUI:
         chosen = [obj for i, obj in enumerate(objects) if ctx.get(f"pick_{i}") == "yes"]
         if not chosen:
             await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
-            return self.choose_page(
+            return await self.choose_page(
                 request, ctx, agent_id, version, 422, "Tick at least one page or list."
             )
-        tools, form = self.tools(ctx), _form_request_id(ctx)
+        tools, form, actions = self.tools(ctx), _form_request_id(ctx), _list_actions(request, ctx)
         record = await tools.choose_content(agent_id, version, chosen, form)
         held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
         lists = [o.id for o in chosen if o.kind == "database" and normalize_id(o.id) not in held]
         waiting = []
         for database in lists[:LISTS_AT_ONCE]:
             try:
-                plan = await tools.use_request_list(agent_id, version, database, request_id=form)
+                plan = await tools.use_request_list(
+                    agent_id, version, database, request_id=form, actions=actions or ()
+                )
             except (RequestListRefused, GrantCheckUnavailable):
                 waiting.append(database)  # its page reads it again and says why
                 continue
@@ -1650,35 +1688,30 @@ class WebUI:
         waiting += lists[LISTS_AT_ONCE:]
         if not waiting:
             self.drop_listing(request, ctx, agent_id, version)
-        return _redirect(self.lists_url(ctx, agent_id, version, waiting))
+        return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions))
 
     async def pick_list(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """One list's form: the answers, or the yes to its missing columns."""
         database, answers = ctx.get("database"), _list_answers(ctx)
         waiting = [d for d in _ids(ctx.get("waiting")) if d != database]
-        setup = ListSetup(database, "")
+        setup, actions = ListSetup(database, ""), _list_actions(request, ctx)
         status = 200
         try:
             if ctx.get("add") == "yes":
-                await self.tools(ctx).add_missing_columns(
+                answers = await self.tools(ctx).add_missing_columns(
                     agent_id, version, database, ctx.getlist("column"), answers
                 )
             setup.plan = await self.tools(ctx).use_request_list(
-                agent_id, version, database, answers, _form_request_id(ctx)
+                agent_id, version, database, answers, _form_request_id(ctx), actions or ()
             )
         except (RequestListRefused, GrantCheckUnavailable) as err:
             setup.error, status = str(err), page_status(status_of(err) or 409)
         if setup.plan is not None:
             if setup.plan.in_use:
-                return _redirect(self.lists_url(ctx, agent_id, version, waiting))
+                return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions))
             asked = {q.role for q in setup.plan.questions}
             setup.answered = [
-                (name, value)
-                for role in (*_LIST_ROLES, "finished")
-                if role not in asked
-                for name in ("finished" if role == "finished" else f"role_{role}",)
-                for value in ctx.getlist(name)
-                if value
+                (name, value) for role, name, value in _answer_fields(answers) if role not in asked
             ]
         return await self.lists_page(request, ctx, agent_id, version, waiting, setup, status)
 
@@ -1692,19 +1725,19 @@ class WebUI:
             (o for i, o in enumerate(objects) if o.kind == "page" and ctx.get("page") == str(i)),
             None,
         )
-        tools, form = self.tools(ctx), _form_request_id(ctx)
+        tools, form, actions = self.tools(ctx), _form_request_id(ctx), _list_actions(request, ctx)
         try:
             if page is None:
                 raise RequestListRefused("Choose the page to put the list under.")
             await tools.choose_parent_page(agent_id, version, page, form)
             plan = await tools.create_request_list(
-                agent_id, version, page.id, ctx.get("title"), form
+                agent_id, version, page.id, ctx.get("title"), form, actions or ()
             )
         except (RequestListRefused, GrantCheckUnavailable) as err:
             status = page_status(status_of(err) or 409)
-            return self.choose_page(request, ctx, agent_id, version, status, str(err))
+            return await self.choose_page(request, ctx, agent_id, version, status, str(err))
         if not plan.in_use:
-            return _redirect(self.lists_url(ctx, agent_id, version, [plan.database]))
+            return _redirect(self.lists_url(ctx, agent_id, version, [plan.database], actions))
         self.drop_listing(request, ctx, agent_id, version)
         return _redirect(self.version_url(ctx, agent_id, version, "list-created"))
 

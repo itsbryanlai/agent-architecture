@@ -2,16 +2,18 @@
 
 An agent needs to know which column holds the title, the status, who asked and its own
 reference (``NotionDatabaseGrant``). A person never types that: ``read_columns`` works it out
-from the database's columns, by their type and then their name. What it cannot tell it asks
-(``ListQuestion``), and what is not there it names (``ListPlan.missing``). It never guesses
-between two columns.
+from the database's columns. A column is taken without asking only when its name says what it
+is for and no other column's does; one of the right type with another name is asked about
+(``ListQuestion``). What is not there it names (``ListPlan.missing``).
 
 ``RequestLists`` does the Notion part with the workspace's own connection. It is the only code
 that writes a schema, and it does two things, each on a person's click:
 
-* ``add_columns`` adds the missing columns the person said yes to by name. It never renames,
-  changes or deletes one: a new column takes a name the list does not use yet. The columns are
-  read again first, so a repeat adds nothing, and a lost answer is settled by reading.
+* ``add_columns`` adds the missing columns the person said yes to by name, under names the list
+  does not use. One request at a time per list (a lease in ``external_writes``), and the
+  columns are read right before the write, so a repeat adds nothing. Notion has no "only if
+  absent": a column someone adds under the same name between that read and the write is
+  changed by it. A lost answer is settled by reading.
 * ``create`` makes a new list under a page, once. The key is claimed in ``external_writes``
   before the request, and the list carries an opaque marker in its description. When the
   answer is lost, or a later click takes over, the list is looked for by its marker under that
@@ -33,7 +35,7 @@ from dataclasses import dataclass, field
 
 from agentos import ids
 from agentos.config import ConfigError, NotionDatabaseGrant
-from agentos.connectors.notion import NotionAPI, check_grant
+from agentos.connectors.notion import NotionAPI, normalize_id
 from agentos.grant_checker import (
     GrantCheckUnavailable,
     NotionFor,
@@ -47,6 +49,8 @@ log = logging.getLogger("agentos.request_lists")
 TITLE_MAX = 100
 # Outlasts one create request with its wait for the integration's allowance.
 CREATE_LEASE_SECONDS = 60
+# Outlasts the reads and the one write that add columns, each with its wait.
+COLUMNS_LEASE_SECONDS = 120
 # How often, and how far apart, a list that may exist is looked for before creating another.
 LOOK_TRIES = 3
 LOOK_INTERVAL_SECONDS = 1.0
@@ -81,7 +85,7 @@ NEW_LIST_COLUMNS: dict[str, dict] = {
 _NAMES = {
     "status": {"status", "state", "stage", "progress"},
     "requested_by": {"requested by", "requester", "requestor", "asked by", "submitted by"},
-    "assignee": {"assignee", "assigned to", "owner", "responsible"},
+    "assignee": {"assignee", "assigned", "assigned to", "owner", "responsible"},
     "request_id": {"agent request id"},
 }
 
@@ -91,6 +95,11 @@ NOT_CONNECTED = "Notion isn't connected for this workspace. An admin can connect
 LIST_NOT_SHARED = (
     "This list isn't shared with the app. Open it in Notion, choose ••• > Connections, add the "
     "app, then try again."
+)
+LIST_IN_TRASH = "This list is in Notion's trash. Restore it there, or choose another one."
+MADE_LIST_GONE = (
+    "The list made with this title is in Notion's trash, was deleted, or is no longer shared "
+    "with the app. Restore it in Notion, or use another title."
 )
 PAGE_NOT_SHARED = (
     "This page isn't shared with the app. Open it in Notion, choose ••• > Connections, add the "
@@ -195,18 +204,31 @@ def _answer(answers: Answers, role: str, options: list[str]) -> str | None:
     return given
 
 
-def _settle(role: str, columns: list[str], answers: Answers, by_type: bool) -> tuple[str, bool]:
-    """The column for a role and whether to ask: an answer, else the one so named, else (with
-    ``by_type``) the only one of its type. Nothing found and nothing to ask is missing."""
+def _settle(role: str, columns: list[str], answers: Answers) -> tuple[str, bool]:
+    """The column for a role and whether to ask: an answer, else the only one so named.
+    Nothing found and nothing to ask is missing."""
     given = _answer(answers, role, columns)
-    if given:
+    if given is not None:
         return given, False
     named = _named(role, columns)
     if len(named) == 1:
         return named[0], False
-    if by_type and len(columns) == 1 and given is None:
-        return columns[0], False
-    return "", bool(columns) and given is None
+    return "", bool(columns)
+
+
+def _with_added(
+    schema: Mapping[str, dict], confirmed: list[str], answers: Answers
+) -> dict[str, str | list[str]]:
+    """The answers, with each confirmed column that is in the list now answering its role. So
+    "none of these" is not asked, or added for, again."""
+    settled = dict(answers)
+    for role in ("status", "requested_by"):
+        name, prop = ROLE_COLUMNS[role]
+        for column in confirmed:
+            there = schema.get(column, {}).get("type") in prop
+            if there and _plain(column) == _plain(name) and not settled.get(role):
+                settled[role] = column
+    return settled
 
 
 def read_columns(
@@ -226,10 +248,11 @@ def read_columns(
     columns["title"] = titles[0]
 
     statuses = of_type("status")
-    # A select may be anything (a priority, a team), so only its name or a person says it is
-    # the status. One with no options has nothing that could mean finished.
-    choices = statuses or [c for c in of_type("select") if schema[c]["options"]]
-    status, ask = _settle("status", choices, answers, by_type=bool(statuses))
+    # A select may be anything (a priority, a team): beside a status-type column it counts only
+    # when it is named like a status. One with no options has nothing that could mean finished.
+    selects = [c for c in of_type("select") if schema[c]["options"]]
+    choices = statuses + (_named("status", selects) if statuses else selects)
+    status, ask = _settle("status", choices, answers)
     if ask:
         text = "Which column says how far a request is?"
         questions.append(ListQuestion("status", text, tuple(choices), may_be_none=True))
@@ -251,7 +274,7 @@ def read_columns(
     people = of_type("people")
     workers = _named("assignee", people)
     askers = [c for c in people if c not in workers]
-    requester, ask = _settle("requested_by", askers, answers, by_type=True)
+    requester, ask = _settle("requested_by", askers, answers)
     if ask:
         text = "Which column says who asked?"
         questions.append(ListQuestion("requested_by", text, tuple(askers), may_be_none=True))
@@ -259,11 +282,14 @@ def read_columns(
         columns["requested_by"] = requester
     unsure = ask or "requested_by" in answers
     others = [c for c in people if c != requester]
-    assignee, unclear = _settle("assignee", others, answers, by_type=False)
+    if requester and answers.get("assignee") == requester:
+        # One column cannot say both: it says who asked, and the other question stays open.
+        answers = {role: a for role, a in answers.items() if role != "assignee"}
+    assignee, unclear = _settle("assignee", others, answers)
     if assignee:
         columns["assignee"] = assignee
-    elif unclear and unsure:
-        # Optional, so it is asked only when the people columns had to be asked about anyway.
+    elif unclear and (unsure or _named("assignee", others)):
+        # Optional, so an unnamed one is asked about only when who asked had to be asked too.
         text = "Which column says who does the work?"
         questions.append(ListQuestion("assignee", text, tuple(others), may_be_none=True))
 
@@ -361,58 +387,79 @@ class RequestLists:
             texts = {404: not_shared, 403: MAY_NOT_ADD if writing else not_shared}
             raise RequestListRefused(texts.get(status, NOT_ACCEPTED)) from err
 
+    async def _read(
+        self, api: NotionAPI, database: str, trashed: str = LIST_IN_TRASH
+    ) -> tuple[str, dict[str, dict]]:
+        """The list's title and, read last, its columns."""
+        found = await api.retrieve_database(database)
+        if found.get("in_trash"):
+            raise RequestListRefused(trashed)
+        sources = found.get("data_sources") or []
+        # The name people see is the data source's, when the list has just one.
+        shown = sources[0].get("name", "") if len(sources) == 1 else ""
+        title = (shown or _text(found.get("title", []))).strip() or "Untitled list"
+        return title, await api.retrieve_schema(database)
+
     async def plan(
-        self, tenant_id: str, database: str, answers: Answers | None = None
+        self, tenant_id: str, database: str, answers: Answers | None = None, made: bool = False
     ) -> tuple[ListPlan, NotionDatabaseGrant | None]:
-        """How an agent would use the list, and the grant when nothing is open. Reads only."""
-        async with self._notion(tenant_id, LIST_NOT_SHARED, writing=False) as api:
-            found = await api.retrieve_database(database)
-            if found.get("in_trash"):
-                raise RequestListRefused(
-                    "This list is in Notion's trash. Restore it there, or use another one."
-                )
-            sources = found.get("data_sources") or []
-            # The name people see is the data source's, when the list has just one.
-            shown = sources[0].get("name", "") if len(sources) == 1 else ""
-            title = (shown or _text(found.get("title", []))).strip() or "Untitled list"
-            schema = await api.retrieve_schema(database)
+        """How an agent would use the list, and the grant when nothing is open. Reads only.
+        ``made`` says the list is one ``create`` returned, so a lost one has another way out."""
+        not_shared, trashed = (
+            (MADE_LIST_GONE, MADE_LIST_GONE) if made else (LIST_NOT_SHARED, LIST_IN_TRASH)
+        )
+        async with self._notion(tenant_id, not_shared, writing=False) as api:
+            title, schema = await self._read(api, database, trashed)
             plan = read_columns(database, title, schema, answers)
-            if not plan.ready:
-                return plan, None
-            grant = _grant(plan, schema)
-            if (await check_grant(api, grant, require_ids=True)).problems:
-                raise RequestListRefused("The list's columns just changed. Try again.")
-            return plan, grant
+            return plan, _grant(plan, schema) if plan.ready else None
 
     async def add_columns(
         self, tenant_id: str, database: str, confirmed: list[str], answers: Answers | None = None
-    ) -> None:
-        """Add the columns the list lacks, all of them named in ``confirmed``.
+    ) -> tuple[dict[str, str | list[str]], tuple[str, ...]]:
+        """Add the columns the list lacks, all of them named in ``confirmed``. Returns the
+        answers to go on with, which name the new columns, and the columns added.
 
-        The list is read again first: what is there by now is not added. Two requests at once
-        send the same names, which Notion keeps as one column each.
+        The names are chosen from the columns as they are right before the write. If they are
+        no longer the ones the person said yes to, nothing is added and they are asked again.
         """
-        plan, _ = await self.plan(tenant_id, database, answers)
-        if plan.questions:
-            raise RequestListRefused("Answer the questions about this list first.")
-        if not plan.missing:
-            return
-        if not set(plan.missing) <= set(confirmed):
-            raise RequestListRefused(
-                f"Confirm the columns to add first: {', '.join(plan.missing)}."
-            )
-        by_name = {_plain(name): prop for name, prop in ROLE_COLUMNS.values()}
+        answers = answers or {}
+        key = ids.list_columns_key(tenant_id, normalize_id(database))
         async with self._notion(tenant_id, LIST_NOT_SHARED) as api:
-            try:
-                await api.add_properties(
-                    database, {name: by_name[_plain(name)] for name in plan.missing}
+            # A lease only: it is never completed, so the list can be added to again later.
+            claim = await self._writes.claim(tenant_id, key, COLUMNS_LEASE_SECONDS)
+            if claim.status != "claimed":
+                raise RequestListRefused(
+                    "Columns are being added to this list. Wait two minutes, then try again."
                 )
-            except Exception as err:
-                if not is_transient(err):
-                    raise
-                # The answer was lost: the list itself says whether they were added.
-                if not set(plan.missing) <= set(await api.retrieve_schema(database)):
-                    raise
+            try:
+                done = await self._add(api, database, confirmed, answers)
+            except Exception:
+                await self._writes.release(tenant_id, key, claim.token)
+                raise
+            await self._writes.release(tenant_id, key, claim.token)
+            return done
+
+    async def _add(
+        self, api: NotionAPI, database: str, confirmed: list[str], answers: Answers
+    ) -> tuple[dict[str, str | list[str]], tuple[str, ...]]:
+        title, schema = await self._read(api, database)
+        answers = _with_added(schema, confirmed, answers)
+        missing = read_columns(database, title, schema, answers).missing
+        if not missing:
+            return answers, ()
+        if not set(missing) <= set(confirmed):
+            raise RequestListRefused(f"Confirm the columns to add first: {', '.join(missing)}.")
+        by_name = {_plain(name): prop for name, prop in ROLE_COLUMNS.values()}
+        try:
+            await api.add_properties(database, {name: by_name[_plain(name)] for name in missing})
+        except Exception as err:
+            if not is_transient(err):
+                raise
+            # The answer was lost: the list itself says whether they were added.
+            if not set(missing) <= set(await api.retrieve_schema(database)):
+                raise
+        new = {name: {"type": next(iter(by_name[_plain(name)]))} for name in missing}
+        return _with_added(new, confirmed, answers), missing
 
     async def create(self, tenant_id: str, agent_id: str, page_id: str, title: str) -> str:
         """Make the list under the page, once, and return its database ID. A repeat of the

@@ -449,6 +449,7 @@ class FakeNotionAPI:
         # Injection points for the failures a write meets in production. See the methods.
         self._fail_after_write = dict.fromkeys(("create", "comment", "database", "columns"), 0)
         self._hang_after_write: dict[str, list[Hang]] = {k: [] for k in self._fail_after_write}
+        self._hang_before_write: dict[str, list[Hang]] = {k: [] for k in self._fail_after_write}
         self._refuse_schema_writes: Exception | None = None
         self._hang_reads: list[tuple[str | None, Hang]] = []
         self._visibility_delay = 0
@@ -476,10 +477,17 @@ class FakeNotionAPI:
         self._hang_after_write[kind].append(hang)
         return hang
 
+    def hang_before_write(self, kind: str) -> Hang:
+        """The next write of ``kind`` ("columns") waits before it takes effect, as a request
+        still on its way does."""
+        hang = Hang()
+        self._hang_before_write[kind].append(hang)
+        return hang
+
     def hang_next_read(self, method: str | None = None) -> Hang:
         """The next read waits until the returned ``Hang`` is released, as a slow Notion
-        read does. ``method`` names ``query_database`` or ``retrieve_page``; None hangs
-        the next read of either. Other reads run normally."""
+        read does. ``method`` names ``query_database``, ``retrieve_page`` or
+        ``list_child_blocks``; None hangs the next read of any of them. Other reads run normally."""
         hang = Hang()
         self._hang_reads.append((method, hang))
         return hang
@@ -509,9 +517,9 @@ class FakeNotionAPI:
         comment = self._store_comment(page_id, text, author_id)
         return copy.deepcopy(comment)
 
-    def refuse_schema_writes(self, error: Exception) -> None:
+    def refuse_schema_writes(self, error: Exception | None) -> None:
         """Make every create_database and add_properties raise ``error`` and change nothing,
-        as when the connection may not add content."""
+        as when the connection may not add content. None lets them through again."""
         self._refuse_schema_writes = error
 
     def fail_next_query(self, error: Exception) -> None:
@@ -781,6 +789,8 @@ class FakeNotionAPI:
 
     async def list_child_blocks(self, block_id: str) -> list[dict]:
         self.calls.append(("list_child_blocks", {"block_id": block_id}))
+        if hang := self._take_read_hang("list_child_blocks"):
+            await hang.wait()
         key = normalize_id(block_id)
         in_database = any(
             normalize_id(page_id) == key for pages in self.databases.values() for page_id in pages
@@ -842,6 +852,8 @@ class FakeNotionAPI:
         )
         if self._refuse_schema_writes is not None:
             raise self._refuse_schema_writes
+        if self._hang_before_write["columns"]:
+            await self._hang_before_write["columns"].pop(0).wait()
         schema = self.schemas[normalize_id(database_id)]
         for name, prop in properties.items():
             # As in Notion, a name that is there is changed, keeping its ID.

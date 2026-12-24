@@ -81,6 +81,7 @@ EXPECTED_VERSIONS = (
     "046",
     "047",
     "048",
+    "049",
 )
 
 MIGRATE_COMMAND = "uv run python scripts/migrate.py"

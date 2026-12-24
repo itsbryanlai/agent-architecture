@@ -133,7 +133,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -239,7 +239,7 @@ from agentos.connectors.google_iam import (
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import TOOLS, low_risk_actions
+from agentos.connectors.manifest import TOOLS, low_risk_actions, request_list_actions
 from agentos.connectors.notion import normalize_id
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, GOOGLE_USER, NOTION, TenantCredentials
@@ -1834,7 +1834,7 @@ class ControlPlane:
         connection may see more than they do, so nothing is shown or changed without it."""
         who = await self._principal(tenant_id, actor)
         pick = (await self._picks.for_agent(tenant_id, agent_id)).get(normalize_id(notion_id))
-        if pick is None or pick.picked_by != who.user_id or pick.kind != kind:
+        if pick is None or not pick.chosen_by(who.user_id) or pick.kind != kind:
             noun = "list" if kind == "database" else "page"
             raise GrantNotPicked(
                 f"Choose this {noun} from your own Notion first: use 'Choose from Notion' on "
@@ -1867,15 +1867,20 @@ class ControlPlane:
         database: str,
         answers: Answers | None = None,
         request_id: str | None = None,
+        actions: Sequence[str] = (),
+        made: bool = False,
     ) -> ListPlan:
-        """Let the draft use a chosen list, when its columns are clear. Otherwise nothing is
-        written and the plan says what is missing or has to be asked.
+        """Let the draft use a chosen list, when its columns are clear, and add ``actions``
+        (only ones that work on a list) to those it has, in the same change. Otherwise nothing
+        is written and the plan says what is missing or has to be asked.
 
         A list the draft already uses with other columns is not changed: someone set it so."""
         lists = self._request_lists()
+        if not set(actions) <= set(request_list_actions()):
+            raise RequestListRefused("Choose only actions that work on a list.")
         await self._draft_to_change(tenant_id, actor, agent_id, version)
         await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
-        plan, grant = await lists.plan(tenant_id, database, answers)
+        plan, grant = await lists.plan(tenant_id, database, answers, made)
         if grant is None:
             return plan
 
@@ -1888,8 +1893,12 @@ class ControlPlane:
                             "This agent already uses this list with other columns. Remove it "
                             "from the draft first, then choose it again."
                         )
-                    return current.definition
-            agent.grants.notion_databases.append(grant)
+                    break
+            else:
+                agent.grants.notion_databases.append(grant)
+            # A version with no list of its own (None) has the legacy actions, these included.
+            if agent.actions is not None:
+                agent.actions = agent.actions | set(actions)
             return agent_definition(agent)
 
         # One form can choose several things: each list is an edit, and an event, of its own.
@@ -1906,15 +1915,17 @@ class ControlPlane:
         database: str,
         columns: list[str],
         answers: Answers | None = None,
-    ) -> None:
+    ) -> Answers:
         """Add the columns a chosen list lacks. ``columns`` are the names the person said yes
-        to; without them it is refused and nothing is added. Safe to repeat."""
+        to; without them it is refused and nothing is added. Safe to repeat. Returns the
+        answers to go on with: a new column answers what it was added for."""
         lists = self._request_lists()
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
         await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
-        await lists.add_columns(tenant_id, database, columns, answers)
+        settled, added = await lists.add_columns(tenant_id, database, columns, answers)
+        if not added:
+            return settled
         async with self._uow.begin(tenant_id) as conn:
-            # Named by the list and its columns, so a repeat after a crash records it once.
             await self._record(
                 "connector",
                 tenant_id,
@@ -1922,9 +1933,10 @@ class ControlPlane:
                 version=record,
                 tool="add_list_columns",
                 target=normalize_id(database),
-                request_id=ids.list_columns_nonce(normalize_id(database), columns),
+                request_id=ids.list_columns_nonce(normalize_id(database), list(added)),
                 conn=conn,
             )
+        return settled
 
     async def create_request_list(
         self,
@@ -1935,6 +1947,7 @@ class ControlPlane:
         page: str,
         title: str,
         request_id: str | None = None,
+        actions: Sequence[str] = (),
     ) -> ListPlan:
         """Make a request list under a page the actor chose, and let the draft use it. A
         repeat, or a retry after a crash, finds the list already made and finishes with it."""
@@ -1959,7 +1972,14 @@ class ControlPlane:
                 conn=conn,
             )
         return await self.use_request_list(
-            tenant_id, actor, agent_id, version, database, request_id=request_id
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            database,
+            request_id=request_id,
+            actions=actions,
+            made=True,
         )
 
     async def withdraw_version(

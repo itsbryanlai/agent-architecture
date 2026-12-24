@@ -72,7 +72,7 @@ A creator is someone an admin has given the creator role. They work in the web c
 |---|---|
 | Drafts and versions | Changes are made on a draft. The published version stays live, and never changes, until an admin publishes the next one. An older version can be copied into a new draft. An agent has one open change at a time; copying an older version while one is open asks whether to replace it. And nobody's save overwrites someone else's: the later one is told who changed it and keeps what they typed. |
 | Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. What they tick is in the draft at once, with no ID to copy. |
-| Request lists | Choose a Notion list and the console works out which column is the status and who asked, asks when it can't tell, and offers to add a column that is missing. Or it creates a new list from a page and a title. |
+| Request lists | Choose a Notion list and the console works out which column is the status and who asked, asks when it can't tell, and offers to add a column that is missing. The actions a list needs are ticked on the same page. Or it creates a new list from a page and a title. |
 | Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
 | Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
 | Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |

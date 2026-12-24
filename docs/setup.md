@@ -124,7 +124,7 @@ Skip this if you build the agent yourself: an admin can also create agents.
 
 **Give it Notion content.** Click **Choose from Notion**, sign in, tick the pages and lists, and click **Add to this agent**. They are in the draft at once.
 
-**A Notion list for requests.** For a list you ticked, the console works out which column is the status, who asked and what counts as finished. It asks when it can't tell, and offers to add a column that is missing. No list yet? On the same page, under **Create a request list for me**, choose a page and type a title. The page has to be shared with the app in Notion (••• > Connections).
+**A Notion list for requests.** For a list you ticked, the console works out which column is the status, who asked and what counts as finished. It asks when it can't tell, and offers to add a column that is missing. The same page has the actions the agent needs for a list, two of them ticked. No list yet? On the same page, under **Create a request list for me**, choose a page and type a title. The page has to be shared with the app in Notion (••• > Connections).
 
 **Choose its actions.** Under **What this agent may do**, tick what it should be able to do and click **Save actions**. A yellow hint says when an action is missing something.
 

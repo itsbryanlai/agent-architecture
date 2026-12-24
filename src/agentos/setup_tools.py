@@ -80,11 +80,12 @@ class SetupTools:
         database: str,
         answers: Answers | None = None,
         request_id: str | None = None,
+        actions: Sequence[str] = (),
     ) -> ListPlan:
-        """Let the draft use a chosen list. When something is missing or has to be asked, the
-        plan says so and nothing is written."""
+        """Let the draft use a chosen list, with ``actions`` added to those it has. When
+        something is missing or has to be asked, the plan says so and nothing is written."""
         return await self._plane.use_request_list(
-            self._tenant, self._user, agent_id, version, database, answers, request_id
+            self._tenant, self._user, agent_id, version, database, answers, request_id, actions
         )
 
     async def add_missing_columns(
@@ -94,9 +95,10 @@ class SetupTools:
         database: str,
         columns: list[str],
         answers: Answers | None = None,
-    ) -> None:
-        """Add to the list the missing columns the person said yes to, by name."""
-        await self._plane.add_list_columns(
+    ) -> Answers:
+        """Add to the list the missing columns the person said yes to, by name. Returns the
+        answers to use the list with."""
+        return await self._plane.add_list_columns(
             self._tenant, self._user, agent_id, version, database, columns, answers
         )
 
@@ -110,11 +112,18 @@ class SetupTools:
         )
 
     async def create_request_list(
-        self, agent_id: str, version: int, page: str, title: str, request_id: str | None = None
+        self,
+        agent_id: str,
+        version: int,
+        page: str,
+        title: str,
+        request_id: str | None = None,
+        actions: Sequence[str] = (),
     ) -> ListPlan:
-        """Make a new request list under a page the person chose, and use it."""
+        """Make a new request list under a page the person chose, and use it, with
+        ``actions`` added to those the draft has."""
         return await self._plane.create_request_list(
-            self._tenant, self._user, agent_id, version, page, title, request_id
+            self._tenant, self._user, agent_id, version, page, title, request_id, actions
         )
 
     # --- trying it and handing it over ---------------------------------------

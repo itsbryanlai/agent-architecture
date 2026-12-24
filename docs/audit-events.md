@@ -280,7 +280,7 @@ connector event.
 | `connector` | Notion is connected (or reconnected), or disconnected | the admin / `user:<admin>` | none | `connect` or `disconnect` | the Notion workspace ID on connect; empty on disconnect | `ok` | Control key |
 | `connector` | A creator consents to keep their Notion sign-in (a consented pick replaces it), or the consent is revoked: by the creator, by an unticked re-pick, or by an admin's member change | the creator / `user:<creator>`, or the admin / `user:<admin>` for a member change | none | `creator_consent` or `creator_consent_revoked` | the creator's Slack ID on consent; the member's Slack ID when a member change deletes it; empty on a self-revoke | `ok` | Control key |
 | `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45, D-53) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email, or the agent's Google user's address | `ok` | Control key |
-| `connector` | An editor creates a request list in Notion, or adds missing columns to one (D-60). Once per list, and once per list and set of columns, however often it is retried | the editor / `user:<editor>` | the agent and the version being edited | `create_request_list` or `add_list_columns` | the Notion database ID | `ok` | Control key |
+| `connector` | An editor creates a request list in Notion, or adds missing columns to one (D-60). Once per list made, and once per set of columns added; nothing when no column was missing | the editor / `user:<editor>` | the agent and the version being edited | `create_request_list` or `add_list_columns` | the Notion database ID | `ok` | Control key |
 
 ## Tenant settings
 

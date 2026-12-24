@@ -326,6 +326,11 @@ def request_list_marker(tenant: str, write_key: str) -> str:
     return hashlib.sha256(f"{tenant}:{write_key}".encode()).hexdigest()[:32]
 
 
+def list_columns_key(tenant: str, database_id: str) -> str:
+    """The ``external_writes`` key that lets one request at a time add columns to a list."""
+    return f"{tenant}:list-columns:{database_id}"
+
+
 def request_list_nonce(database_id: str) -> str:
     """Names the creation of one list, so its audit event is kept once."""
     return f"request-list:{database_id}"
@@ -337,6 +342,6 @@ def list_use_nonce(request_id: str, database_id: str) -> str:
 
 
 def list_columns_nonce(database_id: str, columns: list[str]) -> str:
-    """Names one yes to adding these columns to a list, so its audit event is kept once."""
+    """Names the adding of these columns to a list, so its audit event is kept once."""
     digest = hashlib.sha256("\n".join(sorted(columns)).encode()).hexdigest()[:16]
     return f"list-columns:{database_id}:{digest}"

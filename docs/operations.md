@@ -1725,6 +1725,10 @@ Migration `047_draft_changed_by.sql` adds who last changed each agent version (D
 as the owner role before starting the new console; it changes no existing row, and the previous
 release keeps working beside it.
 
+Migration `049_earlier_pickers.sql` keeps everyone who chose a Notion page or list for an agent,
+not only the last (D-60). Apply it as the owner role before starting the new worker and console;
+the previous release keeps working beside it.
+
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything
 the webhook misses.
@@ -2150,8 +2154,8 @@ public "Add to Slack" page when the install is configured — see
 
 **Choose from Notion (optional).** A creator may grant only what their own Notion
 account can see. With the picker on, "Choose from Notion" on a draft signs the creator
-in to Notion, lists what their token can search, records their picks (migration `020`; a
-new install gets the table from `scripts/init_db.sql`) and adds them to the draft. A
+in to Notion, lists what their token can search, records their picks (migrations `020` and
+`049`; a new install gets the table from `scripts/init_db.sql`) and adds them to the draft. A
 page is granted at once; a database is set up as a request list, with questions only
 where its columns are unclear (D-60). Adding a missing column or creating a list uses
 the workspace's connection, which needs the **Insert content** and **Update content**

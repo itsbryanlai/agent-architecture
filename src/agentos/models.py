@@ -194,6 +194,13 @@ class StepResult:
     has_text: bool = False
 
 
+APPROVAL_CARD = "card"
+APPROVAL_NO_CARD = "no_card"
+APPROVAL_UNKNOWN = "unknown"
+# The failure type of a task refused because the agent may only view the Doc.
+VIEW_ONLY_ERROR = "ViewOnly"
+
+
 @dataclass
 class DraftOutcome:
     """What drafting a task stored: the revision, or why the model's input cannot be a task.
@@ -204,6 +211,9 @@ class DraftOutcome:
     error: str = ""
     revision: int = 0
     database_id: str = ""
+    # Whether the task will show an approval card (``APPROVAL_*``): set for the actions an
+    # admin may turn approval off for, and only to word what the model is told.
+    approval: str = "unknown"
 
 
 @dataclass

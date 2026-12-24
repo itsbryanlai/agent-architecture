@@ -1,10 +1,13 @@
 """Helpers that start a task workflow and drive it through approval."""
 
 import uuid
+from datetime import UTC, datetime
 
 from agentos import ids
 from agentos.config import TASK_QUEUE
+from agentos.connectors.notion import normalize_id
 from agentos.models import ApprovalDecision, ExternalUpdate, TaskSpec, TurnContext
+from agentos.tasks import TaskRecord
 from agentos.workflows.task import TaskWorkflow
 from tests.conftest import ALICE, DB_ID, TENANT, eventually
 
@@ -80,3 +83,25 @@ class ClosesTaskOnLookup:
             )
             await self._handle.result()
         return row
+
+
+async def seed_filing(h, page_id: str, requester: str):
+    """The platform's record of an item filed through a task: its row and its page link."""
+    task_id = ids.task_id(TENANT, str(uuid.uuid4()))
+    await h.acts.tasks.record(
+        TaskRecord(
+            tenant_id=TENANT,
+            task_id=task_id,
+            requester_user_id=requester,
+            agent_id="it-helper",
+            title="Broken VPN",
+            url="https://www.notion.so/brokenvpn",
+            page_id=page_id,
+            state="watching",
+            last_status="To do",
+            updated_at=datetime(2026, 11, 14, 12, 0, tzinfo=UTC),
+            channel="C_GENERAL",
+            thread_ts="1700000000.000100",
+        )
+    )
+    await h.acts.links.link(TENANT, normalize_id(page_id), task_id)

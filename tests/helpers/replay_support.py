@@ -1695,6 +1695,58 @@ async def drive_suggest_edit_policy(r: Rig) -> list[Recorded]:
     ]
 
 
+async def drive_suggest_view_only(r: Rig) -> list[Recorded]:
+    """A suggested edit whose Doc becomes view-only after the draft: the task posts how to
+    share it, with no card."""
+    thread = thread_ts(328)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
+            d.update(actions=["suggest_edit"]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 26, tzinfo=UTC)
+    )
+    add_section_doc(r.google)
+    read_doc = r.google.read_doc
+
+    async def read_then_lower_the_share(email, file_id, **kwargs):
+        doc = await read_doc(email, file_id, **kwargs)
+        r.google.viewer_only.add(file_id)
+        return doc
+
+    r.google.read_doc = read_then_lower_the_share
+    r.llm.queue(
+        tool_turn(
+            ToolCall(
+                "tu_dsv",
+                "suggest_edit",
+                {"section": DRIVE_SECTION, "text": "The VPN is back up."},
+            )
+        ),
+        answer("Sent you a card."),
+    )
+    conv = ids.conversation_id(TENANT, "C_GENERAL", thread)
+    await start_conversation(r, "it-helper", thread, "suggest a VPN status edit", stored=True)
+    await eventually(
+        lambda: [p for p in r.slack.posts() if "Ask its owner to share it" in p["text"]],
+        timeout=30,
+    )
+    history = await r.client.get_workflow_handle(conv).fetch_history()
+    started = [
+        e
+        for e in history.events
+        if e.HasField("start_child_workflow_execution_initiated_event_attributes")
+    ]
+    task_id = started[0].start_child_workflow_execution_initiated_event_attributes.workflow_id
+    assert await r.client.get_workflow_handle(task_id).result() == "failed"
+    assert not [p for p in r.slack.posts() if p["blocks"]]
+    return [await current(r, "", task_id), await current(r, "conversation", conv)]
+
+
 async def drive_read_label(r: Rig) -> list[Recorded]:
     """A slow Drive read (read_section) shows the placeholder "Reading Google Drive…", the
     label named by the tool's connector, then the turn answers."""
@@ -2303,6 +2355,8 @@ SCENARIOS["drive_suggest_edit"] = drive_suggest_edit
 SCENARIOS["drive_suggest_edit_policy"] = drive_suggest_edit_policy
 # The carded shape recorded after the policy question existed: its history holds the marker.
 SCENARIOS["drive_suggest_edit_default_policy"] = drive_suggest_edit_default_policy
+# A Doc that became view-only: the task's own words for it (one shape, stored).
+SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).
 SCENARIOS["drive_read_label"] = drive_read_label
 

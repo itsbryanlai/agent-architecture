@@ -2168,6 +2168,50 @@ async def test_a_doc_the_agent_can_only_view_says_to_share_it_with_more_access(d
         await client.read_doc(EMAIL, "f1")
 
     assert str(err.value) == (
-        "The agent can only view this document. Share it with the agent's address as "
-        "Commenter or Editor."
+        f"The agent can only view this document. Ask its owner to share it with {EMAIL} as "
+        "Editor (Commenter for suggestions only)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("refusal", "plain", "code", "reads", "retryable"),
+    [
+        ((403, "forbidden"), 200, "view_only", 2, False),
+        ((404, None), 200, "view_only", 2, False),
+        ((403, "forbidden"), 403, "permission_denied", 2, False),
+        ((403, "forbidden"), 503, "unavailable", 2, True),
+        ((403, "userRateLimitExceeded"), 200, "rate_limited", 1, True),
+        ((403, "accessNotConfigured"), 200, "permission_denied", 1, False),
+    ],
+    ids=["viewer", "viewer-404", "no-access", "plain-read-down", "quota", "api-disabled"],
+)
+async def test_a_refused_suggestions_view_is_view_only_only_when_a_plain_read_works(
+    deployment_key, refusal, plain, code, reads, retryable
+):
+    """Fails if a viewer's refused suggestions view reads as a missing file, or a lost share,
+    a quota wave or a disabled API reads as view-only."""
+    status, reason = refusal
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        if "suggestionsViewMode" in request.url:
+            errors = [{"reason": reason}] if reason else []
+            return reply(request, status, {"error": {"errors": errors}})
+        # A viewer's plain read carries no revisionId.
+        return reply(request, plain, {"documentId": "f1", "body": {"content": []}})
+
+    client, sent = client_with(handler, deployment_key)
+
+    with pytest.raises(GoogleError) as err:
+        await client.read_doc(EMAIL, "f1", suggestions=True)
+
+    assert err.value.code == code
+    assert len([r for r in sent if "/v1/documents/f1" in r.url]) == reads
+    entry = drive_errors.entry_for(err.value)
+    assert entry.retryable is retryable
+    assert (EMAIL in entry.text) is (code == "view_only")
+    assert drive_errors.is_gone(err.value) is (
+        code == "permission_denied" and reason == "forbidden"
     )

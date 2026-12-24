@@ -20,6 +20,12 @@ NAMES_ONLY_IDS = {
     "request_id_prop_id": None,
 }
 
+UNREADABLE = (
+    "database 'IT requests' cannot be read: open the database on its own page in Notion "
+    "and check that this app is under ••• > Connections (sharing the page around it may "
+    "not be enough)"
+)
+
 
 def grant_from(agents) -> NotionDatabaseGrant:
     return agents.agents["it-helper"].grants.notion_databases[0]
@@ -270,7 +276,7 @@ async def test_a_database_notion_will_not_show_is_a_grant_problem(agents, code):
         "acme", agents.agents["it-helper"]
     )
 
-    assert report.problems == ["database 'IT requests' cannot be read with this token"]
+    assert report.problems == [UNREADABLE]
 
 
 @pytest.mark.parametrize(
@@ -384,7 +390,7 @@ async def test_the_check_command_resolves_the_client_through_an_async_resolver(a
 @pytest.mark.parametrize(
     ("error", "line"),
     [
-        (Status(404), "database 'IT requests' cannot be read with this token"),
+        (Status(404), UNREADABLE),
         (Status(429), "database 'IT requests' could not be read just now; run this command again"),
         (
             httpx.ConnectError("refused"),

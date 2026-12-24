@@ -63,6 +63,7 @@ with workflow.unsafe.imports_passed_through():
     from agentos.connectors.notion import normalize_id
     from agentos.models import (
         EDITABLE_FIELDS,
+        VIEW_ONLY_ERROR,
         ApprovalDecision,
         DraftOutcome,
         DraftView,
@@ -506,13 +507,14 @@ class TaskWorkflow:
                     self._state = "cancelled"
                     await self._record()
                     return self._state
-                await self._act(
-                    AgentActivities.post_in_thread,
-                    ctx,
+                line = (
                     "I can't replace that section: I couldn't find the Doc or the heading, "
-                    "or it isn't a section I have access to.",
-                    f"{task_id}:failed",
+                    "or it isn't a section I have access to."
                 )
+                if _is_view_only(err):
+                    verb = "suggest an edit there" if spec.tool == "suggest_edit" else "change it"
+                    line = f"I can't {verb}. {_reason(err)}"
+                await self._act(AgentActivities.post_in_thread, ctx, line, f"{task_id}:failed")
                 self._state = "failed"
                 await self._record()
                 return self._state
@@ -1874,6 +1876,12 @@ def _is_agent_off(err: ActivityError) -> bool:
     """True when the activity refused because an admin turned the agent off."""
     cause = err.cause
     return isinstance(cause, ApplicationError) and cause.type == "AgentOff"
+
+
+def _is_view_only(err: ActivityError) -> bool:
+    """True when the Doc can be read but not written: the message says who to share it with."""
+    cause = err.cause
+    return isinstance(cause, ApplicationError) and cause.type == VIEW_ONLY_ERROR
 
 
 def _is_agent_unavailable(err: ActivityError) -> bool:

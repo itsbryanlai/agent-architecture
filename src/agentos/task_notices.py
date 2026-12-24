@@ -9,6 +9,8 @@ the two say the same words.
 
 from __future__ import annotations
 
+import re
+
 from agentos.slack_format import escape_slack
 
 # Notice kinds. The ones with a stored item (a filed item the watch follows) read it from the
@@ -60,6 +62,20 @@ NUDGE_NO_DM = "nudge_no_dm"
 NUDGE_SELF = "nudge_self"
 NUDGE_PREPARE_FAILED = "nudge_prepare_failed"
 
+# Once a write had started, a later line cannot say what happened to it.
+MAY_BE_WRITTEN = "an earlier attempt may already have been written"
+_NO_CHANGE_CLAIMS = re.compile(
+    r"[;,]?\s*(?:so )?nothing was (?:changed|written)\.?|\s*(?:please )?ask (?:me )?again[^.]*\.",
+    re.IGNORECASE,
+)
+
+
+def after_write_started(line: str) -> str:
+    """``line`` without "nothing was changed" or "ask again", and saying to check first."""
+    kept = _NO_CHANGE_CLAIMS.sub("", line).rstrip(" .,;")
+    return f"{kept}. Please check first: {MAY_BE_WRITTEN}."
+
+
 # Kinds about the item a create made, not about the draft.
 ITEM_NOTICES = (FILED, STOPPED_WATCH, STOPPED_UNREADABLE, DONE, STALE, CREATED)
 
@@ -80,14 +96,16 @@ def notice_text(
     status: str = "",
     requester: str = "",
     days: int = 0,
+    write_started: bool = False,
 ) -> str:
     """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped."""
     name = escape_slack(subject)
     if kind == CARRY_ON_FAILED:
-        return (
+        line = (
             f"I couldn't carry on with '{name}': "
             "something went wrong on my side. Please ask me again."
         )
+        return after_write_started(line) if write_started else line
     if kind == REMINDER:
         return (
             f"Reminder: <@{requester}>, the request "

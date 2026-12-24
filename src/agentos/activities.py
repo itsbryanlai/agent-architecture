@@ -561,6 +561,8 @@ class AgentActivities:
             self.post_final_notice,
             self.run_read_tool,
             self.post_approval_card,
+            self.post_offer_card,
+            self.connector_broken,
             self.update_card,
             self.update_card_line,
             self.refresh_card,
@@ -1040,7 +1042,12 @@ class AgentActivities:
         await self._record(
             ctx,
             "write",
-            ids.audit_write_key(idem_key, outcome),
+            ids.audit_write_key(
+                idem_key,
+                outcome,
+                # A draft offered again can be refused once per approval.
+                spec.approval_nonce if spec.reoffered and outcome == "error" else "",
+            ),
             outcome=outcome,
             task_id=task_id,
             tool=tool or _spec_tool(spec),
@@ -2518,10 +2525,39 @@ class AgentActivities:
 
     @activity.defn(name="post_approval_card")
     async def post_approval_card(self, spec: TaskSpec, task_id: str) -> str:
+        await self._gate(spec.ctx.tenant_id, spec.ctx.agent_id, Effect.MODEL)
+        self._log("post_approval_card", spec.ctx.tenant_id, spec.ctx.agent_id)
+        return await self._post_card(spec, task_id, f"{task_id}:card")
+
+    @activity.defn(name="post_offer_card")
+    async def post_offer_card(self, spec: TaskSpec, task_id: str) -> str:
+        """A new card for a draft offered again after a reconnect, once per nonce."""
+        await self._gate(spec.ctx.tenant_id, spec.ctx.agent_id, Effect.MODEL)
+        self._log("post_offer_card", spec.ctx.tenant_id, spec.ctx.agent_id)
+        return await self._post_card(spec, task_id, f"{task_id}:card:{spec.approval_nonce}")
+
+    @activity.defn(name="connector_broken")
+    async def connector_broken(self, spec: TaskSpec) -> str | None:
+        """The refusal line while the write's connector is broken (D-55) or not connected,
+        else None. Reads the platform's own records only: no connector call."""
         ctx = spec.ctx
-        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
-        self._log("post_approval_card", ctx.tenant_id, ctx.agent_id)
-        key = f"{task_id}:card"
+        runtime = self._runtime(ctx.tenant_id)
+        connector = _tool_connector(_spec_tool(spec))
+        row = await self.connector_health.get(ctx.tenant_id, connector)
+        if row is not None and row.status == CONNECTOR_BROKEN:
+            return broken_refusal_text(connector, row.cause)
+        # A disconnect removes the health row with the connection: not back yet either.
+        if connector == DRIVE:
+            connected = (
+                self.drive_connections is None
+                or await self.drive_connections.get(ctx.tenant_id) is not None
+            )
+        else:
+            connected = runtime.notion_api is not None
+        return None if connected else broken_refusal_text(connector, SIGN_IN_LOST)
+
+    async def _post_card(self, spec: TaskSpec, task_id: str, key: str) -> str:
+        ctx = spec.ctx
         existing = await self.idem.get(ctx.tenant_id, key)
         if existing is not None:
             return existing["ts"]
@@ -3187,6 +3223,7 @@ class AgentActivities:
             status=status,
             requester=ctx.requester_user_id,
             days=days,
+            write_started=spec.no_edit,
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
 
@@ -4698,12 +4735,18 @@ def approval_card_blocks(
                     "style": "primary",
                     "value": value,
                 },
-                {
-                    "type": "button",
-                    "action_id": "task_edit",
-                    "text": {"type": "plain_text", "text": "Edit"},
-                    "value": value,
-                },
+                *(
+                    []
+                    if spec.no_edit
+                    else [
+                        {
+                            "type": "button",
+                            "action_id": "task_edit",
+                            "text": {"type": "plain_text", "text": "Edit"},
+                            "value": value,
+                        }
+                    ]
+                ),
                 {
                     "type": "button",
                     "action_id": "task_cancel",

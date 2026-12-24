@@ -1169,7 +1169,8 @@ uv run python -m agentos.retention set --tenant acme --messages-days 180 --tool-
 | `sessions_days` | 1 | Console sessions, this many days after they expired (they are also purged at sign-in) |
 
 The first three are never shorter than the longest a task can live: an agent definition may
-ask for at most 168 hours of approval and a 60-day watch, so the floor is 68 days. `set` refuses
+ask for at most 168 hours of approval and a 60-day watch, so with the
+wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days. Audit and usage rows are kept (append-only by
@@ -1301,7 +1302,12 @@ broken: the cause and the fix; recovered: one line), and each transition is
 audited as `connector_health`. The settings page's **Connections** section shows
 each connector healthy, or broken with the cause text, the fix and since when.
 An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
-reconnect marks the connector healthy at once. A transient failure (rate limit,
+reconnect marks the connector healthy at once. An approved write stopped
+by the broken connection is offered again: its card says so, the request waits
+(listed as awaiting approval), and once the connector is healthy a new card is
+posted for the requester to approve. Nothing runs on the old approval. If the
+connector is not healthy within the agent's approval expiry, counted from the
+refusal, the request expires. A transient failure (rate limit,
 server error, timeout) and a single missing or unshared page or file change no
 connector health.
 

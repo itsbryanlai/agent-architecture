@@ -17,6 +17,9 @@ Rules this workflow keeps:
   edits are accepted per task, and the expiry and reminder window starts again from each
   edit. A task recorded before drafts were stored carries its payload in the spec and runs
   the way it did then.
+* A carded write stopped because its connector is broken (D-55) does not end the task: it
+  waits for the connector's health row to clear, up to the approval expiry, then posts a new
+  card with a new nonce for the same draft. Nothing ever runs on the old approval.
 * A comment may only target a page in a database the agent was granted. That
   is checked before the card is posted and again before the comment is made.
 * Exactly once, by the write activities and their lease in Postgres (see
@@ -43,7 +46,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -117,11 +120,34 @@ APPROVAL_POLICY_PATCH = "approval-policy"
 # Histories recorded before a suggested edit could be relaxed never ask: every suggestion
 # shows its card, as it did then.
 SUGGEST_APPROVAL_POLICY_PATCH = "suggest-approval-policy"
+# Histories recorded before it end a task whose write met a broken connector; they never
+# wait for the reconnect or post a second card.
+REOFFER_PATCH = "reoffer-after-reconnect"
+# How often a task waiting for a reconnect reads the connector's health, and for how long
+# it uses the first interval.
+RECONNECT_POLL = timedelta(minutes=5)
+RECONNECT_SLOW_POLL = timedelta(minutes=15)
+RECONNECT_FAST_FOR = timedelta(hours=1)
+REOFFER_PROMISE = "I'll offer it again once it is connected."
+# Once a write had started, a lost connection leaves its outcome unknown: the card and the
+# closing lines say so instead of "Nothing was changed." (``_closing``).
+NOTHING_CHANGED = " Nothing was changed."
+WRITE_UNCONFIRMED = "I couldn't confirm whether it was written."
+# A switch refused the write, not the connection: these end the task as before.
+_SWITCH_REFUSALS = ("WritesOff", "ConnectorOff")
 UNCHECKED_CARD_TEXT = "I couldn't confirm you can still make this request; nothing was changed."
 # One look per call: this workflow owns the retries, with a timer between.
 RECONCILE_RETRY = RetryPolicy(maximum_attempts=1)
 
 STATES = ("awaiting_approval", "executing", "watching", "done", "cancelled", "expired", "failed")
+
+
+class _Reoffer(Exception):
+    """A write met a broken connection: ``line`` is its refusal, to be offered again."""
+
+    def __init__(self, line: str):
+        super().__init__(line)
+        self.line = line
 
 
 @workflow.defn(name="TaskWorkflow")
@@ -138,6 +164,11 @@ class TaskWorkflow:
         self._page_key: str | None = None
         self._poked = False
         self._edits = 0
+        # How many times the draft was offered again after a reconnect.
+        self._offers = 0
+        # When the write was first refused for a lost connection; no wait runs past it plus
+        # the approval expiry, so a task gains at most two approval windows.
+        self._refused_at: datetime | None = None
         self._refresh_due = False
         # The nudge offer's nonce, the nudge task in flight and a click or report the
         # watch loop has not applied yet survive a hop in the WatchState; the loop
@@ -169,6 +200,7 @@ class TaskWorkflow:
             self._state == "awaiting_approval"
             and self._decision is None
             and self._edit_pending is None
+            and not self._spec.no_edit
             and self._edits < MAX_EDITS
         )
 
@@ -286,7 +318,10 @@ class TaskWorkflow:
                 # The activity's message is the fixed unavailable reply, built from the
                 # agent's name: a clean stop, not a failure. Nothing was written.
                 await self._act(
-                    AgentActivities.post_in_thread, spec.ctx, _reason(err), f"{task_id}:failed"
+                    AgentActivities.post_in_thread,
+                    spec.ctx,
+                    self._closing(_reason(err)),
+                    f"{task_id}:failed",
                 )
                 self._state = "cancelled"
                 await self._record()
@@ -505,12 +540,28 @@ class TaskWorkflow:
         self._state = "awaiting_approval"
         await self._record()
 
+        write_started = False
+        while True:
+            try:
+                return await self._decide_and_write(task_id, agent, card_ts)
+            except _Reoffer as stop:
+                # Raised out of the write itself, the draft may already have landed.
+                write_started = write_started or self._state == "executing"
+                offered = await self._offer_again(task_id, agent, card_ts, stop.line, write_started)
+                if offered is None:
+                    return self._state
+                card_ts = offered
+
+    async def _decide_and_write(self, task_id: str, agent: AgentVersion, card_ts: str) -> str:
+        """Wait for the requester's decision on one card, then run what it approved."""
         # --- wait for a valid decision, with one reminder, until expiry ---------
         expires = timedelta(hours=agent.approval.expires_after_hours)
         remind = timedelta(hours=agent.approval.reminder_after_hours)
         started = workflow.now()
         reminded = remind >= expires
         reminder_key = f"{task_id}:reminder"
+        if self._offers:
+            reminder_key = f"{reminder_key}:offer{self._offers}"
         while self._decision is None:
             if self._edit_pending is not None:
                 await self._store_edit(self._edit_pending)
@@ -523,6 +574,8 @@ class TaskWorkflow:
                 started = workflow.now()
                 reminded = remind >= expires
                 reminder_key = f"{task_id}:reminder:{self._edits}"
+                if self._offers:
+                    reminder_key = f"{reminder_key}:offer{self._offers}"
                 continue
             elapsed = workflow.now() - started
             if elapsed >= expires:
@@ -544,23 +597,13 @@ class TaskWorkflow:
 
         spec = self._spec
         if self._decision is None:
-            if workflow.patched(PATCH_APPROVAL_CLOSED):
-                await self._try(AgentActivities.record_approval_closed, spec, task_id, "expired")
-            await self._try(AgentActivities.update_card, spec, task_id, card_ts, "Expired")
-            await self._try(
-                AgentActivities.post_in_thread,
-                ctx,
-                "The request expired without approval.",
-                f"{task_id}:expired",
-            )
-            self._state = "expired"
-            await self._record()
-            return self._state
+            return await self._expire(spec, task_id, card_ts)
 
         if not self._decision.approved:
             if workflow.patched(PATCH_APPROVAL_CLOSED):
                 await self._try(AgentActivities.record_approval_closed, spec, task_id, "declined")
-            await self._try(AgentActivities.update_card, spec, task_id, card_ts, "Cancelled")
+            closed = f"Cancelled ({task_notices.MAY_BE_WRITTEN})" if spec.no_edit else "Cancelled"
+            await self._try(AgentActivities.update_card, spec, task_id, card_ts, closed)
             self._state = "cancelled"
             await self._record()
             return self._state
@@ -575,12 +618,31 @@ class TaskWorkflow:
                     return await self._stop_for_tenant_disabled(spec, task_id)
                 # The check could not be completed: fail closed, take the buttons off.
                 stopped = UNCHECKED_CARD_TEXT
+            if (
+                stopped is not None
+                and workflow.patched(REOFFER_PATCH)
+                and stopped == await self._broken_line(spec)
+            ):
+                raise _Reoffer(stopped)
             if stopped is not None:
-                await self._try(AgentActivities.update_card_line, spec, task_id, card_ts, stopped)
+                await self._try(
+                    AgentActivities.update_card_line,
+                    spec,
+                    task_id,
+                    card_ts,
+                    self._closing(stopped),
+                )
                 self._state = "cancelled"
                 await self._record()
                 return self._state
 
+        return await self._execute(spec, task_id, card_ts, agent)
+
+    async def _execute(
+        self, spec: TaskSpec, task_id: str, card_ts: str, agent: AgentVersion
+    ) -> str:
+        """Run the approved write, and watch what it created."""
+        ctx = spec.ctx
         if spec.tool_name == "add_comment":
             return await self._run_comment(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "append_row":
@@ -609,6 +671,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent.name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent.name)
+            await self._raise_if_broken(spec, err)
             found = None
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(AgentActivities.reconcile_notion_item, spec, task_id)
@@ -627,7 +690,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             if found is None:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -658,6 +721,115 @@ class TaskWorkflow:
             deadline=now + timedelta(days=agent.follow_up.max_watch_days),
         )
         return await self._watch(task_id, agent, item, database_id, state)
+
+    async def _broken_line(self, spec: TaskSpec) -> str | None:
+        """The refusal of the write's connector while the platform holds it broken, else None."""
+        try:
+            return await self._act(AgentActivities.connector_broken, spec)
+        except ActivityError:
+            return None
+
+    async def _raise_if_broken(self, spec: TaskSpec, err: ActivityError) -> None:
+        """After a failed carded write: offer it again when the connection is what broke."""
+        cause = err.cause
+        if isinstance(cause, ApplicationError) and cause.type in _SWITCH_REFUSALS:
+            return
+        if not workflow.patched(REOFFER_PATCH):
+            return
+        if isinstance(cause, ApplicationError) and cause.type == "ConnectorBroken":
+            # The write was refused for it: enough, even if the connection is back already.
+            raise _Reoffer(cause.message)
+        line = await self._broken_line(spec)
+        if line is not None:
+            raise _Reoffer(line)
+
+    async def _offer_again(
+        self, task_id: str, agent: AgentVersion, card_ts: str, line: str, write_started: bool
+    ) -> str | None:
+        """Wait for the reconnect, then post a new card for the same draft.
+
+        The old approval is spent here: the nonce changes and the decision is dropped, so
+        nothing runs without a click on the new card. The write keeps its key, so one an
+        earlier attempt landed is found; because of that, a draft whose write had started
+        is not editable. Returns the new card's ts, or None when the task ended.
+        """
+        self._spec = dataclasses.replace(
+            self._spec,
+            approval_nonce=str(workflow.uuid4()),
+            no_edit=write_started,
+            reoffered=True,
+        )
+        spec = self._spec
+        self._decision = None
+        self._offers += 1
+        self._state = "awaiting_approval"
+        await self._record()
+        refused = workflow.now()
+        if self._refused_at is None:
+            self._refused_at = refused
+        deadline = self._refused_at + timedelta(hours=agent.approval.expires_after_hours)
+        if refused >= deadline:
+            await self._expire(spec, task_id, card_ts)
+            return None
+        if write_started:
+            line = f"{line.removesuffix(NOTHING_CHANGED)} {WRITE_UNCONFIRMED}"
+        await self._try(
+            AgentActivities.update_card_line,
+            spec,
+            task_id,
+            card_ts,
+            f"{line} {REOFFER_PROMISE}",
+        )
+        while True:
+            now = workflow.now()
+            if now >= deadline:
+                await self._expire(spec, task_id, card_ts)
+                return None
+            poll = RECONNECT_POLL if now - refused < RECONNECT_FAST_FOR else RECONNECT_SLOW_POLL
+            await workflow.sleep(min(poll, deadline - now))
+            if workflow.now() >= deadline:
+                continue
+            try:
+                if await self._act(AgentActivities.connector_broken, spec) is not None:
+                    continue
+            except ActivityError as err:
+                if workflow.patched(TENANT_DISABLED_PATCH) and is_tenant_disabled(err):
+                    await self._stop_for_tenant_disabled(spec, task_id)
+                    return None
+                continue
+            try:
+                return await self._act(AgentActivities.post_offer_card, spec, task_id)
+            except ActivityError as err:
+                if _is_agent_off(err):
+                    await self._stop_for_agent_off(spec, task_id, card_ts, agent.name)
+                    return None
+                if workflow.patched(TENANT_DISABLED_PATCH) and is_tenant_disabled(err):
+                    await self._stop_for_tenant_disabled(spec, task_id)
+                    return None
+                # An agent marked unavailable by the break is checked again shortly after a
+                # reconnect: not back yet, so keep waiting.
+                if not _is_agent_unavailable(err):
+                    raise
+
+    def _closing(self, line: str) -> str:
+        """A line that ends the task, honest about a write that had started."""
+        return task_notices.after_write_started(line) if self._spec.no_edit else line
+
+    async def _expire(self, spec: TaskSpec, task_id: str, card_ts: str) -> str:
+        """Close a request nobody approved in time."""
+        if workflow.patched(PATCH_APPROVAL_CLOSED):
+            await self._try(AgentActivities.record_approval_closed, spec, task_id, "expired")
+        await self._try(AgentActivities.update_card, spec, task_id, card_ts, "Expired")
+        await self._try(
+            AgentActivities.post_in_thread,
+            spec.ctx,
+            "The request expired without approval."
+            + (f" Please check: {task_notices.MAY_BE_WRITTEN}." if spec.no_edit else ""),
+            f"{task_id}:expired",
+        )
+        self._state = "expired"
+        await self._record()
+        return self._state
 
     async def _watch(
         self,
@@ -896,7 +1068,7 @@ class TaskWorkflow:
             spec,
             task_id,
             card_ts,
-            agent_off_card_text(agent_name),
+            self._closing(agent_off_card_text(agent_name)),
         )
         self._state = "cancelled"
         await self._record()
@@ -911,7 +1083,7 @@ class TaskWorkflow:
             spec,
             task_id,
             card_ts,
-            agent_unavailable_text(agent_name),
+            self._closing(agent_unavailable_text(agent_name)),
         )
         self._state = "cancelled"
         await self._record()
@@ -934,6 +1106,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(
                     AgentActivities.reconcile_notion_comment, spec, task_id
@@ -952,7 +1125,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -993,6 +1166,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(AgentActivities.reconcile_sheet_append, spec, task_id)
                 if found is None:
@@ -1009,7 +1183,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -1052,6 +1226,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(AgentActivities.reconcile_drive_doc, spec, task_id)
                 if found is None:
@@ -1068,7 +1243,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -1123,6 +1298,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(
                     AgentActivities.reconcile_drive_section, spec, task_id
@@ -1144,7 +1320,7 @@ class TaskWorkflow:
                     return self._state
                 done_ref = found
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -1249,7 +1425,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._notice(
                     task_notices.FAILED_COMMENT,
                     f"{task_id}:failed",
@@ -1333,7 +1509,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 # "since you approved" is wrong with no card: say what happened instead.
                 if DOC_MOVED_TEXT in reason:
                     reason = task_notices.DOC_MOVED_NO_APPROVAL_TEXT
@@ -1445,6 +1621,7 @@ class TaskWorkflow:
                 return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
             if workflow.patched(RECONCILE_PATCH) and not _is_permanent(err):
                 found = await self._reconcile(
                     AgentActivities.reconcile_notion_comment, spec, task_id
@@ -1463,7 +1640,7 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
             else:
-                reason = _reason(err)
+                reason = self._closing(_reason(err))
                 await self._try(
                     AgentActivities.update_card, spec, task_id, card_ts, f"Failed: {reason}"
                 )
@@ -1591,6 +1768,7 @@ class TaskWorkflow:
             status=status,
             requester=ctx.requester_user_id,
             days=days,
+            write_started=self._spec.no_edit,
         )
         await self._try(AgentActivities.post_in_thread, ctx, text, idem_key)
 

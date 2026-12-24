@@ -312,6 +312,12 @@ class TaskSpec:
     # requester's approval (D-43): the write then records no approval row, no approver,
     # and outcome 'policy'. Never set from the model's input.
     under_policy: bool = False
+    # Set when the draft is offered again after a write that had started: what an earlier
+    # attempt may have landed must stay what was approved, so the card has no Edit.
+    no_edit: bool = False
+    # Set once the draft is offered again after a reconnect: a refused write is then audited
+    # once per approval.
+    reoffered: bool = False
 
 
 @dataclass

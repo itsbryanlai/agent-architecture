@@ -43,7 +43,7 @@ from agentos.stores import (
 )
 from agentos.switches import DRIVE, NOTION
 from agentos.tenants import TenantRegistry, runtime_for
-from tests.conftest import ALICE, DB_ID, TENANT, agents_dict, make_fake_notion
+from tests.conftest import ALICE, DB_ID, TENANT, agents_dict, eventually, make_fake_notion
 from tests.helpers.tasks import approve, spec, start_task
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
@@ -366,8 +366,9 @@ async def test_a_broken_connector_refuses_its_writes_but_not_its_reads(harness, 
     elif point == "submit":
         handle = await start_task(h)
         await approve(h, handle)
-        assert await handle.result() == "cancelled"
-        assert h.slack.updates()[-1]["text"] == line
+        # The task takes the buttons off and waits for the reconnect (test_reoffer.py).
+        await eventually(lambda: h.slack.updates(), timeout=20)
+        assert h.slack.updates()[-1]["text"] == f"{line} I'll offer it again once it is connected."
     elif point == "before_write":
         assert await h.acts.check_before_write(spec(), "task-1") == line
     else:  # read

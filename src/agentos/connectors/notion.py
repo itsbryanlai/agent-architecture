@@ -375,6 +375,7 @@ class FakeNotionAPI:
         self._hang_after_write: dict[str, list[Hang]] = {"create": [], "comment": []}
         self._hang_reads: list[tuple[str | None, Hang]] = []
         self._visibility_delay = 0
+        self._revoke_after_write: Exception | None = None
         self._hidden: dict[str, int] = {}
         self._hidden_comments: dict[str, int] = {}
 
@@ -384,6 +385,11 @@ class FakeNotionAPI:
         """The next ``times`` writes of ``kind`` ("create" or "comment") take effect and
         then raise a timeout, as when the response is lost."""
         self._fail_after_write[kind] = times
+
+    def revoke_after_write(self, error: Exception) -> None:
+        """Make the query that follows the next write that takes effect raise ``error``, as
+        when the token is revoked right after it."""
+        self._revoke_after_write = error
 
     def hang_after_write(self, kind: str = "create") -> Hang:
         """The next write of ``kind`` takes effect, then waits until the returned ``Hang``
@@ -745,6 +751,8 @@ class FakeNotionAPI:
 
     async def _after_write(self, kind: str) -> None:
         """Run the injected failure of a write that has already taken effect."""
+        if self._revoke_after_write is not None:
+            self._fail_next_query, self._revoke_after_write = self._revoke_after_write, None
         if self._hang_after_write[kind]:
             await self._hang_after_write[kind].pop(0).wait()
         if self._fail_after_write[kind]:

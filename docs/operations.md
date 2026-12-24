@@ -1287,7 +1287,12 @@ broken: the cause and the fix; recovered: one line), and each transition is
 audited as `connector_health`. The settings page's **Connections** section shows
 each connector healthy, or broken with the cause text, the fix and since when.
 An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
-reconnect marks the connector healthy at once. A transient failure (rate limit,
+reconnect marks the connector healthy at once. An approved write stopped
+by the broken connection is offered again: its card says so, the request waits
+(listed as awaiting approval), and once the connector is healthy a new card is
+posted for the requester to approve. Nothing runs on the old approval. If the
+connector is not healthy within the agent's approval expiry, counted from the
+refusal, the request expires. A transient failure (rate limit,
 server error, timeout) and a single missing or unshared page or file change no
 connector health.
 

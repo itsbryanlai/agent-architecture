@@ -1255,8 +1255,10 @@ agent keeps polling and reports the status change once the agent recovers; a
 write whose agent becomes unavailable between the pre-write check and the write
 stops with the same fixed reply on the card — nothing changed, no failure line.
 
-After a reconnect (or a connector recovering) the worker checks that tenant's
-agents once more, within about twenty seconds. If the new connection cannot read a
+After a Notion reconnect (or a broken connector recovering) the worker checks that
+tenant's agents once more, within about twenty seconds; if Notion cannot be read
+just then, it tries again a minute later. A Drive reconnect checks nothing: agent
+health reads only Notion grants. If the new connection cannot read a
 granted database, for example because its page was not ticked, the agent becomes
 unavailable: the admins get the DM and Settings shows the reason. Open watches go
 on. A watched item that answers not-found while its database is unreadable is

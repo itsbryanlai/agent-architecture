@@ -271,7 +271,6 @@ async def test_a_database_notion_will_not_show_is_a_grant_problem(agents, code):
     )
 
     assert len(report.problems) == 1 and "IT requests" in report.problems[0]
-    assert "Status" in report.problems[0]
 
 
 @pytest.mark.parametrize(
@@ -382,19 +381,33 @@ async def test_the_check_command_resolves_the_client_through_an_async_resolver(a
     assert "agent 'db-helper'" in capsys.readouterr().out
 
 
-async def test_the_check_command_reports_a_database_it_cannot_read_and_goes_on(agents, capsys):
-    """Fails if a database not shared with the connection ends the command with a traceback,
-    or the grants after it are not checked."""
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        (Status(404), "database 'IT requests' cannot be read with this token"),
+        (Status(429), "database 'IT requests' could not be read just now; run this command again"),
+        (
+            httpx.ConnectError("refused"),
+            "database 'IT requests' could not be read just now; run this command again",
+        ),
+    ],
+    ids=["not-shared", "rate-limited", "network"],
+)
+async def test_the_check_command_reports_a_database_it_cannot_read_and_goes_on(
+    agents, capsys, error, line
+):
+    """Fails if a database that cannot be read ends the command with a traceback, the line
+    names an exception class, or the grants after it are not checked."""
     store = InMemoryAgentStore()
     await make_published(store, "a-helper", helper_block())
     await make_published(store, "b-helper", helper_block())
 
-    class Unshared:
+    class Unreadable:
         async def retrieve_schema(self, database_id):
-            raise Status(404)
+            raise error
 
-    code = await check_published(TenantsConfig.of(agents), store, lambda config: Unshared())
+    code = await check_published(TenantsConfig.of(agents), store, lambda config: Unreadable())
 
     out = capsys.readouterr().out
     assert code == 1
-    assert out.count("PROBLEM  database 'IT requests' cannot be read with this token") == 2
+    assert out.count(f"PROBLEM  {line}\n") == 2

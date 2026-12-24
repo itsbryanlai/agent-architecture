@@ -34,7 +34,7 @@ from agentos.connectors.notion import (
 )
 from agentos.credentials import PostgresCredentialStore, TenantCredentials
 from agentos.crypto_keys import build_key_store
-from agentos.grant_checker import unreadable_database_problem
+from agentos.grant_checker import is_transient, unreadable_database_problem
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
 from agentos.tenants import require_tenant_secret
 
@@ -115,6 +115,11 @@ async def check_published(
                     check = GrantCheck(problems=[str(err)])
                 except Exception as err:
                     problem = unreadable_database_problem(grant.name, err)
+                    if is_transient(err):
+                        problem = (
+                            f"database '{grant.name}' could not be read just now; "
+                            "run this command again"
+                        )
                     if problem is None:
                         raise
                     check = GrantCheck(problems=[problem])

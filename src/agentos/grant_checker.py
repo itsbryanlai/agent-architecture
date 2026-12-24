@@ -174,7 +174,7 @@ def unreadable_database_problem(name: str, err: Exception) -> str | None:
     is not a grant problem (a transient one, or a bug)."""
     if not _is_grant_problem(err):
         return None
-    return f"database '{name}' cannot be read with this token ({type(err).__name__})"
+    return f"database '{name}' cannot be read with this token"
 
 
 class _ReadErrors:

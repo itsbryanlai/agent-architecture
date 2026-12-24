@@ -153,6 +153,8 @@ async def test_a_not_found_item_is_gone_only_when_its_database_can_be_read(harne
         InMemoryMemberStore(),
     )
     await checker.check_tenant(TENANT, await h.agent_store.published_all(TENANT))
+    reads = h.notion.retrieve_page, h.notion.retrieve_schema
+    page_id = h.notion.all_pages(DB_ID)[0]["id"]
     _fail(h.notion, "retrieve_page", FakeNotFound("page"))
     if database == "unreadable":
         _fail(h.notion, "retrieve_schema", FakeNotFound("database"))
@@ -169,9 +171,17 @@ async def test_a_not_found_item_is_gone_only_when_its_database_can_be_read(harne
     else:
         pytest.fail("no poll failed")
     assert await handle.query(TaskWorkflow.state) == "watching"
-    assert _thread(h, "stopped watching") == []
     await refresh_health_once(checker, h.acts.registry, h.agent_store, h.acts.health, utcnow())
     assert (await h.acts.health.get(TENANT, "it-helper")).status == UNAVAILABLE
+
+    h.notion.retrieve_page, h.notion.retrieve_schema = reads
+    await checker.check_tenant(TENANT, await h.agent_store.published_all(TENANT))
+    h.notion.set_status(page_id, "Status", "Done")
+    await h.wf_env.sleep(timedelta(hours=1))
+
+    assert await handle.result() == "done"
+    assert len(_thread(h, "was marked Done")) == 1
+    assert _thread(h, "stopped watching") == []
 
 
 @pytest.mark.parametrize(

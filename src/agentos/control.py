@@ -307,6 +307,17 @@ class _AddressTaken(Exception):
     """The agent user's address belongs to another tenant's connection."""
 
 
+def _log_unread_doc(tenant_id: str, err: GoogleError) -> None:
+    """One warning for a Doc that could not be read (an unreadable body, a lost
+    connection), with the underlying error's type; a refusal Google named is not logged."""
+    if err.code == "unavailable" and err.__cause__ is not None:
+        log.warning(
+            "tenant_id=%s google doc not read error_type=%s",
+            tenant_id,
+            type(err.__cause__).__name__,
+        )
+
+
 class Forbidden(Exception):
     """The actor's role does not allow the action."""
 
@@ -1404,6 +1415,7 @@ class ControlPlane:
             try:
                 doc = await reader.read_doc(grant.doc_id)
             except GoogleError as err:
+                _log_unread_doc(tenant_id, err)
                 raise ConfigError(f"could not read the Doc '{grant.name}': {err}") from err
             matches = heading_matches(doc.paragraphs, grant.heading)
             if not matches:
@@ -1851,6 +1863,9 @@ class ControlPlane:
             await self._start_test_run(tenant_id, run.run_id)
         except Exception as err:  # any start failure closes the row and is shown
             await self._test_sets.finish_run(tenant_id, run.run_id, [], Decimal(0), status=FAILED)
+            log.warning(
+                "tenant_id=%s test run did not start error_type=%s", tenant_id, type(err).__name__
+            )
             raise TestSetError(
                 f"the test run could not start ({type(err).__name__}); try again"
             ) from err
@@ -2166,7 +2181,11 @@ class ControlPlane:
             drive_problem = problem_text(drive_row.last_error)
         connections: list[ConnectionStatus] = []
         if self._connector_health is not None:
-            is_connected = {NOTION: connected, DRIVE: drive_row is not None}
+            # A tenant running on its Notion variable is connected too.
+            is_connected = {
+                NOTION: connected or notion_env_var is not None,
+                DRIVE: drive_row is not None,
+            }
             for connector in CONNECTORS:
                 row = await self._connector_health.store.get(tenant_id, connector)
                 if not is_connected[connector]:
@@ -2660,7 +2679,11 @@ class ControlPlane:
         row = await self._drive.get(tenant_id)
         if row is None:
             raise ConfigError("Google Drive is not connected for this organisation")
-        doc = await self._google.read_doc(row.service_account_email, file_id)
+        try:
+            doc = await self._google.read_doc(row.service_account_email, file_id)
+        except GoogleError as err:
+            _log_unread_doc(tenant_id, err)
+            raise
         names: list[str] = []
         for p in doc.paragraphs:
             if marker_signature(p) is not None:

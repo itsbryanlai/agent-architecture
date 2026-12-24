@@ -1296,7 +1296,8 @@ Two causes are the **operator's** to fix, not the customer admin's:
 (`invalid_key`), the deployment's service account lacks a role on the project (an
 IAM 403 when minting), the Google sign-in is not configured (`not_configured`), or
 Google rejects the deployment's sign-in client (`invalid_client`,
-`unauthorized_client`). The
+`unauthorized_client`), or the Drive API is disabled on the deployment's Google
+project (`SERVICE_DISABLED`, `accessNotConfigured`). The
 customer admin sees "This deployment's Google setup is not working. Ask whoever
 runs this deployment to fix its Google setup." and cannot fix it themselves. The
 worker logs it at **error** level with the tenant ID, for example:

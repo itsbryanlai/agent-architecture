@@ -120,10 +120,14 @@ async def test_a_reconnect_marks_a_broken_connector_healthy(case):
     ]
 
 
-@pytest.mark.parametrize("case", ["never connected", "healthy", "broken"])
-async def test_the_settings_view_shows_each_connection_state(case):
+@pytest.mark.parametrize("case", ["never connected", "healthy", "broken", "on the variable"])
+async def test_the_settings_view_shows_each_connection_state(case, monkeypatch):
     """Fails if the settings view shows a never-connected connector as healthy, hides a
-    connected one's state, or a broken one shows no cause text, fix or since."""
+    connected one's state (also a tenant running on its Notion variable), or a broken one
+    shows no cause text, fix or since."""
+    monkeypatch.delenv("NOTION_TOKEN_ACME", raising=False)
+    if case == "on the variable":
+        monkeypatch.setenv("NOTION_TOKEN_ACME", "ntn-env-fallback")
     checker, _, _ = make_checker()
     drive = InMemoryDriveConnectionStore()
     store, credentials = await credentials_and_store()
@@ -135,10 +139,10 @@ async def test_the_settings_view_shows_each_connection_state(case):
         connector_health=checker,
     )
     await h.seed_members()
-    if case != "never connected":
+    if case in ("healthy", "broken"):
         await h.plane.connect_notion(TENANT, ROOT, WorkspaceGrant("ntn_token", "ws-1", "Acme HQ"))
         await h.plane.connect_drive(TENANT, ROOT)
-    if case == "broken":
+    if case in ("broken", "on the variable"):
         await checker.store.record(ConnectorHealth(TENANT, NOTION, BROKEN, SIGN_IN_LOST, NOW, NOW))
 
     view = await h.plane.tenant_settings(TENANT, ROOT)
@@ -146,7 +150,7 @@ async def test_the_settings_view_shows_each_connection_state(case):
     by_connector = {c.connector: c for c in view.connections}
     assert set(by_connector) == {NOTION, DRIVE}
     notion = by_connector[NOTION]
-    if case == "broken":
+    if case in ("broken", "on the variable"):
         assert notion.status == BROKEN
         assert notion.cause == SIGN_IN_LOST
         assert notion.text == "Notion no longer accepts this organisation's connection."

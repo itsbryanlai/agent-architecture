@@ -114,6 +114,8 @@ PROBLEM_TEXT = {
     "not_found": "Google could not find the account or the project.",
     "rate_limited": "Google is rate-limiting the requests. Try again in a moment.",
     "unavailable": "Google could not be reached. Try again.",
+    "view_only": "The agent can only view this document. Share it with the agent's address as "
+    "Commenter or Editor.",
     "recently_deleted": "Google is still removing this workspace's previous Drive account; "
     "try Connect again in a few minutes.",
     "reconnect_needed": "The agent's Google account needs to sign in again: an admin can do it "
@@ -1701,6 +1703,9 @@ class RealGoogleAccounts:
                     doc_body = body.get("body", {})
                     paragraphs, foreign, tables = _doc_body(doc_body)
                     insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
+                    # Google leaves the revisionId out for an account that can only view.
+                    if "revisionId" not in body and "documentId" in body:
+                        raise GoogleError("view_only")
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
@@ -1710,7 +1715,7 @@ class RealGoogleAccounts:
                         insertions=insertions,
                         deletions=deletions,
                     )
-                except (KeyError, TypeError) as err:
+                except (KeyError, TypeError, ValueError, AttributeError) as err:
                     raise GoogleError("unavailable") from err
             finally:
                 if self._drive_session is None:

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import os
+import signal
+import subprocess
+import sys
+import traceback
 
 import psycopg
 import pytest
 
 from agentos.models import AUDIT_KINDS
-from agentos.schema_version import EXPECTED_VERSIONS, missing_versions, require_current_schema
+from agentos.schema_version import (
+    EXPECTED_VERSIONS,
+    missing_versions,
+    require_current_schema,
+    wait_for_current_schema,
+)
 from tests.pg import catalog
 from tests.pg.conftest import BASE_SCHEMA, MIGRATIONS, Databases, TestDatabase, load_migrate
 
@@ -92,6 +101,96 @@ async def test_start_up_refuses_a_database_behind_the_code(
             await require_current_schema(pool)
     finally:
         await pool.close()
+
+
+class FakeTime:
+    """A clock that only ``sleep`` moves; ``on_sleep`` runs what happens meanwhile."""
+
+    def __init__(self, on_sleep=lambda: None) -> None:
+        self.now = 0.0
+        self.on_sleep = on_sleep
+
+    def clock(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        self.on_sleep()
+
+
+@pytest.mark.parametrize("arrives", [True, False], ids=["arrives during the wait", "never"])
+async def test_start_up_waits_a_bounded_time_for_the_migration(databases: Databases, arrives: bool):
+    """Fails if start-up refuses a migration that arrives during the wait, or waits past the health check."""
+    database = databases.create(init=True)
+    with database.owner() as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = '016'")
+
+    def migrate_at_one_minute() -> None:
+        if arrives and time.now == 60:
+            with database.owner() as conn:
+                conn.execute("INSERT INTO schema_migrations (version) VALUES ('016')")
+
+    time = FakeTime(migrate_at_one_minute)
+    waiting = wait_for_current_schema(database.app_url, clock=time.clock, sleep=time.sleep)
+    if arrives:
+        await waiting
+        assert time.now == 60
+    else:
+        with pytest.raises(SystemExit, match="016"):
+            await waiting
+        assert 200 <= time.now <= 240
+
+
+async def test_start_up_retries_a_database_that_does_not_answer(
+    databases: Databases, monkeypatch: pytest.MonkeyPatch
+):
+    """Fails if a connection failure during the wait ends start-up."""
+    database = databases.create(init=True)
+    connect = psycopg.AsyncConnection.connect
+    failures = [psycopg.OperationalError("connection refused"), TimeoutError()]
+
+    async def restarting(*args, **kwargs):
+        if failures:
+            raise failures.pop(0)
+        return await connect(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", restarting)
+    time = FakeTime()
+    await wait_for_current_schema(database.app_url, clock=time.clock, sleep=time.sleep)
+    assert not failures
+
+
+# Nothing listens on port 1, so every check is refused at once.
+UNANSWERED_URL = "postgresql://someone:hunter2@127.0.0.1:1/agentos"
+
+
+async def test_start_up_gives_up_on_a_silent_database_without_naming_its_url():
+    """Fails if the refusal for a database that never answers carries its URL or password."""
+    time = FakeTime()
+    with pytest.raises(SystemExit) as stopped:
+        await wait_for_current_schema(UNANSWERED_URL, clock=time.clock, sleep=time.sleep)
+    shown = "".join(traceback.format_exception(stopped.value))
+    assert "did not answer" in shown
+    assert "hunter2" not in shown and "127.0.0.1" not in shown
+
+
+def test_a_stop_signal_ends_the_wait():
+    """Fails if SIGTERM during the wait is left to the server's handler, which start-up never reads."""
+    child = (
+        "import asyncio, logging, signal\n"
+        "from agentos.schema_version import wait_for_current_schema\n"
+        "logging.basicConfig(level=logging.INFO)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+        f"asyncio.run(wait_for_current_schema({UNANSWERED_URL!r}))\n"
+    )
+    process = subprocess.Popen([sys.executable, "-c", child], stderr=subprocess.PIPE, text=True)
+    try:
+        assert "waiting" in process.stderr.readline()
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+    finally:
+        process.kill()
+        process.communicate()
 
 
 async def test_migrate_creates_the_app_role_only_when_missing(databases: Databases):

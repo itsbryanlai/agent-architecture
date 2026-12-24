@@ -1,13 +1,16 @@
 """The Drive connector's grant boundary: a reference resolves only to a granted, live file
 under a granted root, and the comment marker counts only the account's own comments."""
 
+import hashlib
+import re
+
 import pytest
 
-from agentos.config import DriveGrant
+from agentos.config import DriveGrant, NotionPageGrant
 from agentos.connectors.base import ConnectorError, GrantDenied, UnknownItem
 from agentos.connectors.drive import DriveConnector, DriveReader
 from agentos.connectors.google_iam import MIME_DOC, DriveSection, FakeGoogleAccounts, GoogleError
-from agentos.connectors.notion import comment_ref
+from agentos.connectors.notion import FakeNotionAPI, NotionConnector, comment_ref
 from tests.helpers.drive import DRIVE_SHARED, DRIVE_SHARED_DOC, add_shared_drive_tree
 
 FILE = "drive-file-0001"
@@ -552,3 +555,46 @@ async def test_a_table_is_edited_cell_by_cell_and_never_reshaped(body, text, out
     payload = {"heading": "Status", "text": text, "revision_id": section["revision_id"]}
     await conn.replace_section(SECTION_DOC, payload, "idem")
     assert _shape(google) == outcome
+
+
+def notion_comments():
+    api = FakeNotionAPI()
+    page = "2" * 32
+    conn = NotionConnector(api, {}, [NotionPageGrant(id=page, name="Handbook")])
+
+    def seed(text):
+        return api.add_comment_by(page, text, api.bot_id)["id"]
+
+    def texts():
+        return [c["rich_text"][0]["text"]["content"] for c in api.comments[page]]
+
+    return conn, page, seed, texts
+
+
+def drive_comments():
+    conn, google = make(granted=True)
+
+    def seed(text):
+        return google.add_drive_comment(FILE, text)
+
+    def texts():
+        return [c["content"] for c in google.drive_comments[FILE]]
+
+    return conn, FILE, seed, texts
+
+
+@pytest.mark.parametrize("system", [notion_comments, drive_comments], ids=["notion", "drive"])
+async def test_a_comment_shows_a_short_reference_and_the_old_long_one_is_still_found(system):
+    """Fails if a new comment shows the 64-character reference, or a retry of a comment
+    written with it posts a second one."""
+    conn, target, seed, texts = system()
+    old_key, new_key = "acme:task:old:comment", "acme:task:new:comment"
+    old = seed(f"Any update?\n\n- IT helper, ref {hashlib.sha256(old_key.encode()).hexdigest()}")
+
+    assert await conn.find_write("add_comment", target, old_key) == old
+    made = await conn.write(
+        "add_comment", target, {"comment": "Any update?"}, new_key, agent_name="IT helper"
+    )
+
+    assert re.search(r", ref [0-9a-f]{12}$", texts()[-1])
+    assert await conn.find_write("add_comment", target, new_key) == made

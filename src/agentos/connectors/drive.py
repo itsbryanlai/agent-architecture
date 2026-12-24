@@ -73,7 +73,7 @@ from agentos.connectors.google_iam import (
     utf16_len,
 )
 from agentos.connectors.manifest import MANIFEST_DIR, Manifest, ToolSpec, load_manifest
-from agentos.connectors.notion import comment_ref
+from agentos.connectors.notion import carries_comment_ref, comment_ref
 from agentos.models import SIGNATURE_NAME_MAX, NotionItem
 
 # A Drive file ID in a link: /file/d/<id>, /document/d/<id>, /spreadsheets/d/<id>,
@@ -1236,9 +1236,8 @@ class DriveConnector:
         Only comments the tenant's own account wrote count, and the whole reference must
         match: anyone else's comment that quotes the reference proves nothing.
         """
-        ref = comment_ref(idem_key)
         for comment in await self._reader.list_comments(file_id):
-            if comment.mine and ref in comment.content:
+            if comment.mine and carries_comment_ref(comment.content, idem_key):
                 return comment.id
         return None
 

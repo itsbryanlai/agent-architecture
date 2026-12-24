@@ -2150,3 +2150,24 @@ async def test_a_drive_token_google_refuses_is_replaced_once(case, deployment_ke
     else:
         assert err.value.status == 401 and drive_errors.is_final(err.value)
         assert minted == ["none"] and tried == []
+
+
+async def test_a_doc_the_agent_can_only_view_says_to_share_it_with_more_access(deployment_key):
+    """Fails if a Doc Google sends without a revisionId (the account is a viewer) reads as
+    Google being unreachable instead of naming the missing access."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, {"documentId": "f1", "title": "Guide", "body": {"content": []}})
+
+    client, _ = client_with(handler, deployment_key)
+
+    with pytest.raises(GoogleError) as err:
+        await client.read_doc(EMAIL, "f1")
+
+    assert str(err.value) == (
+        "The agent can only view this document. Share it with the agent's address as "
+        "Commenter or Editor."
+    )

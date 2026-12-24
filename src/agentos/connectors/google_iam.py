@@ -115,7 +115,7 @@ PROBLEM_TEXT = {
     "rate_limited": "Google is rate-limiting the requests. Try again in a moment.",
     "unavailable": "Google could not be reached. Try again.",
     "view_only": "The agent can only view this document. Share it with the agent's address as "
-    "Commenter or Editor.",
+    "Editor.",
     "recently_deleted": "Google is still removing this workspace's previous Drive account; "
     "try Connect again in a few minutes.",
     "reconnect_needed": "The agent's Google account needs to sign in again: an admin can do it "
@@ -1779,8 +1779,8 @@ class RealGoogleAccounts:
         refused: requests.Response,
     ) -> None:
         """Google refuses the suggestions view (403 or 404) to an account that may only
-        view the Doc. A plain read that works says so; otherwise the refusal stands as it is,
-        and ``_check_drive`` classifies it."""
+        view the Doc. A plain read that works says so; one that is refused too leaves the
+        first refusal to ``_check_drive``; one that fails in passing is raised, to be retried."""
         if refused.status_code not in (403, 404):
             return
         reason = _drive_reason(refused) if refused.status_code == 403 else None
@@ -1793,17 +1793,15 @@ class RealGoogleAccounts:
             refused.status_code,
             reason,
         )
-        try:
-            plain = self._send(
-                session,
-                "GET",
-                f"{DOCS}/documents/{quote(file_id, safe='')}",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"fields": "documentId"},
-            )
-        except GoogleError:
-            return
-        if plain.status_code < 400:
+        plain = self._send(
+            session,
+            "GET",
+            f"{DOCS}/documents/{quote(file_id, safe='')}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"fields": "documentId"},
+        )
+        if plain.status_code not in (403, 404):
+            self._check_drive(plain)
             raise view_only_error(email, suggestions=True)
 
     async def replace_doc_section(

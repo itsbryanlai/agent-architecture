@@ -2179,10 +2179,11 @@ async def test_a_doc_the_agent_can_only_view_says_to_share_it_with_more_access(d
         ((403, "forbidden"), 200, "view_only", 2, False),
         ((404, None), 200, "view_only", 2, False),
         ((403, "forbidden"), 403, "permission_denied", 2, False),
+        ((403, "forbidden"), 503, "unavailable", 2, True),
         ((403, "userRateLimitExceeded"), 200, "rate_limited", 1, True),
         ((403, "accessNotConfigured"), 200, "permission_denied", 1, False),
     ],
-    ids=["viewer", "viewer-404", "no-access", "quota", "api-disabled"],
+    ids=["viewer", "viewer-404", "no-access", "plain-read-down", "quota", "api-disabled"],
 )
 async def test_a_refused_suggestions_view_is_view_only_only_when_a_plain_read_works(
     deployment_key, refusal, plain, code, reads, retryable

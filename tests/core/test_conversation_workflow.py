@@ -1,9 +1,11 @@
 import json
+from datetime import UTC, datetime
 
 import pytest
 
 from agentos.approval_policy import NO_APPROVAL
 from agentos.models import LLMResponse, ToolCall
+from agentos.switches import WRITES
 from agentos.workflows.conversation import ConversationWorkflow
 from tests.conftest import ALICE, BOB, DB_ID, TENANT, eventually, title_prop
 from tests.helpers.agents import republish
@@ -118,26 +120,40 @@ UNKNOWN = "You do not know which"
         ("comment on own item, approval off", NO_CARD),
         ("comment on another's item, approval off", CARD),
         ("comment on an item that cannot be resolved, approval off", UNKNOWN),
+        ("comment on an item that cannot be resolved, default policy", UNKNOWN),
         ("suggested edit, approval off", NO_CARD),
+        ("suggested edit, approval off, writes off", UNKNOWN),
     ],
-    ids=["request", "default", "own", "not-mine", "unresolved", "suggest-off"],
+    ids=[
+        "request",
+        "default",
+        "own",
+        "not-mine",
+        "unresolved",
+        "unresolved-default",
+        "suggest-off",
+        "suggest-off-writes-off",
+    ],
 )
 async def test_the_model_is_told_whether_a_drafted_write_needs_approval(dharness, case, expected):
     """Fails if the model is told a card was sent for a write that runs without one, is told
-    nobody needs to approve a write that shows a card, or claims to know when the platform
-    could not find out."""
+    nobody needs to approve a write that shows a card, is told of a card or a write that
+    cannot follow, or is not told that a write waiting for its card does not exist yet."""
     h = dharness
     page = h.notion.add_page(DB_ID, {"Name": title_prop("Laptop")})
     tool, args = "add_comment", {"item": page["id"], "comment": "Any update?"}
     if case == "request":
         tool, args = "create_item", {"title": "New monitor", "details": "Mine flickers."}
-    elif case == "suggested edit, approval off":
+    elif case.startswith("suggested edit"):
         await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
         await grant_section(h)
         await h.acts.policies.set(TENANT, "suggest_edit", NO_APPROVAL)
         tool, args = "suggest_edit", {"section": DRIVE_SECTION, "text": "The VPN is back up."}
+        if case.endswith("writes off"):
+            await h.switches.switch_off(TENANT, WRITES, "", "U_ADMIN", datetime.now(UTC))
     elif case != "comment, default policy":
-        await h.acts.policies.set(TENANT, "add_comment", NO_APPROVAL)
+        if case.endswith("approval off"):
+            await h.acts.policies.set(TENANT, "add_comment", NO_APPROVAL)
         if case == "comment on own item, approval off":
             await seed_filing(h, page["id"], ALICE)
         elif case == "comment on another's item, approval off":
@@ -158,6 +174,7 @@ async def test_the_model_is_told_whether_a_drafted_write_needs_approval(dharness
 
     told = h.llm.calls[1]["messages"][-1]["content"][0]["content"]
     assert [p for p in (CARD, NO_CARD, UNKNOWN) if p in told] == [expected]
+    assert ("does not exist yet" in told) is (expected == CARD)
 
 
 async def _state_is(handle, expected: str) -> bool:

@@ -272,6 +272,8 @@ log = logging.getLogger("agentos.activities")
 # minute or more, which reads as a lost sign-in or a missing role. Within this long of the
 # connect, a Drive error marks nothing broken and tells no admin.
 NEW_DRIVE_ACCOUNT_GRACE = timedelta(minutes=5)
+# How long drafting looks up whether a write needs a card: well inside the activity's timeout.
+APPROVAL_WORDING_SECONDS = 12
 
 MAX_LISTED_ITEMS = 20
 HAND_OFF_TOOL = "hand_off"
@@ -2884,21 +2886,12 @@ class AgentActivities:
         self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
     ) -> str:
         """Whether the drafted comment or suggested edit will show a card, by the task's own
-        checks. Wording only: the task decides again. Any failure answers unknown, never
-        fails the draft."""
+        checks. Wording only: the task decides again. A comment's item is resolved first,
+        because an item it cannot comment on gets no card at all. Any failure, or a look that
+        takes too long, answers unknown and never fails the draft."""
         try:
-            if not await self._approval_off(ctx.tenant_id, tool_name, tool_name):
-                return APPROVAL_CARD
-            if tool_name == SUGGEST_EDIT_TOOL:
-                return APPROVAL_NO_CARD
-            connector = _tool_connector(tool_name)
-            if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector):
-                return APPROVAL_UNKNOWN
-            spec = TaskSpec(ctx, kind, {}, "", tool=tool_name)
-            resolved = await self._resolve_comment(spec, payload)
-            if await self._filed_by_requester(ctx, resolved["page_id"]):
-                return APPROVAL_NO_CARD
-            return APPROVAL_CARD
+            async with asyncio.timeout(APPROVAL_WORDING_SECONDS):
+                return await self._read_drafted_approval(ctx, tool_name, kind, payload)
         except Exception as err:  # noqa: BLE001 - only the wording depends on this
             log.warning(
                 "approval wording unknown tenant_id=%s agent_id=%s tool=%s error_type=%s",
@@ -2908,6 +2901,24 @@ class AgentActivities:
                 type(err).__name__,
             )
             return APPROVAL_UNKNOWN
+
+    async def _read_drafted_approval(
+        self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
+    ) -> str:
+        connector = _tool_connector(tool_name)
+        off = await self._approval_off(ctx.tenant_id, tool_name, tool_name)
+        if tool_name != SUGGEST_EDIT_TOOL:
+            if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector):
+                return APPROVAL_UNKNOWN
+            spec = TaskSpec(ctx, kind, {}, "", tool=tool_name)
+            resolved = await self._resolve_comment(spec, payload)
+            off = off and await self._filed_by_requester(ctx, resolved["page_id"])
+        if not off:
+            return APPROVAL_CARD
+        # Nothing asks anyone here, so a write that is stopped now must not read as under way.
+        if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.WRITE, connector):
+            return APPROVAL_UNKNOWN
+        return APPROVAL_NO_CARD
 
     @activity.defn(name="suggest_approval_policy")
     async def suggest_approval_policy(self, spec: TaskSpec) -> bool:
@@ -3499,6 +3510,14 @@ class AgentActivities:
             await self._note_connector_error(
                 spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
             )
+            if (
+                isinstance(err, GoogleError)
+                and err.code == "view_only"
+                and _activity_ref(task_id)[3] > 1
+            ):
+                # An earlier attempt may have written before the share was lowered: retried and
+                # then not confirmed, never reported as nothing written.
+                raise
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err

@@ -220,6 +220,33 @@ async def test_a_moved_doc_refuses_the_replace_with_nothing_written(dharness):
     )
 
 
+async def test_a_replace_whose_response_was_lost_before_the_share_was_lowered_is_not_confirmed(
+    dharness,
+):
+    """Fails if a replace that landed is reported as failed because the Doc then became
+    view-only."""
+    h = dharness
+    await grant_section(h)
+    h.google.fail_after_write("replace")
+    replace = h.google.replace_doc_section
+
+    async def replace_then_lower_the_share(*args):
+        try:
+            return await replace(*args)
+        finally:
+            h.google.viewer_only.add(DRIVE_SECTION)
+
+    h.google.replace_doc_section = replace_then_lower_the_share
+    handle = await start_replace_task(h)
+    await wait_state(handle, "awaiting_approval")
+
+    await handle.signal(TaskWorkflow.decision, ApprovalDecision(NONCE, ALICE, True))
+
+    assert await handle.result() == "failed"
+    assert len(h.google.doc_replace_calls) == 1
+    assert h.slack.updates()[-1]["text"] == "Not confirmed: VPN guide"
+
+
 async def test_a_republished_heading_refuses_the_replace_with_nothing_written(dharness):
     """Fails if a definition republished with another heading between draft and approval still
     replaces the section, or the refusal does not tell the requester to ask the creator to
@@ -736,18 +763,29 @@ async def test_a_viewer_is_told_to_share_the_doc_and_the_turn_still_answers(dhar
     assert cards(h) == []
 
 
-async def test_a_task_on_a_doc_it_can_only_view_posts_how_to_share_it(dharness):
+@pytest.mark.parametrize(
+    ("tool", "line"),
+    [
+        ("suggest_edit", "I can't suggest an edit there. " + VIEW_ONLY),
+        (
+            "replace_section",
+            (
+                "I can't change it. The agent can only view this document. Ask its owner to share "
+                "it with {} as Editor (Commenter for suggestions only)."
+            ),
+        ),
+    ],
+)
+async def test_a_task_on_a_doc_it_can_only_view_posts_how_to_share_it(dharness, tool, line):
     """Fails if a task whose Doc became view-only says the Doc was not found, or posts a
     card."""
     h = dharness
     await grant_section(h)
-    handle = await start_replace_task(h, tool="suggest_edit", view_only=True)
+    handle = await start_replace_task(h, tool=tool, view_only=True)
 
     assert await handle.result() == "failed"
     [told] = [p for p in h.slack.posts() if p["thread_ts"]]
-    assert told["text"] == (
-        "I can't suggest an edit there. " + VIEW_ONLY.format(drive_account_email(h.google))
-    )
+    assert told["text"] == line.format(drive_account_email(h.google))
     assert cards(h) == []
 
 

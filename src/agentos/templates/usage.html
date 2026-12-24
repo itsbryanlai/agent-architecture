@@ -13,6 +13,7 @@
 {%- endmacro %}
 {% block body %}
 <h1>Usage</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
 {{ budget_alerts(budgets.tenant, "The organisation") }}
 {% for line in budgets.agents %}{{ budget_alerts(line, line.agent_id) }}{% endfor %}
 <form method="get" action="{{ base }}/usage" class="actions">

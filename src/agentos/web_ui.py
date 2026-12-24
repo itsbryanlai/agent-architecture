@@ -45,7 +45,13 @@ from agentos.audience_pauses import REASON_TEXT
 from agentos.config import DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
-from agentos.control import ControlPlane, DriveLocation, Forbidden, Principal
+from agentos.control import (
+    ControlPlane,
+    DriveLocation,
+    Forbidden,
+    Principal,
+    RoleForbidden,
+)
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
 from agentos.google_signin import (
@@ -561,7 +567,7 @@ class WebUI:
         if status is None:
             log.error("console error: %s", type(err).__name__)
             return _message("Something went wrong", "Internal error.", 500, ctx, back)
-        text = str(err) if message is None else message
+        text = message if message is not None else _console_refusal(err) or str(err)
         if rerender is not None:
             try:
                 return await rerender(status, text)
@@ -917,6 +923,7 @@ class WebUI:
         notice: str | None = None,
         text: str | None = None,
         reports: list | None = None,
+        case_form: dict[str, str] | None = None,
     ) -> Response:
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
@@ -963,7 +970,8 @@ class WebUI:
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
             channels=[*audience.effective.channels]
             + [p.place for p in (audience.summary.places if audience.summary else [])]
-            + [v.pause.channel for v in paused],
+            + [v.pause.channel for v in paused]
+            + [c.channel for c in (review.diff.changes if review and review.diff else [])],
         )
         return _page(
             "version.html",
@@ -995,6 +1003,7 @@ class WebUI:
             expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
             case_reason=CASE_REASON_TEXT,
+            case_form=case_form or {},
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
             version_url=self.version_url(ctx, agent_id, version),
@@ -1043,21 +1052,24 @@ class WebUI:
     # --- test sets --------------------------------------------------------------------
 
     async def add_test_case(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        typed = {name: ctx.get(name) for name in ("question", "expect", "target")}
         try:
             await ctx.plane.add_test_case(
                 ctx.tenant_id,
                 ctx.user_id,
                 agent_id,
                 version,
-                ctx.get("question"),
-                ctx.get("expect"),
-                ctx.get("target"),
+                typed["question"],
+                typed["expect"],
+                typed["target"],
                 request_id=_form_request_id(ctx),
             )
         except REFUSALS as err:
 
             async def again(status: int, message: str) -> Response:
-                return await self.version_page(request, ctx, agent_id, version, status, message)
+                return await self.version_page(
+                    request, ctx, agent_id, version, status, message, case_form=typed
+                )
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "case-added"))
@@ -1221,7 +1233,7 @@ class WebUI:
             try:
                 await self.deps.plane.store_creator_consent(flow.tenant_id, flow.user_id, token)
             except Forbidden as err:
-                return _message("Not allowed", str(err), 403, back=back)
+                return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
             except ConfigError as err:
                 return _message("Not possible now", str(err), 409, back=back)
             except TenantKeyError:
@@ -1240,7 +1252,7 @@ class WebUI:
                 if await self.deps.plane.creator_consent(flow.tenant_id, flow.user_id):
                     await self.deps.plane.revoke_creator_consent(flow.tenant_id, flow.user_id)
             except Forbidden as err:
-                return _message("Not allowed", str(err), 403, back=back)
+                return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
             except ConfigError as err:
                 return _message("Not possible now", str(err), 409, back=back)
         picker.sessions.store(flow, objects, now)
@@ -1779,13 +1791,17 @@ class WebUI:
         )
         return _page("audit.html", ctx=ctx, events=events, older=older, base=self.base(ctx))
 
-    async def usage(self, request: Request, ctx: Ctx) -> Response:
+    async def usage(
+        self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
+    ) -> Response:
         month = request.query_params.get("month") or None
         report = await ctx.plane.usage_report(ctx.tenant_id, ctx.principal, month)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         return _page(
             "usage.html",
+            status,
             ctx=ctx,
+            error=error,
             report=report,
             budgets=budgets,
             notice=self.notice(request),
@@ -1797,28 +1813,42 @@ class WebUI:
     async def set_budget(self, request: Request, ctx: Ctx) -> Response:
         """An empty agent field is the tenant-wide budget."""
         agent_id = ctx.get("agent_id").strip() or None
-        await ctx.plane.set_budget(
-            ctx.tenant_id,
-            ctx.user_id,
-            agent_id,
-            ctx.get("amount"),
-            request_id=_form_request_id(ctx),
-        )
+        try:
+            await ctx.plane.set_budget(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                ctx.get("amount"),
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
         return _redirect(self.base(ctx) + "/usage?done=budget-set")
 
     async def remove_budget(self, request: Request, ctx: Ctx) -> Response:
         agent_id = ctx.get("agent_id").strip() or None
-        await ctx.plane.remove_budget(
-            ctx.tenant_id, ctx.user_id, agent_id, request_id=_form_request_id(ctx)
-        )
+        try:
+            await ctx.plane.remove_budget(
+                ctx.tenant_id, ctx.user_id, agent_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
         return _redirect(self.base(ctx) + "/usage?done=budget-removed")
+
+    def usage_again(self, request: Request, ctx: Ctx) -> Callable[[int, str], Awaitable[Response]]:
+        """The Usage page again, for a refused budget form."""
+
+        async def again(status: int, message: str) -> Response:
+            return await self.usage(request, ctx, status, message)
+
+        return again
 
     async def switches(
         self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
     ) -> Response:
         """The kill switches, for admins. A creator reads an agent's state on its own page."""
         if not ctx.is_admin:
-            raise Forbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
+            raise RoleForbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
         view = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
         lines = [view.all_agents, view.writes, *view.connectors, *view.agents]
         await ctx.names.resolve(users=[x.switch.turned_off_by for x in lines if x.off])
@@ -1986,7 +2016,7 @@ class WebUI:
         try:
             await self.deps.plane.connect_notion(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
-            return _message("Not allowed", str(err), 403, back=back)
+            return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
         except ConfigError as err:
             return _message("Not possible now", str(err), 409, back=back)
         except TenantKeyError as err:
@@ -2096,7 +2126,7 @@ class WebUI:
         try:
             await self.deps.plane.connect_drive_user(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
-            return _message("Not allowed", str(err), 403, back=back)
+            return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
         except ConfigError as err:
             return _message("Not possible now", str(err), 409, back=back)
         except TenantKeyError as err:
@@ -2217,11 +2247,14 @@ _TITLES = {
 
 
 def _console_refusal(err: Exception) -> str | None:
-    """The console's own sentence for a refused audience confirmation, or None.
+    """The console's own sentence for a missing role or a refused audience confirmation,
+    or None.
 
-    Rendered from the refusal's structured counts and place, never by rewriting the
-    API's message; every other refusal keeps the control plane's text.
+    Chosen by the refusal's type and structured counts, never by rewriting the API's
+    message; every other refusal keeps the control plane's text.
     """
+    if isinstance(err, RoleForbidden):
+        return "You don't have permission to do this. Ask an admin."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None
     c = err.counts

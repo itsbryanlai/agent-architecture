@@ -39,6 +39,7 @@ from tests.helpers.console_harness import (
 
 UI = f"/ui/{TENANT}"
 VERSION = f"{UI}/agents/it-helper/versions/1"
+NO_PERMISSION = "You don't have permission to do this. Ask an admin."
 
 
 @pytest.fixture
@@ -215,13 +216,17 @@ async def test_before_sign_in_an_unknown_tenant_and_a_real_one_answer_alike(h):
 
 
 async def test_the_admin_pages_are_refused_to_a_creator_by_the_control_plane(h):
+    """Fails if a role refusal on a page shows raw IDs, or the JSON API's text changes."""
     c = await h.signed_in(OWNER)
     async with using(c):
         for path in ("/members", "/audit", "/settings"):
             response = await c.get(UI + path)
             assert response.status_code == 403
-            assert "may not do this" in response.text
+            assert NO_PERMISSION in html.unescape(response.text)
+            assert f"'{OWNER}'" not in response.text
             assert OTHER not in response.text  # no member data in the refusal
+        api = await c.get(f"/tenants/{TENANT}/members")
+        assert api.json()["error"] == f"'{OWNER}' may not do this in tenant '{TENANT}'"
 
 
 async def test_pages_need_a_session(h):
@@ -676,7 +681,7 @@ async def test_a_creator_cannot_drive_the_admin_forms(h):
         ]:
             response = await post(c, path, token, **fields)
             assert response.status_code == 403, path
-            assert "may not do this" in response.text
+            assert NO_PERMISSION in html.unescape(response.text)
     assert await status_of_version(h) == "pending"
     assert await h.members.get_member(TENANT, "U_NEW") is None
     assert (await h.members.get_member(TENANT, OTHER)).role == "creator"
@@ -746,6 +751,43 @@ async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_che
     assert 'value="create_item" checked' in page and 'value="append_row" checked' in page
     assert 'value="search_items" checked' not in page
     assert 'data-hint="append_row"' in page
+
+
+async def test_a_refused_test_case_keeps_what_was_typed(h):
+    """Fails if a refused test case comes back with the question, expectation or target gone."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        refused = await post(
+            c,
+            f"{VERSION}/test-cases",
+            await csrf_token(c),
+            question="How do I reset my VPN?",
+            expect="cite",
+            target="not a source id",
+        )
+    assert refused.status_code == 409
+    assert ">How do I reset my VPN?</textarea>" in refused.text
+    assert '<option value="cite" selected>' in refused.text
+    assert 'value="not a source id"' in refused.text
+
+
+@pytest.mark.parametrize(
+    "path, fields, status, message",
+    [
+        ("budgets", {"agent_id": "", "amount": "lots"}, 422, "amount"),
+        ("budgets/remove", {"agent_id": ""}, 404, "no budget is set for the organisation"),
+    ],
+    ids=["set", "remove"],
+)
+async def test_a_refused_budget_stays_on_the_usage_page(h, path, fields, status, message):
+    """Fails if a refused budget form leaves the Usage page or loses its status or message."""
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        refused = await post(c, f"{UI}/{path}", await csrf_token(c), **fields)
+    assert refused.status_code == status
+    assert "<h1>Usage</h1>" in refused.text
+    assert message in re.search(r'<p class="error">(.*?)</p>', refused.text).group(1)
 
 
 # --- forms: CSRF and origin ---------------------------------------------------------
@@ -1428,3 +1470,19 @@ async def test_a_channel_the_app_can_list_shows_by_name_and_another_keeps_its_id
     assert '<code title="C_OPS">#ops</code>' in page
     if "versions" in path:
         assert "<code>C_PRIVATE</code>" in page
+
+
+async def test_an_admin_reads_a_channel_change_by_name():
+    """Fails if either list of changes an admin reviews names a listed channel by its ID."""
+    slack = directory()
+    slack.channels = {"C_OPS": "ops"}
+    h = await named_harness(slack)
+    definition = helper_block() | {"audience": {"channels": ["C_OPS"]}}
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+    await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+    shown_as = 'channel <code title="C_OPS">#ops</code>'
+    assert f"<li>{shown_as} (added)</li>" in page  # what the approver ticks
+    assert f"<li>added: {shown_as} <strong>" in page  # the list of changes

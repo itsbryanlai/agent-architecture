@@ -277,3 +277,51 @@ async def test_the_drive_switch_stops_indexing_without_pruning_and_refuses_drive
     text, result = await search(h, "it-helper", "reset your vpn password")
     assert result.is_error and result.citations == []
     assert text == connector_off_text(DRIVE)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403), ("connected", None)),
+        (GoogleError("reconnect_needed", status=401), ("error", "reconnect_needed")),
+    ],
+    ids=["unreadable-root", "sign-in-refused"],
+)
+async def test_a_draft_only_root_marks_the_connection_only_for_the_connections_own_failure(
+    dharness, error, expected
+):
+    """Fails if a Drive root only a draft wants marks the workspace's connection broken, or a
+    refused sign-in seen while reading it does not."""
+    h = dharness
+    await h.agent_store.create_draft(TENANT, "it-helper", OWNER, from_version=1)
+    h.agent_store.set_published_unchecked(TENANT, "it-helper", None)
+    h.google.fail_get_for(DRIVE_FOLDER, error)
+
+    summary = await run_drive_index(h)
+
+    assert summary.root_gone
+    row = await h.drive_connections.get(TENANT)
+    assert (row.status, row.last_error) == expected
+
+
+@pytest.mark.parametrize(
+    ("published", "expected"),
+    [(True, ("error", "unavailable")), (False, ("connected", None))],
+    ids=["published", "draft-only"],
+)
+async def test_one_unreadable_file_marks_the_connection_only_for_a_published_agent(
+    dharness, published, expected
+):
+    """Fails if a file in a folder only a draft wants marks the workspace's connection
+    broken, or one a published agent relies on does not."""
+    h = dharness
+    if not published:
+        await h.agent_store.create_draft(TENANT, "it-helper", OWNER, from_version=1)
+        h.agent_store.set_published_unchecked(TENANT, "it-helper", None)
+    h.google.fail_export_for(DRIVE_DOC, GoogleError("unavailable", status=503))
+
+    summary = await run_drive_index(h)
+
+    assert summary.failed == 1
+    row = await h.drive_connections.get(TENANT)
+    assert (row.status, row.last_error) == expected

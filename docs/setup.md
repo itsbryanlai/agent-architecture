@@ -34,7 +34,7 @@ You also need a paid or free Slack workspace, and at least one of these:
 | 8 | [Test it](#8-test-it) | Creator | Console |
 | 9 | [Publish it](#9-publish-it) | Console admin | Console |
 | 10 | [Make it available in Slack](#10-make-it-available-in-slack) | Console admin | Console, Slack |
-| 11 | [Load the knowledge](#11-load-the-knowledge) | **With us**, or wait a night | |
+| 11 | [Load the knowledge](#11-load-the-knowledge) | Nobody: it starts by itself | |
 
 Steps 3 to 5 are only for the systems you use.
 
@@ -162,7 +162,7 @@ No agent has to be chosen: people message the app, and each question goes to the
 
 ### 11. Load the knowledge
 
-Pages and files are read every night at 03:00 UTC, so a new agent can't answer from them until the next morning. **With us:** we can start it at once.
+Pages and files are read as soon as they are chosen, and again every night at 03:00 UTC. Up to five are read at a time for each organisation; the others show "Waiting to start". The version's page shows how far each one has been read. A Notion page whose ID was typed into the definition, and not chosen with **Choose from Notion**, is read once an admin publishes the agent.
 
 ## Check that it works
 
@@ -177,7 +177,7 @@ If the agent can file requests, ask it for something small. Check the card, clic
 | "… is installed but not set up yet" | Publish an agent (step 9) |
 | "This console is not set up for your Slack workspace" | The app isn't installed there yet (steps 1 and 2) |
 | The install is refused because of the allowlist | Send us your workspace ID (step 1) |
-| It can't find something your documents say | Wait for the next night, or ask us to load them now. Check that the file is a Google Doc, Sheet or Slides file, not a PDF |
+| It can't find something your documents say | Look at the version's page: it says how far each page or file has been read. A change made since shows after the next night. Check that the file is a Google Doc, Sheet or Slides file, not a PDF |
 | The agent is "unavailable" | **Settings** → **Agent health** names the page or database it can't read. For Notion, check **•••** → **Connections** on it |
 | "The agent can only view this document" | Share the document with the agent's address in the role from step 4 |
 | A connection is "broken" | **Settings** → **Connections** says what to do. After disconnecting and reconnecting Google Drive, share the files again |

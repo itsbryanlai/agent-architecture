@@ -72,6 +72,8 @@ from agentos.grant_picks import PostgresGrantPickStore
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import Embedder, OpenAICompatibleEmbedder
 from agentos.knowledge.indexing import IndexActivities
+from agentos.knowledge.reading import ScopeReading
+from agentos.knowledge.reads import PostgresKnowledgeReadStore
 from agentos.knowledge.store import PostgresKnowledgeStore
 from agentos.llm import AnthropicLLMClient, LLMClient, QwenLLMClient
 from agentos.members import PostgresMemberStore
@@ -393,6 +395,8 @@ async def main() -> None:
                 urlparse(settings.embed_base_url or settings.qwen_base_url or "").netloc,
             )
         knowledge = PostgresKnowledgeStore(pool)
+        picks = PostgresGrantPickStore(pool)
+        reads = PostgresKnowledgeReadStore(pool)
         if embedder is not None:
             await warn_pages_without_model(knowledge, registry.tenants(), log)
         budget_guard = BudgetGuard(PostgresBudgetStore(pool), PostgresUsageStore(pool))
@@ -452,7 +456,7 @@ async def main() -> None:
             + CreatorAccessActivities(
                 registry,
                 agent_store,
-                PostgresGrantPickStore(pool),
+                picks,
                 credentials,
                 creator_access,
                 health_checker,
@@ -470,6 +474,8 @@ async def main() -> None:
                 switches,
                 budget_guard,
                 idempotency,
+                picks,
+                reads,
             ).all()
             all_activities += DriveIndexActivities(
                 registry,
@@ -482,6 +488,8 @@ async def main() -> None:
                 switches,
                 budget_guard,
                 idempotency,
+                picks,
+                reads,
             ).all()
         client = await build_temporal_client(settings, keys)
         # Every served tenant's nightly schedules (index, retention, creator-access) are
@@ -489,7 +497,11 @@ async def main() -> None:
         # "Add to Slack" needs no operator command. One tenant's failure is logged with
         # its ID and retried on the next pass; it never stops start-up or serving.
         ensured_schedules: dict[str, tuple[tuple[str, str], ...]] = {}
-        await refresh_schedules_once(client, registry, agent_store, ensured_schedules)
+        # Content is read where it can be embedded; without an embedder no run would end.
+        reading = None if embedder is None else ScopeReading(knowledge, reads)
+        await refresh_schedules_once(
+            client, registry, agent_store, ensured_schedules, picks, reading
+        )
         worker = Worker(
             client,
             task_queue=TASK_QUEUE,
@@ -537,11 +549,18 @@ async def main() -> None:
                 connector_checker, registry, google, drive_connections, TENANT_SYNC_SECONDS
             )
         )
-        # A newly admitted tenant, a reinstall or a changed page grant gets its schedules
-        # on this cadence too; an unchanged tenant causes no schedule call (fingerprint).
+        # A newly admitted tenant, a reinstall or a changed grant gets its schedules on
+        # this cadence too, and newly chosen content is read; an unchanged tenant causes
+        # no schedule call (fingerprint).
         schedule_refresher = asyncio.create_task(
             run_schedule_refresh(
-                client, registry, agent_store, ensured_schedules, TENANT_SYNC_SECONDS
+                client,
+                registry,
+                agent_store,
+                ensured_schedules,
+                TENANT_SYNC_SECONDS,
+                picks,
+                reading,
             )
         )
         try:

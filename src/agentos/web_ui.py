@@ -967,6 +967,13 @@ class WebUI:
                 ctx.tenant_id, ctx.principal
             )
         paused = await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else []
+        reading = (
+            await ctx.plane.read_progress(
+                ctx.tenant_id, ctx.principal, agent_id, version, can_pick=picker is not None
+            )
+            if editor or ctx.is_admin
+            else []
+        )
         run = run_review.run if run_review else None
         await ctx.names.resolve(
             users=[record.created_by, record.submitted_by, record.approved_by]
@@ -994,6 +1001,7 @@ class WebUI:
             picker_enabled=picker is not None,
             creator_consented=creator_consented,
             paused=paused,
+            reading=reading,
             definition=text if text is not None else definition_text(record.definition),
             editor=editor,
             is_draft=record.status == "draft",

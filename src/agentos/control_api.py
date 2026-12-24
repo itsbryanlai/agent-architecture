@@ -715,6 +715,8 @@ async def _real_lifespan(app: FastAPI):
     from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
     from agentos.grant_checker import NotionGrantChecker
     from agentos.grant_picks import PostgresGrantPickStore
+    from agentos.knowledge.reads import PostgresKnowledgeReadStore
+    from agentos.knowledge.store import PostgresKnowledgeStore
     from agentos.members import PostgresMemberStore
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
     from agentos.schema_version import require_current_schema
@@ -866,6 +868,8 @@ async def _real_lifespan(app: FastAPI):
             drive=drive,
             google=google,
             connector_health=connector_checker,
+            knowledge=PostgresKnowledgeStore(pool),
+            knowledge_reads=PostgresKnowledgeReadStore(pool),
         )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:

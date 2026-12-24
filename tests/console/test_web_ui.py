@@ -10,18 +10,32 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
+from agentos import ids
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_health import AVAILABLE, UNAVAILABLE, AgentHealth
 from agentos.audit import canonical_sha256
 from agentos.config import ASSISTANT_ID, parse_agent
+from agentos.control import Forbidden
 from agentos.feedback import AnswerFeedback
+from agentos.grant_picks import PickedObject
+from agentos.knowledge.reads import KnowledgeRead
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
+from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.web_ui import SKELETON, definition_text, parse_definition
-from tests.conftest import DB_ID, GLOBEX, TEAM, TENANT, default_schema
+from tests.conftest import (
+    DB_ID,
+    GLOBEX,
+    ROOT_A,
+    TEAM,
+    TENANT,
+    default_schema,
+    knowledge_agents_dict,
+)
 from tests.helpers.agents import helper_block
 from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
@@ -1508,3 +1522,85 @@ async def test_an_admin_reads_a_channel_change_by_name():
     shown_as = 'channel <code title="C_OPS">#ops</code>'
     assert f"<li>{shown_as} (added)</li>" in page  # what the approver ticks
     assert f"<li>added: {shown_as} <strong>" in page  # the list of changes
+
+
+# --- how far each granted page has been read ----------------------------------------
+
+
+async def make_page_draft(h):
+    """An owner's draft of an agent granted one Notion page."""
+    block = knowledge_agents_dict()["agents"]["it-helper"]
+    block["grants"]["notion"]["databases"] = []
+    await h.agents.create_agent(TENANT, "it-helper", block, OWNER)
+
+
+NOT_CHOSEN = "Not read yet. Choose it from Notion first."
+
+
+def unused_picker() -> Picker:
+    """A console with "Choose from Notion"; rendering a version page calls Notion nowhere."""
+    config = PickerConfig("made-up-client", "made-up-secret")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(404))
+    return Picker(config, HttpNotionOAuth(config, transport))
+
+
+@pytest.mark.parametrize(
+    ("picker", "picked", "state", "pages", "failed", "age_days", "line"),
+    [
+        (True, False, "done", 2, 0, 0, NOT_CHOSEN),
+        (True, True, None, 0, 0, 0, "Waiting to start"),
+        (True, True, None, 0, 0, 8, "Not read: this version has not changed for 7 days."),
+        (True, True, "reading", 14, 0, 0, "Reading… 14 pages so far"),
+        (True, True, "done", 1, 0, 0, "Read: 1 page"),
+        (True, True, "done", 22, 1, 0, "Read: 22 pages, 1 could not be read"),
+        (True, True, "failed", 0, 0, 0, "Couldn't be read. It will be tried again tonight."),
+        (False, False, "done", 2, 0, 0, "Read once an admin publishes it"),
+    ],
+    ids=[
+        "typed-not-chosen",
+        "waiting",
+        "gone-stale",
+        "reading",
+        "read",
+        "partly",
+        "failed",
+        "no-picker",
+    ],
+)
+async def test_a_version_page_says_how_far_each_granted_page_is_read(
+    picker, picked, state, pages, failed, age_days, line
+):
+    """Fails if a page's line is wrong for its state, a scope ID is shown, or a page typed
+    into a draft and never chosen shows anything of another read of it."""
+    h = ConsoleHarness(picker=unused_picker() if picker else None)
+    await h.seed_members()
+    await make_page_draft(h)
+    scope = ids.knowledge_scope(ROOT_A)
+    if picked:
+        await h.plane.record_grant_picks(
+            TENANT, OWNER, "it-helper", 1, [PickedObject(ROOT_A, "page")]
+        )
+    if state:
+        await h.knowledge_reads.put(
+            KnowledgeRead(TENANT, scope, "notion", state, h.clock(), failed_items=failed)
+        )
+    for n in range(pages):
+        await h.knowledge.replace_page(TENANT, scope, f"p{n}", "T", "u", "h", [])
+    if age_days:
+        h.clock.now = datetime.now(UTC) + timedelta(days=age_days)
+
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = html.unescape((await c.get(VERSION)).text)
+
+    reading = page.split("<h2>Reading</h2>")[1].split("</table>")[0]
+    assert f"<th>IT wiki</th><td>{line}</td>" in reading
+    assert scope not in page
+
+
+async def test_read_progress_is_refused_to_a_creator_of_another_agent(h):
+    """Fails if a creator can ask how far another creator's granted pages are read."""
+    await make_page_draft(h)
+
+    with pytest.raises(Forbidden):
+        await h.plane.read_progress(TENANT, OTHER, "it-helper", 1)

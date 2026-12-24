@@ -280,6 +280,7 @@ connector event.
 | `connector` | Notion is connected (or reconnected), or disconnected | the admin / `user:<admin>` | none | `connect` or `disconnect` | the Notion workspace ID on connect; empty on disconnect | `ok` | Control key |
 | `connector` | A creator consents to keep their Notion sign-in (a consented pick replaces it), or the consent is revoked: by the creator, by an unticked re-pick, or by an admin's member change | the creator / `user:<creator>`, or the admin / `user:<admin>` for a member change | none | `creator_consent` or `creator_consent_revoked` | the creator's Slack ID on consent; the member's Slack ID when a member change deletes it; empty on a self-revoke | `ok` | Control key |
 | `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45, D-53) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email, or the agent's Google user's address | `ok` | Control key |
+| `connector` | An editor creates a request list in Notion, or adds missing columns to one (D-60). Once per list made, and once per set of columns added; nothing when no column was missing | the editor / `user:<editor>` | the agent and the version being edited | `create_request_list` or `add_list_columns` | the Notion database ID | `ok` | Control key |
 
 ## Tenant settings
 
@@ -300,7 +301,7 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
 | Kind | Written when | Requester / approver | Agent / version | target | Event key |
 |---|---|---|---|---|---|
 | `widening_confirm` | An admin publishes a version that widens access (new grant, other properties, new channel, wider direct messages, guests, a specialist that will answer in more places; a first publish always widens) and acknowledges it. Written with `agent_publish` in the same transaction. | the submitter / the admin | The published version | `<N> widening change(s)` | Control key |
-| `grant_pick` | A creator chooses grants from their own Notion in the console. | the creator / - | The version being edited | The picked object IDs, comma-separated, cut at 300 characters | Control key |
+| `grant_pick` | A creator chooses content from their own Notion in the console, or a request list is made for them (D-60). A page's grant is an `agent_edit` in the same transaction. | the creator / - | The version being edited | The picked object IDs, comma-separated, cut at 300 characters | Control key |
 
 ## What the log never holds
 

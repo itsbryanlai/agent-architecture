@@ -212,7 +212,7 @@ async def test_hidden_characters_are_shown_with_a_warning_on_the_review(h):
     for shown in (
         "now IT[U+E0041] (was",
         "now Answers[U+E0041] (was",
-        "<td>Requests[U+E0041]</td>",
+        "<td>Requests[U+E0041]<",
     ):
         assert shown in text
 

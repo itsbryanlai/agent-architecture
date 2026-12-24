@@ -246,3 +246,13 @@ def require_idempotency(method: str) -> None:
     """
     if not any(spec.is_write and spec.idempotency == method for spec in TOOLS.values()):
         raise ValueError(f"no write in the connector manifests declares idempotency '{method}'")
+
+
+def request_list_actions() -> list[str]:
+    """The selectable actions that work on a Notion request list."""
+    return [
+        spec.name
+        for specs in selectable_actions().values()
+        for spec in specs
+        if spec.needs == "notion_database"
+    ]

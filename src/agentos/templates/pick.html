@@ -1,7 +1,66 @@
 {% extends "base.html" %}
 {% block title %}Choose from Notion{% endblock %}
 {% block body %}
+{% macro actions_for_lists() %}
+{% if list_actions %}
+  <fieldset><legend>What this agent may do with a list</legend>
+    <input type="hidden" name="list_actions" value="yes">
+    {% for a in list_actions %}<div><label><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}> {{ a.label }}</label></div>{% endfor %}
+  </fieldset>
+{% endif %}
+{% endmacro %}
 <p><a href="{{ version_url }}">{{ agent_id }} version {{ version }}</a></p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if setups is not none %}
+<h1>Set up your Notion list</h1>
+{% for s in setups %}
+<h2>{{ s.title }}</h2>
+{% if s.error %}
+<p class="error">{{ s.error }}</p>
+<p><a href="{{ version_url }}/pick?list={{ ([s.database] + waiting | reject("equalto", s.database) | list) | join(",") | urlencode }}">Try again</a></p>
+{% else %}
+{% if s.plan.in_words() %}<ul>{% for line in s.plan.in_words() %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
+{% if s.plan.in_use %}
+<p>This draft uses this list.</p>
+{% else %}
+<form method="post" action="{{ version_url }}/pick/list">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="hidden" name="request_id" value="{{ new_token() }}">
+  <input type="hidden" name="database" value="{{ s.database }}">
+  <input type="hidden" name="waiting" value="{{ waiting | join(",") }}">
+  {% for field, value in s.answered %}<input type="hidden" name="{{ field }}" value="{{ value }}">{% endfor %}
+  {% for q in s.plan.questions %}
+  {% if q.several %}
+  <fieldset><legend>{{ q.text }}</legend>
+    {% for option in q.options %}<div><label><input type="checkbox" name="{{ q.role }}" value="{{ option }}"> {{ option }}</label></div>{% endfor %}
+  </fieldset>
+  {% else %}
+  <p><label>{{ q.text }}
+  <select name="role_{{ q.role }}" required>
+    <option value="">choose…</option>
+    {% for option in q.options %}<option value="={{ option }}">{{ option }}</option>{% endfor %}
+    {% if q.may_be_none %}<option value="none">None of these</option>{% endif %}
+  </select></label></p>
+  {% endif %}
+  {% endfor %}
+  {{ actions_for_lists() }}
+  {% if s.plan.questions %}
+  <p><button type="submit">Continue</button></p>
+  {% elif s.plan.missing %}
+  <p>The agent needs {{ "a column" if s.plan.missing | length == 1 else "some columns" }} this list doesn't have: <strong>{{ s.plan.missing | join(", ") }}</strong>. Adding {{ "it" if s.plan.missing | length == 1 else "them" }} changes nothing else in the list.</p>
+  {% for column in s.plan.missing %}<input type="hidden" name="column" value="{{ column }}">{% endfor %}
+  <p><button type="submit" name="add" value="yes">Add the missing columns</button></p>
+  {% else %}
+  <p><button type="submit">Use this list</button></p>
+  {% endif %}
+</form>
+{% endif %}
+{% endif %}
+{% endfor %}
+{% set later = waiting | reject("in", setups | map(attribute="database") | list) | list %}
+{% if later %}<p class="muted">{{ later | length }} more to set up after this.</p>{% endif %}
+<p><a href="{{ version_url }}">Back to the draft</a></p>
+{% else %}
 <h1>Choose from Notion</h1>
 {% if objects is none %}
 <p>Your list from Notion is not here or has expired.</p>
@@ -9,17 +68,36 @@
 {% elif not objects %}
 <p>Your Notion account has shared no databases or pages with the integration. Share some with it in Notion, then choose again.</p>
 {% else %}
-<p>These are the databases and pages your own Notion account lets you share. Tick the ones this agent may use; you then name them in the definition.</p>
+<p>These are the lists and pages your own Notion account lets you share. Tick the ones this agent may use. It reads a page and everything under it; it files and follows requests in a list.</p>
 <form method="post" action="{{ version_url }}/pick/choose">
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
   <table>
-    <tr><th></th><th>Title</th><th>Kind</th><th>Notion ID</th></tr>
+    <tr><th></th><th>Title</th><th>Kind</th></tr>
     {% for o in objects %}
-    <tr><td><input type="checkbox" name="pick_{{ loop.index0 }}" value="yes"></td><td>{{ o.title or "(untitled)" }}</td><td>{{ o.kind }}</td><td><code>{{ o.id }}</code></td></tr>
+    <tr><td><input type="checkbox" name="pick_{{ loop.index0 }}" value="yes" aria-label="{{ o.title or "(untitled)" }}"></td><td>{{ o.title or "(untitled)" }}</td><td>{{ "list" if o.kind == "database" else "page" }}</td></tr>
     {% endfor %}
   </table>
-  <p><button type="submit">Record my choice</button></p>
+  {% if objects | selectattr("kind", "equalto", "database") | list %}{{ actions_for_lists() }}{% endif %}
+  <p><button type="submit">Add to this agent</button></p>
 </form>
+{% if objects | selectattr("kind", "equalto", "page") | list %}
+<h2>Create a request list for me</h2>
+<p>No list yet? This makes one in Notion, ready for this agent, under a page of yours. The agent is not given that page to read; if you also tick it above, the agent reads the requests in the list too.</p>
+<form method="post" action="{{ version_url }}/pick/create">
+  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
+  <input type="hidden" name="request_id" value="{{ new_token() }}">
+  <p><label for="list-page">Page</label>
+  <select id="list-page" name="page" required>
+    <option value="">choose…</option>
+    {% for o in objects %}{% if o.kind == "page" %}<option value="{{ loop.index0 }}"{% if ctx.get("page") == loop.index0 | string %} selected{% endif %}>{{ o.title or "(untitled)" }}</option>{% endif %}{% endfor %}
+  </select></p>
+  <p><label for="list-title">Title</label>
+  <input type="text" id="list-title" name="title" maxlength="{{ title_max }}" value="{{ ctx.get("title") }}" required></p>
+  {{ actions_for_lists() }}
+  <p><button type="submit">Create a request list for me</button></p>
+</form>
+{% endif %}
+{% endif %}
 {% endif %}
 {% endblock %}

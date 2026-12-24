@@ -215,7 +215,10 @@ async def test_a_moved_doc_refuses_the_replace_with_nothing_written(dharness):
     assert paras[1]["text"] == "Someone else changed this.\n"
     assert h.google.docs[DRIVE_SECTION]["revision_id"] == "9"
     [told] = thread_posts(h, "I couldn't replace the section in 'VPN guide'")
-    assert DOC_MOVED_TEXT in told["text"]
+    assert told["text"] == (
+        "I couldn't replace the section in 'VPN guide': The document changed since you "
+        "approved, so nothing was written. Ask me again and I'll draft it from the current text."
+    )
 
 
 async def test_a_republished_heading_refuses_the_replace_with_nothing_written(dharness):

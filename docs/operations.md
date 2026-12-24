@@ -726,7 +726,8 @@ at the body end or right before a table keeps its final newline. If the Doc move
 edited it, or a retry follows a lost response — the revision no longer holds and
 nothing is written; the platform reads the section and compares it with the
 approved text: equal means the earlier attempt landed (done), different refuses
-with "The document changed since you approved; I'll draft it again". If the
+with "The document changed since you approved, so nothing was written. Ask me
+again and I'll draft it from the current text." If the
 definition was republished with another heading between the draft and the
 approval, or the heading was renamed, removed or duplicated, the replace is
 refused with nothing written. The replacement lands as the workspace's Drive

@@ -128,6 +128,9 @@ log = logging.getLogger("agentos.web_ui")
 
 CONSOLE_FORM_PREFIXES = ("/ui/", "/logout")
 MAX_FORM_BYTES = 256 * 1024
+# A repeated row (route_<channel>=<agent>&) is 16 bytes or more, so this bound does not
+# cut off a form that fits the size limit, and it caps the parsing work on the event loop.
+MAX_FORM_FIELDS = MAX_FORM_BYTES // 16
 AUDIT_PAGE = 50
 # Turning these off stops a whole organisation, so the form asks for a confirmation.
 CONFIRMED_SWITCHES = ("all_agents", "writes")
@@ -578,7 +581,7 @@ class WebUI:
         if len(body) > MAX_FORM_BYTES:
             return _message("Too large", "That form is too large.", 413, ctx)
         try:
-            parsed = parse_qs(body.decode(), keep_blank_values=True, max_num_fields=50)
+            parsed = parse_qs(body.decode(), keep_blank_values=True, max_num_fields=MAX_FORM_FIELDS)
         except ValueError:
             return _message("Bad request", "That form could not be read.", 400, ctx)
         fields = Form({name: values[0] for name, values in parsed.items()})

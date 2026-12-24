@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from notion_client.errors import APIResponseError
+from temporalio.exceptions import ApplicationError
 
 from agentos.activities import AgentActivities
 from agentos.agent_store import seeded_agent_store
@@ -194,14 +195,16 @@ def test_the_classifier_sorts_each_connector_error_into_its_cause(connector, err
 # --- transitions: told once, audited once ----------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["real_activity", "second_failure", "recovery", "transient"])
+@pytest.mark.parametrize(
+    "case", ["real_activity", "watch_poll", "second_failure", "recovery", "transient"]
+)
 async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(case):
     """Fails if a repeated failure or a transient error records a second transition, or a
     recovery is not audited and told, or a break tells the admins more than once."""
     w = admin_world()
     lost = api_error("unauthorized", 401)
-    if case == "real_activity":
-        # A real read activity meets the lost token: the activity itself marks the break.
+    if case in ("real_activity", "watch_poll"):
+        # A real activity meets the lost token: the activity itself marks the break.
         agents = w.cfg
         acts = AgentActivities(
             settings=Settings(),
@@ -216,10 +219,17 @@ async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(c
             connector_health=w.store,
             connector_checker=w.checker,
         )
-        w.notion.fail_next_query(lost)
-        await acts.run_read_tool(
-            ctx(), "conv", ToolCall("call-1", "search_items", {"query": "monitor"}), 1
-        )
+        if case == "real_activity":
+            w.notion.fail_next_query(lost)
+            await acts.run_read_tool(
+                ctx(), "conv", ToolCall("call-1", "search_items", {"query": "monitor"}), 1
+            )
+        else:  # two polls of a watched item: each fails retryably, so the watch goes on
+            w.notion.fail_retrieves(lost)
+            for _ in range(2):
+                with pytest.raises(ApplicationError) as raised:
+                    await acts.get_notion_item(TENANT, "it-helper", "page-1")
+                assert not raised.value.non_retryable
         assert (await w.store.get(TENANT, NOTION)).status == BROKEN
         w.clock.now = NOW + timedelta(minutes=1)
         await w.checker.mark_healthy(TENANT, NOTION)  # settle: a later observable transition

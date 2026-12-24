@@ -475,9 +475,11 @@ row's kind is `user` and its email column holds the user's address. A user
 address belongs to one tenant (a second tenant's attempt is refused in plain
 words and its sign-in revoked). Reconnecting as the same address replaces the
 stored token, records a `drive_connect` event again and revokes the old token.
-The connection gates every call: a disconnect or switch takes effect on the
-next Drive call in every process. Files shared with the built-in address must be
-shared again with the user's address; grants are file IDs and survive. If
+The connection gates every call made as that user: a disconnect or switch takes
+effect on the next Drive call in every process. (The built-in service account is
+stopped by Google instead: a disconnect deletes the account.) Files shared with
+the built-in address must be shared again with the user's address; grants are
+file IDs and survive. If
 Google stops accepting the sign-in (the user was removed or the token
 revoked) the settings page says "The agent's Google account needs to sign in
 again: an admin can do it on Settings." and offers the sign-in button again;
@@ -503,6 +505,26 @@ Drive account; try Connect again in a few minutes" — Google's IAM API is
 eventually consistent, so a delete takes a short while to finish. A second
 click a few minutes later connects, and the re-created account is a new
 identity: the old account's sharing and roles do not carry over.
+
+**Access tokens and a reconnect.** To call Drive for a tenant, a process asks
+Google for a short-lived access token for the tenant's service account. The
+token lasts at most an hour, and each process (the worker, the console) keeps
+its own in memory and reuses it until shortly before it expires. Disconnect
+deletes the account at Google; Connect creates a new one with the **same
+address**, because the account ID is derived from the tenant ID. To Google they
+are two different accounts, which has two effects:
+
+- **Share again.** Files and shared drives were shared with the deleted account.
+  Remove its old entry (Google may show it as a deleted account) and add the
+  address again.
+- **No restart is needed.** The worker may still hold the deleted account's
+  token, which Google refuses with a 401. It then drops that token, gets a new
+  one and runs the call once more. Only a 401 is repeated, so a write that may
+  have landed is never sent twice by this.
+
+For the first five minutes after a new service account is connected, a refusal
+does not mark Drive broken: Google can take a few minutes to accept a new
+account everywhere.
 
 **Drive knowledge (read, D-46).** Anything shared with this address is
 available to every agent creator in this workspace; an admin approves each
@@ -1255,7 +1277,11 @@ authenticated read (Notion's bot user, Drive's first shared-items page), and a
 pass marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
-recovery is noticed. The tenant's admins get one Slack DM per transition (to
+recovery is noticed. A knowledge search leaves out the documents of a source that
+refuses, answers from the other one, and tells the model to say which source
+could not be checked. An open request keeps being watched: its status checks
+fail while Notion refuses the connection and work again after a reconnect. The
+tenant's admins get one Slack DM per transition (to
 broken: the cause and the fix; recovered: one line), and each transition is
 audited as `connector_health`. The settings page's **Connections** section shows
 each connector healthy, or broken with the cause text, the fix and since when.

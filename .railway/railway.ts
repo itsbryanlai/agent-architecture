@@ -92,8 +92,8 @@ export default defineRailway(() => {
     // The only service that migrates: one schema writer per deploy. It runs
     // before the worker starts, with this service's variables; on the first
     // deploy it builds an empty database from scripts/init_db.sql. The gateway
-    // and console refuse a behind schema at start-up, so deploy the worker
-    // first when a change adds a migration.
+    // and console wait at start-up for the migration to be applied, so a
+    // release needs no deploy order.
     preDeploy: ["python scripts/migrate.py --set-app-password"],
     deploy: {
       preDeployTimeoutSeconds: 300,

@@ -1341,7 +1341,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.feedback import PostgresFeedbackStore
     from agentos.gateway.relay import InboundRelay
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
-    from agentos.schema_version import require_current_schema
+    from agentos.schema_version import wait_for_current_schema
     from agentos.slack_client import RealSlackPoster
     from agentos.slack_install import DEFAULT_MANIFEST_PATH, app_name_from_manifest
     from agentos.stores import PostgresTaskLinkStore
@@ -1353,13 +1353,13 @@ async def _real_lifespan(app: FastAPI):
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
     verifier = SignatureVerifier(settings.require("slack_signing_secret"))
+    await wait_for_current_schema(settings.require("database_url"))
     pool = AsyncConnectionPool(settings.require("database_url"), open=False, **settings.pool_args())
     await pool.open()
     agent_store = PostgresAgentStore(pool)
     relay_task: asyncio.Task | None = None
     key_refresh: asyncio.Task | None = None
     try:
-        await require_current_schema(pool)
         tenant_store = PostgresTenantStore(pool)
         directory = TenantDirectory(tenant_store)
         tenants = await startup_tenants(directory)

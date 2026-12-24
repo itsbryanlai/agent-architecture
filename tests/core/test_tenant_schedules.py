@@ -2,6 +2,7 @@
 
 import logging
 import secrets as token_source
+from datetime import UTC, datetime
 
 from agentos import ids
 from agentos.agent_store import seeded_agent_store
@@ -10,6 +11,7 @@ from agentos.connectors.notion import FakeNotionAPI
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.schedules import refresh_schedules_once
 from agentos.slack_client import FakeSlack
+from agentos.slack_directory import DirectoryEntry, InMemorySlackDirectoryStore
 from agentos.tenant_store import (
     InMemoryTenantStore,
     TenantDirectory,
@@ -233,3 +235,30 @@ async def test_a_reinstalled_tenant_is_re_ensured(monkeypatch):
             ("update", ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B))),
         ]
     )
+
+
+async def test_the_slack_directory_runs_at_once_only_for_a_tenant_with_no_names(monkeypatch):
+    """Fails if a tenant gets no daily directory schedule or a second one, waits a day for its
+    first names after an install or a reinstall, or is listed again at every worker start."""
+    registry, _sync = await start_worker(monkeypatch, InMemoryTenantStore(acme()), Clock())
+    agents = seeded_agent_store(acme())
+    client, directory = FakeScheduleClient(), InMemorySlackDirectoryStore()
+    schedule_id = ids.slack_directory_schedule_id(TENANT)
+
+    async def calls_of_a_pass(ensured) -> list[str]:
+        before = len(client.log)
+        await refresh_schedules_once(client, registry, agents, ensured, directory=directory)
+        return [op for op, i in client.log[before:] if i == schedule_id]
+
+    ensured: dict = {}
+    installed = [await calls_of_a_pass(ensured), await calls_of_a_pass(ensured)]
+    await directory.replace(
+        TENANT, "person", [DirectoryEntry("U1", "Ann")], datetime(2026, 11, 20, tzinfo=UTC)
+    )
+    restarted = await calls_of_a_pass({})
+    await directory.delete_tenant(TENANT)  # as an uninstall does
+    reinstalled = await calls_of_a_pass({})
+
+    assert installed == [["create", "trigger"], []]
+    assert restarted == ["update"]
+    assert reinstalled == ["update", "trigger"]

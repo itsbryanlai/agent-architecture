@@ -69,7 +69,12 @@ from agentos.models import (
     ToolCall,
     TurnContext,
 )
-from agentos.slack_client import FakeSlack
+from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
+from agentos.slack_directory import (
+    DirectoryCounts,
+    InMemorySlackDirectoryStore,
+    SlackDirectoryActivities,
+)
 from agentos.stores import (
     InMemoryHistoryStore,
     InMemoryIdempotencyStore,
@@ -102,6 +107,7 @@ from agentos.workflows.creator_access import CreatorAccessWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
+from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
 from tests.conftest import (
@@ -311,8 +317,13 @@ async def rig(key_dir: Path, *, workflows=None):
             CreatorAccessWorkflow,
             TestRunWorkflow,
             DriveIndexingWorkflow,
+            SlackDirectoryWorkflow,
         ],
-        activities=acts.all() + index.all() + creator_access_acts.all() + drive_index.all(),
+        activities=acts.all()
+        + index.all()
+        + creator_access_acts.all()
+        + drive_index.all()
+        + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all(),
     )
     async with worker:
         try:
@@ -2085,6 +2096,22 @@ async def creator_access_tenant_disabled(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.creator_access_workflow_id(TENANT))]
 
 
+async def slack_directory(r: Rig) -> list[Recorded]:
+    """One daily run: people and groups are listed, the channel listing is refused for good
+    and is counted as failed, and the run goes on past it."""
+    r.slack.users = {ALICE: SlackUser(ALICE, "T0TEST", display_name="Alice Example")}
+    r.slack.group_names = {"S_IT": "IT"}
+    r.slack.fail_channel_listing(SlackLookupError("missing_scope"))
+    counts = await r.client.execute_workflow(
+        SlackDirectoryWorkflow.run,
+        TENANT,
+        id=ids.slack_directory_workflow_id(TENANT),
+        task_queue=TASK_QUEUE,
+    )
+    assert counts == DirectoryCounts(people=1, groups=1, failed=1)
+    return [await current(r, "", ids.slack_directory_workflow_id(TENANT))]
+
+
 async def test_run(r: Rig) -> list[Recorded]:
     """One run of a draft's three cases: a cited answer, a drafted write that stops its
     case, and a refusal. Nothing is posted to Slack and nothing is written."""
@@ -2336,6 +2363,8 @@ SCENARIOS["knowledge_uncited_retry_no_text_stored"] = knowledge_uncited_retry_no
 SCENARIOS["creator_access"] = creator_access
 SCENARIOS["creator_access_lost"] = creator_access_lost
 SCENARIOS["creator_access_tenant_disabled"] = creator_access_tenant_disabled
+# The daily Slack directory run carries kinds and counts only: one shape.
+SCENARIOS["slack_directory"] = slack_directory
 # A test run carries references only: one shape, like the creator-access passes.
 SCENARIOS["test_run"] = test_run
 SCENARIOS["test_run_tenant_disabled"] = test_run_tenant_disabled
@@ -2403,6 +2432,7 @@ async def replay(path: Path, key_dir: Path):
             CreatorAccessWorkflow,
             TestRunWorkflow,
             DriveIndexingWorkflow,
+            SlackDirectoryWorkflow,
         ],
         # An old file was recorded with the default converter; a new one with the encrypting one.
         data_converter=converter(key_dir) if header else DataConverter.default,

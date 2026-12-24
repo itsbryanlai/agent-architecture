@@ -85,6 +85,14 @@ def creator_access_schedule_id(tenant: str) -> str:
     return f"{tenant}:creator-access-schedule"
 
 
+def slack_directory_workflow_id(tenant: str) -> str:
+    return f"{tenant}:slack-directory"
+
+
+def slack_directory_schedule_id(tenant: str) -> str:
+    return f"{tenant}:slack-directory-schedule"
+
+
 def notion_creator_kind(user_id: str) -> str:
     """The credential kind of one creator's kept Notion sign-in; the row carries the tenant."""
     return f"notion_creator:{user_id}"

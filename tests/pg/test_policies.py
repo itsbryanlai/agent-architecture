@@ -33,6 +33,9 @@ SEEDS = {
     "knowledge_reads": "INSERT INTO knowledge_reads "
     "(tenant_id, scope, connector, state, started_at) "
     "VALUES (%(t)s, 's', 'notion', 'reading', now())",
+    "slack_directory": "INSERT INTO slack_directory "
+    "(tenant_id, kind, slack_id, name, search_name, seen_at) "
+    "VALUES (%(t)s, 'person', 'U1', 'N', 'n', now())",
     "knowledge_scope_health": "INSERT INTO knowledge_scope_health "
     "(tenant_id, scope, consecutive_gone, last_run) VALUES (%(t)s, 's', 1, 'r')",
     "audit_events": "INSERT INTO audit_events (tenant_id, event_key, kind, agent_id, "
@@ -131,6 +134,7 @@ PRIVILEGES = {
     "knowledge_pages": "SELECT INSERT UPDATE DELETE",
     "knowledge_chunks": "SELECT INSERT UPDATE DELETE",
     "knowledge_reads": "SELECT INSERT UPDATE DELETE",
+    "slack_directory": "SELECT INSERT UPDATE DELETE",
     "knowledge_scope_health": "SELECT INSERT UPDATE DELETE",
     "audit_events": "SELECT INSERT",
     "agents": "SELECT INSERT",

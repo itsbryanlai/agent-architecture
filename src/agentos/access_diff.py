@@ -6,7 +6,7 @@ access: any new grant, a grant pointed at other properties, a new channel, direc
 messages opened wider, guests let in, or an agent it may hand over to
 answering in more places (``handover_reach``). A widening publish needs the approver's
 acknowledgement (``ControlPlane.publish_version``), which names the published version the
-diff was computed against. With no published version to compare with, everything the version
+diff was computed against and the widening lines shown (``AccessDiff.widening_sha256``). With no published version to compare with, everything the version
 grants and every place it answers is new, so a first publish widens whenever it grants or
 reaches anything. An audience that closes direct messages to nobody says so plainly, with
 the way to keep them open; that is a narrowing, not a widening.
@@ -25,6 +25,7 @@ from functools import cached_property
 from typing import Any
 
 from agentos.audience import EffectiveAudience, effective_audience
+from agentos.audit import canonical_sha256
 from agentos.config import AgentsConfig, AgentVersion, Grants, effective_actions
 from agentos.connectors.manifest import selectable_actions
 from agentos.connectors.notion import normalize_id
@@ -33,6 +34,11 @@ from agentos.connectors.notion import normalize_id
 class WideningNotAcknowledged(Exception):
     """A publish was refused because the version widens access and the approver did not say
     they had seen it."""
+
+
+class WideningChanged(WideningNotAcknowledged):
+    """A publish was refused because what the version widens is no longer what the approver
+    was shown."""
 
 
 @dataclass
@@ -70,6 +76,9 @@ class AccessDiff:
     changes: list[AccessChange] = field(default_factory=list)
     # The published and the new instructions; the same when nothing is published.
     prompts: tuple[str, str] = ("", "")
+    # Whether the widening also follows from other agents or the tenant's channels, which
+    # change without this version or the published one changing.
+    depends_on_others: bool = False
 
     @cached_property
     def instructions(self) -> list[InstructionBlock]:
@@ -80,6 +89,12 @@ class AccessDiff:
     @property
     def widens(self) -> bool:
         return any(c.widens for c in self.changes)
+
+    @property
+    def widening_sha256(self) -> str:
+        """Names the widening lines an approver was shown, so a publish can tell whether they
+        still hold."""
+        return canonical_sha256(sorted([c.kind, c.what] for c in self.changes if c.widens))
 
 
 _DRIVE_KIND_LABELS = {

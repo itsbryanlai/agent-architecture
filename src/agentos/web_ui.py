@@ -38,7 +38,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
-from agentos.access_diff import WideningNotAcknowledged
+from agentos.access_diff import WideningChanged, WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_store import (
@@ -1957,6 +1957,7 @@ class WebUI:
             extra["reviewed_sha256"] = ctx.get("definition_sha256").strip() or "none"
             extra["acknowledge_widening"] = ctx.get("widening") == "yes"
             extra["reviewed_published"] = ctx.get("reviewed_published").strip() or "unknown"
+            extra["reviewed_widening"] = ctx.get("reviewed_widening").strip() or "unknown"
         try:
             await call(
                 ctx.tenant_id,
@@ -2489,14 +2490,16 @@ _TITLES = {
 
 
 def _console_refusal(err: Exception) -> str | None:
-    """The console's own sentence for a missing role or a refused audience confirmation,
-    or None.
+    """The console's own sentence for a missing role, a refused audience confirmation or a
+    changed reach, or None.
 
     Chosen by the refusal's type and structured counts, never by rewriting the API's
     message; every other refusal keeps the control plane's text.
     """
     if isinstance(err, RoleForbidden):
         return "You don't have permission to do this. Ask an admin."
+    if isinstance(err, WideningChanged):
+        return "What this agent can reach changed since you opened this page. Look again."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None
     c = err.counts

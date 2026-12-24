@@ -7,6 +7,7 @@ import asyncio
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
+from agentos.access_diff import WideningChanged
 from agentos.agent_store import DraftChanged, PostgresAgentStore, WaitingForApproval
 from agentos.audit import PostgresAuditStore, canonical_sha256
 from agentos.config import TenantsConfig, parse_agents_config
@@ -108,6 +109,30 @@ async def test_the_second_of_two_changes_at_once_is_refused_and_the_first_is_kep
     assert {g.id: g.columns for g in now.agent().grants.drive} == grants
     frozen = canonical_sha256(now.definition) if status == "pending" else None
     assert now.definition_sha256 == frozen
+
+
+async def test_a_specialist_published_while_an_approval_waits_refuses_the_approval(pool, tenant):
+    """Fails if what a version widens is compared before the publish holds the tenant's lock,
+    so a specialist published in between answers in places the approver was not shown."""
+    plane, _ = drive_plane(pool, tenant)
+    await plane.add_agent(tenant, ROOT, "it-helper", helper_block() | {"specialists": ["hr"]})
+    await plane.submit_version(tenant, ROOT, "it-helper", 1)
+    await plane.add_agent(tenant, ROOT, "hr", helper_block() | {"description": "HR"})
+    await plane.submit_version(tenant, ROOT, "hr", 1)
+    shown = (await plane.version_review(tenant, ROOT, "it-helper", 1)).diff
+
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        approval = asyncio.create_task(
+            plane.publish_version(
+                tenant, ROOT, "it-helper", 1, reviewed_widening=shown.widening_sha256
+            )
+        )
+        await queued(conn, 1)
+        await PostgresAgentStore(pool).publish(tenant, "hr", 1, ROOT, conn=conn)
+
+    with pytest.raises(WideningChanged):
+        await approval
+    assert (await plane.get_version(tenant, ROOT, "it-helper", 1)).status == "pending"
 
 
 async def test_opening_a_draft_needs_one_connection(db: TestDatabase, tenant):

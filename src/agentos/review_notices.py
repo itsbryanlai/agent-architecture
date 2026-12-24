@@ -7,9 +7,11 @@ rejects it. A message names the person and the agent, never the instructions.
 The control plane calls this after the change has committed, and only the request that made
 the change gets that far: a retry finds the version already moved and is refused, so nobody
 is told twice. The sending runs in the background, a few people at a time, with one attempt and
-a time limit per person, so a slow or failing Slack neither delays nor fails the change. It lives in this process only: a console
-that is killed right after the commit loses the message, and the version still shows as
-pending. ``drain`` lets an orderly stop finish what is being sent.
+a time limit per person, so a slow or failing Slack neither delays nor fails the change. A wait
+Slack asks for (``Retry-After``) does not count against the person's limit; a second limit
+bounds the whole notice. It lives in this process only: a console that is killed right after
+the commit loses the message, and the version still shows as pending. ``drain`` lets an orderly
+stop finish what is being sent and drops what is left when its time is up.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from urllib.parse import quote
 from agentos.agent_store import AgentVersionRecord
 from agentos.audience_watch import _is_user_id
 from agentos.hidden_text import mark_hidden
-from agentos.slack_client import SlackPoster
+from agentos.slack_client import SlackPoster, on_rate_limit_wait
 from agentos.slack_format import escape_slack
 
 log = logging.getLogger("agentos.review_notices")
@@ -30,6 +32,8 @@ log = logging.getLogger("agentos.review_notices")
 DRAIN_SECONDS = 10.0
 # Below DRAIN_SECONDS, so an orderly stop outlasts a person Slack never answers for.
 PERSON_SECONDS = 8.0
+# For everyone in one notice, the waits Slack asks for included.
+NOTICE_SECONDS = 300.0
 AT_ONCE = 5
 
 
@@ -87,9 +91,14 @@ class ReviewNotices:
         self._start(record, people, text)
 
     async def drain(self, seconds: float = DRAIN_SECONDS) -> None:
-        """Wait for the messages being sent, at most ``seconds``."""
-        if self._sending:
-            await asyncio.wait(set(self._sending), timeout=seconds)
+        """Wait for the messages being sent, at most ``seconds``, then stop sending."""
+        if not self._sending:
+            return
+        _, left = await asyncio.wait(set(self._sending), timeout=seconds)
+        for task in left:
+            task.cancel()
+        if left:
+            log.warning("review notices cut short by the stop count=%d", len(left))
 
     def _start(
         self,
@@ -119,12 +128,18 @@ class ReviewNotices:
         async def tell(person: str) -> None:
             async with slots:
                 try:
-                    async with asyncio.timeout(self._person_seconds):
+                    async with asyncio.timeout(self._person_seconds) as limit:
+                        # This task's own context: nobody else's call sees it.
+                        on_rate_limit_wait.set(lambda s: limit.reschedule(limit.when() + s))
                         await slack.post_message(await slack.open_dm(person), message)
                 except Exception as err:  # noqa: BLE001 - the others are still told
                     self._failed(record, err)
 
-        await asyncio.gather(*(tell(person) for person in recipients))
+        try:
+            async with asyncio.timeout(NOTICE_SECONDS):
+                await asyncio.gather(*(tell(person) for person in recipients))
+        except TimeoutError as err:
+            self._failed(record, err)
 
     def _link(self, record: AgentVersionRecord) -> str:
         if self._console_url is None:

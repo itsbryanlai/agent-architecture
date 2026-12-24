@@ -37,6 +37,7 @@
       <input type="hidden" name="request_id" value="{{ new_token() }}">
       <input type="hidden" name="definition_sha256" value="{{ record.definition_sha256 }}">
       <input type="hidden" name="reviewed_published" value="{{ review.diff.published if review and review.diff else 'unknown' }}">
+      <input type="hidden" name="reviewed_widening" value="{{ review.diff.widening_sha256 if review and review.diff else 'unknown' }}">
       {% if widens %}
       <div class="error"><strong>This version widens access.</strong>
         <ul>{% for c in review.diff.changes if c.widens %}<li>{{ change_what(c) }} ({{ c.kind }})</li>{% endfor %}</ul>
@@ -129,7 +130,7 @@
 <h2>Reading</h2>
 <table>
   {% for label, line in reading %}
-  <tr><th>{{ label }}</th><td>{{ line }}</td></tr>
+  <tr><th>{{ label | reveal }}</th><td>{{ line }}</td></tr>
   {% endfor %}
 </table>
 {% endif %}

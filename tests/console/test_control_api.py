@@ -32,6 +32,7 @@ from tests.conftest import (
     two_tenant_dicts,
 )
 from tests.helpers.agents import helper_block
+from tests.helpers.console_harness import widening_shown
 from tests.helpers.control_api import BASE, JSON, StandIn
 
 ROOT = "U_ROOT"  # an admin from the tenant file
@@ -114,6 +115,7 @@ async def seen(h: Harness, agent: str = "it-helper", version: int = 1) -> dict:
         "definition_sha256": (record and record.definition_sha256) or "none",
         "acknowledge_widening": True,
         "reviewed_published": await published_number(h, agent),
+        "reviewed_widening": await widening_shown(h.plane, version, agent),
     }
 
 
@@ -1097,6 +1099,7 @@ async def test_a_transient_page_failure_is_502_and_does_not_publish(h, error):
 
 async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
     await create_pending(h)
+    body = await seen(h)
 
     class Buggy:
         async def retrieve_schema(self, database_id):
@@ -1106,8 +1109,9 @@ async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
     async with quiet_client(h.app) as c:
         h.as_user(ROOT)
         for path in ("publish", "check-grants"):
-            body = await seen(h) if path == "publish" else None
-            response = await c.post(t(f"/agents/it-helper/versions/1/{path}"), json=body)
+            response = await c.post(
+                t(f"/agents/it-helper/versions/1/{path}"), json=body if path == "publish" else None
+            )
             assert response.status_code == 500
             assert response.json() == {"error": "internal error"}
             assert "secret" not in response.text
@@ -1118,11 +1122,10 @@ async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
 
 async def test_a_bug_while_reading_a_page_is_a_500(h):
     await pending_with_page(h)
+    body = await seen(h, "it-helper", 1)
     h.notion = FailingPages(h.notion, RuntimeError("secret detail inside"))
     async with quiet_client(h.app) as c:
-        response = await c.post(
-            t("/agents/it-helper/versions/1/publish"), json=await seen(h, "it-helper", 1)
-        )
+        response = await c.post(t("/agents/it-helper/versions/1/publish"), json=body)
     assert response.status_code == 500 and "secret" not in response.text
 
 

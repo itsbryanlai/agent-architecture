@@ -217,7 +217,7 @@ class AgentStore(Protocol):
         """The agent's published version, or None when it has none."""
         ...
 
-    async def published_all(self, tenant_id: str) -> dict[str, AgentVersion]:
+    async def published_all(self, tenant_id: str, conn: Any = None) -> dict[str, AgentVersion]:
         """The published version of every agent of the tenant that has one."""
         ...
 
@@ -559,9 +559,9 @@ class PostgresAgentStore:
             row = await cur.fetchone()
         return None if row is None else _record(row).agent()
 
-    async def published_all(self, tenant_id: str) -> dict[str, AgentVersion]:
-        async with tenant_transaction(self._pool, tenant_id) as conn:
-            return await self._published_set(conn, tenant_id)
+    async def published_all(self, tenant_id: str, conn: Any = None) -> dict[str, AgentVersion]:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            return await self._published_set(db, tenant_id)
 
     async def _published_set(self, conn, tenant_id: str) -> dict[str, AgentVersion]:
         cur = await conn.execute(
@@ -1119,7 +1119,7 @@ class InMemoryAgentStore:
                 return row.agent()
         return None
 
-    async def published_all(self, tenant_id: str) -> dict[str, AgentVersion]:
+    async def published_all(self, tenant_id: str, conn: Any = None) -> dict[str, AgentVersion]:
         found = {}
         for (tenant, agent_id), rows in sorted(self._agents.items()):
             if tenant == tenant_id:

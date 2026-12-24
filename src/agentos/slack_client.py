@@ -8,6 +8,8 @@ calls for tests.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -40,6 +42,11 @@ POST_LOOKUP_PAGES = 10
 HISTORY_REFUSED = {"missing_scope", "not_in_channel"}
 # A bulk read logs its progress every this many pages.
 PROGRESS_EVERY_PAGES = 10
+# Called with the seconds Slack asked for, before a post or DM waits them out. A caller with a
+# time limit sets it in its own task, to tell Slack's wait from Slack not answering.
+on_rate_limit_wait: ContextVar[Callable[[float], None] | None] = ContextVar(
+    "on_rate_limit_wait", default=None
+)
 
 
 class SlackLookupError(Exception):
@@ -227,13 +234,24 @@ class RealSlackPoster:
         from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
         from slack_sdk.web.async_client import AsyncWebClient
 
+        class AnnouncedWait(AsyncRateLimitErrorRetryHandler):
+            async def prepare_for_next_attempt_async(
+                self, *, state, request, response=None, error=None
+            ):
+                announce = on_rate_limit_wait.get()
+                if announce is not None and response is not None:
+                    # The handler adds up to a second to what Slack asked for, and waits one
+                    # to two when Slack named no time.
+                    announce((_retry_after(response) or 1.0) + 1.0)
+                await super().prepare_for_next_attempt_async(
+                    state=state, request=request, response=response, error=error
+                )
+
         extra = {"base_url": base_url} if base_url else {}
         self._tenant_id = tenant_id
         self._client = AsyncWebClient(
             token=token,
-            retry_handlers=[
-                AsyncRateLimitErrorRetryHandler(max_retry_count=INTERACTIVE_RATE_LIMIT_RETRIES)
-            ],
+            retry_handlers=[AnnouncedWait(max_retry_count=INTERACTIVE_RATE_LIMIT_RETRIES)],
             **extra,
         )
         self._lookup_client = AsyncWebClient(token=token, retry_handlers=[], **extra)

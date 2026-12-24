@@ -2,9 +2,12 @@
 
 Text an approver relies on is written by someone else. A zero-width, direction-changing,
 control or Unicode tag character in it reaches the model and leaves nothing on the page, so
-``mark_hidden`` writes each as its code, ``[U+200B]``. What ordinary writing needs stays as it
-is: line breaks and tabs, joiners and variation selectors inside an emoji, the three flags
-spelled with tags, and one joiner after a letter of a script that uses joiners.
+``mark_hidden`` writes each as its code, ``[U+200B]``. So is a space of an unusual width, which
+can pass for an ordinary one. What ordinary writing needs stays as it is: line breaks, tabs and
+no-break spaces, joiners and variation selectors inside an emoji, the three flags spelled with
+tags, a byte order mark at the start, and one joiner, direction mark, variation selector, soft
+hyphen or wide space where the script or the word calls for it. The same characters after one
+letter each, several in a row, spell something out and are shown.
 """
 
 from __future__ import annotations
@@ -14,19 +17,21 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any
 
-# Controls (but tab and line feed), format characters, blank letters and fillers, variation
-# selectors, tags, surrogates and private use. A code point is listed whether or not this
-# Python's Unicode version knows it.
+# Controls (but tab and line feed), format characters, blank letters and fillers, spaces of an
+# unusual width, variation selectors, tags, surrogates and private use. A code point is listed
+# whether or not this Python's Unicode version knows it.
 _SUSPECT = re.compile(
     "["
-    "\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f"
-    "\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\u3164\ud800-\udfff\ue000-\uf8ff"
-    "\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\ufffe\uffff"
-    "\U00013430-\U0001345f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"
+    "\x00-\x08\x0b-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180b-\u180f"
+    "\u2000-\u200f\u2028-\u202e\u205f-\u206f\u2800\u3000\u3164\ud800-\udfff\ue000-\uf8ff"
+    "\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffc\ufffe\uffff"
+    "\U00013430-\U0001345f\U00016fe4\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
     "\U000e0000-\U000e0fff\U000f0000-\U0010ffff"
     "]+"
 )
 _ZWSP, _ZWNJ, _ZWJ = "\u200b", "\u200c", "\u200d"
+_BOM, _SOFT_HYPHEN, _WIDE_SPACE = "\ufeff", "\u00ad", "\u3000"
+_DIRECTION_MARKS = ("\u200e", "\u200f", "\u061c")
 _TEXT_STYLE, _EMOJI_STYLE = "\ufe0e", "\ufe0f"
 _KEYCAP = "\u20e3"
 _BLACK_FLAG = "\U0001f3f4"
@@ -44,13 +49,19 @@ _JOINING = re.compile(
 # Scripts written without spaces, where a zero-width space marks a word's end.
 _UNSPACED = re.compile("[\u0e01-\u0eff\u1000-\u109f\u1780-\u17d3]")
 
+_KANJI = re.compile("[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff]")
+# Where the wide space is the ordinary one: kanji, kana, their punctuation and wide forms.
+_WIDE = re.compile("[\u3001-\u30ff\u3400-\u9fff\uf900-\ufaff\uff01-\uff9f\U00020000-\U0003ffff]")
+# This many single letters in a row, each followed by one of these characters, are no writing.
+_SPELLED_OUT = 3
+
 
 def _is_emoji(char: str) -> bool:
     if not char:
         return False
     return (
         "\U0001f000" <= char <= "\U0001faff"
-        or char in "\u203c\u2049\u3030"
+        or char in "\u203c\u2049\u2139\u3030\u303d"
         or (char >= "\u00a9" and unicodedata.category(char) in ("So", "Sm"))
     )
 
@@ -65,11 +76,49 @@ def _is_ordinary(text: str, start: int, end: int) -> bool:
         return _is_emoji(before) or (before in tuple("0123456789#*") and after == _KEYCAP)
     if run in (_ZWJ, _EMOJI_STYLE + _ZWJ) and _is_emoji(before) and _is_emoji(after):
         return True
-    if run in (_ZWJ, _ZWNJ):
+    if before == _BLACK_FLAG and run in _TAG_FLAGS:
+        return True
+    if run == _BOM:
+        return start == 0
+    if set(run) == {_WIDE_SPACE}:
+        return bool(_WIDE.match(before) or _WIDE.match(after))
+    return len(run) == 1 and _fits(before, run, after) and not _spelled_out(text, start)
+
+
+def _fits(before: str, char: str, after: str) -> bool:
+    """Whether the script, or the word, around ``char`` uses it."""
+    if char in (_ZWJ, _ZWNJ):
         return bool(_JOINING.match(before))
-    if run == _ZWSP:
-        return bool(_UNSPACED.match(before) and _UNSPACED.match(after))
-    return before == _BLACK_FLAG and run in _TAG_FLAGS
+    if char == _ZWSP:
+        return bool(
+            (_UNSPACED.match(before) and (_UNSPACED.match(after) or after.isalnum()))
+            or (before.isalnum() and _UNSPACED.match(after))
+        )
+    if char in _DIRECTION_MARKS:
+        return _is_right_to_left(before) or _is_right_to_left(after)
+    if char == _SOFT_HYPHEN:
+        return before.isalpha() and after.isalpha()
+    if "\ufe00" <= char <= "\ufe0f" or "\U000e0100" <= char <= "\U000e01ef":
+        return bool(_KANJI.match(before))
+    return False
+
+
+def _is_right_to_left(char: str) -> bool:
+    return char.isalpha() and unicodedata.bidirectional(char) in ("R", "AL")
+
+
+def _spelled_out(text: str, at: int) -> bool:
+    """Whether the suspect character at ``at`` is one of several with a single letter between."""
+
+    def beside(step: int) -> int:
+        count, here = 0, at + step
+        while count < _SPELLED_OUT and 0 < here < len(text) and _SUSPECT.match(text[here]):
+            if _SUSPECT.match(text[here - 1]):
+                break
+            count, here = count + 1, here + step
+        return count
+
+    return 1 + beside(-2) + beside(2) >= _SPELLED_OUT
 
 
 def mark_hidden(text: str, wrap: Callable[[str], str] = str) -> str:

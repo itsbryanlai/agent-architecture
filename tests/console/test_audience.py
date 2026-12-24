@@ -67,7 +67,14 @@ from tests.conftest import (
 from tests.helpers.agents import republish
 from tests.helpers.audience import CHAN, THREAD, converse, running, say, tenant_dict
 from tests.helpers.console_harness import ROOT as CONSOLE_ADMIN
-from tests.helpers.console_harness import ConsoleHarness, csrf_token, fake_slack_for, post, using
+from tests.helpers.console_harness import (
+    ConsoleHarness,
+    csrf_token,
+    fake_slack_for,
+    post,
+    using,
+    widening_shown,
+)
 from tests.helpers.control_api import JSON, StandIn
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -962,6 +969,7 @@ async def test_the_console_publishes_only_with_the_box_ticked_and_current_counts
             token,
             **ACK_FORM,
             definition_sha256=await sha_of(h.agents),
+            reviewed_widening=await widening_shown(h.plane),
             confirm="yes",
             total="4",
             guests="1",

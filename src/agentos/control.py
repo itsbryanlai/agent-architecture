@@ -138,6 +138,7 @@ from psycopg.errors import UniqueViolation
 from agentos import ids
 from agentos.access_diff import (
     AccessDiff,
+    WideningChanged,
     WideningNotAcknowledged,
     diff_access,
     handover_reach,
@@ -499,6 +500,29 @@ def _slack_problem(err: Exception) -> str:
         scope = f" (needs {err.scope})" if err.scope else ""
         return f"Slack said '{err.code}'{scope}"
     return str(err)
+
+
+def _check_widening(diff: AccessDiff, acknowledged: bool, reviewed: str | None) -> None:
+    """Refuse a publish whose widening the approver did not acknowledge or was not shown."""
+    if reviewed and reviewed != diff.widening_sha256:
+        raise WideningChanged(
+            "what this agent can reach changed since the review this publish names. "
+            "Read the review again and send its widening_sha256 as reviewed_widening."
+        )
+    if not diff.widens:
+        return
+    lines = "; ".join(c.text() for c in diff.changes if c.widens)
+    if not acknowledged:
+        raise WideningNotAcknowledged(
+            f"this version widens access: {lines}. "
+            "Review it and publish again with acknowledge_widening."
+        )
+    if reviewed == "" and diff.depends_on_others:
+        raise WideningNotAcknowledged(
+            f"this version widens access: {lines}. This also depends on other agents or the "
+            "workspace's channels, which may have changed since it was reviewed. Read the "
+            "review and send its widening_sha256 as reviewed_widening."
+        )
 
 
 def _no_config(agent: AgentVersion) -> EffectiveAudience:
@@ -958,14 +982,27 @@ class ControlPlane:
                 review.live_problem = "Notion could not be read just now"
         return review
 
-    async def _access_diff(self, tenant_id: str, agent_id: str, new: AgentVersion) -> AccessDiff:
-        published = await self._agents.published(tenant_id, agent_id)
-        old_audience = None if published is None else await self._effective(tenant_id, published)
-        diff = diff_access(published, new, old_audience, await self._effective(tenant_id, new))
+    async def _access_diff(
+        self, tenant_id: str, agent_id: str, new: AgentVersion, conn: Any = None
+    ) -> AccessDiff:
+        """Read from the stores, not the tenant cache: what the approver is shown and what a
+        publish compares it with (on the unit of work's ``conn``) must be the same facts."""
+        config = await self._fresh_config(tenant_id, conn=conn)
+        agents = await self._agents.published_all(tenant_id, conn=conn)
+
+        def reach(agent: AgentVersion) -> EffectiveAudience:
+            return effective_audience(agent, config, agents) if config else _no_config(agent)
+
+        published = agents.get(agent_id)
+        diff = diff_access(
+            published, new, None if published is None else reach(published), reach(new)
+        )
         diff.published = "none" if published is None else str(published.version)
-        config = await self._tenants.get(tenant_id)
-        if config is not None and new.specialists:
-            diff.changes += handover_reach(new, config, await self._agents.published_all(tenant_id))
+        handed_over = handover_reach(new, config, agents) if config else []
+        diff.changes += handed_over
+        diff.depends_on_others = bool(handed_over) or any(
+            agent is not None and agent.audience is None for agent in (published, new)
+        )
         return diff
 
     async def audience_view(
@@ -1755,6 +1792,7 @@ class ControlPlane:
         reviewed_sha256: str | None = None,
         acknowledge_widening: bool = False,
         reviewed_published: str | None = None,
+        reviewed_widening: str | None = None,
     ) -> AgentVersionRecord:
         """Publish a pending version. Only an admin, who may be its submitter.
 
@@ -1769,6 +1807,12 @@ class ControlPlane:
         ``reviewed_published`` is the published version number (or ``"none"``) the approver's
         diff was computed against; another one is refused with ``VersionChanged``. The console
         and the API always pass it; without one the current published version is used.
+
+        ``reviewed_widening`` is the ``widening_sha256`` of the diff the approver was shown;
+        another one is refused with ``WideningChanged``. The diff is computed under the tenant
+        lock the publish commits under, so no other publish or channel change comes between.
+        An empty one is a caller who names none: it is refused when what widens also depends
+        on other agents or the tenant's channels. None (in-process callers) skips the check.
         """
         await self._require_role(tenant_id, actor, ADMIN)
         pending = await self._agents.get_version(tenant_id, agent_id, version)
@@ -1789,18 +1833,13 @@ class ControlPlane:
                 confirmed = await self._confirmed_audience(
                     tenant_id, pending.agent(), confirm_audience
                 )
-            diff = await self._access_diff(tenant_id, agent_id, pending.agent())
-            if reviewed_published is not None and reviewed_published != diff.published:
-                raise version_changed(agent_id, version)
-            if diff.widens:
-                if not acknowledge_widening:
-                    raise WideningNotAcknowledged(
-                        "this version widens access: "
-                        + "; ".join(c.text() for c in diff.changes if c.widens)
-                        + ". Review it and publish again with acknowledge_widening."
-                    )
-                widening = diff
         async with self._uow.begin(tenant_id) as conn:
+            if pending is not None and pending.status == PENDING:
+                diff = await self._access_diff(tenant_id, agent_id, pending.agent(), conn=conn)
+                if reviewed_published is not None and reviewed_published != diff.published:
+                    raise version_changed(agent_id, version)
+                _check_widening(diff, acknowledge_widening, reviewed_widening)
+                widening = diff if diff.widens else None
             record = await self._agents.publish(
                 tenant_id, agent_id, version, actor, reviewed_sha256=reviewed_sha256, conn=conn
             )
@@ -2413,7 +2452,7 @@ class ControlPlane:
             connections=connections,
         )
 
-    async def _fresh_config(self, tenant_id: str) -> AgentsConfig | None:
+    async def _fresh_config(self, tenant_id: str, conn: Any = None) -> AgentsConfig | None:
         """The tenant's stored settings as they are now, or None when unknown or disabled.
 
         With a store, the row is read directly, bypassing the directory's cache; a plane
@@ -2421,7 +2460,7 @@ class ControlPlane:
         """
         if self._tenant_store is None:
             return await self._tenants.get(tenant_id)
-        row = await self._tenant_store.load(tenant_id)
+        row = await self._tenant_store.load(tenant_id, conn=conn)
         return row.config if row is not None and row.enabled else None
 
     async def set_tenant_routing(

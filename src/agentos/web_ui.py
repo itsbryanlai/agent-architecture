@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, quote, urlencode
 import yaml
 from fastapi import FastAPI
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+from markupsafe import Markup, escape
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -79,6 +80,7 @@ from agentos.google_signin import (
 )
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
+from agentos.hidden_text import has_hidden, mark_hidden
 from agentos.members import ADMIN, CREATOR, ROLES
 from agentos.notion_picker import (
     NOTION_CALLBACK_PATH,
@@ -226,6 +228,17 @@ def _ago(then: datetime, now: datetime) -> str:
 
 
 _env.filters["stamp"] = _stamp
+
+
+def _reveal(value: Any) -> Markup:
+    """Text someone else wrote, escaped, with hidden characters set apart as their codes."""
+    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1")
+    # No NUL or SOH is left in the text itself: both are hidden characters.
+    marked = str(escape(text)).replace("\0", '<mark title="hidden characters">')
+    return Markup(marked.replace("\1", "</mark>"))
+
+
+_env.filters["reveal"] = _reveal
 _env.filters["agent_label"] = lambda agent_id: (
     ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
 )
@@ -1160,6 +1173,11 @@ class WebUI:
             typed=text,
             definition_base=record.base_sha256 if text is None else typed_base,
             stale=stale,
+            instructions=record.agent().system_prompt,
+            hidden_instructions=has_hidden(record.agent().system_prompt),
+            hidden_labels=has_hidden(
+                {k: v for k, v in record.definition.items() if k != "system_prompt"}
+            ),
             editor=editor,
             is_draft=record.status == "draft",
             is_pending=record.status == PENDING,

@@ -1,5 +1,6 @@
 """my_tasks: the asker's tasks from the platform's store, fresh in the task's own thread."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -346,3 +347,35 @@ async def test_my_tasks_in_a_fresh_dm_answers_from_the_store_without_a_notion_se
     assert page["url"] in output
     assert "Bob's laptop" not in output
     assert h.notion.count("query_database") == queries
+
+
+async def test_untracked_requests_follow_the_open_ones_and_are_said_to_be_possibly_stale(harness):
+    """Fails if untracked requests push open ones out of the list, sort after finished ones,
+    or reach the model without saying their status may be out of date."""
+    h = harness
+
+    async def add(name: str, state: str, hours: int) -> None:
+        await h.acts.tasks.record(
+            TaskRecord(
+                TENANT, ids.task_id(TENANT, name), ALICE, "it-helper", name, "u", "p", state,
+                "To do", NOW + timedelta(hours=hours), CHANNEL, THREAD,
+            )
+        )  # fmt: skip
+
+    for n in range(9):
+        await add(f"open-{n}", "watching", n)
+    await add("finished", "done", 30)
+    await add("lost-old", "untracked", 10)
+    await add("lost-new", "untracked", 20)
+    agent = await h.agent_store.published(TENANT, "it-helper")
+    ctx = TurnContext(TENANT, "it-helper", agent.version, ALICE, CHANNEL, THREAD, "channel")
+    conv = ids.conversation_id(TENANT, CHANNEL, THREAD)
+
+    await ActivityEnvironment().run(
+        h.acts.run_read_tool, ctx, conv, ToolCall("tu_u", "my_tasks", {}), 1
+    )
+
+    output = (await h.tool_outputs.get_many(TENANT, conv, ["tu_u"]))["tu_u"][0]
+    titles = re.findall(r">([^<]+)</item>", output)
+    assert titles == [f"open-{n}" for n in range(8, -1, -1)] + ["lost-new"]
+    assert "no longer tracked" in output and "may be out of date" in output

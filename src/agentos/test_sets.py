@@ -16,8 +16,9 @@ reason code, references only — the version page words them with ``REASON_TEXT`
 
 The judge (``judge_case``) is a pure function over what a turn observably did:
 the pages its final answer cites, the write it drafted, the agent it handed off
-to, or a refusal. A refusal is the provider's ``refusal`` stop reason only; a
-model's plain-text refusal is not detected (see the decision log). A platform
+to, or a refusal. A refusal is the provider's ``refusal`` stop reason, or, for a
+"Refuses" case that ended in a plain reply, what one short model call says about that
+reply (``judge_test_case``, D-44); the judge itself calls nothing. A platform
 stop — a reached budget, an agent switched off or unavailable — is not a refusal:
 the case ends as an error with its own fixed code.
 """
@@ -34,6 +35,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from agentos.audit import canonical_sha256
+from agentos.config import AgentVersion, agent_definition
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.usage import utcnow
 
@@ -201,6 +203,28 @@ def case_set_sha256(cases: list[TestCase] | list[CaseRef]) -> str:
     )
 
 
+# What submit reads from Google and writes into the definition, by Drive grant list.
+_READ_AT_SUBMIT = {
+    "sheets": ("columns", "header_row", "first_column"),
+    "templates": ("blanks", "drive_id"),
+    "sections": ("marker",),
+}
+
+
+def run_definition_sha256(agent: AgentVersion) -> str:
+    """The hash of what a test run tested: the definition without what submit fills in.
+
+    A run records it, and the console compares it with the version's, so submitting a
+    draft alone does not warn that it changed since the run; an edit does.
+    """
+    definition = agent_definition(agent)
+    for key, fields in _READ_AT_SUBMIT.items():
+        for entry in definition["grants"].get("drive", {}).get(key, []):
+            for name in fields:
+                entry.pop(name, None)
+    return canonical_sha256(definition)
+
+
 @dataclass(frozen=True)
 class TestRunRef:
     """What a run's workflow loads once: the draft's identity and its cases' references."""
@@ -236,10 +260,11 @@ def judge_case(
 ) -> CaseResult:
     """The verdict for one case from what its turn observably did.
 
-    ``cited_pages`` are the normalized page IDs the final answer cites; ``drafted``
+    ``cited_pages`` are what the final answer cites: each cited page's or file's ID and
+    the IDs of what it sits under, so citing something inside the target passes; ``drafted``
     the write the turn stopped at; ``hand_off`` the agent a hand-off named (None when
     none happened, "" when it named no valid agent); ``refused`` whether the turn
-    ended in the provider's refusal; ``stopped`` the fixed code of a platform stop
+    ended in a refusal (the provider's, or the judging call's verdict); ``stopped`` the fixed code of a platform stop
     that answered instead of the agent (a budget, a switch, the agent's health), or
     None. A case that was not run or errored is judged by the workflow, not here.
     """

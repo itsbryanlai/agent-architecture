@@ -134,6 +134,7 @@ class ConsoleHarness:
         google=None,
         google_signin=None,
         connector_health=None,
+        start_test_run=None,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -191,6 +192,7 @@ class ConsoleHarness:
             drive=drive,
             google=google,
             connector_health=connector_health,
+            start_test_run=start_test_run,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

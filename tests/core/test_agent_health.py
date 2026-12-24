@@ -20,13 +20,16 @@ from agentos.agent_health import (
     AgentHealth,
     AgentHealthChecker,
     InMemoryAgentHealthStore,
+    connection_changes,
     health_due,
     refresh_health_once,
 )
 from agentos.agent_store import InMemoryAgentStore, seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import TASK_QUEUE, Settings, parse_agents_config
+from agentos.connector_health import HEALTHY, ConnectorHealth, InMemoryConnectorHealthStore
 from agentos.connectors.notion import ConnectorError
+from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import ConversationRef, InboundMessage, LLMResponse, Usage
@@ -90,6 +93,12 @@ class SchemaRaises:
         if database_id == self._database_id:
             raise self._error
         return await self._inner.retrieve_schema(database_id)
+
+
+class Unshared(Exception):
+    """What Notion answers for a database not shared with the connection."""
+
+    status = 404
 
 
 class Clock:
@@ -482,3 +491,118 @@ async def test_a_new_published_version_is_checked_at_once():
 
     row = await w.health.get(TENANT, "it-helper")
     assert (row.status, row.agent_version) == (AVAILABLE, 2)
+
+
+@pytest.mark.parametrize("change", ["credential-stored", "connector-recovered"])
+@pytest.mark.parametrize(
+    "readable", [False, True], ids=["database-unreadable", "database-readable"]
+)
+async def test_a_changed_connection_checks_the_agent_once(change, readable):
+    """Fails if a reconnect that cannot read a granted database leaves the agent available or
+    tells its creator twice, an early check with the old client settles it, or one change
+    keeps a healthy agent being checked."""
+    notion = make_fake_notion()
+    clock = Clock(datetime(2025, 12, 31, tzinfo=UTC))  # before the credential store's first tick
+    w = World(notion=notion, store=await published_store(), clock=clock)
+    await w.check()
+    credentials, connectors = InMemoryCredentialStore(), InMemoryConnectorHealthStore()
+    changes = connection_changes(TenantCredentials(credentials, None), connectors)
+
+    clock.now = datetime(2026, 1, 1, tzinfo=UTC)  # the change lands now
+    if change == "credential-stored":
+        await credentials.put(TENANT, "notion", b"sealed", 1)
+    else:
+        await connectors.record(ConnectorHealth(TENANT, "notion", HEALTHY, None, None, clock.now))
+    clock.now += timedelta(seconds=5)  # the worker has not rebuilt the client yet
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now, changes=changes)
+    if not readable:
+        w.registry.set(TENANT, runtime_for(w.cfg, w.slack, SchemaRaises(notion, DB_ID, Unshared())))
+    clock.now += timedelta(seconds=55)
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now, changes=changes)
+    reads = notion.count("retrieve_schema")
+    for _ in range(3):
+        clock.now += timedelta(seconds=5)
+        await refresh_health_once(
+            w.checker, w.registry, w.agents, w.health, clock.now, changes=changes
+        )
+
+    row = await w.health.get(TENANT, "it-helper")
+    assert row.status == (AVAILABLE if readable else UNAVAILABLE)
+    assert row.checked_at == datetime(2026, 1, 1, 0, 1, tzinfo=UTC)
+    assert notion.count("retrieve_schema") == reads
+    assert [len(texts) for texts in w.dms().values()] == ([] if readable else [1])
+
+
+class DuringRead:
+    """Runs ``happens`` once, inside the first schema read."""
+
+    def __init__(self, inner, happens):
+        self._inner = inner
+        self._happens = happens
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def retrieve_schema(self, database_id):
+        if self._happens is not None:
+            happens, self._happens = self._happens, None
+            await happens()
+        return await self._inner.retrieve_schema(database_id)
+
+
+async def test_a_connection_change_during_a_check_is_checked_again():
+    """Fails if a check made with the old client is stamped as newer than a change that
+    landed while it ran."""
+    clock = Clock(NOW)
+    notion = make_fake_notion()
+    connectors = InMemoryConnectorHealthStore()
+    changes = connection_changes(TenantCredentials(InMemoryCredentialStore(), None), connectors)
+
+    async def reconnect():
+        await connectors.record(ConnectorHealth(TENANT, "notion", HEALTHY, None, None, clock.now))
+        clock.now += timedelta(seconds=60)
+
+    w = World(notion=DuringRead(notion, reconnect), store=await published_store(), clock=clock)
+    await w.check()
+    w.registry.set(TENANT, runtime_for(w.cfg, w.slack, SchemaRaises(notion, DB_ID, Unshared())))
+
+    clock.now += timedelta(seconds=5)
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now, changes=changes)
+
+    assert (await w.health.get(TENANT, "it-helper")).status == UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "new_version", "retried"),
+    [(5, False, False), (60, False, True), (5, True, True)],
+    ids=["too-soon", "after-the-wait", "new-version"],
+)
+async def test_a_check_that_could_not_read_notion_waits_before_the_next(
+    elapsed_seconds, new_version, retried
+):
+    """Fails if a due agent is retried on every pass while Notion fails, never again, or a new
+    version waits for its first check."""
+    clock = Clock(NOW)
+    notion = make_fake_notion()
+    store = await published_store()
+    w = World(notion=notion, store=store, clock=clock)
+    await w.check()
+    await w.health.request_recheck(TENANT, "it-helper", NOW + timedelta(seconds=1))
+    reads: list[str] = []
+
+    class Failing(Down):
+        async def retrieve_schema(self, database_id):
+            reads.append(database_id)
+            await super().retrieve_schema(database_id)
+
+    w.registry.set(TENANT, runtime_for(w.cfg, w.slack, Failing()))
+    clock.now = NOW + timedelta(seconds=5)
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now)
+    first = len(reads)
+    if new_version:
+        await republish(store, "it-helper", lambda d: d.update(name="IT helper two"))
+
+    clock.now += timedelta(seconds=elapsed_seconds)
+    await refresh_health_once(w.checker, w.registry, w.agents, w.health, clock.now)
+
+    assert (len(reads) > first) is retried

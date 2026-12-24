@@ -1,9 +1,17 @@
 import json
 
+import pytest
+
 from agentos.models import LLMResponse, ToolCall
 from agentos.workflows.conversation import ConversationWorkflow
 from tests.conftest import ALICE, DB_ID, TENANT, eventually, title_prop
-from tests.helpers.conversation import CHANNEL, inbound, placeholders, start_conversation
+from tests.helpers.conversation import (
+    CHANNEL,
+    inbound,
+    placeholders,
+    start_conversation,
+    start_stored_conversation,
+)
 
 
 async def test_text_reply_and_duplicate_event_dropped(harness):
@@ -91,6 +99,39 @@ async def test_create_item_starts_task_and_dms_card(harness):
     assert tool_result["tool_use_id"] == "tu_c"
     assert "Nothing is filed until they click Submit" in tool_result["content"]
     assert h.notion.count("create_page") == 0
+
+
+@pytest.mark.parametrize(
+    ("tool", "claims_card", "says_not_yet"),
+    [("add_comment", False, False), ("create_item", True, True)],
+    ids=["comment-may-need-no-card", "a-request-always-has-a-card"],
+)
+async def test_the_model_is_told_only_what_is_true_of_a_drafted_write(
+    harness, tool, claims_card, says_not_yet
+):
+    """Fails if the model is told a card was sent for a comment that may run without one, or
+    is not told that an item waiting for its card does not exist yet."""
+    h = harness
+    page = h.notion.add_page(DB_ID, {"Name": title_prop("Laptop")})
+    inputs = {
+        "add_comment": {"item": page["id"], "comment": "Any update?"},
+        "create_item": {"title": "New monitor", "details": "Mine flickers."},
+    }
+    h.llm.queue(
+        LLMResponse(
+            text=None,
+            tool_calls=[ToolCall(id="tu_w", name=tool, input=inputs[tool])],
+            stop_reason="tool_use",
+        ),
+        LLMResponse(text="Done.", tool_calls=[], stop_reason="end_turn"),
+    )
+
+    await start_stored_conversation(h, "Ev1", "please do it")
+    await eventually(lambda: h.slack.updates())
+
+    told = h.llm.calls[1]["messages"][-1]["content"][0]["content"]
+    assert (f"sent <@{ALICE}> an approval card" in told) is claims_card
+    assert ("does not exist yet" in told) is says_not_yet
 
 
 async def _state_is(handle, expected: str) -> bool:

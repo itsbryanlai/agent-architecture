@@ -98,8 +98,9 @@ DEFAULT_DAYS = {
 OWNER_PING_DAYS = 2
 # Kinds a live task may still need are held to the tenant's longest task life.
 TASK_BOUND = ("messages_days", "tool_outputs_days", "idempotency_days")
-# The longest a task can live: the largest approval window and watch a definition may hold, and a day.
-MIN_TASK_DAYS = math.ceil(MAX_APPROVAL_EXPIRES_HOURS / 24) + MAX_WATCH_DAYS + 1
+# The longest a task can live: three of the largest approval window a definition may hold (the
+# first card, the wait for a lost connection, the card offered again), the longest watch, and a day.
+MIN_TASK_DAYS = math.ceil(3 * MAX_APPROVAL_EXPIRES_HOURS / 24) + MAX_WATCH_DAYS + 1
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,7 @@ def check_new_limits(changes: dict[str, int]) -> dict[str, int]:
         if kind in TASK_BOUND and value < MIN_TASK_DAYS:
             raise ConfigError(
                 f"{kind} cannot be below {MIN_TASK_DAYS} days: a task can run that long "
-                "(the longest approval window and watch a definition may hold, and a day)"
+                "(three of the longest approval window, the longest watch and a day)"
             )
     return dict(changes)
 

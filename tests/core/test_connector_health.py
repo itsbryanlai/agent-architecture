@@ -43,7 +43,7 @@ from agentos.stores import (
 )
 from agentos.switches import DRIVE, NOTION
 from agentos.tenants import TenantRegistry, runtime_for
-from tests.conftest import ALICE, DB_ID, TENANT, agents_dict, make_fake_notion
+from tests.conftest import ALICE, DB_ID, TENANT, agents_dict, eventually, make_fake_notion
 from tests.helpers.tasks import approve, spec, start_task
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
@@ -162,6 +162,11 @@ def admin_world(notion=None, clock=None) -> World:
             TRANSIENT,
         ),
         (DRIVE, GoogleError("unavailable", status=500), TRANSIENT),
+        (
+            DRIVE,
+            GoogleError("permission_denied", status=403, reason="accessNotConfigured"),
+            DEPLOYMENT_SETUP,
+        ),
     ],
     ids=[
         "notion-unauthorized",
@@ -184,6 +189,7 @@ def admin_world(notion=None, clock=None) -> World:
         "drive-sharing-lost",
         "drive-quota",
         "drive-server-error",
+        "drive-api-disabled",
     ],
 )
 def test_the_classifier_sorts_each_connector_error_into_its_cause(connector, error, cause):
@@ -196,14 +202,14 @@ def test_the_classifier_sorts_each_connector_error_into_its_cause(connector, err
 
 
 @pytest.mark.parametrize(
-    "case", ["real_activity", "watch_poll", "second_failure", "recovery", "transient"]
+    "case", ["real_activity", "watch_poll", "nudge", "second_failure", "recovery", "transient"]
 )
 async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(case):
     """Fails if a repeated failure or a transient error records a second transition, or a
     recovery is not audited and told, or a break tells the admins more than once."""
     w = admin_world()
     lost = api_error("unauthorized", 401)
-    if case in ("real_activity", "watch_poll"):
+    if case in ("real_activity", "watch_poll", "nudge"):
         # A real activity meets the lost token: the activity itself marks the break.
         agents = w.cfg
         acts = AgentActivities(
@@ -224,6 +230,10 @@ async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(c
             await acts.run_read_tool(
                 ctx(), "conv", ToolCall("call-1", "search_items", {"query": "monitor"}), 1
             )
+        elif case == "nudge":  # the follow-up button meets the lost token first
+            w.notion.fail_retrieves(lost)
+            with pytest.raises(APIResponseError):
+                await acts.prepare_nudge(spec(), "task-1", "a" * 32, "task-1-nudge")
         else:  # two polls of a watched item: each fails retryably, so the watch goes on
             w.notion.fail_retrieves(lost)
             for _ in range(2):
@@ -362,8 +372,9 @@ async def test_a_broken_connector_refuses_its_writes_but_not_its_reads(harness, 
     elif point == "submit":
         handle = await start_task(h)
         await approve(h, handle)
-        assert await handle.result() == "cancelled"
-        assert h.slack.updates()[-1]["text"] == line
+        # The task takes the buttons off and waits for the reconnect (test_reoffer.py).
+        await eventually(lambda: h.slack.updates(), timeout=20)
+        assert h.slack.updates()[-1]["text"] == f"{line} I'll offer it again once it is connected."
     elif point == "before_write":
         assert await h.acts.check_before_write(spec(), "task-1") == line
     else:  # read

@@ -80,9 +80,21 @@ def _page_id_from_ref(ref: str) -> str | None:
     return normalize_id(found[-1]) if found else None
 
 
+COMMENT_REF_HEX = 12
+
+
 def comment_ref(idem_key: str) -> str:
-    """The reference a comment ends with: the whole digest of its key, never a prefix."""
-    return "ref " + hashlib.sha256(idem_key.encode()).hexdigest()
+    """The reference a comment ends with: the start of its key's digest, short enough to read.
+    It is only ever looked for among one item's comments by the agent's own account."""
+    return "ref " + hashlib.sha256(idem_key.encode()).hexdigest()[:COMMENT_REF_HEX]
+
+
+def carries_comment_ref(text: str, idem_key: str) -> bool:
+    """Whether ``text`` carries the key's reference: the short form, or the whole hash
+    that older comments end with. Only ask of the agent account's own comments."""
+    digest = hashlib.sha256(idem_key.encode()).hexdigest()
+    short, rest = digest[:COMMENT_REF_HEX], digest[COMMENT_REF_HEX:]
+    return re.search(rf"ref {short}(?:{rest})?(?![0-9a-f])", text) is not None
 
 
 def nudge_comment_text(payload: dict) -> tuple[str, str | None]:
@@ -375,6 +387,7 @@ class FakeNotionAPI:
         self._hang_after_write: dict[str, list[Hang]] = {"create": [], "comment": []}
         self._hang_reads: list[tuple[str | None, Hang]] = []
         self._visibility_delay = 0
+        self._revoke_after_write: Exception | None = None
         self._hidden: dict[str, int] = {}
         self._hidden_comments: dict[str, int] = {}
 
@@ -384,6 +397,11 @@ class FakeNotionAPI:
         """The next ``times`` writes of ``kind`` ("create" or "comment") take effect and
         then raise a timeout, as when the response is lost."""
         self._fail_after_write[kind] = times
+
+    def revoke_after_write(self, error: Exception) -> None:
+        """Make the query that follows the next write that takes effect raise ``error``, as
+        when the token is revoked right after it."""
+        self._revoke_after_write = error
 
     def hang_after_write(self, kind: str = "create") -> Hang:
         """The next write of ``kind`` takes effect, then waits until the returned ``Hang``
@@ -745,6 +763,8 @@ class FakeNotionAPI:
 
     async def _after_write(self, kind: str) -> None:
         """Run the injected failure of a write that has already taken effect."""
+        if self._revoke_after_write is not None:
+            self._fail_next_query, self._revoke_after_write = self._revoke_after_write, None
         if self._hang_after_write[kind]:
             await self._hang_after_write[kind].pop(0).wait()
         if self._fail_after_write[kind]:
@@ -1097,12 +1117,12 @@ async def check_page_grant(api: NotionAPI, grant: NotionPageGrant) -> list[str]:
     """Problems with a page grant: the page must be readable and not trashed.
 
     A read only, with the agent's own token. Returns an empty list when the
-    page is fine. Error details are limited to the error type, never page text.
+    page is fine. A problem names the grant only: no error details, never page text.
     """
     try:
         page = await api.retrieve_page(grant.id)
-    except Exception as err:  # noqa: BLE001 - any failure to read means the grant is unusable
-        return [f"page '{grant.name}' cannot be read with this token ({type(err).__name__})"]
+    except Exception:  # noqa: BLE001 - any failure to read means the grant is unusable
+        return [f"page '{grant.name}' cannot be read with this token"]
     if page.get("in_trash") or page.get("archived"):
         return [f"page '{grant.name}' is in the trash or archived"]
     return []
@@ -1384,12 +1404,11 @@ class NotionConnector:
         Only comments written by this integration count, and the whole reference must
         match: anyone else's comment that quotes the reference proves nothing.
         """
-        ref = comment_ref(idem_key)
         bot = await self.users.bot_id(self._api)
         for comment in await self._api.list_comments(page_id):
             if (comment.get("created_by") or {}).get("id") != bot:
                 continue
-            if ref in _plain(comment.get("rich_text", [])):
+            if carries_comment_ref(_plain(comment.get("rich_text", [])), idem_key):
                 return comment["id"]
         return None
 

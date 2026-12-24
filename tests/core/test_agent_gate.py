@@ -409,6 +409,7 @@ NOT_GATED = {
     "record_hand_off": "audit row of a hand-off that already happened",
     "record_audience_refusal": "audit row of a refusal",
     "record_approval_closed": "audit row of an approval that closed without a write",
+    "connector_broken": "reads the platform's own connector health row; no model, connector or post",
     "thread_agent": "reads which agent owns a thread; the workflow needs it to start a turn",
     "remember_thread_agent": "stores which agent a thread was handed to; no model or connector",
     "ingest_message": "moves the text a person wrote from the inbound event into history",
@@ -429,7 +430,6 @@ NOT_GATED = {
     "suggest_approval_policy": "reads the tenant's policy for the suggested edit; no model, connector or post",
     "load_test_run": "reads the run's row and its cases' references; the workflow needs them to start",
     "start_test_case": "moves the case's question from its row into the run's history; no model, connector or post",
-    "judge_test_case": "reads the case's stored final step to judge it; no model, connector or post",
     "test_run_spend": "reads the run's usage rows for the cap; no model, connector or post",
     "finish_test_run": "stores the run's results and spend; no model, connector or post",
 }

@@ -50,9 +50,10 @@ import hashlib
 import io
 import json
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import NamedTuple, Protocol
 from urllib.parse import quote
@@ -113,6 +114,8 @@ PROBLEM_TEXT = {
     "not_found": "Google could not find the account or the project.",
     "rate_limited": "Google is rate-limiting the requests. Try again in a moment.",
     "unavailable": "Google could not be reached. Try again.",
+    "view_only": "The agent can only view this document. Share it with the agent's address as "
+    "Commenter or Editor.",
     "recently_deleted": "Google is still removing this workspace's previous Drive account; "
     "try Connect again in a few minutes.",
     "reconnect_needed": "The agent's Google account needs to sign in again: an admin can do it "
@@ -249,15 +252,27 @@ class DriveComment:
 
 
 @dataclass(frozen=True)
+class SheetDate:
+    """A date cell: the serial number (days since 1899-12-30) and the cell's DATE format
+    pattern, empty for the locale's default."""
+
+    serial: int
+    pattern: str = ""
+
+
+@dataclass(frozen=True)
 class SheetTab:
     """One tab of a Sheet as the append write needs it: references and small values.
 
     ``sheet_id`` is the tab's numeric ID (the Sheets API addresses tabs by it, not by
     name); ``header`` is its first row's column names; ``data_rows`` is the number of rows
-    that hold data, so the appended row lands at that zero-based index. The read these come
-    from asks for the granted tab alone (``ranges``): its rows' formatted values for the
-    write's header-and-count read, row 1 alone for a draft's or submit's header check. Only
-    these three values are kept — the response's cell values never become the table.
+    that hold data, so the appended row lands at that zero-based index. From a whole-tab read,
+    ``dates`` maps each date column's name to its format pattern (a column whose last data
+    cell is a number formatted as a DATE), and ``row_formats`` holds, by column index, the
+    number formats already on the row the append lands on. The read these come
+    from asks for the granted tab alone (``ranges``): the whole tab for a draft and for the
+    write, the header alone for submit's and reconcile's check. The response's cell values
+    are never kept beyond the header.
     """
 
     sheet_id: int
@@ -265,7 +280,12 @@ class SheetTab:
     data_rows: int
     header_row: int = 1
     first_column: str = "A"
+    dates: dict[str, str] = field(default_factory=dict)
+    row_formats: dict[int, dict] = field(default_factory=dict)
 
+
+# The one written form of a date that a Sheet write turns into a real one (D-48).
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 # A Sheet's header is the first row, within this many rows from the top, with at least two
 # non-empty cells (D-48).
@@ -528,17 +548,21 @@ class GoogleAccounts(Protocol):
         email: str,
         file_id: str,
         sheet_id: int,
-        row: list[str | int | float],
+        row: list[str | int | float | SheetDate],
         row_index: int,
         key: str,
         value: str,
         first_column: str = "A",
+        keep_formats: dict[int, dict] | None = None,
     ) -> str:
         """Append ``row`` and mark it with developer metadata in ONE atomic batchUpdate
         (``appendCells`` then ``createDeveloperMetadata`` on the appended row), so a lost
         response never leaves an unmarked row. A text cell is sent as ``stringValue`` and
         lands literally (never parsed into a formula or another type); a number as
-        ``numberValue``. The row is padded with empty cells up to ``first_column`` (the
+        ``numberValue``; a ``SheetDate`` as its serial number with its DATE format. Only a
+        row with a date writes number formats, and then ``keep_formats`` (the formats the
+        landing row already had, by column index) is sent back so no other cell loses its
+        own. The row is padded with empty cells up to ``first_column`` (the
         column the grant's header starts in), so its values land under the header's columns;
         the row lands after the last row with data anywhere in the tab. Returns the created
         metadata's ID."""
@@ -1375,7 +1399,15 @@ class RealGoogleAccounts:
                     headers={"Authorization": f"Bearer {token}"},
                     params={
                         "ranges": _tab_range(tab, header_only, header_at),
-                        "fields": "sheets(properties(sheetId,title),data.rowData.values.formattedValue)",
+                        # The formats are asked for only with the whole tab: a header
+                        # check has no data cells to read them from.
+                        "fields": "sheets(properties(sheetId,title),data.rowData.values"
+                        + (
+                            ".formattedValue)"
+                            if header_only
+                            else "(formattedValue,effectiveValue.numberValue,"
+                            "effectiveFormat.numberFormat,userEnteredFormat.numberFormat))"
+                        ),
                     },
                 )
                 self._check_drive(response)
@@ -1470,11 +1502,12 @@ class RealGoogleAccounts:
         email: str,
         file_id: str,
         sheet_id: int,
-        row: list[str | int | float],
+        row: list[str | int | float | SheetDate],
         row_index: int,
         key: str,
         value: str,
         first_column: str = "A",
+        keep_formats: dict[int, dict] | None = None,
     ) -> str:
         def call(token: str) -> str:
             session = self._drive_session_for_call()
@@ -1484,6 +1517,18 @@ class RealGoogleAccounts:
                 # leave an unmarked row a retry would append again. Each cell's type is the
                 # typed ExtendedValue union: stringValue lands literally (only formulaValue
                 # becomes a formula), numberValue keeps a model's JSON number a number.
+                cells = [{}] * column_index(first_column) + [_cell_data(v) for v in row]
+                fields = "userEnteredValue"
+                if any(isinstance(v, SheetDate) for v in row):
+                    # The mask covers every cell sent, so the others carry the formats
+                    # they already have or Google would clear them.
+                    fields += ",userEnteredFormat.numberFormat"
+                    for i, number_format in (keep_formats or {}).items():
+                        if i < len(cells) and "userEnteredFormat" not in cells[i]:
+                            cells[i] = {
+                                **cells[i],
+                                "userEnteredFormat": {"numberFormat": number_format},
+                            }
                 response = self._send(
                     session,
                     "POST",
@@ -1494,18 +1539,8 @@ class RealGoogleAccounts:
                             {
                                 "appendCells": {
                                     "sheetId": sheet_id,
-                                    "rows": [
-                                        {
-                                            "values": [{}] * column_index(first_column)
-                                            + [
-                                                {"userEnteredValue": {"numberValue": v}}
-                                                if isinstance(v, (int, float))
-                                                else {"userEnteredValue": {"stringValue": v}}
-                                                for v in row
-                                            ]
-                                        }
-                                    ],
-                                    "fields": "userEnteredValue",
+                                    "rows": [{"values": cells}],
+                                    "fields": fields,
                                 }
                             },
                             {
@@ -1700,6 +1735,9 @@ class RealGoogleAccounts:
                     doc_body = body.get("body", {})
                     paragraphs, foreign, tables = _doc_body(doc_body)
                     insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
+                    # Google leaves the revisionId out for an account that can only view.
+                    if "revisionId" not in body and "documentId" in body:
+                        raise GoogleError("view_only")
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
@@ -1709,7 +1747,7 @@ class RealGoogleAccounts:
                         insertions=insertions,
                         deletions=deletions,
                     )
-                except (KeyError, TypeError) as err:
+                except (KeyError, TypeError, ValueError, AttributeError) as err:
                     raise GoogleError("unavailable") from err
             finally:
                 if self._drive_session is None:
@@ -1747,7 +1785,7 @@ class RealGoogleAccounts:
                 # no paragraph to inherit from, so its range is also normalised to NORMAL_TEXT
                 # with its bullets cleared. The writeControl locks the
                 # batchUpdate to the read revision: a Doc that moved answers 400
-                # FAILED_PRECONDITION and nothing is written. A suggestion (D-54) sends the
+                # (``_is_revision_mismatch``) and nothing is written. A suggestion (D-54) sends the
                 # same requests with ``writeMode: SUGGEST``.
                 requests: list[dict] = []
                 for edit in edits:
@@ -1809,6 +1847,16 @@ class RealGoogleAccounts:
                         "The document changed since this write was drafted.",
                         status=400,
                     )
+                if response.status_code == 400:
+                    # Never Google's message: it can quote the document. The account's local
+                    # part names the tenant's service account.
+                    log.warning(
+                        "google docs write refused account=%s status=%s google_status=%s reason=%s",
+                        email.partition("@")[0],
+                        response.status_code,
+                        _error_field(response, "status"),
+                        _drive_reason(response),
+                    )
                 self._check_drive(response)
                 return _json_object(response)
             finally:
@@ -1846,15 +1894,27 @@ def _suggestion_ids(body: dict) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _is_revision_mismatch(response: requests.Response) -> bool:
-    """A Docs batchUpdate 400 whose body says the required revision no longer holds
-    (``FAILED_PRECONDITION`` / ``failedPrecondition``), as Google answers a moved Doc."""
+_REVISION_MOVED = re.compile(r"does\s+not\s+match\s+the\s+latest\s+revision", re.IGNORECASE)
+
+
+def _error_field(response: requests.Response, field: str) -> str | None:
+    """A string field of an error body's ``error`` object, or None."""
     try:
-        if response.json()["error"]["status"] == "FAILED_PRECONDITION":
-            return True
+        value = response.json()["error"][field]
     except (ValueError, KeyError, TypeError):
-        pass
-    return _drive_reason(response) == "failedPrecondition"
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _is_revision_mismatch(response: requests.Response) -> bool:
+    """A Docs batchUpdate 400 whose body says the required revision no longer holds, as Google
+    answers a moved Doc: ``FAILED_PRECONDITION`` / ``failedPrecondition``, or a message saying
+    the revision does not match the latest one."""
+    return (
+        _error_field(response, "status") == "FAILED_PRECONDITION"
+        or _drive_reason(response) == "failedPrecondition"
+        or _REVISION_MOVED.search(_error_field(response, "message") or "") is not None
+    )
 
 
 def _structural_text(content: list) -> str:
@@ -2400,11 +2460,39 @@ def _sheet_tab(
     """The tab's header and its count of data rows: the index after the last row holding
     any value, where ``appendCells`` appends. ``rows`` are the cells Google served for the
     asked range."""
-    grid = [
-        [(cell or {}).get("formattedValue", "") for cell in (row.get("values") or [])]
-        for row in rows
-    ]
-    return sheet_tab_from_grid(sheet_id, grid, header_only, header_at)
+    cells = [[cell or {} for cell in (row.get("values") or [])] for row in rows]
+    grid = [[cell.get("formattedValue", "") for cell in row] for row in cells]
+    date_cells = {}
+    for r, row in enumerate(cells):
+        for c, cell in enumerate(row):
+            number_format = cell.get("effectiveFormat", {}).get("numberFormat", {})
+            if number_format.get("type") == "DATE" and "numberValue" in cell.get(
+                "effectiveValue", {}
+            ):
+                date_cells[r, c] = number_format.get("pattern", "")
+    tab = sheet_tab_from_grid(sheet_id, grid, header_only, header_at, date_cells)
+    landing = cells[tab.data_rows] if tab.data_rows < len(cells) else []
+    row_formats = {
+        c: cell["userEnteredFormat"]["numberFormat"]
+        for c, cell in enumerate(landing)
+        if "numberFormat" in cell.get("userEnteredFormat", {})
+    }
+    return replace(tab, row_formats=row_formats)
+
+
+def _cell_data(value: str | float | SheetDate) -> dict:
+    """One appended cell as Sheets' ``CellData``."""
+    if isinstance(value, SheetDate):
+        number_format = {"type": "DATE"}
+        if value.pattern:
+            number_format["pattern"] = value.pattern
+        return {
+            "userEnteredValue": {"numberValue": value.serial},
+            "userEnteredFormat": {"numberFormat": number_format},
+        }
+    if isinstance(value, (int, float)):
+        return {"userEnteredValue": {"numberValue": value}}
+    return {"userEnteredValue": {"stringValue": value}}
 
 
 def find_header(grid: list[list[str]]) -> tuple[int, int, list[str]] | None:
@@ -2423,6 +2511,7 @@ def sheet_tab_from_grid(
     grid: list[list[str]],
     header_only: bool,
     header_at: HeaderAt | None,
+    date_cells: dict[tuple[int, int], str] | None = None,
 ) -> SheetTab:
     """The one place both the real client and the fake turn served cells into a SheetTab.
 
@@ -2446,9 +2535,21 @@ def sheet_tab_from_grid(
         cells = grid[place.row - 1][first:] if len(grid) >= place.row else []
     if place.width:
         cells = cells[: place.width]
-    return SheetTab(
-        sheet_id, tuple(_trim_trailing_empty(cells)), data_rows, place.row, place.first_column
-    )
+    header = tuple(_trim_trailing_empty(cells))
+    dates = {}
+    if not header_only:
+        for column, name in enumerate(header, start=first):
+            # The column's last non-empty data cell says whether it holds dates. An ISO date
+            # stored as text says nothing either way, so the cell above it decides.
+            for r in range(len(grid) - 1, place.row - 1, -1):
+                if column >= len(grid[r]) or grid[r][column] == "":
+                    continue
+                if (r, column) in (date_cells or {}):
+                    dates[name] = date_cells[r, column]
+                    break
+                if not ISO_DATE.fullmatch(str(grid[r][column])):
+                    break
+    return SheetTab(sheet_id, header, data_rows, place.row, place.first_column, dates)
 
 
 def _picker_item(file: dict) -> DriveItem:
@@ -2555,6 +2656,7 @@ class FakeGoogleAccounts:
         self.sheets: dict[str, dict[str, dict]] = {}
         self.sheet_metadata: dict[str, list[dict]] = {}
         self.append_calls: list[tuple[str, str]] = []
+        self.append_kept_formats: list[dict[int, dict] | None] = []
         self.sheet_read_calls: list[tuple[str, str]] = []
         self.metadata_search_calls: list[tuple[str, str]] = []
         self._next_sheet_id = 1
@@ -2995,7 +3097,17 @@ class FakeGoogleAccounts:
             first = column_index(header_at.first_column)
             row = grid[header_at.row - 1] if len(grid) >= header_at.row else []
             grid = [row[first:]]
-        return sheet_tab_from_grid(state["sheet_id"], grid, header_only, header_at)
+        date_cells = {
+            (r, c): cell.pattern
+            for r, row in enumerate(grid)
+            for c, cell in enumerate(row)
+            if isinstance(cell, SheetDate)
+        }
+        # Served as Google serves them: every cell's formatted text.
+        grid = [
+            [str(cell.serial) if isinstance(cell, SheetDate) else cell for cell in r] for r in grid
+        ]
+        return sheet_tab_from_grid(state["sheet_id"], grid, header_only, header_at, date_cells)
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
         if file_id in self.drive_refused:
@@ -3032,13 +3144,15 @@ class FakeGoogleAccounts:
         email: str,
         file_id: str,
         sheet_id: int,
-        row: list[str | int | float],
+        row: list[str | int | float | SheetDate],
         row_index: int,
         key: str,
         value: str,
         first_column: str = "A",
+        keep_formats: dict[int, dict] | None = None,
     ) -> str:
         self.append_calls.append((email, file_id))
+        self.append_kept_formats.append(keep_formats)
         if file_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         if file_id not in self.drive_files:

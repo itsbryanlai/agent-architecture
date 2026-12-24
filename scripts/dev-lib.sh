@@ -204,6 +204,7 @@ print_slack_settings() {
   say "  Event Subscriptions > Request URL        $gw/slack/events"
   say "  Interactivity & Shortcuts > Request URL  $gw/slack/interactivity"
   say "  OAuth & Permissions > Redirect URLs      $console/auth/slack/callback"
+  say "                                           $console/install/slack/callback"
   say "  (a changed gateway URL also means recreating the Notion webhook subscription)"
 }
 

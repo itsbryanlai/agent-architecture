@@ -25,9 +25,16 @@ from psycopg_pool import AsyncConnectionPool
 
 from agentos.agent_store import PENDING, AgentStore, PostgresAgentStore
 from agentos.config import AgentsConfig, AgentVersion, ConfigError, TenantsConfig, load_settings
-from agentos.connectors.notion import RealNotionAPI, check_grant, check_page_grant
+from agentos.connectors.notion import (
+    ConnectorError,
+    GrantCheck,
+    RealNotionAPI,
+    check_grant,
+    check_page_grant,
+)
 from agentos.credentials import PostgresCredentialStore, TenantCredentials
 from agentos.crypto_keys import build_key_store
+from agentos.grant_checker import is_transient, unreadable_database_problem
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
 from agentos.tenants import require_tenant_secret
 
@@ -102,7 +109,20 @@ async def check_published(
                 print(f"agent '{agent.agent_id}' version {agent.version}:")
             for grant in agent.grants.notion_databases:
                 print(f"agent '{agent.agent_id}', grant '{grant.name}':")
-                check = await check_grant(api, grant, require_ids=False)
+                try:
+                    check = await check_grant(api, grant, require_ids=False)
+                except ConnectorError as err:
+                    check = GrantCheck(problems=[str(err)])
+                except Exception as err:
+                    problem = unreadable_database_problem(grant.name, err)
+                    if is_transient(err):
+                        problem = (
+                            f"database '{grant.name}' could not be read just now; "
+                            "run this command again"
+                        )
+                    if problem is None:
+                        raise
+                    check = GrantCheck(problems=[problem])
                 for problem in check.problems:
                     print(f"  PROBLEM  {problem}")
                 for note in check.notes:

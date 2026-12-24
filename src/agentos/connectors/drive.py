@@ -48,11 +48,13 @@ import re
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from datetime import date
 
 from agentos.config import DRIVE_ID, DriveGrant, Grants
 from agentos.connectors import drive_errors
 from agentos.connectors.base import MAX_WALK_DEPTH, ConnectorError, GrantDenied, UnknownItem
 from agentos.connectors.google_iam import (
+    ISO_DATE,
     MIME_FOLDER,
     DocEdit,
     DocParagraph,
@@ -64,13 +66,14 @@ from agentos.connectors.google_iam import (
     GoogleAccounts,
     GoogleError,
     HeaderAt,
+    SheetDate,
     SheetMetadata,
     SheetTab,
     u16_slice,
     utf16_len,
 )
 from agentos.connectors.manifest import MANIFEST_DIR, Manifest, ToolSpec, load_manifest
-from agentos.connectors.notion import comment_ref
+from agentos.connectors.notion import carries_comment_ref, comment_ref
 from agentos.models import SIGNATURE_NAME_MAX, NotionItem
 
 # A Drive file ID in a link: /file/d/<id>, /document/d/<id>, /spreadsheets/d/<id>,
@@ -118,7 +121,10 @@ SECTION_SHAPE_CHANGED_TEXT = (
 )
 # The refusal when the Doc moved since the read revision and the section's text is not the
 # approved text: nothing is written, the requester is told to draft again (D-50).
-DOC_MOVED_TEXT = "The document changed since you approved; I'll draft it again"
+DOC_MOVED_TEXT = (
+    "The document changed since you approved, so nothing was written. "
+    "Ask me again and I'll draft it from the current text."
+)
 # The refusal when the section already reads as approved, so a suggestion would change nothing (D-54).
 NOTHING_TO_SUGGEST_TEXT = "The section already reads that, so there is nothing to suggest"
 # The refusal when the granted section already holds a suggestion nobody has accepted or
@@ -304,6 +310,24 @@ RULE = "rule"
 TABLE = "table"
 # The line a horizontal line is written as in the section text the model reads and writes.
 RULE_LINE = "---"
+
+
+# The first day of Sheets' serial numbers.
+SHEET_EPOCH = date(1899, 12, 30)
+
+
+def _sheet_cell(value: str | float, pattern: str | None) -> str | float | SheetDate:
+    """The cell written for an approved value. ``pattern`` is None for a column that does not
+    hold dates. Only an exact, real ``YYYY-MM-DD`` becomes a date; nothing is guessed."""
+    if pattern is None or not isinstance(value, str):
+        return value
+    if not ISO_DATE.fullmatch(value):
+        return value
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        return value
+    return SheetDate((day - SHEET_EPOCH).days, pattern)
 
 
 @dataclass(frozen=True)
@@ -883,14 +907,23 @@ class DriveReader:
         self,
         file_id: str,
         sheet_id: int,
-        row: list[str | int | float],
+        row: list[str | int | float | SheetDate],
         row_index: int,
         key: str,
         value: str,
         first_column: str = "A",
+        keep_formats: dict[int, dict] | None = None,
     ) -> str:
         return await self._google.append_sheet_row(
-            self._email, file_id, sheet_id, row, row_index, key, value, first_column
+            self._email,
+            file_id,
+            sheet_id,
+            row,
+            row_index,
+            key,
+            value,
+            first_column,
+            keep_formats,
         )
 
     async def copy_file(
@@ -1116,8 +1149,9 @@ class DriveConnector:
 
     async def read_checked_sheet(self, grant: DriveGrant, *, header_only: bool = False) -> SheetTab:
         """The tab as it is now, refusing when its header no longer matches the columns the
-        definition froze at publish (D-48). The write reads this just before appending; a
-        draft reads only the header's span (``header_only``), the header alone. The header is
+        definition froze at publish (D-48). A draft and the write read the whole tab just
+        before they use it; reconcile's shape check reads only the header's span
+        (``header_only``). The header is
         read where the grant recorded it (row 1, column A for a legacy grant)."""
         at = (
             HeaderAt(grant.header_row, grant.first_column or "A", len(grant.columns))
@@ -1202,9 +1236,8 @@ class DriveConnector:
         Only comments the tenant's own account wrote count, and the whole reference must
         match: anyone else's comment that quotes the reference proves nothing.
         """
-        ref = comment_ref(idem_key)
         for comment in await self._reader.list_comments(file_id):
-            if comment.mine and ref in comment.content:
+            if comment.mine and carries_comment_ref(comment.content, idem_key):
                 return comment.id
         return None
 
@@ -1228,7 +1261,8 @@ class DriveConnector:
         The approved shape is the written shape: the draft's columns must still be the live
         grant's (a republish since the draft refuses), and the tab's header, read just before
         the append, must still match them. The row is built from the draft's columns — a text
-        cell lands literally, a model's JSON number as a number — and lands with its marker
+        cell lands literally, a model's JSON number as a number, and a ``YYYY-MM-DD`` value
+        in a column the draft froze as dates as a real date — and lands with its marker
         in one atomic batchUpdate, so a lost response never leaves an unmarked row.
         """
         grant = self._grants.get(file_id)
@@ -1238,7 +1272,9 @@ class DriveConnector:
         if tuple(columns) != grant.columns:
             raise ConnectorError(HEADER_CHANGED_TEXT)
         sheet = await self.read_checked_sheet(grant)
-        row = [payload["row"].get(column, "") for column in columns]
+        # A draft stored before date columns were recorded has none: text, as approved.
+        dates = payload.get("dates", {})
+        row = [_sheet_cell(payload["row"].get(column, ""), dates.get(column)) for column in columns]
         return await self._reader.append_sheet_row(
             file_id,
             sheet.sheet_id,
@@ -1247,6 +1283,7 @@ class DriveConnector:
             SHEET_METADATA_KEY,
             sheet_marker(idem_key),
             grant.first_column or "A",
+            sheet.row_formats,
         )
 
     async def _find_copy(self, grant: DriveGrant, idem_key: str) -> DriveFile | None:

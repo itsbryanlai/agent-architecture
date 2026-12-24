@@ -44,6 +44,7 @@ from agentos.approval_policy import NO_APPROVAL
 from agentos.audit import InMemoryAuditStore, canonical_sha256
 from agentos.budgets import BudgetGuard, InMemoryBudgetStore
 from agentos.config import TASK_QUEUE, Settings, parse_agents_config
+from agentos.connector_health import BROKEN, HEALTHY, SIGN_IN_LOST, ConnectorHealth
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import normalize_id
 from agentos.creator_access import CreatorAccessActivities, InMemoryCreatorAccessStore
@@ -75,7 +76,7 @@ from agentos.stores import (
     InMemoryTaskLinkStore,
     InMemoryToolOutputStore,
 )
-from agentos.switches import InMemorySwitchStore
+from agentos.switches import NOTION, InMemorySwitchStore
 from agentos.temporal_client import tenant_data_converter
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.test_sets import (
@@ -994,6 +995,44 @@ async def task_expired(r: Rig, stored: bool) -> list[Recorded]:
     return [await current(r, "", handle.id)]
 
 
+async def task_reoffer(r: Rig, stored: bool) -> list[Recorded]:
+    """Notion is broken at Submit: the task waits, offers the draft again after the reconnect,
+    and the second card's approval files it."""
+    thread = thread_ts(182 if stored else 181)
+    if stored:
+        handle, nonce = await stored_task(r, thread)
+    else:
+        handle = await start_legacy_task(r, thread)
+        nonce = "nonce-1"
+
+    async def set_health(status: str, cause: str | None) -> None:
+        now = await r.env.get_current_time()
+        await r.acts.connector_health.record(
+            ConnectorHealth(TENANT, NOTION, status, cause, now if cause else None, now)
+        )
+
+    await set_health(BROKEN, SIGN_IN_LOST)
+    await approve(handle, nonce)
+    await eventually(lambda: any("offer it again" in u["text"] for u in r.slack.updates()))
+    await set_health(HEALTHY, None)
+    await r.env.sleep(timedelta(minutes=6))
+
+    def offered() -> str | None:
+        for post in r.slack.posts():
+            for block in post.get("blocks") or []:
+                if block["type"] != "actions":
+                    continue
+                value = json.loads(block["elements"][0]["value"])
+                if value["task_id"] == handle.id and value["nonce"] != nonce:
+                    return value["nonce"]
+        return None
+
+    await approve(handle, await eventually(offered, timeout=30))
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
 async def watch_done(r: Rig, stored: bool) -> list[Recorded]:
     thread = thread_ts(92 if stored else 91)
     if stored:
@@ -1004,6 +1043,50 @@ async def watch_done(r: Rig, stored: bool) -> list[Recorded]:
     await approve(handle, nonce)
     await wait_state(handle, "watching")
     await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def watch_unreadable(r: Rig, stored: bool) -> list[Recorded]:
+    thread = thread_ts(432 if stored else 431)
+    if stored:
+        handle, nonce = await stored_task(r, thread)
+    else:
+        handle = await start_legacy_task(r, thread)
+        nonce = "nonce-1"
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    r.notion.trash_page(r.notion.all_pages(DB_ID)[0]["id"])
+    await r.env.sleep(timedelta(minutes=16))
+    assert await handle.result() == "done"
+    assert (await r.acts.tasks.get(TENANT, handle.id)).state == "untracked"
+    return [await current(r, "", handle.id)]
+
+
+async def watch_limit(r: Rig, stored: bool) -> list[Recorded]:
+    """The watch runs out with the item still open. One day, polled twice."""
+    thread = thread_ts(442 if stored else 441)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: d.update(follow_up={"max_watch_days": 1, "poll_interval_minutes": 720}),
+    )
+    if stored:
+        handle, nonce = await stored_task(r, thread)
+    else:
+        spec = legacy_spec(thread)
+        handle = await r.client.start_workflow(
+            TaskWorkflow.run,
+            dataclasses.replace(spec, ctx=dataclasses.replace(spec.ctx, agent_version=2)),
+            id=ids.task_id(TENANT, f"replay-{thread}"),
+            task_queue=TASK_QUEUE,
+        )
+        await wait_state(handle, "awaiting_approval")
+        nonce = "nonce-1"
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await r.env.sleep(timedelta(days=1, minutes=1))
+    assert await handle.result() == "done"
+    assert (await r.acts.tasks.get(TENANT, handle.id)).state == "untracked"
     return [await current(r, "", handle.id)]
 
 
@@ -2176,6 +2259,9 @@ for _name, _fn in {
     "task_declined": task_declined,
     "task_expired": task_expired,
     "watch_done": watch_done,
+    "task_reoffer": task_reoffer,
+    "watch_unreadable": watch_unreadable,
+    "watch_limit": watch_limit,
     "task_hop": task_hop,
     "task_card_update_failure": task_card_update_failure,
     "task_unavailable_write": task_unavailable_write,

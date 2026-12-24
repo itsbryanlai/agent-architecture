@@ -1616,7 +1616,8 @@ class WebUI:
         try:
             headings = await ctx.plane.drive_doc_headings(ctx.tenant_id, ctx.principal, doc.id)
         except GoogleError as err:
-            return _message("Google Drive unavailable", str(err), page_status(502), ctx, back=back)
+            title = "Share the document" if err.code == "view_only" else "Google Drive unavailable"
+            return _message(title, str(err), page_status(502), ctx, back=back)
         typed = ctx.get("heading_text").strip()
         position = ctx.get("heading_pos")
         heading = ""

@@ -28,7 +28,7 @@ from agentos.knowledge.notion_text import parent_ref
 from agentos.knowledge.store import ChunkHit
 from agentos.models import Citation
 from agentos.slack_format import escape_slack
-from agentos.switches import DRIVE
+from agentos.switches import DRIVE, NOTION
 
 SEARCH_CANDIDATES = 16
 SEARCH_RESULTS = 6
@@ -40,7 +40,8 @@ NO_MATCH = "No documents this agent can read match that."
 # The reminder that rides with every set of passages, outside the data tags.
 PASSAGE_CITE_RULE = (
     "Every statement you take from a passage must end with that passage's number in square "
-    "brackets, like [1]. An answer that uses a passage without its number is incomplete."
+    "brackets, like [1]. An answer that uses a passage without its number is incomplete. "
+    "Cite only a passage that answers the question; when none does, say so and cite none."
 )
 
 KNOWLEDGE_RULES = (
@@ -198,13 +199,37 @@ def escape_attribute(value: str) -> str:
 _escape_title = escape_attribute
 
 
+def _source_name(connector: str) -> str:
+    return "Google Drive" if connector == DRIVE else "Notion"
+
+
 def left_out_note(connector: str) -> str:
     """What the model is told about a source a search could not check."""
-    name = "Google Drive" if connector == DRIVE else "Notion"
-    return (
-        f"{name} could not be checked, so its documents are left out of this search: "
-        "say so in your answer."
-    )
+    name = _source_name(connector)
+    return f"{name} could not be checked, so its documents are left out of this search."
+
+
+def left_out_line(connector: str) -> str:
+    """What the reply itself says about such a source: the runtime adds it, not the model."""
+    return f"{_source_name(connector)} could not be checked, so this answer does not use it."
+
+
+def left_out_sources(turn: list[dict]) -> list[str]:
+    """The connectors some search of this turn left out, each once, read from the stored
+    search results. ``turn`` holds the turn's history messages. Only lines outside the data
+    tags count, so a document that quotes a note names nothing.
+    """
+    blocks = [b for m in turn if isinstance(m["content"], list) for b in m["content"]]
+    searches = {
+        b["id"]
+        for b in blocks
+        if b.get("type") == "tool_use" and b.get("name") == "search_knowledge"
+    }
+    notes: set[str] = set()
+    for b in blocks:
+        if b.get("type") == "tool_result" and b.get("tool_use_id") in searches:
+            notes.update(str(b.get("content")).split("</sources>")[-1].splitlines())
+    return [c for c in (NOTION, DRIVE) if left_out_note(c) in notes]
 
 
 def format_sources(passages: list[tuple[int, str, str]], notes: list[str] | None = None) -> str:

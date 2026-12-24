@@ -215,7 +215,10 @@ async def test_a_moved_doc_refuses_the_replace_with_nothing_written(dharness):
     assert paras[1]["text"] == "Someone else changed this.\n"
     assert h.google.docs[DRIVE_SECTION]["revision_id"] == "9"
     [told] = thread_posts(h, "I couldn't replace the section in 'VPN guide'")
-    assert DOC_MOVED_TEXT in told["text"]
+    assert told["text"] == (
+        "I couldn't replace the section in 'VPN guide': The document changed since you "
+        "approved, so nothing was written. Ask me again and I'll draft it from the current text."
+    )
 
 
 async def test_a_republished_heading_refuses_the_replace_with_nothing_written(dharness):
@@ -697,10 +700,7 @@ async def test_a_suggest_edit_call_drafts_a_suggestion_card_and_tells_the_model_
     assert "*Before*" in text and "The VPN is down." in text and NEW_TEXT in text
     assert "Nothing is suggested until you click Submit." in text
     told_model = json.dumps(h.llm.calls[1]["messages"])
-    assert (
-        f"Drafted a suggested edit and sent <@{ALICE}> an approval card. "
-        "Nothing is suggested until they click Submit."
-    ) in told_model
+    assert "Drafted a suggested edit." in told_model
 
 
 # The section as the fake serves it: "Status", 7 units, then "The VPN is down.\n" at [7, 24).

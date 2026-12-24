@@ -43,7 +43,11 @@ from psycopg_pool import AsyncConnectionPool
 from agentos import ids
 from agentos.audit import AuditStore, canonical_sha256
 from agentos.connectors import drive_errors, notion_errors
-from agentos.connectors.google_iam import GoogleAccounts, GoogleError
+from agentos.connectors.google_iam import (
+    DRIVE_DISABLED_REASONS,
+    GoogleAccounts,
+    GoogleError,
+)
 from agentos.drive_connections import DriveConnectionStore
 from agentos.members import ADMIN, MemberStore
 from agentos.models import AuditEvent
@@ -175,6 +179,8 @@ def classify(connector: str, err: BaseException) -> str:
         if err.status == 401:
             # Google no longer accepts the token it minted for this account.
             return SIGN_IN_LOST
+        if err.status == 403 and err.reason in DRIVE_DISABLED_REASONS:
+            return DEPLOYMENT_SETUP
         entry = drive_errors.entry_for(err)
         if entry is not None and entry.retryable:
             return TRANSIENT

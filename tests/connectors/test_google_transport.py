@@ -34,6 +34,7 @@ from agentos.connectors.google_iam import (
     GoogleError,
     HeaderAt,
     RealGoogleAccounts,
+    SheetDate,
     SheetMetadata,
     SheetTab,
 )
@@ -1064,6 +1065,81 @@ async def test_read_sheet_returns_the_tabs_id_header_and_data_row_count(deployme
         assert query["ranges"] == ["'Q9'"]
 
 
+async def test_a_date_is_sent_with_its_format_and_the_rows_other_formats_are_kept(
+    deployment_key,
+):
+    """Fails if a column is read as a date column when its last value is not a DATE number (a
+    time, a date-time or text), one ISO date typed as text hides the dates above it, a date is sent without its serial and format, or sending it
+    clears the format the row's other cells already had."""
+    money = {"type": "CURRENCY", "pattern": "$0.00"}
+
+    def cell(text, kind=None, number=45000):
+        made = {"formattedValue": text}
+        if kind:
+            made["effectiveValue"] = {"numberValue": number}
+            made["effectiveFormat"] = {"numberFormat": {"type": kind, "pattern": kind.lower()}}
+        return made
+
+    names = ["due", "at", "stamp", "note", "cost"]
+    rows = [
+        {"values": [cell(name) for name in names]},
+        {
+            "values": [
+                cell("d", "DATE"),
+                cell("t", "TIME"),
+                cell("s", "DATE_TIME"),
+                cell("n", "DATE"),
+                cell("$1", "CURRENCY"),
+            ]
+        },
+        {"values": [cell("2026-01-05"), {}, {}, cell("later")]},
+        {"values": [{}, {}, {}, {}, {"userEnteredFormat": {"numberFormat": money}}]},
+    ]
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        if request.path_url == "/v4/spreadsheets/f1:batchUpdate":
+            made = {"createDeveloperMetadata": {"developerMetadata": {"metadataId": 7}}}
+            return reply(request, 200, {"replies": [{}, made]})
+        if request.path_url.startswith("/v4/spreadsheets/f1"):
+            tab = {"properties": {"sheetId": 42, "title": "Q1"}, "data": [{"rowData": rows}]}
+            return reply(request, 200, {"sheets": [tab]})
+        return reply(request, 404, {})
+
+    client, sent = client_with(handler, deployment_key)
+    sheet = await client.read_sheet(EMAIL, "f1", "Q1")
+    assert sheet.dates == {"due": "date"}
+
+    await client.append_sheet_row(
+        EMAIL,
+        "f1",
+        42,
+        [SheetDate(46085, "date"), "", "", "x", 2],
+        sheet.data_rows,
+        "agentos-write",
+        "hash",
+        keep_formats=sheet.row_formats,
+    )
+
+    [read] = [r for r in sent if r.method == "GET"]
+    assert "effectiveFormat.numberFormat" in parse_qs(urlsplit(read.path_url).query)["fields"][0]
+    [post] = [r for r in sent if r.path_url == "/v4/spreadsheets/f1:batchUpdate"]
+    append = json.loads(post.body)["requests"][0]["appendCells"]
+    assert append["fields"] == "userEnteredValue,userEnteredFormat.numberFormat"
+    values = append["rows"][0]["values"]
+    assert values[0] == {
+        "userEnteredValue": {"numberValue": 46085},
+        "userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "date"}},
+    }
+    assert values[3] == {"userEnteredValue": {"stringValue": "x"}}
+    assert values[4] == {
+        "userEnteredValue": {"numberValue": 2},
+        "userEnteredFormat": {"numberFormat": money},
+    }
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -1473,16 +1549,35 @@ async def test_read_doc_parses_marker_styles_horizontal_lines_and_tables(deploym
 
 @pytest.mark.parametrize(
     "case",
-    ["writes", "insert-only", "normalize", "two edits", "status mismatch", "reason-only mismatch"],
-    ids=["writes", "insert-only", "normalize", "two-edits", "status-mismatch", "reason-only"],
+    [
+        "writes",
+        "insert-only",
+        "normalize",
+        "two edits",
+        "status mismatch",
+        "reason-only mismatch",
+        "message mismatch",
+        "unrelated 400",
+    ],
+    ids=[
+        "writes",
+        "insert-only",
+        "normalize",
+        "two-edits",
+        "status-mismatch",
+        "reason-only",
+        "message-only",
+        "unrelated-400",
+    ],
 )
 async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deployment_key, case):
     """Fails if the section replace is not one Docs batchUpdate carrying writeControl with the
     read revision and the tenant's token, inserting the new text first then deleting the
     shifted old range for each edit in the order given (insert-only when nothing is deleted,
     NORMAL_TEXT style, bullets, bold and underline cleared over the inserted range for an
-    empty part), or a 400 failedPrecondition — by
-    status or by reason alone — is not a revision_mismatch GoogleError (D-50)."""
+    empty part), a 400 saying the revision moved — by
+    status, reason or message alone — is not a revision_mismatch GoogleError, or another 400
+    is (D-50)."""
     plans = {
         # A part: inserted text has bold and underline switched off, paragraph style kept.
         "writes": [DocEdit(7, "new line\n", 16, 25, 7, 16)],
@@ -1491,6 +1586,8 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
         "normalize": [DocEdit(7, "new line\n", 0, 0, 7, 16, True)],
         "status mismatch": [DocEdit(7, "new line\n", 16, 25)],
         "reason-only mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        "message mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        "unrelated 400": [DocEdit(7, "new line\n", 16, 25)],
         # A part after a table cell edit, last in the Doc first (a cell's text is replaced in
         # place: insert, then delete the shifted range).
         "two edits": [DocEdit(40, "Done.\n", 46, 52), DocEdit(20, "Pencils", 27, 31)],
@@ -1533,7 +1630,16 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
             },
         ],
     }
-    mismatch = case in ("status mismatch", "reason-only mismatch")
+    refused = {
+        "status mismatch": "revision_mismatch",
+        "reason-only mismatch": "revision_mismatch",
+        "message mismatch": "revision_mismatch",
+        "unrelated 400": "refused",
+    }.get(case)
+    messages = {
+        "message mismatch": "The required revision ID 'rev-1' does not match the latest revision.",
+        "unrelated 400": "Invalid requests[0].insertText: Index 7 must be less than the end.",
+    }
 
     def handler(request):
         minted = _mint(request)
@@ -1555,14 +1661,17 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
                 return reply(
                     request, 400, {"error": {"errors": [{"reason": "failedPrecondition"}]}}
                 )
+            if case in messages:
+                error = {"status": "INVALID_ARGUMENT", "message": messages[case]}
+                return reply(request, 400, {"error": error})
             return reply(request, 200, {"documentId": "f1", "replies": [{}, {}]})
         return reply(request, 404, {})
 
     client, sent = client_with(handler, deployment_key)
-    if mismatch:
+    if refused:
         with pytest.raises(GoogleError) as err:
             await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case])
-        assert err.value.code == "revision_mismatch"
+        assert err.value.code == refused
     else:
         assert await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case]) == "f1"
 
@@ -1572,7 +1681,7 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
     assert post.headers["Authorization"] == "Bearer tenant-token"
     body = json.loads(post.body)
     assert body["writeControl"] == {"requiredRevisionId": "rev-1"}
-    if not mismatch:
+    if not refused:
         assert body["requests"] == expected_requests[case]
 
 
@@ -2041,3 +2150,24 @@ async def test_a_drive_token_google_refuses_is_replaced_once(case, deployment_ke
     else:
         assert err.value.status == 401 and drive_errors.is_final(err.value)
         assert minted == ["none"] and tried == []
+
+
+async def test_a_doc_the_agent_can_only_view_says_to_share_it_with_more_access(deployment_key):
+    """Fails if a Doc Google sends without a revisionId (the account is a viewer) reads as
+    Google being unreachable instead of naming the missing access."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, {"documentId": "f1", "title": "Guide", "body": {"content": []}})
+
+    client, _ = client_with(handler, deployment_key)
+
+    with pytest.raises(GoogleError) as err:
+        await client.read_doc(EMAIL, "f1")
+
+    assert str(err.value) == (
+        "The agent can only view this document. Share it with the agent's address as "
+        "Commenter or Editor."
+    )

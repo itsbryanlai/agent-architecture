@@ -22,6 +22,7 @@ from agentos.config import (
     TenantsConfig,
     parse_agents_config,
 )
+from agentos.connector_health import ConnectorHealthChecker, InMemoryConnectorHealthStore
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import FakeNotionAPI, text_block
 from agentos.drive_connections import InMemoryDriveConnectionStore
@@ -30,6 +31,7 @@ from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.indexing import IndexActivities
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.llm import ScriptedLLMClient
+from agentos.members import InMemoryMemberStore
 from agentos.slack_client import FakeSlack
 from agentos.stores import (
     InMemoryExternalWriteStore,
@@ -210,6 +212,14 @@ async def harness(agents, temporal_scope):
         tool_outputs=InMemoryToolOutputStore(),
         agent_store=seeded_agent_store(agents),
     )
+    health = InMemoryConnectorHealthStore()
+
+    async def slack_for(tenant_id):
+        return h.slack
+
+    async def admins_for(tenant_id):
+        return ()
+
     acts = AgentActivities(
         settings=Settings(),
         registry=TenantRegistry({TENANT: runtime_for(agents, h.slack, h.notion)}),
@@ -222,6 +232,15 @@ async def harness(agents, temporal_scope):
         agents=h.agent_store,
         switches=h.switches,
         external_writes=h.external_writes,
+        connector_health=health,
+        connector_checker=ConnectorHealthChecker(
+            health,
+            h.audit,
+            h.idem,
+            InMemoryMemberStore(),
+            slack_for=slack_for,
+            admins_for=admins_for,
+        ),
     )
     h.acts = acts
     # The tests wait for no real seconds: a take-over looks again at once.

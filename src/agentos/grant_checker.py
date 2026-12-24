@@ -209,8 +209,27 @@ class _ReadErrors:
             raise
 
 
+NotionFor = Callable[[str], NotionAPI | Awaitable[NotionAPI]]
+
+
+async def resolve_notion(api_for: NotionFor, tenant_id: str) -> NotionAPI:
+    """The tenant's Notion client. A setup error (no token, an undecryptable credential)
+    keeps its own message; a store that cannot be read right now is an outage, raised as
+    ``GrantCheckUnavailable``, not a grant problem."""
+    try:
+        api = api_for(tenant_id)
+        return await api if inspect.isawaitable(api) else api
+    except ConfigError:
+        raise
+    except Exception as err:
+        if is_transient(err) or isinstance(err, psycopg.OperationalError):
+            _log_notion_error(tenant_id, err)
+            raise GrantCheckUnavailable("could not resolve the tenant's Notion client") from err
+        raise
+
+
 class NotionGrantChecker:
-    def __init__(self, api_for: Callable[[str], NotionAPI | Awaitable[NotionAPI]]):
+    def __init__(self, api_for: NotionFor):
         self._api_for = api_for
 
     async def check(self, tenant_id: str, agent: AgentVersion) -> list[GrantReport]:
@@ -218,19 +237,7 @@ class NotionGrantChecker:
         pages = agent.grants.notion_pages
         if not grants and not pages:
             return []
-        # A setup error (no token, an undecryptable credential) keeps its own message;
-        # a store that cannot be read right now is an outage, not a grant problem.
-        try:
-            api = self._api_for(tenant_id)
-            if inspect.isawaitable(api):
-                api = await api
-        except ConfigError:
-            raise
-        except Exception as err:
-            if is_transient(err) or isinstance(err, psycopg.OperationalError):
-                _log_notion_error(tenant_id, err)
-                raise GrantCheckUnavailable("could not resolve the tenant's Notion client") from err
-            raise
+        api = await resolve_notion(self._api_for, tenant_id)
         try:
             return await self._reports(tenant_id, api, grants, pages)
         except Exception as err:

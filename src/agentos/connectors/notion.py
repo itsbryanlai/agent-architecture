@@ -38,6 +38,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
@@ -63,6 +64,14 @@ def grant_kinds(grants: Grants) -> set[str]:
 # One Notion request may take this long. It stays under the activity timeouts, so a
 # slow Notion fails the attempt, and Temporal's retry policy decides what happens next.
 REQUEST_TIMEOUT_MS = 10_000
+
+# The Notion API version of the calls that change a list's columns: the first that takes a
+# status column with its options and their groups. Every other call keeps the SDK's version.
+SCHEMA_WRITE_VERSION = "2026-03-11"
+_schema_write: ContextVar[bool] = ContextVar("notion_schema_write", default=False)
+
+# Notion's own name for the group of status options that mean the work is finished.
+COMPLETE_GROUP = "Complete"
 
 
 _DASHED_ID = re.compile(
@@ -179,12 +188,26 @@ class NotionAPI(Protocol):
         ...
 
     async def retrieve_schema(self, database_id: str) -> dict[str, dict]:
-        """Return ``{property name: {"id", "type", "options"}}`` for a database.
+        """Return ``{property name: {"id", "type", "options", "complete"}}`` for a database.
 
         ``options`` lists option names for ``status`` and ``select`` properties
-        and is empty otherwise. This only reads the schema; the agent never
-        changes a database's schema.
+        and is empty otherwise; ``complete`` lists the options of a ``status`` property
+        that sit in its Complete group. This only reads the schema.
         """
+        ...
+
+    # The two calls that write a schema. Only a person's click in setup reaches them
+    # (``agentos.request_lists``); no agent tool does.
+
+    async def create_database(
+        self, parent_page_id: str, title: str, description: str, properties: dict
+    ) -> str:
+        """Create a database under a page and return its ID (needs "Insert content")."""
+        ...
+
+    async def add_properties(self, database_id: str, properties: dict) -> None:
+        """Add columns, by name, to a database's first data source. A name the database
+        already has would be changed, so the caller sends only names it does not have."""
         ...
 
 
@@ -223,6 +246,9 @@ class RealNotionAPI:
         self._data_sources: dict[str, list[str]] = {}
 
     async def _wait_for_allowance(self, request: httpx.Request) -> None:
+        # The SDK fixes the version per client; its calls take no header of their own.
+        if _schema_write.get():
+            request.headers["Notion-Version"] = SCHEMA_WRITE_VERSION
         await self.limiter.acquire()
 
     async def aclose(self) -> None:
@@ -303,11 +329,49 @@ class RealNotionAPI:
         schema: dict[str, dict] = {}
         for name, prop in (ds.get("properties") or {}).items():
             ptype = prop.get("type", "")
-            options: list[str] = []
+            options: list[dict] = []
+            finished: set[str] = set()
             if ptype in ("status", "select"):
-                options = [o.get("name", "") for o in (prop.get(ptype) or {}).get("options", [])]
-            schema[name] = {"id": prop.get("id", ""), "type": ptype, "options": options}
+                body = prop.get(ptype) or {}
+                options = body.get("options", [])
+                finished = {
+                    option_id
+                    for group in body.get("groups", [])
+                    if group.get("name") == COMPLETE_GROUP
+                    for option_id in group.get("option_ids", [])
+                }
+            schema[name] = {
+                "id": prop.get("id", ""),
+                "type": ptype,
+                "options": [o.get("name", "") for o in options],
+                "complete": [o.get("name", "") for o in options if o.get("id") in finished],
+            }
         return schema
+
+    async def create_database(
+        self, parent_page_id: str, title: str, description: str, properties: dict
+    ) -> str:
+        token = _schema_write.set(True)
+        try:
+            made = await self._client.databases.create(
+                parent={"type": "page_id", "page_id": parent_page_id},
+                title=[{"type": "text", "text": {"content": title}}],
+                description=[{"type": "text", "text": {"content": description}}],
+                initial_data_source={"properties": properties},
+            )
+        finally:
+            _schema_write.reset(token)
+        return made["id"]
+
+    async def add_properties(self, database_id: str, properties: dict) -> None:
+        ds_ids = await self._data_source_ids(database_id)
+        if not ds_ids:
+            raise ConnectorError("The database has no data source to add columns to.")
+        token = _schema_write.set(True)
+        try:
+            await self._client.data_sources.update(data_source_id=ds_ids[0], properties=properties)
+        finally:
+            _schema_write.reset(token)
 
     async def create_comment(
         self, page_id: str, text: str, mention_user_id: str | None = None
@@ -383,8 +447,9 @@ class FakeNotionAPI:
         self.bodies: dict[str, list[dict]] = {}
         self.bot_id = "notion-bot"
         # Injection points for the failures a write meets in production. See the methods.
-        self._fail_after_write = {"create": 0, "comment": 0}
-        self._hang_after_write: dict[str, list[Hang]] = {"create": [], "comment": []}
+        self._fail_after_write = dict.fromkeys(("create", "comment", "database", "columns"), 0)
+        self._hang_after_write: dict[str, list[Hang]] = {k: [] for k in self._fail_after_write}
+        self._refuse_schema_writes: Exception | None = None
         self._hang_reads: list[tuple[str | None, Hang]] = []
         self._visibility_delay = 0
         self._revoke_after_write: Exception | None = None
@@ -394,8 +459,8 @@ class FakeNotionAPI:
     # Test hooks.
 
     def fail_after_write(self, kind: str = "create", times: int = 1) -> None:
-        """The next ``times`` writes of ``kind`` ("create" or "comment") take effect and
-        then raise a timeout, as when the response is lost."""
+        """The next ``times`` writes of ``kind`` ("create", "comment", "database" or
+        "columns") take effect and then raise a timeout, as when the response is lost."""
         self._fail_after_write[kind] = times
 
     def revoke_after_write(self, error: Exception) -> None:
@@ -427,8 +492,9 @@ class FakeNotionAPI:
         return None
 
     def delay_visibility(self, calls: int) -> None:
-        """A page or comment created from now on is left out of the next ``calls`` queries
-        (``query_database``, ``list_comments``), as when Notion's search lags a write."""
+        """A page, comment or database created from now on is left out of the next ``calls``
+        reads that would list it (``query_database``, ``list_comments``,
+        ``list_child_blocks``), as when Notion's search lags a write."""
         self._visibility_delay = calls
 
     def read_body(self, page_id: str) -> list[str]:
@@ -442,6 +508,11 @@ class FakeNotionAPI:
         """Store a comment written by someone other than the integration."""
         comment = self._store_comment(page_id, text, author_id)
         return copy.deepcopy(comment)
+
+    def refuse_schema_writes(self, error: Exception) -> None:
+        """Make every create_database and add_properties raise ``error`` and change nothing,
+        as when the connection may not add content."""
+        self._refuse_schema_writes = error
 
     def fail_next_query(self, error: Exception) -> None:
         """Make the next query_database raise ``error``."""
@@ -475,7 +546,8 @@ class FakeNotionAPI:
     def set_schema(self, database_id: str, schema: dict[str, dict]) -> None:
         """Set the property schema: ``{name: {"id", "type", "options"?}}``."""
         self.schemas[normalize_id(database_id)] = {
-            name: {"options": [], **copy.deepcopy(prop)} for name, prop in schema.items()
+            name: {"options": [], "complete": [], **copy.deepcopy(prop)}
+            for name, prop in schema.items()
         }
 
     def add_page(self, database_id: str, properties: dict) -> dict:
@@ -689,6 +761,8 @@ class FakeNotionAPI:
             "id": database_id,
             "title": [_rich({"text": {"content": info["title"]}})],
             "parent": copy.deepcopy(info["parent"]),
+            "description": [_rich({"text": {"content": info.get("description", "")}})],
+            "in_trash": info.get("in_trash", False),
         }
         if info.get("data_source_title") is not None:
             obj["data_sources"] = [{"id": f"ds-{key}", "name": info["data_source_title"]}]
@@ -713,7 +787,67 @@ class FakeNotionAPI:
         )
         if key not in self.free_pages and key not in self.blocks and not in_database:
             raise FakeNotFound(block_id)
-        return copy.deepcopy(self.children.get(key, []))
+        found = [
+            copy.deepcopy(b) for b in self.children.get(key, []) if b["id"] not in self._hidden
+        ]
+        self._tick(self._hidden)
+        return found
+
+    async def create_database(
+        self, parent_page_id: str, title: str, description: str, properties: dict
+    ) -> str:
+        self.calls.append(
+            (
+                "create_database",
+                {
+                    "parent_page_id": parent_page_id,
+                    "title": title,
+                    "description": description,
+                    "properties": copy.deepcopy(properties),
+                },
+            )
+        )
+        if self._refuse_schema_writes is not None:
+            raise self._refuse_schema_writes
+        parent_key = normalize_id(parent_page_id)
+        if parent_key not in self.free_pages:
+            raise FakeNotFound(parent_page_id)
+        database_id = str(uuid.uuid4())
+        self.add_database(database_id)
+        self.set_database_info(
+            database_id, title, {"type": "page_id", "page_id": parent_page_id}, title
+        )
+        self.database_info[normalize_id(database_id)]["description"] = description
+        self.set_schema(database_id, {n: _fake_column(p) for n, p in properties.items()})
+        self._attach_block(
+            parent_key,
+            {
+                "id": database_id,
+                "type": "child_database",
+                "has_children": False,
+                "child_database": {"title": title},
+            },
+        )
+        if self._visibility_delay:
+            self._hidden[database_id] = self._visibility_delay
+        await self._after_write("database")
+        return database_id
+
+    async def add_properties(self, database_id: str, properties: dict) -> None:
+        self.calls.append(
+            (
+                "add_properties",
+                {"database_id": database_id, "properties": copy.deepcopy(properties)},
+            )
+        )
+        if self._refuse_schema_writes is not None:
+            raise self._refuse_schema_writes
+        schema = self.schemas[normalize_id(database_id)]
+        for name, prop in properties.items():
+            # As in Notion, a name that is there is changed, keeping its ID.
+            kept = schema.get(name, {}).get("id")
+            schema[name] = _fake_column(prop) | ({"id": kept} if kept else {})
+        await self._after_write("columns")
 
     async def create_comment(
         self, page_id: str, text: str, mention_user_id: str | None = None
@@ -853,6 +987,18 @@ class FakeBadRequest(ValueError):
     """What Notion answers to a request it rejects, with its HTTP status."""
 
     status = 400
+
+
+def _fake_column(prop: dict) -> dict:
+    """A column as ``retrieve_schema`` returns it, from the property a request sends."""
+    [(kind, body)] = prop.items()
+    options = body.get("options", [])
+    return {
+        "id": "title" if kind == "title" else uuid.uuid4().hex[:4],
+        "type": kind,
+        "options": [o["name"] for o in options],
+        "complete": [o["name"] for o in options if o.get("group") == COMPLETE_GROUP],
+    }
 
 
 def _check_text_length(text: str) -> None:

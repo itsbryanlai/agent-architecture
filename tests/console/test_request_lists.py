@@ -1,0 +1,458 @@
+"""Choosing Notion content for an agent, and request lists: used as they are, completed or made.
+
+Fakes only: the in-memory plane and console, FakeNotionAPI and a mocked Notion sign-in.
+"""
+
+import asyncio
+import html
+import re
+
+import httpx
+import pytest
+
+from agentos.connectors.notion import normalize_id
+from agentos.control import Forbidden
+from agentos.grant_picks import GrantNotPicked, PickedObject
+from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
+from agentos.request_lists import RequestListRefused, read_columns
+from agentos.setup_tools import SetupTools
+from tests.conftest import TENANT
+from tests.helpers.agents import helper_block
+from tests.helpers.console_harness import (
+    ADMIN2,
+    OTHER,
+    OWNER,
+    ConsoleHarness,
+    csrf_token,
+    post,
+    using,
+)
+
+AGENT = ("it-helper", 1)
+VERSION = f"/ui/{TENANT}/agents/it-helper/versions/1"
+LIST = "aaaaaaaa-0000-0000-0000-000000000001"
+PAGE = "cccccccc-0000-0000-0000-000000000001"
+
+
+def column(kind: str, *options: str, complete: tuple[str, ...] = ()) -> dict:
+    return {"type": kind, "options": list(options), "complete": list(complete)}
+
+
+def schema(**columns: dict) -> dict:
+    """A list's columns by name (``_`` for a space), each with an ID that is not its name."""
+    named = {name.replace("_", " "): c for name, c in columns.items()}
+    return {name: {**c, "id": f"id{i}"} for i, (name, c) in enumerate(named.items())}
+
+
+STATUS = column("status", "Open", "Closed", "Dropped", complete=("Closed", "Dropped"))
+PEOPLE, TEXT, TITLE = column("people"), column("rich_text"), column("title")
+
+
+def sign_in_listing() -> Picker:
+    """A Notion sign-in whose listing is one page and one list."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/oauth/token":
+            return httpx.Response(200, json={"access_token": "made-up-user-token"})
+        title = {"title": {"type": "title", "title": [{"plain_text": "Handbook"}]}}
+        results = [
+            {"object": "page", "id": PAGE, "properties": title},
+            {"object": "database", "id": LIST, "title": [{"plain_text": "Requests"}]},
+        ]
+        return httpx.Response(200, json={"results": results, "has_more": False})
+
+    config = PickerConfig("made-up-client", "made-up-secret")
+    return Picker(config, HttpNotionOAuth(config, httpx.MockTransport(handler)))
+
+
+@pytest.fixture
+async def h():
+    """A draft with nothing granted, a Notion page, and a list with no useful columns yet."""
+    harness = ConsoleHarness(picker=sign_in_listing())
+    await harness.seed_members()
+    block = helper_block()
+    block["grants"]["notion"] = {"databases": [], "pages": []}
+    await harness.plane.add_agent(TENANT, OWNER, "it-helper", block)
+    harness.notion.add_free_page(PAGE, "Handbook")
+    harness.notion.add_database(LIST)
+    harness.notion.set_database_info(LIST, "Requests")
+    harness.notion.set_schema(LIST, schema(Task=TITLE, Notes=TEXT))
+    return harness
+
+
+def tools(h, user: str = OWNER) -> SetupTools:
+    return SetupTools(h.plane, TENANT, user)
+
+
+async def grants(h):
+    return (await h.agents.get_version(TENANT, *AGENT)).agent().grants
+
+
+def lists_under(h, page: str) -> list[str]:
+    """The databases a person sees under the page in Notion."""
+    blocks = h.notion.children.get(normalize_id(page), [])
+    return [b["id"] for b in blocks if b["type"] == "child_database"]
+
+
+# --- what each column is for ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("columns", "answers", "found", "finished", "missing", "asked"),
+    [
+        (
+            {"Task": TITLE, "State": STATUS, "Asker": PEOPLE, "Agent_request_ID": TEXT},
+            {},
+            {
+                "title": "Task",
+                "status": "State",
+                "requested_by": "Asker",
+                "request_id": "Agent request ID",
+            },
+            ("Closed", "Dropped"),
+            (),
+            [],
+        ),
+        (
+            {
+                "Task": TITLE,
+                "Status": STATUS,
+                "Ana": PEOPLE,
+                "Bo": PEOPLE,
+                "Agent_request_ID": TEXT,
+            },
+            {},
+            {"title": "Task", "status": "Status", "request_id": "Agent request ID"},
+            ("Closed", "Dropped"),
+            (),
+            ["requested_by", "assignee"],
+        ),
+        (
+            {
+                "Task": TITLE,
+                "Status": STATUS,
+                "Ana": PEOPLE,
+                "Bo": PEOPLE,
+                "Agent_request_ID": TEXT,
+            },
+            {"requested_by": "Bo", "assignee": "Ana"},
+            {
+                "title": "Task",
+                "status": "Status",
+                "requested_by": "Bo",
+                "assignee": "Ana",
+                "request_id": "Agent request ID",
+            },
+            ("Closed", "Dropped"),
+            (),
+            [],
+        ),
+        (
+            {
+                "Task": TITLE,
+                "Priority": column("select", "High"),
+                "Status": column("select", "New", "Fixed"),
+                "Requested_by": PEOPLE,
+                "Assignee": PEOPLE,
+                "Agent_request_ID": TEXT,
+            },
+            {},
+            {
+                "title": "Task",
+                "status": "Status",
+                "requested_by": "Requested by",
+                "assignee": "Assignee",
+                "request_id": "Agent request ID",
+            },
+            (),
+            (),
+            ["finished"],
+        ),
+        (
+            {
+                "Task": TITLE,
+                "Status": column("status", "New", "Fixed"),
+                "Asker": PEOPLE,
+                "Agent_request_ID": TEXT,
+            },
+            {"finished": ["Fixed"]},
+            {
+                "title": "Task",
+                "status": "Status",
+                "requested_by": "Asker",
+                "request_id": "Agent request ID",
+            },
+            ("Fixed",),
+            (),
+            [],
+        ),
+        (
+            {"Task": TITLE, "Priority": column("select", "High"), "Asker": PEOPLE},
+            {},
+            {"title": "Task", "requested_by": "Asker"},
+            (),
+            ("Agent request ID",),
+            ["status"],
+        ),
+        (
+            {"Task": TITLE, "Status": TEXT, "Assignee": PEOPLE, "Notes": TEXT},
+            {},
+            {"title": "Task", "assignee": "Assignee"},
+            (),
+            ("Status 2", "Requested by", "Agent request ID"),
+            [],
+        ),
+    ],
+    ids=[
+        "clean",
+        "two people columns",
+        "two people columns answered",
+        "select status",
+        "no groups",
+        "only a priority, no request ID",
+        "a name taken by another type",
+    ],
+)
+def test_a_lists_columns_are_mapped_asked_about_or_missing(
+    columns, answers, found, finished, missing, asked
+):
+    """Fails if a column is guessed between two, a question is not asked, or a column to add
+    takes a name the list already uses."""
+    plan = read_columns(LIST, "Requests", schema(**columns), answers)
+
+    assert (plan.columns, plan.finished, plan.missing) == (found, finished, missing)
+    assert [q.role for q in plan.questions] == asked
+
+
+# --- adding the missing columns -------------------------------------------------------
+
+
+async def test_columns_are_added_only_after_a_yes_that_names_them(h):
+    """Fails if a list is changed without the person's yes to every column it lacks."""
+    await tools(h).choose_content(*AGENT, [PickedObject(LIST, "database", "Requests")])
+    before = await h.notion.retrieve_schema(LIST)
+
+    with pytest.raises(RequestListRefused, match="Requested by"):
+        await tools(h).add_missing_columns(*AGENT, LIST, ["Status"])
+
+    assert await h.notion.retrieve_schema(LIST) == before
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["answered", "answer lost"])
+async def test_adding_columns_twice_adds_them_once_and_leaves_the_others(h, lost):
+    """Fails if a repeat or a lost answer adds a column again or reports a failure, or if a
+    column that was there changes."""
+    await tools(h).choose_content(*AGENT, [PickedObject(LIST, "database", "Requests")])
+    before = await h.notion.retrieve_schema(LIST)
+    plan = await tools(h).use_request_list(*AGENT, LIST)
+    if lost:
+        h.notion.fail_after_write("columns")
+
+    await tools(h).add_missing_columns(*AGENT, LIST, list(plan.missing))
+    once = await h.notion.retrieve_schema(LIST)
+    await tools(h).add_missing_columns(*AGENT, LIST, list(plan.missing))
+
+    assert await h.notion.retrieve_schema(LIST) == once
+    assert set(once) == {"Task", "Notes", "Status", "Requested by", "Agent request ID"}
+    assert {name: once[name] for name in before} == before
+    assert (await tools(h).use_request_list(*AGENT, LIST)).in_use
+    events = [e for e in h.audit.events if e.tool == "add_list_columns"]
+    assert [e.target for e in events] == [normalize_id(LIST)]
+
+
+# --- making a list --------------------------------------------------------------------
+
+
+async def chosen_parent(h) -> None:
+    await tools(h).choose_parent_page(*AGENT, PickedObject(PAGE, "page", "Handbook"))
+
+
+async def test_a_new_list_is_found_again_when_its_answer_is_lost(h):
+    """Fails if a lost answer makes a second list, or leaves the first out of the draft."""
+    await chosen_parent(h)
+    h.notion.fail_after_write("database")
+    h.notion.delay_visibility(1)
+
+    plan = await tools(h).create_request_list(*AGENT, PAGE, "IT requests")
+    again = await tools(h).create_request_list(*AGENT, PAGE, " it  Requests ")
+
+    assert plan.in_use and again.in_use
+    assert lists_under(h, PAGE) == [plan.database]
+    held = await grants(h)
+    assert [(g.id, g.name, g.done_values) for g in held.notion_databases] == [
+        (plan.database, "IT requests", ["Done"])
+    ]
+    assert held.notion_pages == []  # the page it sits under is not given to the agent
+
+
+async def test_a_second_click_while_the_list_is_being_made_makes_no_second_list(h):
+    """Fails if two overlapping requests each create a list."""
+    await chosen_parent(h)
+    hang = h.notion.hang_after_write("database")
+    first = asyncio.create_task(tools(h).create_request_list(*AGENT, PAGE, "IT requests"))
+    await hang.reached.wait()
+
+    with pytest.raises(RequestListRefused, match="being created"):
+        await tools(h).create_request_list(*AGENT, PAGE, "IT requests")
+    hang.release()
+
+    assert lists_under(h, PAGE) == [(await first).database]
+
+
+@pytest.mark.parametrize("died", ["before the answer", "before the grant"])
+async def test_a_retry_after_a_crash_finishes_with_the_list_already_made(h, monkeypatch, died):
+    """Fails if a console that stops after Notion made the list leaves it unused, or a retry
+    makes another."""
+    await chosen_parent(h)
+    if died == "before the answer":
+        hang = h.notion.hang_after_write("database")
+        task = asyncio.create_task(tools(h).create_request_list(*AGENT, PAGE, "IT requests"))
+        await hang.reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        h.clock.advance(minutes=2)
+    else:
+        with monkeypatch.context() as m:
+
+            async def stopped(*args, **kwargs):
+                raise ConnectionError("the console stopped here")
+
+            m.setattr(h.agents, "update_draft", stopped)
+            with pytest.raises(ConnectionError):
+                await tools(h).create_request_list(*AGENT, PAGE, "IT requests")
+    [made] = lists_under(h, PAGE)
+    assert (await grants(h)).notion_databases == []
+
+    await tools(h).create_request_list(*AGENT, PAGE, "IT requests")
+
+    assert lists_under(h, PAGE) == [made]
+    assert [g.id for g in (await grants(h)).notion_databases] == [made]
+
+
+@pytest.mark.parametrize(
+    ("actor", "refusal"),
+    [(OWNER, None), (ADMIN2, GrantNotPicked), (OTHER, Forbidden)],
+    ids=["who chose it", "an admin who did not choose it", "not an editor"],
+)
+async def test_only_an_editor_who_chose_the_content_may_use_it(h, actor, refusal):
+    """Fails if someone reads or changes a list, or makes one under a page, that they did not
+    choose from their own Notion for an agent they may edit."""
+    await chosen_parent(h)
+    await tools(h).choose_content(*AGENT, [PickedObject(LIST, "database", "Requests")])
+    calls = [
+        lambda t: t.read_request_list(*AGENT, LIST),
+        lambda t: t.add_missing_columns(
+            *AGENT, LIST, ["Status", "Requested by", "Agent request ID"]
+        ),
+        lambda t: t.create_request_list(*AGENT, PAGE, "IT requests"),
+    ]
+    before = await h.notion.retrieve_schema(LIST)
+
+    for call in calls:
+        if refusal is None:
+            await call(tools(h, actor))
+        else:
+            with pytest.raises(refusal):
+                await call(tools(h, actor))
+
+    changed = await h.notion.retrieve_schema(LIST) != before
+    assert (changed, len(lists_under(h, PAGE))) == ((True, 1) if refusal is None else (False, 0))
+
+
+async def test_a_list_set_up_one_way_is_not_changed_by_setting_it_up_another(h):
+    """Fails if one person's answers about a list silently replace another's."""
+    two = {"Task": TITLE, "Status": STATUS, "Ana": PEOPLE, "Bo": PEOPLE, "Agent_request_ID": TEXT}
+    h.notion.set_schema(LIST, schema(**two))
+    await tools(h).choose_content(*AGENT, [PickedObject(LIST, "database", "Requests")])
+    await tools(h).use_request_list(*AGENT, LIST, {"requested_by": "Ana", "assignee": "Bo"})
+
+    with pytest.raises(RequestListRefused, match="other columns"):
+        await tools(h).use_request_list(*AGENT, LIST, {"requested_by": "Bo", "assignee": "Ana"})
+
+    assert [g.requested_by_prop for g in (await grants(h)).notion_databases] == ["Ana"]
+
+
+# --- the console ----------------------------------------------------------------------
+
+
+async def at_the_listing(client) -> str:
+    """Sign in to Notion and stop at the listing. Returns the session's form token."""
+    token = await csrf_token(client)
+    start = await post(client, f"{VERSION}/pick/start", token)
+    state = re.search(r"state=([\w-]+)", start.text).group(1)
+    await client.get("/auth/notion/callback", params={"code": "c", "state": state})
+    return token
+
+
+def visible(page: httpx.Response) -> str:
+    """The page's words, without its tags."""
+    body = page.text.split("<main>")[1]
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", body)).split())
+
+
+async def test_a_ticked_page_is_in_the_draft_and_can_be_taken_out_again(h):
+    """Fails if a chosen page still has to be typed into the definition, or cannot be removed
+    without forgetting who chose it."""
+    client = await h.signed_in(OWNER)
+    async with using(client):
+        token = await at_the_listing(client)
+        done = await post(client, f"{VERSION}/pick/choose", token, pick_0="yes")
+        assert done.headers["location"] == f"{VERSION}?done=picked"
+        assert [(g.id, g.name) for g in (await grants(h)).notion_pages] == [(PAGE, "Handbook")]
+
+        await post(client, f"{VERSION}/notion/remove", token, grant_id=PAGE)
+
+    assert (await grants(h)).notion_pages == []
+    picks = (await h.plane.version_review(TENANT, OWNER, *AGENT)).picks
+    assert picks[normalize_id(PAGE)].picked_by == OWNER
+
+
+async def test_a_ticked_list_asks_what_it_must_and_then_shows_its_mapping_in_words(h):
+    """Fails if a list with open questions is used without asking, its missing column is not
+    offered by name, or the version page does not say in words how it is used."""
+    choice = column("select", "New", "Fixed")
+    h.notion.set_schema(LIST, schema(Task=TITLE, Stage=choice, Ana=PEOPLE, Bo=PEOPLE))
+    client = await h.signed_in(OWNER)
+    async with using(client):
+        token = await at_the_listing(client)
+        next_step = await post(client, f"{VERSION}/pick/choose", token, pick_1="yes")
+        asked = visible(await client.get(next_step.headers["location"]))
+        assert "Which column says who asked?" in asked
+        assert "Which options of Stage mean a request is finished?" in asked
+        assert LIST not in asked and "people" not in asked
+
+        answers = {"role_requested_by": "=Ana", "role_assignee": "none", "finished": "Fixed"}
+        sent = {"database": LIST, **answers}
+        offer = await post(client, f"{VERSION}/pick/list", token, **sent)
+        assert "this list doesn't have: Agent request ID" in visible(offer)
+        carried = dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', offer.text))
+        assert answers.items() <= carried.items()
+
+        await post(
+            client, f"{VERSION}/pick/list", token, **sent, add="yes", column=carried["column"]
+        )
+        page = visible(await client.get(VERSION))
+
+    assert "Stage: finished when Fixed Who asked: Ana" in page
+
+
+async def test_a_list_made_from_the_console_is_in_the_draft(h):
+    """Fails if "Create a request list for me" needs anything but a page and a title, or a
+    refusal loses the title or does not say what to do next."""
+    client = await h.signed_in(OWNER)
+    async with using(client):
+        token = await at_the_listing(client)
+        gone = h.notion.free_pages.pop(normalize_id(PAGE))
+        form = {"page": "0", "title": "IT requests"}
+        refused = await post(client, f"{VERSION}/pick/create", token, **form)
+        assert refused.status_code == 409
+        assert "This page isn't shared with the app." in visible(refused)
+        assert 'value="IT requests"' in refused.text
+
+        h.notion.free_pages[normalize_id(PAGE)] = gone
+        made = await post(client, f"{VERSION}/pick/create", token, **form)
+        assert made.headers["location"] == f"{VERSION}?done=list-created"
+        page = visible(await client.get(VERSION))
+
+    assert "IT requests Status: finished when Done Who asked: Requested by" in page

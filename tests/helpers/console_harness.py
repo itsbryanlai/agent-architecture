@@ -27,6 +27,7 @@ from agentos.grant_checker import NotionGrantChecker
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
+from agentos.request_lists import RequestLists
 from agentos.sessions import InMemorySessionStore
 from agentos.slack_directory import InMemorySlackDirectoryStore
 from agentos.slack_signin import (
@@ -38,7 +39,7 @@ from agentos.slack_signin import (
     SlackSession,
     SlackSignInError,
 )
-from agentos.stores import InMemoryHistoryStore
+from agentos.stores import InMemoryExternalWriteStore, InMemoryHistoryStore
 from agentos.switches import InMemorySwitchStore
 from agentos.tenant_store import TenantDirectory
 from agentos.test_sets import InMemoryTestSetStore
@@ -204,6 +205,11 @@ class ConsoleHarness:
             knowledge=self.knowledge,
             knowledge_reads=self.knowledge_reads,
             slack_directory=self.slack_directory,
+            request_lists=RequestLists(
+                lambda tenant_id: self.notion,
+                InMemoryExternalWriteStore(self.clock),
+                look_interval=0,
+            ),
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

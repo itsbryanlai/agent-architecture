@@ -122,17 +122,9 @@ Skip this if you build the agent yourself: an admin can also create agents.
 
 **Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions.
 
-**Give it Notion content.** Click **Choose from Notion**, sign in, tick the pages and databases, and click **Record my choice**. This records that you may share them. You then add each one to the definition yourself, with its ID from the list:
+**Give it Notion content.** Click **Choose from Notion**, sign in, tick the pages and lists, and click **Add to this agent**. They are in the draft at once.
 
-```yaml
-grants:
-  notion:
-    pages:
-      - id: <page ID>
-        name: IT handbook
-```
-
-**With us: a Notion database** also needs the internal IDs of its columns, which only a command on our side can print. Send us the database's name and which status values mean done, and we'll send back the block to paste.
+**A Notion list for requests.** For a list you ticked, the console works out which column is the status, who asked and what counts as finished. It asks when it can't tell, and offers to add a column that is missing. No list yet? On the same page, under **Create a request list for me**, choose a page and type a title. The page has to be shared with the app in Notion (••• > Connections).
 
 **Choose its actions.** Under **What this agent may do**, tick what it should be able to do and click **Save actions**. A yellow hint says when an action is missing something.
 

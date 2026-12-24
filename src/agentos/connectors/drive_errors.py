@@ -15,6 +15,8 @@ comes back on retry. Activities, the search re-check and the indexer all ask her
   failing the turn.
 * A ``GoogleError`` with no status (an IAM or settings error) is not a Drive read error:
   ``entry_for`` answers None and its own caller handles it.
+* ``view_only`` (a Doc that can be read but not written) is final, is not gone, and its own
+  text says whom to share the Doc with.
 """
 
 from __future__ import annotations
@@ -58,6 +60,9 @@ def is_drive_error(err: BaseException) -> bool:
 
 def entry_for(err: BaseException) -> Entry | None:
     """The table row for a Drive read error, or None when ``err`` is not one."""
+    if isinstance(err, GoogleError) and err.code == "view_only":
+        # A working read that may not write: the error says what to do, and no retry helps.
+        return Entry(False, str(err))
     if not is_drive_error(err):
         return None
     if err.status == 403 and err.reason in DRIVE_QUOTA_REASONS:

@@ -130,7 +130,7 @@ from agentos.connectors.drive import (
     section_card_text,
     section_control_char_error,
 )
-from agentos.connectors.google_iam import GoogleAccounts
+from agentos.connectors.google_iam import GoogleAccounts, GoogleError
 from agentos.connectors.manifest import (
     MANIFEST_DIR,
     TOOLS,
@@ -172,10 +172,14 @@ from agentos.knowledge.search import (
 from agentos.knowledge.store import ChunkHit, KnowledgeStore
 from agentos.llm import LLMClient
 from agentos.models import (
+    APPROVAL_CARD,
+    APPROVAL_NO_CARD,
+    APPROVAL_UNKNOWN,
     CUT_SHORT,
     EDITABLE_FIELDS,
     NO_ANSWER,
     NUDGE_NAME_MAX,
+    VIEW_ONLY_ERROR,
     AuditEvent,
     Citation,
     DraftOutcome,
@@ -268,6 +272,8 @@ log = logging.getLogger("agentos.activities")
 # minute or more, which reads as a lost sign-in or a missing role. Within this long of the
 # connect, a Drive error marks nothing broken and tells no admin.
 NEW_DRIVE_ACCOUNT_GRACE = timedelta(minutes=5)
+# How long drafting looks up whether a write needs a card: well inside the activity's timeout.
+APPROVAL_WORDING_SECONDS = 12
 
 MAX_LISTED_ITEMS = 20
 HAND_OFF_TOOL = "hand_off"
@@ -2602,7 +2608,9 @@ class AgentActivities:
     async def update_card(self, spec: TaskSpec, task_id: str, card_ts: str, text: str) -> None:
         payload = await self._spec_payload(spec)
         subject = task_notices.subject(spec.tool_name, payload)
-        await self._replace_card(spec, task_id, card_ts, f"{text}: {subject}")
+        # A text that ends its sentence takes the subject on its own line.
+        joint = "\n" if text.endswith(".") else ": "
+        await self._replace_card(spec, task_id, card_ts, f"{text}{joint}{subject}")
 
     @activity.defn(name="update_card_line")
     async def update_card_line(self, spec: TaskSpec, task_id: str, card_ts: str, line: str) -> None:
@@ -2827,6 +2835,9 @@ class AgentActivities:
             raise _non_retryable(err) from err
         except Exception as err:
             await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
+            if isinstance(err, GoogleError) and err.code == "view_only":
+                # A type of its own: the task posts its words, which say what to do.
+                raise ApplicationError(str(err), type=VIEW_ONLY_ERROR, non_retryable=True) from err
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -2852,19 +2863,62 @@ class AgentActivities:
         self._log("comment_approval_policy", ctx.tenant_id, ctx.agent_id)
         # The manifest tool, not the task kind: a Drive comment is an add_comment task,
         # but its tool is never low-risk, so no tenant policy lets it run without a card.
-        tool = TOOLS.get(_spec_tool(spec))
-        if tool is None or not tool.low_risk:
-            return False
-        if await self.policies.get(ctx.tenant_id, spec.tool_name) != NO_APPROVAL:
+        if not await self._approval_off(ctx.tenant_id, _spec_tool(spec), spec.tool_name):
             return False
         payload = await self._spec_payload(spec)
-        creator_task = await self.links.task_for_page(
-            ctx.tenant_id, normalize_id(payload["page_id"])
-        )
+        return await self._filed_by_requester(ctx, payload["page_id"])
+
+    async def _approval_off(self, tenant_id: str, tool_name: str, action: str) -> bool:
+        """The tool is low-risk and the tenant's policy for ``action`` is 'none'."""
+        tool = TOOLS.get(tool_name)
+        if tool is None or not tool.low_risk:
+            return False
+        return await self.policies.get(tenant_id, action) == NO_APPROVAL
+
+    async def _filed_by_requester(self, ctx: TurnContext, page_id: str) -> bool:
+        creator_task = await self.links.task_for_page(ctx.tenant_id, normalize_id(page_id))
         if creator_task is None:
             return False
         record = await self.tasks.get(ctx.tenant_id, creator_task)
         return record is not None and record.requester_user_id == ctx.requester_user_id
+
+    async def _drafted_approval(
+        self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
+    ) -> str:
+        """Whether the drafted comment or suggested edit will show a card, by the task's own
+        checks. Wording only: the task decides again. A comment's item is resolved first,
+        because an item it cannot comment on gets no card at all. Any failure, or a look that
+        takes too long, answers unknown and never fails the draft."""
+        try:
+            async with asyncio.timeout(APPROVAL_WORDING_SECONDS):
+                return await self._read_drafted_approval(ctx, tool_name, kind, payload)
+        except Exception as err:  # noqa: BLE001 - only the wording depends on this
+            log.warning(
+                "approval wording unknown tenant_id=%s agent_id=%s tool=%s error_type=%s",
+                ctx.tenant_id,
+                ctx.agent_id,
+                tool_name,
+                type(err).__name__,
+            )
+            return APPROVAL_UNKNOWN
+
+    async def _read_drafted_approval(
+        self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
+    ) -> str:
+        connector = _tool_connector(tool_name)
+        off = await self._approval_off(ctx.tenant_id, tool_name, tool_name)
+        if tool_name != SUGGEST_EDIT_TOOL:
+            if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector):
+                return APPROVAL_UNKNOWN
+            spec = TaskSpec(ctx, kind, {}, "", tool=tool_name)
+            resolved = await self._resolve_comment(spec, payload)
+            off = off and await self._filed_by_requester(ctx, resolved["page_id"])
+        if not off:
+            return APPROVAL_CARD
+        # Nothing asks anyone here, so a write that is stopped now must not read as under way.
+        if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.WRITE, connector):
+            return APPROVAL_UNKNOWN
+        return APPROVAL_NO_CARD
 
     @activity.defn(name="suggest_approval_policy")
     async def suggest_approval_policy(self, spec: TaskSpec) -> bool:
@@ -2878,10 +2932,9 @@ class AgentActivities:
         ctx = spec.ctx
         self._log("suggest_approval_policy", ctx.tenant_id, ctx.agent_id)
         tool_name = _spec_tool(spec)
-        tool = TOOLS.get(tool_name)
-        if tool is None or not tool.low_risk or tool_name != SUGGEST_EDIT_TOOL:
+        if tool_name != SUGGEST_EDIT_TOOL:
             return False
-        return await self.policies.get(ctx.tenant_id, tool_name) == NO_APPROVAL
+        return await self._approval_off(ctx.tenant_id, tool_name, tool_name)
 
     @activity.defn(name="draft_task")
     async def draft_task(
@@ -3104,7 +3157,10 @@ class AgentActivities:
         else:
             return DraftOutcome(error=f"Unknown tool '{call.name}'.")
         await self.content.put_draft(ctx.tenant_id, task_id, 1, payload)
-        return DraftOutcome(revision=1, database_id=payload.get("database_id", ""))
+        outcome = DraftOutcome(revision=1, database_id=payload.get("database_id", ""))
+        if call.name in ("add_comment", SUGGEST_EDIT_TOOL):
+            outcome.approval = await self._drafted_approval(ctx, call.name, kind, payload)
+        return outcome
 
     @activity.defn(name="apply_edit")
     async def apply_edit(self, spec: TaskSpec, edit_id: str) -> bool:
@@ -3454,6 +3510,14 @@ class AgentActivities:
             await self._note_connector_error(
                 spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
             )
+            if (
+                isinstance(err, GoogleError)
+                and err.code == "view_only"
+                and _activity_ref(task_id)[3] > 1
+            ):
+                # An earlier attempt may have written before the share was lowered: retried and
+                # then not confirmed, never reported as nothing written.
+                raise
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
                 raise _non_retryable(err) from err

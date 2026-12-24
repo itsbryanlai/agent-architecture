@@ -1122,7 +1122,11 @@ async def check_page_grant(api: NotionAPI, grant: NotionPageGrant) -> list[str]:
     try:
         page = await api.retrieve_page(grant.id)
     except Exception:  # noqa: BLE001 - any failure to read means the grant is unusable
-        return [f"page '{grant.name}' cannot be read with this token"]
+        problem = (
+            f"page '{grant.name}' cannot be read: open the page in Notion and check that this "
+            "app is under ••• > Connections"
+        )
+        return [problem]
     if page.get("in_trash") or page.get("archived"):
         return [f"page '{grant.name}' is in the trash or archived"]
     return []

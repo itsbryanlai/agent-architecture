@@ -12,7 +12,6 @@ from agentos import ids
 from agentos.agent_health import UNAVAILABLE, AgentHealth
 from agentos.approval_policy import NO_APPROVAL
 from agentos.config import TASK_QUEUE
-from agentos.connectors.notion import normalize_id
 from agentos.models import (
     ApprovalDecision,
     ConversationRef,
@@ -25,11 +24,10 @@ from agentos.models import (
 )
 from agentos.slack_client import SlackUser
 from agentos.switches import AGENT
-from agentos.tasks import TaskRecord
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.task import TaskWorkflow
 from tests.conftest import ALICE, BOB, DB_ID, TEAM, TENANT, eventually, title_prop
-from tests.helpers.tasks import approve, start_task, wait_state
+from tests.helpers.tasks import approve, seed_filing, start_task, wait_state
 
 THREAD = "1700000000.000100"
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
@@ -116,28 +114,6 @@ async def ask_for_comment(h, page, event_id: str):
         LLMResponse(text="Done.", tool_calls=[], stop_reason="end_turn"),
     )
     await say(h, "please comment on my request", event_id)
-
-
-async def seed_filing(h, page_id: str, requester: str):
-    """The platform's record of an item filed through a task: its row and its page link."""
-    task_id = ids.task_id(TENANT, str(uuid.uuid4()))
-    await h.acts.tasks.record(
-        TaskRecord(
-            tenant_id=TENANT,
-            task_id=task_id,
-            requester_user_id=requester,
-            agent_id="it-helper",
-            title="Broken VPN",
-            url="https://www.notion.so/brokenvpn",
-            page_id=page_id,
-            state="watching",
-            last_status="To do",
-            updated_at=NOW,
-            channel="C_GENERAL",
-            thread_ts=THREAD,
-        )
-    )
-    await h.acts.links.link(TENANT, normalize_id(page_id), task_id)
 
 
 async def test_a_policy_allowed_comment_on_the_requesters_own_item_runs_without_a_card(harness):

@@ -93,6 +93,9 @@ with workflow.unsafe.imports_passed_through():
     from agentos.connectors.manifest import TOOLS
     from agentos.knowledge.search import SEARCH_RESULTS
     from agentos.models import (
+        APPROVAL_CARD,
+        APPROVAL_NO_CARD,
+        APPROVAL_UNKNOWN,
         CUT_SHORT,
         EDITABLE_FIELDS,
         HAND_OFF_ANNOUNCEMENT,
@@ -1475,26 +1478,38 @@ class ConversationWorkflow:
             id=task_id,
             parent_close_policy=ParentClosePolicy.ABANDON,
         )
-        return ToolResult(call.id, _drafted_text(kind, ctx, call.name))
+        return ToolResult(call.id, _drafted_text(kind, ctx, call.name, outcome.approval))
 
 
-def _drafted_text(kind: str, ctx: TurnContext, tool: str = "") -> str:
+def _drafted_text(
+    kind: str, ctx: TurnContext, tool: str = "", approval: str = APPROVAL_UNKNOWN
+) -> str:
     """What the model is told after a write became a task. ``tool`` is the manifest tool the
     model called: a suggested edit (D-54) is a replace task with its own words.
 
-    An admin may have turned approval off for a Notion comment or a suggested edit (D-43),
-    which this code does not know, so for those two it says neither that a card was sent nor
-    that the write is done.
+    An admin may have turned approval off for a Notion comment or a suggested edit (D-43).
+    ``approval`` says whether a card follows, when the draft found out; when it did not
+    (or a history from before it), the model is told that it is not known.
     """
     user = f"<@{ctx.requester_user_id}>"
-    if tool in ("add_comment", "suggest_edit"):
+    low_risk = tool in ("add_comment", "suggest_edit")
+    if low_risk and approval == APPROVAL_NO_CARD:
+        drafted = "a suggested edit" if tool == "suggest_edit" else "the comment"
+        return (
+            f"Drafted {drafted}. An admin turned approval off for this action, so no approval "
+            "card is sent and nobody needs to approve. The platform is doing it now and posts "
+            "the result in this thread itself. In your reply, say only that it is being done."
+        )
+    if low_risk and approval != APPROVAL_CARD:
         drafted = "a suggested edit" if tool == "suggest_edit" else "the comment"
         return (
             f"Drafted {drafted}. The platform itself now shows {user} either an approval card "
             "or a line saying it is done. You do not know which: do not say which, and do not "
             "say it is done."
         )
-    if kind == "add_comment":
+    if tool == "suggest_edit":
+        drafted, pending = "a suggested edit", "suggested"
+    elif kind == "add_comment":
         drafted, pending = "the comment", "posted"
     elif kind == "append_row":
         drafted, pending = "the row", "appended"

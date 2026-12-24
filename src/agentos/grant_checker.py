@@ -183,7 +183,11 @@ def unreadable_database_problem(name: str, err: Exception) -> str | None:
     is not a grant problem (a transient one, or a bug)."""
     if not _is_grant_problem(err):
         return None
-    return f"database '{name}' cannot be read with this token"
+    return (
+        f"database '{name}' cannot be read: open the database on its own page in Notion and "
+        "check that this app is under ••• > Connections (sharing the page around it may not be "
+        "enough)"
+    )
 
 
 class _ReadErrors:

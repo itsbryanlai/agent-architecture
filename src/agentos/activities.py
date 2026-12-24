@@ -119,6 +119,7 @@ from agentos.connector_health import (
     ConnectorHealthStore,
     InMemoryConnectorHealthStore,
     broken_refusal_text,
+    cause_text,
     classify,
 )
 from agentos.connectors.base import Connector, ConnectorError, Entry
@@ -3815,6 +3816,12 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
+            cause = classify(NOTION, err)
+            if cause in (SIGN_IN_LOST, DEPLOYMENT_SETUP):
+                # The connection is lost, not the item: a reconnect brings it back, so the
+                # poll fails retryably and the watch goes on. Only our own words are raised.
+                await self._note_connector_error(tenant_id, NOTION, err)
+                raise ApplicationError(cause_text(NOTION, cause), type="ConnectorBroken") from None
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)

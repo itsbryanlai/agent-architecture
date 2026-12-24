@@ -8,9 +8,12 @@ posts one failure line and ends cleanly. The watch poll carries only IDs.
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 
+import httpx
 import pytest
+from notion_client.errors import APIResponseError
 
 from agentos import ids
 from agentos.config import TASK_QUEUE
@@ -124,6 +127,47 @@ async def test_watch_poll_sends_ids_not_details(harness):
             polls.append(b"".join(p.data for p in attrs.input.payloads))
     assert len(polls) >= 3
     assert all(SECRET.encode() not in raw for raw in polls)
+
+
+def _refuse_token(h):
+    """Every page read answers 401, as for a revoked token. Returns the reconnect."""
+    original = h.notion.retrieve_page
+    error = APIResponseError("unauthorized", 401, "token invalid", httpx.Headers(), "", None, None)
+    _fail(h.notion, "retrieve_page", error)
+    return lambda: setattr(h.notion, "retrieve_page", original)
+
+
+def _disconnect(h):
+    """The tenant has no Notion client, as after Disconnect. Returns the reconnect."""
+    runtime = h.acts.registry.get(TENANT)
+    h.acts.registry.set(TENANT, replace(runtime, notion_api=None))
+    return lambda: h.acts.registry.set(TENANT, runtime)
+
+
+@pytest.mark.parametrize("lose", [_refuse_token, _disconnect], ids=["token-refused", "no-token"])
+async def test_a_lost_notion_connection_keeps_watching_until_access_returns(harness, lose):
+    """Fails if a refused or removed Notion token ends an open request's watch, so that
+    reconnecting Notion never tells the requester it was done."""
+    h = harness
+    handle, page_id = await _watching(h)
+    reconnect = lose(h)
+
+    await h.wf_env.sleep(timedelta(minutes=16))
+    # Settle: a poll has used up its retries, so the workflow has decided what that means.
+    async for event in handle.fetch_history_events():
+        if event.HasField("activity_task_failed_event_attributes"):
+            break
+    else:
+        pytest.fail("no poll failed")
+    assert await handle.query(TaskWorkflow.state) == "watching"
+    assert _thread(h, "stopped watching") == []
+
+    reconnect()
+    h.notion.set_status(page_id, "Status", "Done")
+    await h.wf_env.sleep(timedelta(hours=1))
+
+    assert await handle.result() == "done"
+    assert len(_thread(h, "was marked Done")) == 1
 
 
 # --- approval phase ---------------------------------------------------------------

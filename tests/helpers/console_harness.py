@@ -24,6 +24,8 @@ from agentos.control import ControlPlane
 from agentos.control_api import create_app
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.grant_checker import NotionGrantChecker
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore
+from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
 from agentos.sessions import InMemorySessionStore
 from agentos.slack_signin import (
@@ -168,6 +170,8 @@ class ConsoleHarness:
             if tenant_store is None
             else TenantDirectory(tenant_store, ttl_seconds=directory_ttl)
         )
+        self.knowledge = InMemoryKnowledgeStore()
+        self.knowledge_reads = InMemoryKnowledgeReadStore()
         self.plane = ControlPlane(
             self.agents,
             self.members,
@@ -195,6 +199,8 @@ class ConsoleHarness:
             connector_health=connector_health,
             start_test_run=start_test_run,
             name_lookup_seconds=name_lookup_seconds,
+            knowledge=self.knowledge,
+            knowledge_reads=self.knowledge_reads,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

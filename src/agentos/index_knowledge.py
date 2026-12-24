@@ -35,6 +35,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from psycopg_pool import AsyncConnectionPool
 from temporalio.client import (
@@ -57,10 +58,13 @@ from agentos.config import (
     KEY_SOURCE_DB,
     TASK_QUEUE,
     AgentsConfig,
+    DriveGrant,
     Settings,
     load_settings,
 )
+from agentos.grant_picks import GrantPickStore, PostgresGrantPickStore
 from agentos.knowledge.store import KnowledgeStore, PostgresKnowledgeStore
+from agentos.knowledge.wanted import Wanted, wanted_scopes
 from agentos.temporal_client import build_temporal_client
 from agentos.tenant_store import load_stored_tenants
 from agentos.tenants import granted_drive_roots, granted_roots
@@ -78,15 +82,19 @@ __all__ = [
 
 
 async def start_indexing(
-    client: Client, agents: AgentsConfig, confirm_gone: bool = False
+    client: Client,
+    agents: AgentsConfig,
+    confirm_gone: bool = False,
+    roots: dict[str, str] | None = None,
 ) -> list[tuple[str, WorkflowHandle]]:
     """Start one IndexingWorkflow per distinct scope; reuse a run already going.
 
     With ``confirm_gone``, a run that finds its scope's root page gone deletes the scope's
     index at once instead of waiting for repeated runs. A run already going is reused as it is.
+    ``roots`` names the scopes instead of the published grants of ``agents``.
     """
     started = []
-    for scope, root in granted_roots(agents).items():
+    for scope, root in (granted_roots(agents) if roots is None else roots).items():
         workflow_id = ids.index_workflow_id(agents.tenant_id, scope)
         handle = await client.start_workflow(
             IndexingWorkflow.run,
@@ -113,7 +121,9 @@ class SchedulePlan:
     purged: list[str] = field(default_factory=list)  # scopes whose stored rows were deleted
 
 
-def plan_schedules(agents: AgentsConfig, existing_ids: list[str]) -> SchedulePlan:
+def plan_schedules(
+    agents: AgentsConfig, existing_ids: list[str], roots: dict[str, str] | None = None
+) -> SchedulePlan:
     """One schedule per granted scope; stale ones of this tenant are deleted.
 
     ``existing_ids`` is every schedule ID that exists. Only IDs with this
@@ -121,7 +131,8 @@ def plan_schedules(agents: AgentsConfig, existing_ids: list[str]) -> SchedulePla
     never touched.
     """
     prefix = ids.index_schedule_id(agents.tenant_id, "")
-    wanted = [ids.index_schedule_id(agents.tenant_id, scope) for scope in granted_roots(agents)]
+    roots = granted_roots(agents) if roots is None else roots
+    wanted = [ids.index_schedule_id(agents.tenant_id, scope) for scope in roots]
     ours = {i for i in existing_ids if i.startswith(prefix)}
     return SchedulePlan(
         create=[i for i in wanted if i not in ours],
@@ -147,16 +158,22 @@ def _schedule(agents: AgentsConfig, scope: str, root: str) -> Schedule:
 
 
 async def apply_schedules(
-    client: Client, agents: AgentsConfig, store: KnowledgeStore | None = None
+    client: Client,
+    agents: AgentsConfig,
+    store: KnowledgeStore | None = None,
+    wanted: Wanted | None = None,
 ) -> SchedulePlan:
     """Create or update one nightly schedule per granted scope and delete stale ones.
 
     With a ``store``, the stored pages of every scope of this tenant that is
     no longer granted are deleted too, so a revoked grant leaves no rows.
+    ``wanted`` names the scopes instead of the published grants of ``agents``.
     """
+    roots = granted_roots(agents) if wanted is None else wanted.notion
+    drive_roots = granted_drive_roots(agents) if wanted is None else wanted.drive
     existing = [s.id async for s in await client.list_schedules()]
-    plan = plan_schedules(agents, existing)
-    for scope, root in granted_roots(agents).items():
+    plan = plan_schedules(agents, existing, roots)
+    for scope, root in roots.items():
         schedule_id = ids.index_schedule_id(agents.tenant_id, scope)
         schedule = _schedule(agents, scope, root)
         if schedule_id in plan.create:
@@ -170,7 +187,7 @@ async def apply_schedules(
     if store is not None:
         # A stored scope is kept while any agent grants it, whether it is a Notion page
         # or a Drive folder/file; only a scope neither connector grants any more is purged.
-        granted = set(granted_roots(agents)) | set(granted_drive_roots(agents))
+        granted = set(roots) | set(drive_roots)
         for scope in await store.scopes(agents.tenant_id):
             if scope not in granted:
                 await store.delete_scope(agents.tenant_id, scope)
@@ -184,15 +201,19 @@ _DRIVE_FRESH_RUN = (None, None, None, 0, 0, 0, 0, 0, None, False, True, False, N
 
 
 async def start_drive_indexing(
-    client: Client, agents: AgentsConfig, confirm_gone: bool = False
+    client: Client,
+    agents: AgentsConfig,
+    confirm_gone: bool = False,
+    roots: dict[str, DriveGrant] | None = None,
 ) -> list[tuple[str, WorkflowHandle]]:
     """Start one DriveIndexingWorkflow per distinct Drive scope; reuse a run already going.
 
     With ``confirm_gone``, a run that finds its scope's root gone or unreadable deletes the
-    scope's index at once instead of waiting for repeated runs.
+    scope's index at once instead of waiting for repeated runs. ``roots`` names the scopes
+    instead of the published grants of ``agents``.
     """
     started = []
-    for scope, grant in granted_drive_roots(agents).items():
+    for scope, grant in (granted_drive_roots(agents) if roots is None else roots).items():
         workflow_id = ids.drive_index_workflow_id(agents.tenant_id, scope)
         handle = await client.start_workflow(
             DriveIndexingWorkflow.run,
@@ -205,16 +226,18 @@ async def start_drive_indexing(
     return started
 
 
-def plan_drive_schedules(agents: AgentsConfig, existing_ids: list[str]) -> SchedulePlan:
+def plan_drive_schedules(
+    agents: AgentsConfig,
+    existing_ids: list[str],
+    roots: dict[str, DriveGrant] | None = None,
+) -> SchedulePlan:
     """One nightly schedule per granted Drive scope; stale ones of this tenant are deleted.
 
     Only IDs with this tenant's Drive-index-schedule prefix are considered.
     """
     prefix = ids.drive_index_schedule_id(agents.tenant_id, "")
-    wanted = [
-        ids.drive_index_schedule_id(agents.tenant_id, scope)
-        for scope in granted_drive_roots(agents)
-    ]
+    roots = granted_drive_roots(agents) if roots is None else roots
+    wanted = [ids.drive_index_schedule_id(agents.tenant_id, scope) for scope in roots]
     ours = {i for i in existing_ids if i.startswith(prefix)}
     return SchedulePlan(
         create=[i for i in wanted if i not in ours],
@@ -239,15 +262,18 @@ def _drive_schedule(agents: AgentsConfig, scope: str, root_id: str) -> Schedule:
     )
 
 
-async def apply_drive_schedules(client: Client, agents: AgentsConfig) -> SchedulePlan:
+async def apply_drive_schedules(
+    client: Client, agents: AgentsConfig, wanted: Wanted | None = None
+) -> SchedulePlan:
     """Create or update one nightly schedule per granted Drive scope and delete stale ones.
 
     Stored Drive pages of revoked scopes are purged by ``apply_schedules`` (which keeps a
     scope granted by either connector), so this only manages the schedules.
     """
+    roots = granted_drive_roots(agents) if wanted is None else wanted.drive
     existing = [s.id async for s in await client.list_schedules()]
-    plan = plan_drive_schedules(agents, existing)
-    for scope, grant in granted_drive_roots(agents).items():
+    plan = plan_drive_schedules(agents, existing, roots)
+    for scope, grant in roots.items():
         schedule_id = ids.drive_index_schedule_id(agents.tenant_id, scope)
         schedule = _drive_schedule(agents, scope, grant.id)
         if schedule_id in plan.create:
@@ -283,6 +309,17 @@ async def open_agent_store(settings: Settings) -> AsyncIterator[AgentStore]:
         await pool.close()
 
 
+@asynccontextmanager
+async def open_pick_store(settings: Settings) -> AsyncIterator[GrantPickStore]:
+    """The grant picks, over the same database the worker uses."""
+    pool = AsyncConnectionPool(settings.require("database_url"), open=False, **settings.pool_args())
+    await pool.open()
+    try:
+        yield PostgresGrantPickStore(pool)
+    finally:
+        await pool.close()
+
+
 async def run(
     wait: bool, schedule: bool, tenant: str | None = None, confirm_gone: bool = False
 ) -> None:
@@ -292,7 +329,15 @@ async def run(
         raise SystemExit(f"unknown tenant '{tenant}'; configured: {', '.join(tenants.tenants)}")
     selected = [tenants.tenants[tenant]] if tenant else list(tenants.tenants.values())
     # Grants come from each tenant's published agents, not from the YAML file.
+    wanted: dict[str, Wanted] = {}
     async with open_agent_store(settings) as agent_store:
+        if schedule:
+            # A draft's chosen content is scheduled and kept too, as the worker does.
+            async with open_pick_store(settings) as picks:
+                for config in selected:
+                    wanted[config.tenant_id] = await wanted_scopes(
+                        agent_store, picks, config, datetime.now(UTC)
+                    )
         selected = [await with_published_agents(agent_store, config) for config in selected]
     empty = [config.tenant_id for config in selected if not config.agents]
     if empty:
@@ -319,8 +364,9 @@ async def run(
             # so its stale schedules and stored pages are deleted.
             async with open_store(settings) as store:
                 for agents in selected:
-                    plan = await apply_schedules(client, agents, store)
-                    drive_plan = await apply_drive_schedules(client, agents)
+                    keep = wanted[agents.tenant_id]
+                    plan = await apply_schedules(client, agents, store, keep)
+                    drive_plan = await apply_drive_schedules(client, agents, keep)
                     for label, items in (
                         ("created schedule", plan.create + drive_plan.create),
                         ("updated schedule", plan.update + drive_plan.update),

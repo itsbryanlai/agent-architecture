@@ -37,8 +37,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from temporalio import activity
 
@@ -51,6 +52,7 @@ from agentos.config import EMBED_DIMENSIONS
 from agentos.connectors import notion_errors
 from agentos.connectors.notion import NotionAPI, normalize_id
 from agentos.connectors.notion_limiter import bulk_priority
+from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
 from agentos.knowledge.embedder import Embedder
 from agentos.knowledge.notion_text import (
     PageUnavailable,
@@ -59,8 +61,10 @@ from agentos.knowledge.notion_text import (
     parent_ref,
     read_page,
 )
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
 from agentos.knowledge.search import PageChecker
 from agentos.knowledge.store import KnowledgeStore, PageState, PageSync
+from agentos.knowledge.wanted import wanted_scopes
 from agentos.slack_format import escape_slack
 from agentos.stores import IdempotencyStore, InMemoryIdempotencyStore
 from agentos.switches import (
@@ -71,7 +75,12 @@ from agentos.switches import (
     connector_off_text,
     read_state,
 )
-from agentos.tenants import TenantRegistry, TenantRuntime, UnknownTenant, granted_roots
+from agentos.tenants import (
+    TenantRegistry,
+    TenantRuntime,
+    UnknownTenant,
+    granted_roots,
+)
 from agentos.usage import UsageRecorder
 
 OK = "ok"
@@ -169,7 +178,13 @@ class IndexActivities:
         switches: SwitchStore | None = None,
         budgets: BudgetGuard | None = None,
         idem: IdempotencyStore | None = None,
+        picks: GrantPickStore | None = None,
+        reads: KnowledgeReadStore | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
+        self.picks = picks or InMemoryGrantPickStore()
+        self.reads = reads or InMemoryKnowledgeReadStore()
+        self.clock = clock
         self.budgets = budgets
         self.switches = switches or InMemorySwitchStore()
         self.idem = idem or InMemoryIdempotencyStore()
@@ -196,12 +211,13 @@ class IndexActivities:
             raise _non_retryable(ConnectorOff(connector_off_text("notion")))
 
     async def _granted(self, runtime: TenantRuntime) -> dict[str, str]:
-        """Scope to root page for the pages granted by the tenant's published agents."""
-        return granted_roots(await with_published_agents(self.agents, runtime.config))
+        """Scope to root page for the tenant's wanted Notion pages (``knowledge.wanted``)."""
+        wanted = await wanted_scopes(self.agents, self.picks, runtime.config, self.clock())
+        return wanted.notion
 
     async def _require_granted(self, tenant_id: str, scope: str) -> tuple[TenantRuntime, str]:
-        """The tenant's runtime and the scope's root page, only while some published agent of
-        the tenant has the scope granted.
+        """The tenant's runtime and the scope's root page, only while the scope is wanted
+        (``knowledge.wanted``).
 
         A scope is derived from its root page ID, so a scope still granted
         always has the root it was started with. A schedule left over from a
@@ -209,7 +225,10 @@ class IndexActivities:
         once per call.
         """
         runtime = self._runtime(tenant_id)
-        roots = await self._granted(runtime)
+        # What a published agent grants is accepted before any open version is looked at.
+        roots = granted_roots(await with_published_agents(self.agents, runtime.config))
+        if scope not in roots:
+            roots = await self._granted(runtime)
         if scope not in roots:
             log.warning("scope not granted tenant_id=%s scope=%s", tenant_id, scope)
             raise _non_retryable(ScopeNotGranted(f"scope {scope} is no longer granted"))
@@ -513,8 +532,9 @@ class IndexActivities:
         seen = set(seen_page_ids)
         if root_gone:
             health = await self.store.record_scope_gone(tenant_id, scope, run_started or "")
-            if health.notified_at is None:
-                await self._notify_owner(runtime, tenant_id, scope, root, health.first_seen)
+            if health.notified_at is None and await self._notify_owner(
+                runtime, tenant_id, scope, root, health.first_seen
+            ):
                 await self.store.mark_scope_notified(tenant_id, scope)
             log.warning(
                 "scope root gone tenant_id=%s scope=%s runs=%d",
@@ -533,11 +553,14 @@ class IndexActivities:
         if root_gone:
             await self.store.clear_scope_health(tenant_id, scope)
         log.info("scope pruned tenant_id=%s scope=%s pages=%d", tenant_id, scope, deleted)
+        if not root_gone and stored:
+            # A scope whose first read failed or missed pages has now been read, by a later run.
+            await self.reads.recovered(tenant_id, scope, self.clock())
         return deleted
 
     async def _notify_owner(
         self, runtime: TenantRuntime, tenant_id: str, scope: str, root: str, first_seen: datetime
-    ) -> None:
+    ) -> bool:
         """Tell the owner of each agent granted the scope (the tenant's admins when none can
         be messaged) that its root page is gone. Once per person: the message has a fixed
         idempotency key. The text names the agents and the page ID, never page content."""
@@ -547,6 +570,10 @@ class IndexActivities:
             for agent in published.values()
             if any(ids.knowledge_scope(g.id) == scope for g in agent.grants.notion_pages)
         ]
+        if not granting:
+            # Only a draft wants it: its version page says it could not be read, and nobody
+            # is messaged until a published agent relies on it.
+            return False
         people: list[str] = []
         for agent in granting:
             record = await self.agents.get_agent(tenant_id, agent.agent_id)
@@ -570,3 +597,4 @@ class IndexActivities:
             channel = await slack.open_dm(person)
             ts = await slack.post_message(channel, text)
             await self.idem.put_if_absent(tenant_id, notice, {"ts": ts})
+        return True

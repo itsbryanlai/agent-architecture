@@ -141,6 +141,7 @@ from agentos.agent_health import AgentHealth, HealthStore
 from agentos.agent_store import (
     DRAFT,
     PENDING,
+    SUPERSEDED,
     AgentNotFound,
     AgentRecord,
     AgentStore,
@@ -247,6 +248,13 @@ from agentos.grant_picks import (
     PickedObject,
     PickRecord,
 )
+from agentos.knowledge.reads import (
+    InMemoryKnowledgeReadStore,
+    KnowledgeReadStore,
+    read_line,
+)
+from agentos.knowledge.store import InMemoryKnowledgeStore, KnowledgeStore
+from agentos.knowledge.wanted import OPEN_VERSION_AGE
 from agentos.members import (
     ADMIN,
     CREATOR,
@@ -555,7 +563,11 @@ class ControlPlane:
         google: GoogleAccounts | None = None,
         connector_health: ConnectorHealthChecker | None = None,
         name_lookup_seconds: float = LOOKUP_SECONDS,
+        knowledge: KnowledgeStore | None = None,
+        knowledge_reads: KnowledgeReadStore | None = None,
     ):
+        self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
+        self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
         self._policies = InMemoryApprovalPolicyStore() if policies is None else policies
         self._test_sets = InMemoryTestSetStore() if test_sets is None else test_sets
@@ -1524,6 +1536,10 @@ class ControlPlane:
             return
         async with self._uow.begin(tenant_id) as conn:
             await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
+            # A version that had gone stale is read again once one of its pages is chosen.
+            await self._agents.touch_open_versions(
+                tenant_id, agent_id, {normalize_id(o.id) for o in objects}, conn=conn
+            )
             await self._record(
                 "grant_pick",
                 tenant_id,
@@ -2865,6 +2881,63 @@ class ControlPlane:
         """The nightly creator-access verdicts for an agent's grants. An editor or an admin."""
         await self._require_editor(tenant_id, actor, agent_id)
         return await self._creator_access.for_agent(tenant_id, agent_id)
+
+    async def read_progress(
+        self, tenant_id: str, actor: Actor, agent_id: str, version: int, can_pick: bool = True
+    ) -> list[tuple[str, str]]:
+        """How far each page, folder or file a version grants has been read, as (label,
+        line). An editor or an admin. A superseded version has none.
+
+        A Notion page of an open version that was not chosen from Notion, and that no
+        published version grants, says only that: nothing about it is read for this agent,
+        so nothing another agent's read holds is shown either. ``can_pick`` is False where
+        this console has no Notion picker, so the line does not ask for one.
+        """
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if record.status == SUPERSEDED:
+            return []
+        is_open = record.status in (DRAFT, PENDING)
+        published = await self._agents.published(tenant_id, agent_id)
+        approved = set() if published is None else set(_all_grant_ids(published))
+        approved_drive = (
+            set() if published is None else {ids.drive_scope(g.id) for g in published.grants.drive}
+        )
+        picked = await self._picks.for_agent(tenant_id, agent_id)
+        rows = await self._reads.all(tenant_id)
+        stale = (
+            is_open
+            and record.changed_at is not None
+            and record.changed_at < self._clock() - OPEN_VERSION_AGE
+        )
+
+        async def line(scope: str, is_approved: bool, noun: str) -> str:
+            if scope not in rows and stale and not is_approved:
+                return "Not read: this version has not changed for 7 days."
+            stored = len(await self._knowledge.page_hashes(tenant_id, scope))
+            return read_line(rows.get(scope), stored, noun)
+
+        lines = []
+        agent = record.agent()
+        for grant in agent.grants.notion_pages:
+            nid = normalize_id(grant.id)
+            if is_open and nid not in approved and nid not in picked:
+                unread = (
+                    "Not read yet. Choose it from Notion first."
+                    if can_pick
+                    else "Read once an admin publishes it"
+                )
+                lines.append((grant.name, unread))
+            else:
+                scope = ids.knowledge_scope(grant.id)
+                lines.append((grant.name, await line(scope, nid in approved, "page")))
+        for grant in agent.grants.drive:
+            if grant.kind != "template":
+                scope = ids.drive_scope(grant.id)
+                lines.append((grant.name, await line(scope, scope in approved_drive, "file")))
+        return lines
 
     def _require_webhook_tokens(self) -> WebhookTokens:
         if self._webhook_tokens is None:

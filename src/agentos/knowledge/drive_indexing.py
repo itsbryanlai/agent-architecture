@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from temporalio import activity
 
@@ -43,7 +45,8 @@ from agentos.activities import _activity_ref, _is_client_error, _non_retryable, 
 from agentos.agent_store import AgentStore, with_published_agents
 from agentos.audience_watch import _is_user_id
 from agentos.budgets import TENANT, BudgetGuard
-from agentos.config import DriveGrant
+from agentos.config import AgentVersion, DriveGrant
+from agentos.connector_health import DEPLOYMENT_SETUP, SIGN_IN_LOST, classify
 from agentos.connectors import drive_errors
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.google_iam import (
@@ -54,6 +57,7 @@ from agentos.connectors.google_iam import (
     GoogleError,
 )
 from agentos.drive_connections import CONNECTED, ERROR, DriveConnectionStore
+from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
 from agentos.knowledge.embedder import Embedder
 from agentos.knowledge.indexing import (
     FAILED,
@@ -65,7 +69,9 @@ from agentos.knowledge.indexing import (
     parse_run_start,
 )
 from agentos.knowledge.notion_text import TextBlock, chunk
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
 from agentos.knowledge.store import KnowledgeStore, PageSync
+from agentos.knowledge.wanted import wanted_scopes
 from agentos.slack_format import escape_slack
 from agentos.stores import IdempotencyStore, InMemoryIdempotencyStore
 from agentos.switches import (
@@ -76,7 +82,12 @@ from agentos.switches import (
     connector_off_text,
     read_state,
 )
-from agentos.tenants import TenantRegistry, TenantRuntime, UnknownTenant, granted_drive_roots
+from agentos.tenants import (
+    TenantRegistry,
+    TenantRuntime,
+    UnknownTenant,
+    granted_drive_roots,
+)
 from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import RETRY
 
@@ -105,6 +116,8 @@ class DriveSyncResult:
     status: str = OK
     error_code: str | None = None
     truncated: bool = False
+    # The failure is the connection's own (sign-in or deployment), not this node's.
+    connection_failed: bool = False
 
 
 def _blocks(sections) -> list[TextBlock]:
@@ -132,7 +145,13 @@ class DriveIndexActivities:
         switches: SwitchStore | None = None,
         budgets: BudgetGuard | None = None,
         idem: IdempotencyStore | None = None,
+        picks: GrantPickStore | None = None,
+        reads: KnowledgeReadStore | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ):
+        self.picks = picks or InMemoryGrantPickStore()
+        self.reads = reads or InMemoryKnowledgeReadStore()
+        self.clock = clock
         self.registry = registry
         self.store = store
         self.embedder = embedder
@@ -167,7 +186,12 @@ class DriveIndexActivities:
         self, tenant_id: str, scope: str
     ) -> tuple[TenantRuntime, DriveGrant]:
         runtime = self._runtime(tenant_id)
-        roots = granted_drive_roots(await with_published_agents(self.agents, runtime.config))
+        # What a published agent grants is accepted before any open version is looked at.
+        published = await with_published_agents(self.agents, runtime.config)
+        roots = granted_drive_roots(published)
+        if scope not in roots:
+            wanted = await wanted_scopes(self.agents, self.picks, runtime.config, self.clock())
+            roots = wanted.drive
         if scope not in roots:
             log.warning("drive scope not granted tenant_id=%s scope=%s", tenant_id, scope)
             raise _non_retryable(ScopeNotGranted(f"scope {scope} is no longer granted"))
@@ -202,6 +226,11 @@ class DriveIndexActivities:
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome
+        # Recorded where the error is seen: a run of a scope only a draft wants records no
+        # root failure of its own.
+        failed = next((o for o in outcomes if o.connection_failed), None)
+        if failed is not None:
+            await self._record_check(tenant_id, ERROR, failed.error_code)
         return list(outcomes)
 
     async def _sync_node(
@@ -266,7 +295,12 @@ class DriveIndexActivities:
                 node_id,
                 type(err).__name__,
             )
-            return DriveSyncResult(is_file=is_file, status=FAILED, error_code=code)
+            return DriveSyncResult(
+                is_file=is_file,
+                status=FAILED,
+                error_code=code,
+                connection_failed=classify(DRIVE, err) in (SIGN_IN_LOST, DEPLOYMENT_SETUP),
+            )
         _reraise(err)
 
     @staticmethod
@@ -371,8 +405,9 @@ class DriveIndexActivities:
         seen = set(seen_file_ids)
         if root_gone:
             health = await self.store.record_scope_gone(tenant_id, scope, run_started or "")
-            if health.notified_at is None:
-                await self._notify_owner(runtime, tenant_id, scope, grant, health.first_seen)
+            if health.notified_at is None and await self._notify_owner(
+                runtime, tenant_id, scope, grant, health.first_seen
+            ):
                 await self.store.mark_scope_notified(tenant_id, scope)
             log.warning(
                 "drive scope root gone tenant_id=%s scope=%s runs=%d",
@@ -380,14 +415,19 @@ class DriveIndexActivities:
                 scope,
                 health.consecutive_gone,
             )
-            await self._record_check(tenant_id, ERROR, error_code or "not_found")
+            # A root only a draft wants says so on the version page; it does not mark
+            # the workspace's connection.
+            if await self._published_grants(tenant_id, scope):
+                await self._record_check(tenant_id, ERROR, error_code or "not_found")
             if not confirm_gone and health.consecutive_gone < GONE_RUNS_BEFORE_PRUNE:
                 return 0
             seen = set()
         else:
             await self.store.clear_scope_health(tenant_id, scope)
             if error_code is not None:
-                await self._record_check(tenant_id, ERROR, error_code)
+                # A file only a draft wants does not mark the workspace's connection.
+                if await self._published_grants(tenant_id, scope):
+                    await self._record_check(tenant_id, ERROR, error_code)
             else:
                 await self._record_check(tenant_id, CONNECTED, None)
             if not walk_complete:
@@ -401,7 +441,20 @@ class DriveIndexActivities:
         if root_gone:
             await self.store.clear_scope_health(tenant_id, scope)
         log.info("drive scope pruned tenant_id=%s scope=%s files=%d", tenant_id, scope, deleted)
+        if not root_gone and (stored or error_code is None):
+            # A scope whose first read failed or missed files has now been read, by a later run.
+            clean = error_code is None
+            await self.reads.recovered(tenant_id, scope, self.clock(), clean)
         return deleted
+
+    async def _published_grants(self, tenant_id: str, scope: str) -> list[AgentVersion]:
+        """The published agents that grant the scope."""
+        published = await self.agents.published_all(tenant_id)
+        return [
+            agent
+            for agent in published.values()
+            if any(ids.drive_scope(g.id) == scope for g in agent.grants.drive)
+        ]
 
     async def _record_check(self, tenant_id: str, status: str, last_error: str | None) -> None:
         if self.drive_connections is not None:
@@ -409,16 +462,14 @@ class DriveIndexActivities:
 
     async def _notify_owner(
         self, runtime: TenantRuntime, tenant_id: str, scope: str, grant: DriveGrant, first_seen
-    ) -> None:
+    ) -> bool:
         """Tell the owner of each agent granted the scope (the tenant's admins when none can
         be messaged) that its Drive root can no longer be read. Once per person. The text
         names the root's label and ID, never file content."""
-        published = await self.agents.published_all(tenant_id)
-        granting = [
-            agent
-            for agent in published.values()
-            if any(ids.drive_scope(g.id) == scope for g in agent.grants.drive)
-        ]
+        granting = await self._published_grants(tenant_id, scope)
+        if not granting:
+            # Only a draft wants it: see the version page. Nobody is messaged yet.
+            return False
         people: list[str] = []
         for agent in granting:
             record = await self.agents.get_agent(tenant_id, agent.agent_id)
@@ -444,3 +495,4 @@ class DriveIndexActivities:
             channel = await slack.open_dm(person)
             ts = await slack.post_message(channel, text)
             await self.idem.put_if_absent(tenant_id, notice, {"ts": ts})
+        return True

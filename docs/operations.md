@@ -275,10 +275,11 @@ uv run python -m agentos.tenant_store import
   worker no longer runs its activities, and the console refuses its sign-ins
   and sessions. Re-enabling it brings it back the same way.
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
-  served tenant's index schedules (03:00 UTC, one per granted scope), retention
+  served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
+  published grants and recently changed drafts' chosen content), retention
   schedule (04:00 UTC) and creator-access schedule (05:00 UTC) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
-  page grant. An unchanged tenant causes no schedule call. A failure is logged
+  wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
   serving the tenant. A disabled tenant's schedules are left as they are (its
   runs end cleanly); a reinstall re-ensures. The `--schedule` commands of
@@ -528,7 +529,7 @@ account everywhere.
 
 **Drive knowledge (read, D-46).** Anything shared with this address is
 available to every agent creator in this workspace; an admin approves each
-agent before it reads it. A creator grants a folder, file, shared drive or
+agent before anyone can use content through it. A creator grants a folder, file, shared drive or
 Sheet by picking it from what the account can see on the agent's version page —
 one click adds it (a Sheet asks for its tab next), one click removes it; there
 is no per-creator Google sign-in.
@@ -1629,11 +1630,11 @@ uv run python -m agentos.index_knowledge --confirm-gone  # see "A page that cann
 Indexing calls the embeddings endpoint, so it **spends embedding credit**;
 pages and files whose content has not changed since the last run are not
 embedded again. Two agents granted the same page or Drive folder share one run.
-The worker ensures one nightly schedule (03:00 UTC) per granted scope
-automatically, at start-up and on its refresh when a tenant's grants change
+The worker ensures one nightly schedule (03:00 UTC) per wanted scope (D-56)
+automatically, at start-up and on its refresh when a tenant's wanted scopes change
 (D-42); `--schedule` is a manual repair that creates or updates one schedule per
-granted scope, Notion and Drive alike, and deletes the schedules of scopes that
-are no longer granted. Pages removed from the tree or trashed are removed from
+wanted scope, Notion and Drive alike, and deletes the schedules and stored pages
+of scopes that are no longer wanted. Pages removed from the tree or trashed are removed from
 the index on the next run; the Drive walk's rules are in "Drive knowledge"
 above.
 
@@ -1677,6 +1678,10 @@ docker compose exec -T postgres psql -U agentos -d agentos < scripts/migrations/
 ```
 
 ### Keeping the index fresh
+
+Migration `046_knowledge_reads.sql` adds when each agent version last changed and the
+`knowledge_reads` table (content is read when chosen, D-56). Apply it as the owner role before
+starting the new worker and console; it starts no reading of content already stored.
 
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything

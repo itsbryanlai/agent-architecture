@@ -211,6 +211,7 @@ BAD_DEFINITIONS = [
     (_drive_grant_id("x' or '1'='1"), "'id' must be a Drive ID"),
     (_drive_grant_id("folder 1"), "'id' must be a Drive ID"),
     (_drive_grant_id("short"), "'id' must be a Drive ID"),
+    (_drive_grant_id("a" * 129), "'id' must be a Drive ID"),
     # A sheet grant names a tab; its columns are a bounded list of non-empty names.
     (_drive_sheet(tab=""), "missing required field 'tab'"),
     (_drive_sheet(id="short"), "'id' must be a Drive ID"),

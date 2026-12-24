@@ -2033,8 +2033,11 @@ cards, the not-set-up reply and the fixed off / unavailable / budget replies car
   that answered; a click naming another tenant's conversation is refused.
 - A 👎 opens a small modal for an optional one-line reason (at most 300 characters). Submitting
   or dismissing keeps the vote; a reason attaches only while the vote is still a 👎.
-- The vote is acknowledged to the voter alone ("Thanks — noted.", an ephemeral message);
-  nothing is posted in the thread. Every click is audited as its own `feedback` event — the vote
+- The vote is acknowledged to the voter alone ("Thanks — noted."). In a direct message the
+  answer itself is updated: the chosen button is highlighted and the line appears under the
+  buttons, both of which stay usable. In a channel, where others see the answer, it is an
+  ephemeral message, which is also the fallback when the update fails. Nothing is posted in
+  the thread. Every click is audited as its own `feedback` event — the vote
   and the agent, never the reason text — and the vote and its event commit in one transaction, so
   a failed audit write leaves no vote behind and the clicker is told to try again.
 - No model call and no connector call: the gateway records the vote in `answer_feedback`

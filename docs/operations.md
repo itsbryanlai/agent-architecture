@@ -151,6 +151,18 @@ event from any other Notion workspace is ignored (200, no action).
 
 ## Front door and channels
 
+A tenant with no `default_agent` needs none of the YAML below: the built-in
+assistant passes each question to one of the published agents the asker may use
+there ([architecture.md §3](architecture.md#3-workflow-model), D-57). It has no
+grants. A guest reaches it only when such an agent admits guests.
+
+Older code does not know the built-in assistant. Before rolling back past the
+release that added it, set a default agent for every tenant; and choose
+"Pass questions to the right agent automatically" only once every worker and
+gateway runs the new version.
+
+To define a front door of your own instead:
+
 An agent whose config lists `specialists` is a **front door**. It answers what
 it can and hands a question that belongs to one of those agents over with the
 `hand_off` tool, which names only its own specialists. Each specialist needs a
@@ -333,8 +345,8 @@ key stay as they are, and every process rebuilds that tenant's Slack client
 from the new token on its next read.
 
 **A tenant with no agents yet.** An installed tenant has no agents and no
-Notion. Its `default_agent` is NULL until an admin sets one; until then the
-gateway answers every DM and mention with one fixed reply — "<app name> is
+Notion. Its `default_agent` is NULL, which means the built-in assistant (below);
+until an agent is published the gateway answers every DM and mention with one fixed reply — "<app name> is
 installed but not set up yet. An admin can finish setup at
 `<AGENTOS_CONSOLE_URL>`." — with no model call and no Notion call. The app
 name is `display_information.name` from `slack/app-manifest.yaml` ("This app"
@@ -2141,8 +2153,10 @@ process on its next directory refresh, with no restart.
   agents, and map channels — picked from the channels the app is in — to agents. The same
   rules as the tenant file apply: the default and every mapped agent need a published
   version, and a mapped channel must be in its agent's audience. Audited as
-  `tenant_settings`. A tenant with no default agent sees a "not set up" banner with the
-  steps left (create an agent, publish it, choose it here).
+  `tenant_settings`. The default may also be "Pass questions to the right agent
+  automatically" (the built-in assistant, and the state of a new tenant). A tenant with
+  no published agent sees a "not set up" banner with the steps left (create an agent,
+  publish it).
 - **Approvals.** Each low-risk action the manifests declare (today `add_comment`, a
   comment on an item the requester filed, and `suggest_edit`, a suggested edit to a
   Doc section) with a switch: requester approval (the default) or no approval. With no

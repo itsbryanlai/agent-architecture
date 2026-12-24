@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,12 +13,22 @@ from temporalio.client import WorkflowExecutionStatus
 
 from agentos import ids
 from agentos.audit import canonical_sha256
-from agentos.config import ConfigError, Settings, TenantsConfig, parse_agents_config
+from agentos.budgets import BudgetGuard, InMemoryBudgetStore
+from agentos.config import (
+    ASSISTANT_ID,
+    TASK_QUEUE,
+    ConfigError,
+    Settings,
+    TenantsConfig,
+    parse_agents_config,
+)
 from agentos.gateway.app import create_app
-from agentos.models import ToolCall
+from agentos.models import ConversationRef, InboundMessage, ToolCall
+from agentos.slack_client import SlackLookupError, SlackUser
 from agentos.stores import (
     InMemoryTaskLinkStore,
 )
+from agentos.usage import InMemoryUsageStore
 from agentos.workflows.conversation import (
     OUT_OF_STEPS,
     TURN_FAILED,
@@ -25,15 +36,18 @@ from agentos.workflows.conversation import (
 )
 from tests.conftest import (
     ALICE,
+    TEAM,
     TENANT,
     eventually,
 )
+from tests.helpers.budgets import NOV, usage_row
 from tests.helpers.conversation import stored_history
 from tests.helpers.front_door import (
     ANNOUNCEMENT,
     CONV_ID,
     THREAD,
     answer,
+    automatic_dict,
     converse,
     front_door_dict,
     hand_off_to,
@@ -570,3 +584,245 @@ async def test_mention_in_mapped_channel_starts_mapped_agent():
 
     started = [call["arg"].agent_id for call in temporal.signal_with_starts]
     assert started == ["it-helper", "concierge", "concierge"]
+
+
+# --- the built-in assistant: a tenant with no default agent --------------------
+
+
+async def ask(h, event_id: str, channel: str = "D0ALICE", kind: str = "im"):
+    """A message where no channel mapping applies, stored and signalled as the gateway does it."""
+    await h.acts.content.put_inbound(TENANT, event_id, {"text": "a question"}, delivered=True)
+    return await h.client.start_workflow(
+        ConversationWorkflow.run,
+        ConversationRef(TENANT, ASSISTANT_ID, channel, THREAD),
+        id=ids.conversation_id(TENANT, channel, THREAD),
+        task_queue=TASK_QUEUE,
+        start_signal="message",
+        start_signal_args=[
+            InboundMessage(event_id, ALICE, "", channel, THREAD, kind, text_stored=True)
+        ],
+    )
+
+
+def shown(h) -> list[str]:
+    return [u["text"] for u in h.slack.updates()]
+
+
+def offered(call: dict) -> str:
+    """Everything one model call was told about the agents it may choose."""
+    return call["system"] + json.dumps(call["tools"])
+
+
+async def test_a_tenant_with_one_agent_is_answered_by_it_with_no_call_to_choose():
+    """Fails if a new tenant's direct message needs a default agent set, or pays for a model
+    call to choose the only agent there is."""
+    async with running(automatic_dict(), automatic=True) as h:
+        h.llm.queue(answer("Report it to IT."))
+        await ask(h, "Ev1")
+        await eventually(lambda: len(shown(h)) >= 2)
+
+        assert shown(h) == [ANNOUNCEMENT, "Report it to IT."]
+        [only] = h.llm.calls
+        assert only["system"] == with_item_rules("You help employees with IT requests.")
+
+
+async def test_with_two_agents_the_models_choice_answers():
+    """Fails if the assistant is offered any tool but the hand-off, or the chosen agent does
+    not answer."""
+    async with running(automatic_dict(hr_helper={}), automatic=True) as h:
+        h.llm.queue(tool_turn(hand_off_to("hr-helper")), answer("Ask HR."))
+        await ask(h, "Ev1")
+        await eventually(lambda: len(shown(h)) >= 2)
+
+        assert shown(h) == ["Hr helper here, picking this up.", "Ask HR."]
+        choosing, answering = h.llm.calls
+        assert tool_names(choosing) == ["hand_off"]
+        assert choosing["tools"][0]["input_schema"]["properties"]["agent"]["enum"] == [
+            "hr-helper",
+            "it-helper",
+        ]
+        assert answering["system"] == with_item_rules("You are Hr helper.")
+
+
+async def test_an_agent_published_later_is_offered_without_any_edit():
+    """Fails if the agents the assistant offers are fixed when it is first loaded."""
+    async with running(automatic_dict(), automatic=True) as h:
+        h.llm.queue(answer("IT."), tool_turn(hand_off_to("hr-helper")), answer("HR."))
+        await ask(h, "Ev1", "D0FIRST")
+        await eventually(lambda: len(shown(h)) >= 2)
+        later = parse_agents_config(automatic_dict(hr_helper={}))
+        await h.agent_store.import_agents(TENANT, later.agents)
+
+        await ask(h, "Ev2", "D0SECOND")
+        await eventually(lambda: len(shown(h)) >= 4)
+
+        assert shown(h)[-1] == "HR."
+        assert "hr-helper" in offered(h.llm.calls[1])
+
+
+@pytest.mark.parametrize("why", ["switched off", "not for this asker", "not for guests"])
+async def test_an_agent_the_asker_cannot_use_is_neither_offered_nor_named(why):
+    """Fails if the assistant tells the model about an agent this asker may not use."""
+    audience = {"channels": [], "dm": {"user_groups": ["S0PAYROLL1"]}}
+    over = {"audience": audience} if why == "not for this asker" else {}
+    raw = automatic_dict(hr_helper={}, payroll_bot=over)
+    if why == "not for guests":
+        for agent_id in ("it-helper", "hr-helper"):
+            raw["agents"][agent_id]["audience"] = {"dm": "everyone", "guests": True}
+    async with running(raw, automatic=True) as h:
+        if why == "not for guests":
+            h.slack.users[ALICE] = SlackUser(ALICE, TEAM, is_restricted=True)
+        if why == "switched off":
+            await h.switches.switch_off(
+                TENANT, "agent", "payroll-bot", "U_ADMIN", datetime.now(UTC)
+            )
+        h.llm.queue(answer("I can help with IT and HR."))
+        await ask(h, "Ev1")
+        await eventually(lambda: shown(h))
+
+        [choosing] = h.llm.calls
+        assert "it-helper" in offered(choosing) and "hr-helper" in offered(choosing)
+        assert "payroll" not in offered(choosing).lower()
+
+
+@pytest.mark.parametrize(
+    "guest, reply",
+    [
+        (
+            False,
+            (
+                "I don't have an agent that can help you with this here. "
+                "An admin of your organisation can tell you who to ask."
+            ),
+        ),
+        (True, "Assistant isn't available to you here."),
+    ],
+    ids=["member of no group", "guest and no agent admits guests"],
+)
+async def test_an_asker_with_no_usable_agent_gets_a_fixed_reply_and_no_model_call(guest, reply):
+    """Fails if the model is asked, or an agent is named, when the asker may use none."""
+    raw = automatic_dict()
+    if not guest:
+        raw["agents"]["it-helper"]["audience"] = {
+            "channels": [],
+            "dm": {"user_groups": ["S0PAYROLL1"]},
+        }
+    async with running(raw, automatic=True) as h:
+        if guest:
+            h.slack.users[ALICE] = SlackUser(ALICE, TEAM, is_restricted=True)
+        await ask(h, "Ev1")
+        await eventually(lambda: shown(h) or h.slack.posts())
+
+        [said] = shown(h) or [p["text"] for p in h.slack.posts()]
+        assert said.startswith(reply) and "IT helper" not in said
+        assert h.llm.calls == []
+
+
+async def test_an_unmapped_channel_offers_only_the_agents_whose_audience_includes_it():
+    """Fails if a mention in an unmapped channel reaches an agent whose audience leaves that
+    channel out, or one with no audience of its own."""
+    raw = automatic_dict(hr_helper={}, payroll_bot={})
+    raw["agents"]["hr-helper"]["audience"] = {"channels": ["C0PEOPLE"], "dm": "everyone"}
+    raw["agents"]["payroll-bot"]["audience"] = {"channels": ["C0MONEY"], "dm": "everyone"}
+    async with running(raw, automatic=True) as h:
+        h.llm.queue(answer("Ask HR."))
+        await ask(h, "Ev1", "C0PEOPLE", "channel")
+        await eventually(lambda: len(shown(h)) >= 2)
+
+        assert shown(h) == ["Hr helper here, picking this up.", "Ask HR."]
+        assert [c["system"] for c in h.llm.calls] == [with_item_rules("You are Hr helper.")]
+
+
+async def test_a_thread_keeps_its_agent_after_the_workflow_closes():
+    """Fails if a later message in a thread the assistant handed off is chosen for again."""
+    async with running(automatic_dict(hr_helper={}), automatic=True) as h:
+        h.llm.queue(tool_turn(hand_off_to("hr-helper")), answer("First."), answer("Second."))
+        handle = await ask(h, "Ev1")
+        await eventually(lambda: len(shown(h)) >= 2)
+        await stored_history(h, ids.conversation_id(TENANT, "D0ALICE", THREAD))
+        await handle.terminate()
+
+        await ask(h, "Ev2")
+        await eventually(lambda: len(shown(h)) >= 3)
+
+        assert shown(h)[-1] == "Second."
+        assert h.llm.calls[-1]["system"] == with_item_rules("You are Hr helper.")
+
+
+async def test_the_tenants_reached_budget_stops_the_assistant_before_its_model_call():
+    """Fails if choosing an agent spends model money after the organisation's limit."""
+    budgets, usage = InMemoryBudgetStore(), InMemoryUsageStore()
+    await budgets.set_budget(TENANT, None, Decimal(1), "U_ADMIN")
+    await usage.record(usage_row("spent", cost="2"))
+    guard = BudgetGuard(budgets, usage, lambda: NOV)
+    async with running(automatic_dict(hr_helper={}), automatic=True, budgets=guard) as h:
+        await ask(h, "Ev1")
+        await eventually(lambda: shown(h))
+
+        assert "budget" in shown(h)[0]
+        assert h.llm.calls == []
+
+
+def test_no_agent_definition_can_take_the_assistants_id():
+    """Fails if a customer's agent can be created with the built-in assistant's ID."""
+    with pytest.raises(ConfigError, match="reserved"):
+        parse_agents_config(automatic_dict(builtin_assistant={}))
+
+
+async def test_a_lookup_that_fails_once_does_not_hide_an_agent_from_the_assistant():
+    """Fails if a passing Slack failure reads as "not allowed", so another agent gets the
+    thread."""
+    group = {"channels": [], "dm": {"user_groups": ["S0PEOPLE01"]}}
+    raw = automatic_dict(hr_helper={"audience": group})
+    async with running(raw, automatic=True) as h:
+        h.slack.groups["S0PEOPLE01"] = [ALICE]
+        members = h.slack.usergroup_members
+        failed = []
+
+        async def flaky(group_id):
+            if not failed:
+                failed.append(group_id)
+                raise SlackLookupError("ratelimited", transient=True)
+            return await members(group_id)
+
+        h.slack.usergroup_members = flaky
+        h.llm.queue(tool_turn(hand_off_to("hr-helper")), answer("Ask HR."))
+        await ask(h, "Ev1")
+        await eventually(lambda: len(shown(h)) >= 2)
+
+        assert failed and shown(h) == ["Hr helper here, picking this up.", "Ask HR."]
+
+
+async def test_a_lookup_that_keeps_failing_is_said_and_hands_nothing_over():
+    """Fails if a lasting Slack failure sends the thread to an agent or reads as a refusal."""
+    group = {"channels": [], "dm": {"user_groups": ["S0PEOPLE01"]}}
+    raw = automatic_dict(hr_helper={"audience": group})
+    async with running(raw, automatic=True) as h:
+
+        async def failing(group_id):
+            raise SlackLookupError("missing_scope", transient=False)
+
+        h.slack.usergroup_members = failing
+        await ask(h, "Ev1")
+        await eventually(lambda: shown(h))
+
+        [reply] = shown(h)
+        assert reply.startswith("I couldn't check whether")
+        assert h.llm.calls == []
+
+
+@pytest.mark.parametrize("target", ["payroll-bot", "no-such-agent"])
+async def test_a_hand_off_the_assistant_did_not_offer_reveals_and_records_nothing(target):
+    """Fails if the reply to a made-up hand-off tells a hidden agent from one that does not
+    exist, or records a refusal against it."""
+    hidden = {"channels": [], "dm": {"user_groups": ["S0PAYROLL1"]}}
+    raw = automatic_dict(hr_helper={}, payroll_bot={"audience": hidden})
+    async with running(raw, automatic=True) as h:
+        h.llm.queue(tool_turn(hand_off_to(target)), answer("I can help with IT and HR."))
+        await ask(h, "Ev1")
+        await eventually(lambda: shown(h))
+
+        [result] = h.llm.calls[1]["messages"][-1]["content"]
+        assert result["is_error"] is True
+        assert target not in json.dumps(h.llm.calls[1]["messages"])
+        assert [e for e in h.audit.events if e.kind == "audience_refused"] == []

@@ -88,6 +88,12 @@ from agentos.approval_policy import (
     ApprovalPolicyStore,
     InMemoryApprovalPolicyStore,
 )
+from agentos.assistant import (
+    ASSISTANT_NAME,
+    NO_AGENT,
+    NO_AGENT_TEXT,
+    assistant_agent,
+)
 from agentos.audience import (
     HEALTH,
     OFF,
@@ -96,6 +102,7 @@ from agentos.audience import (
     AudienceChecker,
     AudienceDecision,
     no_longer_act_text,
+    unavailable_text,
 )
 from agentos.audience_pauses import InMemoryPauseStore, PauseStore
 from agentos.audit import AuditStore, agent_identity, canonical_sha256
@@ -103,6 +110,7 @@ from agentos.budgets import SPEND_UNKNOWN, BudgetGuard, stop_text, unpriced_stop
 from agentos.budgets import STOP_REASON as BUDGET_STOP_REASON
 from agentos.config import (
     AGENT_ID_PATTERN,
+    ASSISTANT_ID,
     AgentVersion,
     Settings,
     effective_actions,
@@ -264,7 +272,7 @@ from agentos.threads import (
     ThreadStore,
 )
 from agentos.usage import UsageRecorder, utcnow
-from agentos.workflows import ACTIVITY_TIMEOUT, WRITE_LEASE_SECONDS
+from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, WRITE_LEASE_SECONDS
 
 log = logging.getLogger("agentos.activities")
 
@@ -309,7 +317,7 @@ REQUESTER_NAME_MAX = 80
 
 # Stop reasons whose reply is a fixed runtime text (agent off or unavailable, budget
 # reached, spend unknown), not a model answer: it carries no feedback buttons.
-FIXED_STOP_REASONS = frozenset({SWITCHED_OFF, BUDGET_STOP_REASON, SPEND_UNKNOWN})
+FIXED_STOP_REASONS = frozenset({SWITCHED_OFF, BUDGET_STOP_REASON, SPEND_UNKNOWN, NO_AGENT})
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.
 REFUSAL_JUDGE_PROMPT = (
     "You check one reply an assistant gave to a question. The question is between <question> "
@@ -670,12 +678,18 @@ class AgentActivities:
     async def _agent(self, tenant_id: str, agent_id: str) -> AgentVersion:
         """The agent's current published version, read from the store on every call."""
         self._runtime(tenant_id)
+        if agent_id == ASSISTANT_ID:
+            return await self._assistant(tenant_id)
         agent = await self.agents.published(tenant_id, agent_id)
         if agent is None:
             raise ApplicationError(
                 f"unknown agent '{agent_id}'", type="ValueError", non_retryable=True
             )
         return agent
+
+    async def _assistant(self, tenant_id: str) -> AgentVersion:
+        """The built-in assistant over the agents published now."""
+        return assistant_agent(tenant_id, await self.agents.published_all(tenant_id))
 
     async def _pinned(self, ctx: TurnContext) -> AgentVersion:
         """The version of the agent the turn started with, however often it was published since.
@@ -690,6 +704,9 @@ class AgentActivities:
         place and a pending one can be withdrawn and edited, so those are read fresh on every
         call: a test run of a draft sees the prompt its creator last saved.
         """
+        if ctx.agent_id == ASSISTANT_ID:
+            # Never cached: what it offers changes with every publish.
+            return await self._agent(ctx.tenant_id, ctx.agent_id)
         key = (ctx.tenant_id, ctx.agent_id, ctx.agent_version)
         cached = self._versions.get(key)
         if cached is not None:
@@ -1268,8 +1285,99 @@ class AgentActivities:
             stopped = await self.budgets.stop_response(ctx.tenant_id, ctx.agent_id, agent.name)
             if stopped is not None:
                 return stopped
+        choices = None
+        if agent.agent_id == ASSISTANT_ID:
+            try:
+                choices = await self._assistant_choices(ctx)
+            except SlackLookupError as err:
+                return self._unchecked(ctx, conversation_id, err)
+            if not choices:
+                return LLMResponse(text=NO_AGENT_TEXT, tool_calls=[], stop_reason=NO_AGENT)
+            if len(choices) == 1:
+                # Nothing to choose, so no model is asked and nothing is billed.
+                call = ToolCall(
+                    id=f"toolu_{uuid.uuid4().hex}",
+                    name=HAND_OFF_TOOL,
+                    input={"agent": choices[0].agent_id},
+                )
+                return LLMResponse(
+                    text=None, tool_calls=[self._screened(call)], stop_reason="tool_use"
+                )
         messages = prepare_for_model(await self.history.load_window(ctx.tenant_id, conversation_id))
         messages = messages + (extra or [])
+        if choices is None:
+            system, tools = await self._offer(ctx, agent)
+        else:
+            # The assistant has no grants: it is offered no tool but the hand-off.
+            system, tools = agent.system_prompt, [hand_off_tool(choices)]
+        try:
+            resp = await self.llm.complete(system, messages, tools)
+        except Exception as err:
+            if _is_client_error(err):
+                # The provider rejected the request (bad key, bad request):
+                # retrying sends the same request and fails the same way.
+                log.warning(
+                    "call_llm rejected tenant_id=%s agent_id=%s error_type=%s",
+                    ctx.tenant_id,
+                    ctx.agent_id,
+                    type(err).__name__,
+                )
+                raise _non_retryable(err) from err
+            raise
+        if choices is not None:
+            _hide_unoffered(resp, {c.agent_id for c in choices})
+        resp.tool_calls = [self._screened(call) for call in resp.tool_calls]
+        if self.usage is not None:
+            await self.usage.llm_call(
+                tenant_id=ctx.tenant_id,
+                agent_id=ctx.agent_id,
+                agent_version=ctx.agent_version,
+                conversation_id=conversation_id,
+                key=ids.usage_call_key(ctx.tenant_id, *_activity_ref(conversation_id)),
+                usage=resp.usage,
+                fallback_model=self.settings.model,
+            )
+        return resp
+
+    async def _assistant_choices(self, ctx: TurnContext) -> list[AgentVersion]:
+        """The agents the built-in assistant may offer this asker in this place."""
+        published = await self.agents.published_all(ctx.tenant_id)
+        return await self.audience.reachable(
+            ctx.tenant_id,
+            [published[s] for s in assistant_agent(ctx.tenant_id, published).specialists],
+            ctx.requester_user_id,
+            ctx.channel,
+            ctx.channel_kind,
+            strict=True,
+        )
+
+    def _unchecked(
+        self, ctx: TurnContext, conversation_id: str, err: SlackLookupError
+    ) -> LLMResponse:
+        """A lookup failed while the assistant was choosing: retry, then say so.
+
+        A transient failure is raised for Temporal to retry. One that lasts, to the last
+        attempt, gets the fixed "couldn't check" reply, and the thread goes to no agent.
+        """
+        log.warning(
+            "audience lookup failed tenant_id=%s agent_id=%s code=%s transient=%s",
+            ctx.tenant_id,
+            ctx.agent_id,
+            err.code,
+            err.transient,
+        )
+        attempt = _activity_ref(conversation_id)[3]
+        if err.transient and attempt < RETRY.maximum_attempts:
+            delay = None if err.retry_after is None else timedelta(seconds=err.retry_after)
+            raise ApplicationError(
+                str(err), type="SlackLookupError", next_retry_delay=delay
+            ) from err
+        return LLMResponse(
+            text=unavailable_text(ASSISTANT_NAME), tool_calls=[], stop_reason=NO_AGENT
+        )
+
+    async def _offer(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, list[dict]]:
+        """The system prompt and the tools of an agent's model call."""
         # An action is offered only when the agent's creator chose it (D-52) and the grant it
         # needs is there; a version with no ``actions`` list offers what its grants allow.
         actions = effective_actions(agent)
@@ -1306,32 +1414,7 @@ class AgentActivities:
             )
             if specialists:
                 tools = tools + [hand_off_tool(specialists)]
-        try:
-            resp = await self.llm.complete(system, messages, tools)
-        except Exception as err:
-            if _is_client_error(err):
-                # The provider rejected the request (bad key, bad request):
-                # retrying sends the same request and fails the same way.
-                log.warning(
-                    "call_llm rejected tenant_id=%s agent_id=%s error_type=%s",
-                    ctx.tenant_id,
-                    ctx.agent_id,
-                    type(err).__name__,
-                )
-                raise _non_retryable(err) from err
-            raise
-        resp.tool_calls = [self._screened(call) for call in resp.tool_calls]
-        if self.usage is not None:
-            await self.usage.llm_call(
-                tenant_id=ctx.tenant_id,
-                agent_id=ctx.agent_id,
-                agent_version=ctx.agent_version,
-                conversation_id=conversation_id,
-                key=ids.usage_call_key(ctx.tenant_id, *_activity_ref(conversation_id)),
-                usage=resp.usage,
-                fallback_model=self.settings.model,
-            )
-        return resp
+        return system, tools
 
     @staticmethod
     def _screened(call: ToolCall) -> ToolCall:
@@ -4243,7 +4326,11 @@ class AgentActivities:
         )
         if stored is None or stored == agent_id:
             return agent_id
-        front = await self.agents.published(tenant_id, agent_id)
+        front = (
+            await self._assistant(tenant_id)
+            if agent_id == ASSISTANT_ID
+            else await self.agents.published(tenant_id, agent_id)
+        )
         if front is None or stored not in front.specialists:
             return agent_id
         if await self.agents.published(tenant_id, stored) is None:
@@ -4429,6 +4516,21 @@ class AgentActivities:
             input_sha256=canonical_sha256(payload),
             approver_user_id=ctx.requester_user_id if tool == "declined" else None,
         )
+
+
+def _hide_unoffered(resp: LLMResponse, offered: set[str]) -> None:
+    """Blank a hand-off to an agent the assistant did not offer, before anything reads it.
+
+    An agent this asker may not use and one that does not exist then read the same: neither
+    is named back, and no refusal is recorded against a real one.
+    """
+    hidden = {"agent": "not offered"}
+    for call in resp.tool_calls:
+        if call.name == HAND_OFF_TOOL and call.input.get("agent") not in offered:
+            call.input = dict(hidden)
+            for block in resp.content:
+                if block.get("type") == "tool_use" and block.get("id") == call.id:
+                    block["input"] = dict(hidden)
 
 
 def _stored_step(resp: LLMResponse) -> StoredStep:

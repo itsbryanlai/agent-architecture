@@ -68,6 +68,7 @@ from agentos.access_log import hide_query_strings
 from agentos.agent_store import AgentStore, startup_agent_failure
 from agentos.audit import AuditStore
 from agentos.config import (
+    ASSISTANT_ID,
     TASK_QUEUE,
     TENANT_ID_PATTERN,
     ConfigError,
@@ -319,6 +320,12 @@ def create_app(
             agent_id = config.channels.get(channel, agent_id)
         if d.content is None:
             raise RuntimeError("the gateway has no content store to keep inbound events in")
+        if agent_id is None:
+            if d.agents is None:
+                raise RuntimeError("the gateway has no agent store to see the published agents")
+            # No default agent means the built-in assistant, once there is an agent to offer.
+            if await d.agents.published_all(tenant):
+                agent_id = ASSISTANT_ID
         inbound = {
             "kind": "message",
             "agent_id": agent_id,

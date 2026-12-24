@@ -2,6 +2,7 @@
 
 import copy
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from temporalio.worker import Worker
 
@@ -70,8 +71,11 @@ def front_door_dict(concierge_steps: int = 4) -> dict:
 
 
 @asynccontextmanager
-async def running(raw: dict, interceptors=()):
+async def running(raw: dict, interceptors=(), automatic=False, budgets=None):
     config = parse_agents_config(raw)
+    if automatic:
+        # No default agent: the built-in assistant takes what no channel mapping does.
+        config = replace(config, default_agent=None)
     wf_env = new_scope()
     h = Harness(
         wf_env=wf_env,
@@ -96,6 +100,7 @@ async def running(raw: dict, interceptors=()):
         audit=h.audit,
         agents=h.agent_store,
         switches=h.switches,
+        budgets=budgets,
     )
     h.acts = acts
     worker = Worker(
@@ -138,3 +143,24 @@ def tool_turn(*calls: ToolCall) -> LLMResponse:
 
 def answer(text: str) -> LLMResponse:
     return LLMResponse(text=text, tool_calls=[], stop_reason="end_turn")
+
+
+def automatic_dict(**extra: dict) -> dict:
+    """``it-helper`` and one plain agent per keyword, for a tenant with no default agent.
+
+    A keyword is the agent ID with ``_`` for ``-``; its value overrides the block's keys."""
+    raw = agents_dict()
+    helper = raw["agents"]["it-helper"]
+    helper["description"] = "Laptops, accounts, VPN, access and other IT requests."
+    for key, over in extra.items():
+        agent_id = key.replace("_", "-")
+        name = agent_id.replace("-", " ").capitalize()
+        raw["agents"][agent_id] = {
+            **copy.deepcopy(helper),
+            "name": name,
+            "description": f"Everything about {name}.",
+            "system_prompt": f"You are {name}.",
+            "grants": {},
+            **over,
+        }
+    return raw

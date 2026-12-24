@@ -67,7 +67,7 @@
 <table>
   <tr><th>Agent</th><th>Team</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Cost</th></tr>
   {% for line in report.by_agent %}
-  <tr><td>{{ line.name }}</td><td>{{ line.team or no_team }}</td>{{ numbers(line.totals) }}</tr>
+  <tr><td>{{ line.name | agent_label }}</td><td>{{ line.team or no_team }}</td>{{ numbers(line.totals) }}</tr>
   {% else %}
   <tr><td colspan="8" class="muted">No usage this month.</td></tr>
   {% endfor %}

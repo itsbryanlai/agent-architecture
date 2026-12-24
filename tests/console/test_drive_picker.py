@@ -519,6 +519,54 @@ async def test_a_crafted_drive_id_is_refused_before_google_is_asked(method, path
     assert record.agent().grants.drive == []
 
 
+MANY_SHEETS = [f"drive-many-sheet-{i:04d}" for i in range(21)]
+
+
+@pytest.mark.parametrize(
+    ("step", "sheets", "why", "calls"),
+    [
+        ("save", [DRIVE_SHEET] * 2, "listed twice", []),
+        ("save", [DRIVE_SHEET] * 2000, "at most 20", []),
+        ("save", MANY_SHEETS, "at most 20", []),
+        ("tab page", MANY_SHEETS, "at most 20", []),
+        ("list", MANY_SHEETS, "at most 20", [("list_shared", "")]),
+    ],
+    ids=[
+        "twice",
+        "repeated-2000-times",
+        "too-many-saved",
+        "too-many-in-the-url",
+        "too-many-ticked",
+    ],
+)
+async def test_a_sheet_pick_that_is_repeated_or_too_large_reads_no_tabs(step, sheets, why, calls):
+    """Fails if a repeated or oversized Sheet pick reaches Google's tab reads, adds a grant,
+    or is refused without saying why."""
+    h, google = await picker_harness()
+    google.shared[tenant_email()] = [
+        DriveItem(sheet, sheet, f"https://drive.google.com/file/d/{sheet}", "sheet")
+        for sheet in MANY_SHEETS
+    ]
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        token = csrf_in((await c.get(VERSION + "/drive/pick")).text)
+        google.picker_calls.clear()
+        if step == "tab page":
+            query = "&".join(f"sheet={sheet}" for sheet in sheets)
+            resp = await c.get(f"{VERSION}/drive/pick/tabs?{query}")
+        elif step == "list":
+            resp = await post(c, VERSION + "/drive/pick/choose", token, pick=sheets)
+        else:
+            fields = {f"sheet_id_{i}": sheet for i, sheet in enumerate(sheets)}
+            resp = await post(c, VERSION + "/drive/pick/tabs", token, **fields)
+
+    assert resp.status_code == 409
+    assert why in resp.text
+    assert google.picker_calls == calls
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert record.agent().grants.drive == []
+
+
 async def test_two_people_adding_different_items_both_succeed():
     """Fails if a grant picked from an older page drops the one another person added since,
     or is refused because of it."""

@@ -112,6 +112,13 @@ that does not create deletes it in the same unit of work as the member change.
 ``creator_access_view`` reads the nightly verdicts the worker's check wrote
 (``creator_access``).
 
+Choosing is granting (D-60). ``choose_notion`` records the picks and adds the read grant of
+each chosen page in one unit of work, on the draft as it is now; ``remove_notion_grant`` takes
+a grant out and keeps the pick. A chosen database is a request list (``request_lists``):
+``use_request_list`` grants it once its columns are clear, ``add_list_columns`` adds the ones
+it lacks and ``create_request_list`` makes a new one. All three need the actor's own pick of
+the list or the page, because they show or change it with the workspace's connection.
+
 A refused action is not audited yet.
 
 Every change and its audit event are one unit of work (``unit_of_work.py``): one tenant
@@ -126,7 +133,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -160,6 +167,7 @@ from agentos.agent_store import (
     AgentStoreError,
     AgentVersionRecord,
     Replaces,
+    WaitingForApproval,
     draft_changed,
     version_changed,
 )
@@ -198,6 +206,8 @@ from agentos.config import (
     AgentsConfig,
     AgentVersion,
     ConfigError,
+    NotionDatabaseGrant,
+    NotionPageGrant,
     TenantsConfig,
     agent_definition,
     channel_audience_problems,
@@ -235,7 +245,7 @@ from agentos.connectors.google_iam import (
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import TOOLS, low_risk_actions
+from agentos.connectors.manifest import TOOLS, low_risk_actions, request_list_actions
 from agentos.connectors.notion import normalize_id
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, GOOGLE_USER, NOTION, TenantCredentials
@@ -283,6 +293,13 @@ from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
+from agentos.request_lists import (
+    Answers,
+    ListPlan,
+    RequestListRefused,
+    RequestLists,
+    clean_title,
+)
 from agentos.review_notices import ReviewNotices
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.slack_directory import (
@@ -577,6 +594,31 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     return ids_
 
 
+def _require_list_actions(actions: Sequence[str]) -> None:
+    if not set(actions) <= set(request_list_actions()):
+        raise RequestListRefused("Choose only actions that work on a list.")
+
+
+def _with_actions(agent: AgentVersion, actions: Sequence[str]) -> dict[str, Any]:
+    """The agent's definition with ``actions`` added to those it has. A version with no list
+    of its own (None) has the legacy actions, the ones for a request list included."""
+    if agent.actions is not None:
+        agent.actions = agent.actions | set(actions)
+    return agent_definition(agent)
+
+
+def _list_columns(grant: NotionDatabaseGrant) -> tuple:
+    """What a list grant points at, whatever its columns are called today."""
+    return (
+        grant.title_prop_id,
+        grant.status_prop_id,
+        grant.requested_by_prop_id,
+        grant.request_id_prop_id,
+        grant.assignee_prop_id,
+        sorted(grant.done_values),
+    )
+
+
 @dataclass(frozen=True)
 class DriveLocation:
     """Where the Drive picker is: a file or folder, or a shared drive's root (a drive is
@@ -626,6 +668,7 @@ class ControlPlane:
         knowledge: KnowledgeStore | None = None,
         knowledge_reads: KnowledgeReadStore | None = None,
         slack_directory: SlackDirectoryStore | None = None,
+        request_lists: RequestLists | None = None,
         console_url: str | None = None,
     ):
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
@@ -650,6 +693,8 @@ class ControlPlane:
         self._audit = audit
         self._tenants = as_source(tenants)
         self._grant_checker = grant_checker
+        # Request lists in Notion (D-60). None leaves them not set up on this console.
+        self._lists = request_lists
         # Tenant settings: None leaves the settings page's writes unconfigured.
         self._credentials = credentials
         self._tenant_store = tenant_store
@@ -1374,6 +1419,23 @@ class ControlPlane:
         request_id: str | None,
         base_sha256: str | None = None,
     ) -> AgentVersionRecord:
+        """``_change_draft_in`` as a unit of work of its own."""
+        async with self._uow.begin(tenant_id) as conn:
+            return await self._change_draft_in(
+                conn, tenant_id, actor, agent_id, version, change, request_id, base_sha256
+            )
+
+    async def _change_draft_in(
+        self,
+        conn: Any,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
+        request_id: str | None,
+        base_sha256: str | None = None,
+    ) -> AgentVersionRecord:
         """One change to the draft as it is under the store's lock, with its event. A repeat
         of a save that already landed writes nothing, so it records nothing."""
         before: list[AgentVersionRecord] = []
@@ -1382,25 +1444,24 @@ class ControlPlane:
             before.append(current)
             return change(current)
 
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.update_draft(
+        record = await self._agents.update_draft(
+            tenant_id,
+            agent_id,
+            version,
+            changed,
+            conn=conn,
+            changed_by=actor,
+            base_sha256=base_sha256,
+        )
+        if record not in before:
+            await self._record(
+                "agent_edit",
                 tenant_id,
-                agent_id,
-                version,
-                changed,
+                actor,
+                version=record,
+                request_id=request_id,
                 conn=conn,
-                changed_by=actor,
-                base_sha256=base_sha256,
             )
-            if record not in before:
-                await self._record(
-                    "agent_edit",
-                    tenant_id,
-                    actor,
-                    version=record,
-                    request_id=request_id,
-                    conn=conn,
-                )
         return record
 
     async def submit_version(
@@ -1707,7 +1768,8 @@ class ControlPlane:
         objects: list[PickedObject],
         request_id: str | None = None,
     ) -> None:
-        """Remember that the actor chose these objects from their own Notion for this agent.
+        """Remember that the actor chose these objects from their own Notion for this agent,
+        and grant nothing: ``choose_notion`` grants.
 
         ``objects`` must come from a listing made with the actor's own Notion token
         (``notion_picker``); the plane trusts its caller for that, as for the actor.
@@ -1719,24 +1781,285 @@ class ControlPlane:
         if not objects:
             return
         async with self._uow.begin(tenant_id) as conn:
-            await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
-            # A version that had gone stale is read again once one of its pages is chosen.
-            await self._agents.touch_open_versions(
-                tenant_id,
-                agent_id,
-                {normalize_id(o.id) for o in objects},
-                conn=conn,
-                changed_by=actor,
+            await self._pick_in(conn, tenant_id, actor, record, objects, request_id)
+
+    async def _pick_in(
+        self,
+        conn: Any,
+        tenant_id: str,
+        actor: str,
+        record: AgentVersionRecord,
+        objects: list[PickedObject],
+        request_id: str | None,
+    ) -> None:
+        agent_id = record.agent_id
+        await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
+        # A version that had gone stale is read again once one of its pages is chosen.
+        await self._agents.touch_open_versions(
+            tenant_id,
+            agent_id,
+            {normalize_id(o.id) for o in objects},
+            conn=conn,
+            changed_by=actor,
+        )
+        await self._record(
+            "grant_pick",
+            tenant_id,
+            actor,
+            version=record,
+            target=",".join(normalize_id(o.id) for o in objects)[:300],
+            request_id=request_id,
+            conn=conn,
+        )
+
+    async def _draft_to_change(
+        self, tenant_id: str, actor: Actor, agent_id: str, version: int
+    ) -> AgentVersionRecord:
+        """The draft, for an editor; refused before anything outside is read or written when
+        the version can no longer be changed."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if record.status == PENDING:
+            raise WaitingForApproval()
+        if record.status != DRAFT:
+            raise AgentStoreError("This version can't be changed. Start a new draft.")
+        return record
+
+    async def choose_notion(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        objects: list[PickedObject],
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Record the actor's picks and let the draft read each chosen page, together or not
+        at all. The grants are added to the draft as it is now, so two people choosing
+        different pages both succeed. A database is only picked here: ``use_request_list``
+        grants it. ``objects`` must come from the actor's own listing, as for
+        ``record_grant_picks``."""
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        if not objects:
+            return record
+
+        def with_pages(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            granted = _all_grant_ids(agent)
+            for obj in objects:
+                if obj.kind == "page" and normalize_id(obj.id) not in granted:
+                    name = obj.title.strip() or "Untitled page"
+                    agent.grants.notion_pages.append(NotionPageGrant(obj.id, name))
+                    granted[normalize_id(obj.id)] = name
+            return agent_definition(agent)
+
+        async with self._uow.begin(tenant_id) as conn:
+            await self._pick_in(conn, tenant_id, actor, record, objects, request_id)
+            if not any(obj.kind == "page" for obj in objects):
+                return record
+            return await self._change_draft_in(
+                conn, tenant_id, actor, agent_id, version, with_pages, request_id
             )
+
+    async def remove_notion_grant(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        notion_id: str,
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Take one Notion page or list out of the draft as it is now. The pick stays, so
+        it is known who chose it. Removing what is not granted changes nothing."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        gone = normalize_id(notion_id)
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            grants = agent.grants
+            grants.notion_pages = [g for g in grants.notion_pages if normalize_id(g.id) != gone]
+            grants.notion_databases = [
+                g for g in grants.notion_databases if normalize_id(g.id) != gone
+            ]
+            return agent_definition(agent)
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
+
+    # --- request lists -------------------------------------------------------
+
+    def _request_lists(self) -> RequestLists:
+        if self._lists is None:
+            raise ConfigError("Notion lists cannot be set up on this console")
+        return self._lists
+
+    async def _require_own_pick(
+        self, tenant_id: str, actor: Actor, agent_id: str, notion_id: str, kind: str
+    ) -> None:
+        """The actor chose this object from their own Notion for this agent. The workspace's
+        connection may see more than they do, so nothing is shown or changed without it."""
+        who = await self._principal(tenant_id, actor)
+        pick = (await self._picks.for_agent(tenant_id, agent_id)).get(normalize_id(notion_id))
+        if pick is None or not pick.chosen_by(who.user_id) or pick.kind != kind:
+            noun = "list" if kind == "database" else "page"
+            raise GrantNotPicked(
+                f"Choose this {noun} from your own Notion first: use 'Choose from Notion' on "
+                "the version page."
+            )
+
+    async def plan_request_list(
+        self,
+        tenant_id: str,
+        actor: Actor,
+        agent_id: str,
+        version: int,
+        database: str,
+        answers: Answers | None = None,
+    ) -> ListPlan:
+        """What each column of a chosen list would be used for, what is missing and what has
+        to be asked. Reads only."""
+        lists = self._request_lists()
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        plan, _ = await lists.plan(tenant_id, database, answers)
+        return replace(plan, in_use=normalize_id(database) in _all_grant_ids(record.agent()))
+
+    async def use_request_list(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        database: str,
+        answers: Answers | None = None,
+        request_id: str | None = None,
+        actions: Sequence[str] = (),
+        made: bool = False,
+    ) -> ListPlan:
+        """Let the draft use a chosen list, when its columns are clear, and add ``actions``
+        (only ones that work on a list) to those it has, in the same change. Otherwise nothing
+        is written and the plan says what is missing or has to be asked.
+
+        A list the draft already uses keeps its columns: someone set it so. Without
+        ``answers`` it only gets the actions; answers that say otherwise are refused."""
+        lists = self._request_lists()
+        _require_list_actions(actions)
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        # One form can choose several things: each list is an edit, and an event, of its own.
+        nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
+        in_use = _all_grant_ids(record.agent()).get(normalize_id(database))
+        if in_use is not None and not answers and not made:
+
+            def with_actions(current: AgentVersionRecord) -> dict[str, Any]:
+                agent = current.agent()
+                if normalize_id(database) not in _all_grant_ids(agent):
+                    raise RequestListRefused(
+                        "This list was just removed from the draft. Choose it again."
+                    )
+                return _with_actions(agent, actions)
+
+            await self._change_draft(tenant_id, actor, agent_id, version, with_actions, nonce)
+            return ListPlan(database, in_use, in_use=True)
+        plan, grant = await lists.plan(tenant_id, database, answers, made)
+        if grant is None:
+            return plan
+
+        def with_list(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            for held in agent.grants.notion_databases:
+                if normalize_id(held.id) == normalize_id(grant.id):
+                    if _list_columns(held) != _list_columns(grant):
+                        raise RequestListRefused(
+                            "This agent already uses this list with other columns. Remove it "
+                            "from the draft first, then choose it again."
+                        )
+                    break
+            else:
+                agent.grants.notion_databases.append(grant)
+            return _with_actions(agent, actions)
+
+        await self._change_draft(tenant_id, actor, agent_id, version, with_list, nonce)
+        return replace(plan, in_use=True)
+
+    async def add_list_columns(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        database: str,
+        columns: list[str],
+        answers: Answers | None = None,
+    ) -> Answers:
+        """Add the columns a chosen list lacks. ``columns`` are the names the person said yes
+        to; without them it is refused and nothing is added. Safe to repeat. Returns the
+        answers to go on with: a new column answers what it was added for."""
+        lists = self._request_lists()
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        settled, added = await lists.add_columns(tenant_id, database, columns, answers)
+        if not added:
+            return settled
+        async with self._uow.begin(tenant_id) as conn:
             await self._record(
-                "grant_pick",
+                "connector",
                 tenant_id,
                 actor,
                 version=record,
-                target=",".join(normalize_id(o.id) for o in objects)[:300],
-                request_id=request_id,
+                tool="add_list_columns",
+                target=normalize_id(database),
+                request_id=ids.list_columns_nonce(normalize_id(database), list(added)),
                 conn=conn,
             )
+        return settled
+
+    async def create_request_list(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        page: str,
+        title: str,
+        request_id: str | None = None,
+        actions: Sequence[str] = (),
+    ) -> ListPlan:
+        """Make a request list under a page the actor chose, and let the draft use it. A
+        repeat, or a retry after a crash, finds the list already made and finishes with it."""
+        lists = self._request_lists()
+        title = clean_title(title)
+        _require_list_actions(actions)
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, page, "page")
+        database = await lists.create(tenant_id, agent_id, normalize_id(page), title)
+        async with self._uow.begin(tenant_id) as conn:
+            # The new list sits under a page the actor chose, so it is their pick too.
+            nonce = ids.request_list_nonce(normalize_id(database))
+            picked = [PickedObject(database, "database", title)]
+            await self._pick_in(conn, tenant_id, actor, record, picked, nonce)
+            await self._record(
+                "connector",
+                tenant_id,
+                actor,
+                version=record,
+                tool="create_request_list",
+                target=normalize_id(database),
+                request_id=nonce,
+                conn=conn,
+            )
+        return await self.use_request_list(
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            database,
+            request_id=request_id,
+            actions=actions,
+            made=True,
+        )
 
     async def withdraw_version(
         self,

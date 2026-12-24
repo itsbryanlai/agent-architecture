@@ -7,6 +7,8 @@ import pytest
 from notion_client.errors import APIResponseError, RequestTimeoutError
 
 from agentos.connectors.notion import RealNotionAPI
+from agentos.request_lists import RequestListRefused, RequestLists
+from agentos.stores import InMemoryExternalWriteStore
 
 DB = "11111111-2222-3333-4444-555555555555"
 PAGE = {"object": "page", "id": "page-1", "url": "https://www.notion.so/page1", "properties": {}}
@@ -186,3 +188,80 @@ async def test_create_comment_sends_the_mention_as_a_user_object(mention):
         assert sent["rich_text"][1]["text"]["content"] == " Any update?"
     else:
         assert sent["rich_text"] == [{"type": "text", "text": {"content": "Any update?"}}]
+
+
+async def test_the_schema_writes_send_notions_shape_and_only_they_use_the_newer_version():
+    """Fails if a new list or an added column is not sent as Notion takes it, or the newer API
+    version reaches a call that was built for the older one."""
+    api, requests = api_with(lambda request: httpx.Response(200, json={"id": "db-new"}))
+    people = {"Requested by": {"people": {}}}
+
+    made = await api.create_database("page-1", "IT requests", "kept by the app", people)
+    await api.add_properties(DB, people)
+    await api.retrieve_page("page-1")
+
+    sent = {(r.method, r.url.path): r for r in requests}
+    create = sent["POST", "/v1/databases"]
+    update = sent["PATCH", "/v1/data_sources/ds-1"]
+    assert made == "db-new"
+    assert json.loads(create.content) == {
+        "parent": {"type": "page_id", "page_id": "page-1"},
+        "title": [{"type": "text", "text": {"content": "IT requests"}}],
+        "description": [{"type": "text", "text": {"content": "kept by the app"}}],
+        "initial_data_source": {"properties": people},
+    }
+    assert json.loads(update.content) == {"properties": people}
+    versions = {key: r.headers["notion-version"] for key, r in sent.items()}
+    assert versions == {
+        ("POST", "/v1/databases"): "2026-03-11",
+        ("GET", f"/v1/databases/{DB}"): "2025-09-03",
+        ("PATCH", "/v1/data_sources/ds-1"): "2026-03-11",
+        ("GET", "/v1/pages/page-1"): "2025-09-03",
+    }
+
+
+async def test_the_finished_options_are_those_of_notions_complete_group():
+    """Fails if the options of the Complete group are not told apart from the others."""
+    status = {
+        "options": [{"id": "1", "name": "New"}, {"id": "2", "name": "Fixed"}],
+        "groups": [
+            {"name": "To-do", "option_ids": ["1"]},
+            {"name": "Complete", "option_ids": ["2"]},
+        ],
+    }
+    source = {"properties": {"Stage": {"id": "s", "type": "status", "status": status}}}
+    api, _ = api_with(lambda request: httpx.Response(200, json=source))
+
+    schema = await api.retrieve_schema(DB)
+
+    assert (schema["Stage"]["options"], schema["Stage"]["complete"]) == (
+        ["New", "Fixed"],
+        ["Fixed"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "next_step"),
+    [
+        (403, "restricted_resource", "Ask an admin to allow the connection to insert"),
+        (404, "object_not_found", "add the app"),
+    ],
+    ids=["may not add content", "page not shared"],
+)
+async def test_a_refused_new_list_says_what_to_do_and_is_sent_once(status, code, next_step):
+    """Fails if Notion's 403 or 404 for a new list reaches the person as an API error, as the
+    other's advice, or makes the app send it again."""
+    requests: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json=error_body(code, "refused"))
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
+    api = RealNotionAPI("test-token", http_client=http)
+    lists = RequestLists(lambda tenant_id: api, InMemoryExternalWriteStore(), look_interval=0)
+
+    with pytest.raises(RequestListRefused, match=next_step):
+        await lists.create("acme", "it-helper", "page-1", "IT requests")
+
+    assert [(r.method, r.url.path) for r in requests] == [("POST", "/v1/databases")]

@@ -2646,6 +2646,8 @@ class FakeGoogleAccounts:
         self.created: list[str] = []
         self.create_calls: list[str] = []
         self.delete_calls: list[str] = []
+        # The picker's reads, in order: the method and the folder or Sheet it asked for.
+        self.picker_calls: list[tuple[str, str]] = []
         # The (email, refresh token) of every revoke of an agent user's sign-in (D-53).
         self.revoke_calls: list[tuple[str, str]] = []
         self._fail_after_write = {
@@ -2838,6 +2840,7 @@ class FakeGoogleAccounts:
             await hangs.pop(0).wait()
 
     async def list_shared(self, email: str) -> DriveListing:
+        self.picker_calls.append(("list_shared", ""))
         if self._list_error is not None:
             error, self._list_error = self._list_error, None
             raise error
@@ -3161,6 +3164,7 @@ class FakeGoogleAccounts:
         return sheet_tab_from_grid(state["sheet_id"], grid, header_only, header_at, date_cells)
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
+        self.picker_calls.append(("list_sheet_tabs", file_id))
         if file_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         if file_id not in self.drive_files:

@@ -429,7 +429,8 @@ class RequestLists:
             claim = await self._writes.claim(tenant_id, key, COLUMNS_LEASE_SECONDS)
             if claim.status != "claimed":
                 raise RequestListRefused(
-                    "Columns are being added to this list. Wait two minutes, then try again."
+                    "Columns are being added to this list now, which usually takes a few seconds. "
+                    "Try again in a moment to see them."
                 )
             try:
                 done = await self._add(api, database, confirmed, answers)

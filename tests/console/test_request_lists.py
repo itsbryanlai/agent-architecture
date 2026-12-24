@@ -448,7 +448,7 @@ async def test_a_slow_attempt_that_lost_its_turn_makes_no_second_list(h):
     h.notion.refuse_schema_writes(None)
     hang = h.notion.hang_next_read("list_child_blocks")
     slow = asyncio.create_task(tools(h).create_request_list(*AGENT, PAGE, "IT requests"))
-    await hang.reached.wait()
+    await asyncio.wait_for(hang.reached.wait(), 5)  # it never looks: fail, do not hang
     h.clock.advance(minutes=2)
     h.notion.delay_visibility(20)
     made = await tools(h).create_request_list(*AGENT, PAGE, "IT requests")
@@ -518,6 +518,7 @@ async def test_a_retry_after_a_crash_finishes_with_the_list_already_made(h, monk
         (ADMIN2, "draft", GrantNotPicked),
         (OTHER, "draft", Forbidden),
         (OWNER, "submitted", WaitingForApproval),
+        (OWNER, "an action for files", RequestListRefused),
     ],
     ids=[
         "who chose it",
@@ -526,12 +527,14 @@ async def test_a_retry_after_a_crash_finishes_with_the_list_already_made(h, monk
         "an admin who did not choose it",
         "not an editor",
         "waiting for approval",
+        "an action that is not for a list",
     ],
 )
 async def test_only_an_editor_who_chose_the_content_may_use_it(h, actor, case, refusal):
     """Fails if someone reads or changes a list, or makes one under a page, that they did not
     choose from their own Notion for a draft they may edit, or if one who did is refused
-    because someone else chose it too."""
+    because someone else chose it too. Fails too if a wrong action is refused only after the
+    list was made."""
     content = [PickedObject(LIST, "database", "Requests")]
     await chosen_parent(h)
     await tools(h).choose_content(*AGENT, content)
@@ -548,6 +551,12 @@ async def test_only_an_editor_who_chose_the_content_may_use_it(h, actor, case, r
         lambda t: t.use_request_list(*AGENT, LIST),
         lambda t: t.create_request_list(*AGENT, PAGE, "IT requests"),
     ]
+    if case == "an action for files":
+        wrong = {"actions": ["comment_on_file"]}
+        calls = [
+            lambda t: t.use_request_list(*AGENT, LIST, **wrong),
+            lambda t: t.create_request_list(*AGENT, PAGE, "IT requests", **wrong),
+        ]
     before = await h.notion.retrieve_schema(LIST)
 
     for call in calls:
@@ -635,6 +644,36 @@ async def test_a_ticked_list_asks_what_it_must_and_then_shows_its_mapping_in_wor
         page = visible(await client.get(VERSION))
 
     assert "Stage: finished when Fixed Who asked: Requested by Who does the work: Ana" in page
+
+
+@pytest.mark.parametrize(
+    ("ticked", "says", "actions"),
+    [
+        (["create_item"], "The actions you ticked were added.", {"my_items", "create_item"}),
+        ([], "Nothing changed.", {"my_items"}),
+    ],
+    ids=["another action", "nothing new"],
+)
+async def test_choosing_a_list_the_draft_has_adds_the_ticked_actions(h, ticked, says, actions):
+    """Fails if the page says something was added that was not, or the ticked actions of a list
+    already in the draft are dropped or lead to its questions again."""
+    two = {"Task": TITLE, "Status": STATUS, "Ana": PEOPLE, "Bo": PEOPLE, "Agent_request_ID": TEXT}
+    h.notion.set_schema(LIST, schema(**two))
+    await tools(h).choose_content(*AGENT, [PickedObject(LIST, "database", "Requests")])
+    answers = {"requested_by": "Ana", "assignee": "Bo"}
+    await h.plane.set_draft_actions(
+        TENANT, OWNER, *AGENT, ["my_items"], base_sha256=(await draft(h)).base_sha256
+    )
+    await tools(h).use_request_list(*AGENT, LIST, answers)
+    held = await grants(h)
+    client = await h.signed_in(OWNER)
+    async with using(client):
+        token = await at_the_listing(client)
+        form = {"pick_1": "yes", "list_actions": "yes", "action": ticked}
+        done = await post(client, f"{VERSION}/pick/choose", token, **form)
+        assert says in visible(await client.get(done.headers["location"]))
+
+    assert (await grants(h), (await draft(h)).agent().actions) == (held, actions)
 
 
 async def test_a_list_made_from_the_console_is_in_the_draft(h):

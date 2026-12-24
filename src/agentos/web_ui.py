@@ -163,6 +163,8 @@ NOTICES = {
     "rejected": "Rejected; the version is a draft again.",
     "published": "Published.",
     "picked": "Added to this draft.",
+    "actions-added": "This draft already had what you chose. The actions you ticked were added.",
+    "already-there": "This draft already has what you chose. Nothing changed.",
     "list-created": "Your request list is in Notion, and this draft uses it.",
     "grant-removed": "Removed from this draft. Nothing changed in Notion.",
     "consent-revoked": "Your Notion sign-in is no longer kept. The nightly check will show "
@@ -1616,11 +1618,12 @@ class WebUI:
         version: int,
         waiting: list[str],
         actions: list[str] | None,
+        done: str = "picked",
     ) -> str:
         """Where to go on: the lists still to set up, with the actions ticked for them, or the
-        version when there are none."""
+        version, saying what was ``done``, when there are none."""
         if not waiting:
-            return self.version_url(ctx, agent_id, version, "picked")
+            return self.version_url(ctx, agent_id, version, done)
         ticked = {} if actions is None else {"actions": ",".join(actions)}
         query = urlencode({"list": ",".join(waiting), **ticked})
         return f"{self.version_url(ctx, agent_id, version)}/pick?{query}"
@@ -1671,11 +1674,15 @@ class WebUI:
                 request, ctx, agent_id, version, 422, "Tick at least one page or list."
             )
         tools, form, actions = self.tools(ctx), _form_request_id(ctx), _list_actions(request, ctx)
+        before = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         record = await tools.choose_content(agent_id, version, chosen, form)
         held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
-        lists = [o.id for o in chosen if o.kind == "database" and normalize_id(o.id) not in held]
+        databases = [o.id for o in chosen if o.kind == "database"]
+        # A list the draft has only gets the ticked actions, which reads nothing from Notion.
+        known = [d for d in databases if normalize_id(d) in held]
+        lists = [d for d in databases if normalize_id(d) not in held]
         waiting = []
-        for database in lists[:LISTS_AT_ONCE]:
+        for database in known + lists[:LISTS_AT_ONCE]:
             try:
                 plan = await tools.use_request_list(
                     agent_id, version, database, request_id=form, actions=actions or ()
@@ -1686,9 +1693,15 @@ class WebUI:
             if not plan.in_use:
                 waiting.append(database)
         waiting += lists[LISTS_AT_ONCE:]
+        done = "picked"
         if not waiting:
             self.drop_listing(request, ctx, agent_id, version)
-        return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions))
+            after = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if after.definition == before.definition:
+                done = "already-there"
+            elif after.agent().grants == before.agent().grants:
+                done = "actions-added"
+        return _redirect(self.lists_url(ctx, agent_id, version, waiting, actions, done))
 
     async def pick_list(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """One list's form: the answers, or the yes to its missing columns."""

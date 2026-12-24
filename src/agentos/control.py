@@ -564,6 +564,19 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     return ids_
 
 
+def _require_list_actions(actions: Sequence[str]) -> None:
+    if not set(actions) <= set(request_list_actions()):
+        raise RequestListRefused("Choose only actions that work on a list.")
+
+
+def _with_actions(agent: AgentVersion, actions: Sequence[str]) -> dict[str, Any]:
+    """The agent's definition with ``actions`` added to those it has. A version with no list
+    of its own (None) has the legacy actions, the ones for a request list included."""
+    if agent.actions is not None:
+        agent.actions = agent.actions | set(actions)
+    return agent_definition(agent)
+
+
 def _list_columns(grant: NotionDatabaseGrant) -> tuple:
     """What a list grant points at, whatever its columns are called today."""
     return (
@@ -1874,12 +1887,27 @@ class ControlPlane:
         (only ones that work on a list) to those it has, in the same change. Otherwise nothing
         is written and the plan says what is missing or has to be asked.
 
-        A list the draft already uses with other columns is not changed: someone set it so."""
+        A list the draft already uses keeps its columns: someone set it so. Without
+        ``answers`` it only gets the actions; answers that say otherwise are refused."""
         lists = self._request_lists()
-        if not set(actions) <= set(request_list_actions()):
-            raise RequestListRefused("Choose only actions that work on a list.")
-        await self._draft_to_change(tenant_id, actor, agent_id, version)
+        _require_list_actions(actions)
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
         await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        # One form can choose several things: each list is an edit, and an event, of its own.
+        nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
+        in_use = _all_grant_ids(record.agent()).get(normalize_id(database))
+        if in_use is not None and not answers and not made:
+
+            def with_actions(current: AgentVersionRecord) -> dict[str, Any]:
+                agent = current.agent()
+                if normalize_id(database) not in _all_grant_ids(agent):
+                    raise RequestListRefused(
+                        "This list was just removed from the draft. Choose it again."
+                    )
+                return _with_actions(agent, actions)
+
+            await self._change_draft(tenant_id, actor, agent_id, version, with_actions, nonce)
+            return ListPlan(database, in_use, in_use=True)
         plan, grant = await lists.plan(tenant_id, database, answers, made)
         if grant is None:
             return plan
@@ -1896,13 +1924,8 @@ class ControlPlane:
                     break
             else:
                 agent.grants.notion_databases.append(grant)
-            # A version with no list of its own (None) has the legacy actions, these included.
-            if agent.actions is not None:
-                agent.actions = agent.actions | set(actions)
-            return agent_definition(agent)
+            return _with_actions(agent, actions)
 
-        # One form can choose several things: each list is an edit, and an event, of its own.
-        nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
         await self._change_draft(tenant_id, actor, agent_id, version, with_list, nonce)
         return replace(plan, in_use=True)
 
@@ -1953,6 +1976,7 @@ class ControlPlane:
         repeat, or a retry after a crash, finds the list already made and finishes with it."""
         lists = self._request_lists()
         title = clean_title(title)
+        _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
         await self._require_own_pick(tenant_id, actor, agent_id, page, "page")
         database = await lists.create(tenant_id, agent_id, normalize_id(page), title)

@@ -15,7 +15,7 @@ import pytest
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_health import AVAILABLE, UNAVAILABLE, AgentHealth
 from agentos.audit import canonical_sha256
-from agentos.config import parse_agent
+from agentos.config import ASSISTANT_ID, parse_agent
 from agentos.feedback import AnswerFeedback
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
@@ -23,6 +23,7 @@ from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.web_ui import SKELETON, definition_text, parse_definition
 from tests.conftest import DB_ID, GLOBEX, TEAM, TENANT, default_schema
 from tests.helpers.agents import helper_block
+from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
     CONSOLE_URL,
@@ -733,6 +734,27 @@ async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
     assert f"<td>{ROOT}</td>" in page and f"<td>{OWNER}</td>" in page
     assert "user:" + ROOT in page
     assert helper_block()["system_prompt"] not in page
+
+
+@pytest.mark.parametrize("page", ["usage", "audit"])
+async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, page):
+    """Fails if the usage or audit page shows the built-in assistant's reserved ID."""
+    await h.usage.record(usage_row("chose", agent=ASSISTANT_ID, at=h.clock()))
+    await h.audit.record(
+        AuditEvent(
+            tenant_id=TENANT,
+            event_key="k1",
+            kind="notice",
+            agent_id=ASSISTANT_ID,
+            agent_version=1,
+            requester_user_id=OWNER,
+            identity=f"user:{OWNER}",
+        )
+    )
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        shown = strip((await c.get(f"{UI}/{page}")).text)
+    assert "<td>Assistant" in shown and f"<td>{ASSISTANT_ID}" not in shown
 
 
 async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_checked(h):

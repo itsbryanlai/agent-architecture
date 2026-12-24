@@ -18,9 +18,9 @@
     <td>{{ e.outcome }}</td>
     <td>{{ identified(e.requester_user_id, ctx.names) }}</td>
     <td>{{ e.identity }}</td>
-    <td>{% if e.agent_id %}{{ e.agent_id }}{% if e.agent_version is not none %} v{{ e.agent_version }}{% endif %}{% endif %}</td>
+    <td>{% if e.agent_id %}{{ e.agent_id | agent_label }}{% if e.agent_version is not none %} v{{ e.agent_version }}{% endif %}{% endif %}</td>
     <td>{{ identified(e.approver_user_id, ctx.names) }}</td>
-    <td>{{ e.tool or "" }} {{ e.target or "" }}</td>
+    <td>{{ e.tool or "" }} {{ e.target | agent_label if e.target else "" }}</td>
     <td>{% if e.input_sha256 %}<code title="{{ e.input_sha256 }}">{{ e.input_sha256[:12] }}</code>{% endif %}</td>
     <td>{% if e.output_sha256 %}<code title="{{ e.output_sha256 }}">{{ e.output_sha256[:12] }}</code>{% endif %}</td>
   </tr>

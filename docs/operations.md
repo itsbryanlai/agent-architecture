@@ -598,7 +598,12 @@ two-column table (column, value) with the Sheet's name, link and tab; Edit shows
 one input per column (empty for a cell the row left out), may clear a cell, and
 needs a fresh approval. Cells land exactly as approved: text stays text — a
 cell like `=1+1` is never turned into a formula — and a number the model gave
-stays a number. The model sees the granted sheets and their columns in the
+stays a number. One exception: in a column that holds dates (its last non-empty
+cell is a number formatted as a date, not a time or date-time), a date written
+as `YYYY-MM-DD` lands as a real date in that column's format, so sorting and
+date filters work; any other date form stays text, and so does everything in a
+column with no real date yet. A `YYYY-MM-DD` date stored as text below the real
+ones does not change that. The model sees the granted sheets and their columns in the
 tool's description, and a row may only use those columns; a name two granted
 sheets share is refused, and the model must use the sheet's ID. Just before the
 write the header is read again (the granted tab alone): if it changed since

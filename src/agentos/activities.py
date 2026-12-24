@@ -70,7 +70,7 @@ from typing import NoReturn, TypeVar, cast
 
 from slack_sdk.errors import SlackApiError
 from temporalio import activity
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, ApplicationErrorCategory
 
 from agentos import ids, task_notices
 from agentos.agent_health import (
@@ -3655,6 +3655,9 @@ class AgentActivities:
             assignee = await connector.assignee_user_id(page_id)
         except ConnectorError as err:
             raise _non_retryable(err) from err
+        except Exception as err:
+            await self._note_connector_error(ctx.tenant_id, NOTION, err)
+            raise
         runtime = self._runtime(ctx.tenant_id)
         name, notion_id, slack_id = "", "", ""
         if assignee:
@@ -3821,7 +3824,12 @@ class AgentActivities:
                 # The connection is lost, not the item: a reconnect brings it back, so the
                 # poll fails retryably and the watch goes on. Only our own words are raised.
                 await self._note_connector_error(tenant_id, NOTION, err)
-                raise ApplicationError(cause_text(NOTION, cause), type="ConnectorBroken") from None
+                # BENIGN: an expected refusal, so the SDK logs no traceback per attempt.
+                raise ApplicationError(
+                    cause_text(NOTION, cause),
+                    type="ConnectorBroken",
+                    category=ApplicationErrorCategory.BENIGN,
+                ) from None
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)

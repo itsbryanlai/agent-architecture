@@ -1473,16 +1473,35 @@ async def test_read_doc_parses_marker_styles_horizontal_lines_and_tables(deploym
 
 @pytest.mark.parametrize(
     "case",
-    ["writes", "insert-only", "normalize", "two edits", "status mismatch", "reason-only mismatch"],
-    ids=["writes", "insert-only", "normalize", "two-edits", "status-mismatch", "reason-only"],
+    [
+        "writes",
+        "insert-only",
+        "normalize",
+        "two edits",
+        "status mismatch",
+        "reason-only mismatch",
+        "message mismatch",
+        "unrelated 400",
+    ],
+    ids=[
+        "writes",
+        "insert-only",
+        "normalize",
+        "two-edits",
+        "status-mismatch",
+        "reason-only",
+        "message-only",
+        "unrelated-400",
+    ],
 )
 async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deployment_key, case):
     """Fails if the section replace is not one Docs batchUpdate carrying writeControl with the
     read revision and the tenant's token, inserting the new text first then deleting the
     shifted old range for each edit in the order given (insert-only when nothing is deleted,
     NORMAL_TEXT style, bullets, bold and underline cleared over the inserted range for an
-    empty part), or a 400 failedPrecondition — by
-    status or by reason alone — is not a revision_mismatch GoogleError (D-50)."""
+    empty part), a 400 saying the revision moved — by
+    status, reason or message alone — is not a revision_mismatch GoogleError, or another 400
+    is (D-50)."""
     plans = {
         # A part: inserted text has bold and underline switched off, paragraph style kept.
         "writes": [DocEdit(7, "new line\n", 16, 25, 7, 16)],
@@ -1491,6 +1510,8 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
         "normalize": [DocEdit(7, "new line\n", 0, 0, 7, 16, True)],
         "status mismatch": [DocEdit(7, "new line\n", 16, 25)],
         "reason-only mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        "message mismatch": [DocEdit(7, "new line\n", 16, 25)],
+        "unrelated 400": [DocEdit(7, "new line\n", 16, 25)],
         # A part after a table cell edit, last in the Doc first (a cell's text is replaced in
         # place: insert, then delete the shifted range).
         "two edits": [DocEdit(40, "Done.\n", 46, 52), DocEdit(20, "Pencils", 27, 31)],
@@ -1533,7 +1554,16 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
             },
         ],
     }
-    mismatch = case in ("status mismatch", "reason-only mismatch")
+    refused = {
+        "status mismatch": "revision_mismatch",
+        "reason-only mismatch": "revision_mismatch",
+        "message mismatch": "revision_mismatch",
+        "unrelated 400": "refused",
+    }.get(case)
+    messages = {
+        "message mismatch": "The required revision ID 'rev-1' does not match the latest revision.",
+        "unrelated 400": "Invalid requests[0].insertText: Index 7 must be less than the end.",
+    }
 
     def handler(request):
         minted = _mint(request)
@@ -1555,14 +1585,17 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
                 return reply(
                     request, 400, {"error": {"errors": [{"reason": "failedPrecondition"}]}}
                 )
+            if case in messages:
+                error = {"status": "INVALID_ARGUMENT", "message": messages[case]}
+                return reply(request, 400, {"error": error})
             return reply(request, 200, {"documentId": "f1", "replies": [{}, {}]})
         return reply(request, 404, {})
 
     client, sent = client_with(handler, deployment_key)
-    if mismatch:
+    if refused:
         with pytest.raises(GoogleError) as err:
             await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case])
-        assert err.value.code == "revision_mismatch"
+        assert err.value.code == refused
     else:
         assert await client.replace_doc_section(EMAIL, "f1", "rev-1", plans[case]) == "f1"
 
@@ -1572,7 +1605,7 @@ async def test_replace_sends_one_batchupdate_locked_to_the_read_revision(deploym
     assert post.headers["Authorization"] == "Bearer tenant-token"
     body = json.loads(post.body)
     assert body["writeControl"] == {"requiredRevisionId": "rev-1"}
-    if not mismatch:
+    if not refused:
         assert body["requests"] == expected_requests[case]
 
 

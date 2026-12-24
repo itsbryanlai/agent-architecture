@@ -196,14 +196,14 @@ def test_the_classifier_sorts_each_connector_error_into_its_cause(connector, err
 
 
 @pytest.mark.parametrize(
-    "case", ["real_activity", "watch_poll", "second_failure", "recovery", "transient"]
+    "case", ["real_activity", "watch_poll", "nudge", "second_failure", "recovery", "transient"]
 )
 async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(case):
     """Fails if a repeated failure or a transient error records a second transition, or a
     recovery is not audited and told, or a break tells the admins more than once."""
     w = admin_world()
     lost = api_error("unauthorized", 401)
-    if case in ("real_activity", "watch_poll"):
+    if case in ("real_activity", "watch_poll", "nudge"):
         # A real activity meets the lost token: the activity itself marks the break.
         agents = w.cfg
         acts = AgentActivities(
@@ -224,6 +224,10 @@ async def test_a_transition_records_once_audits_once_and_tells_the_admins_once(c
             await acts.run_read_tool(
                 ctx(), "conv", ToolCall("call-1", "search_items", {"query": "monitor"}), 1
             )
+        elif case == "nudge":  # the follow-up button meets the lost token first
+            w.notion.fail_retrieves(lost)
+            with pytest.raises(APIResponseError):
+                await acts.prepare_nudge(spec(), "task-1", "a" * 32, "task-1-nudge")
         else:  # two polls of a watched item: each fails retryably, so the watch goes on
             w.notion.fail_retrieves(lost)
             for _ in range(2):

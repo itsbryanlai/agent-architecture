@@ -50,6 +50,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -1747,7 +1748,7 @@ class RealGoogleAccounts:
                 # no paragraph to inherit from, so its range is also normalised to NORMAL_TEXT
                 # with its bullets cleared. The writeControl locks the
                 # batchUpdate to the read revision: a Doc that moved answers 400
-                # FAILED_PRECONDITION and nothing is written. A suggestion (D-54) sends the
+                # (``_is_revision_mismatch``) and nothing is written. A suggestion (D-54) sends the
                 # same requests with ``writeMode: SUGGEST``.
                 requests: list[dict] = []
                 for edit in edits:
@@ -1809,6 +1810,16 @@ class RealGoogleAccounts:
                         "The document changed since this write was drafted.",
                         status=400,
                     )
+                if response.status_code == 400:
+                    # Never Google's message: it can quote the document. The account's local
+                    # part names the tenant's service account.
+                    log.warning(
+                        "google docs write refused account=%s status=%s google_status=%s reason=%s",
+                        email.partition("@")[0],
+                        response.status_code,
+                        _error_field(response, "status"),
+                        _drive_reason(response),
+                    )
                 self._check_drive(response)
                 return _json_object(response)
             finally:
@@ -1846,15 +1857,27 @@ def _suggestion_ids(body: dict) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _is_revision_mismatch(response: requests.Response) -> bool:
-    """A Docs batchUpdate 400 whose body says the required revision no longer holds
-    (``FAILED_PRECONDITION`` / ``failedPrecondition``), as Google answers a moved Doc."""
+_REVISION_MOVED = re.compile(r"does\s+not\s+match\s+the\s+latest\s+revision", re.IGNORECASE)
+
+
+def _error_field(response: requests.Response, field: str) -> str | None:
+    """A string field of an error body's ``error`` object, or None."""
     try:
-        if response.json()["error"]["status"] == "FAILED_PRECONDITION":
-            return True
+        value = response.json()["error"][field]
     except (ValueError, KeyError, TypeError):
-        pass
-    return _drive_reason(response) == "failedPrecondition"
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _is_revision_mismatch(response: requests.Response) -> bool:
+    """A Docs batchUpdate 400 whose body says the required revision no longer holds, as Google
+    answers a moved Doc: ``FAILED_PRECONDITION`` / ``failedPrecondition``, or a message saying
+    the revision does not match the latest one."""
+    return (
+        _error_field(response, "status") == "FAILED_PRECONDITION"
+        or _drive_reason(response) == "failedPrecondition"
+        or _REVISION_MOVED.search(_error_field(response, "message") or "") is not None
+    )
 
 
 def _structural_text(content: list) -> str:

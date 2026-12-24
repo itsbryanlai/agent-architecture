@@ -118,7 +118,10 @@ SECTION_SHAPE_CHANGED_TEXT = (
 )
 # The refusal when the Doc moved since the read revision and the section's text is not the
 # approved text: nothing is written, the requester is told to draft again (D-50).
-DOC_MOVED_TEXT = "The document changed since you approved; I'll draft it again"
+DOC_MOVED_TEXT = (
+    "The document changed since you approved, so nothing was written. "
+    "Ask me again and I'll draft it from the current text."
+)
 # The refusal when the section already reads as approved, so a suggestion would change nothing (D-54).
 NOTHING_TO_SUGGEST_TEXT = "The section already reads that, so there is nothing to suggest"
 # The refusal when the granted section already holds a suggestion nobody has accepted or

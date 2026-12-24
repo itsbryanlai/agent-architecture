@@ -38,6 +38,8 @@ from tests.helpers.drive import (
     DRIVE_SECTION,
     SECTION_HEADING,
     add_section_doc,
+    drive_account_email,
+    grant_section,
     section_grant_block,
 )
 
@@ -59,22 +61,12 @@ def thread_posts(h, needle: str):
     return [p for p in h.slack.posts() if p["thread_ts"] and needle in p["text"]]
 
 
-async def grant_section(h) -> int:
-    """Publish it-helper with the VPN guide's Status section grant, and serve the Doc."""
-    record = await republish(
-        h.agent_store,
-        "it-helper",
-        lambda d: d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
-    )
-    add_section_doc(h.google)
-    return record.version
-
-
 async def start_replace_task(
     h,
     text: str = NEW_TEXT,
     heading: str = SECTION_HEADING,
     tool: str = "replace_section",
+    view_only: bool = False,
 ) -> object:
     """A section-replace task as a turn starts it now: the draft stored, the spec a reference.
 
@@ -100,6 +92,9 @@ async def start_replace_task(
             "item_url": DOC_LINK,
         },
     )
+    if view_only:
+        # The share is lowered after the draft's read and before the task prepares it.
+        h.google.viewer_only.add(DRIVE_SECTION)
     spec = TaskSpec(ctx(), "replace_section", {}, NONCE, tool=tool, draft_ref=task_id, revision=1)
     return await h.client.start_workflow(TaskWorkflow.run, spec, id=task_id, task_queue=TASK_QUEUE)
 
@@ -218,6 +213,10 @@ async def test_a_moved_doc_refuses_the_replace_with_nothing_written(dharness):
     assert told["text"] == (
         "I couldn't replace the section in 'VPN guide': The document changed since you "
         "approved, so nothing was written. Ask me again and I'll draft it from the current text."
+    )
+    assert h.slack.updates()[-1]["text"] == (
+        "Failed: The document changed since you approved, so nothing was written. Ask me "
+        "again and I'll draft it from the current text.\nVPN guide"
     )
 
 
@@ -700,7 +699,56 @@ async def test_a_suggest_edit_call_drafts_a_suggestion_card_and_tells_the_model_
     assert "*Before*" in text and "The VPN is down." in text and NEW_TEXT in text
     assert "Nothing is suggested until you click Submit." in text
     told_model = json.dumps(h.llm.calls[1]["messages"])
-    assert "Drafted a suggested edit." in told_model
+    assert "Drafted a suggested edit and sent" in told_model
+
+
+VIEW_ONLY = (
+    "The agent can only view this document. Ask its owner to share it with {} as Commenter or "
+    "Editor."
+)
+
+
+async def test_a_viewer_is_told_to_share_the_doc_and_the_turn_still_answers(dharness):
+    """Fails if a suggested edit to a Doc the agent can only view fails the turn, posts a card,
+    or does not tell the model whom to share the Doc with."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+    await grant_section(h)
+    h.google.viewer_only.add(DRIVE_SECTION)
+    h.llm.queue(
+        LLMResponse(
+            text=None,
+            tool_calls=[
+                ToolCall("tu_1", "suggest_edit", {"section": DRIVE_SECTION, "text": NEW_TEXT})
+            ],
+            stop_reason="tool_use",
+        ),
+        LLMResponse(text="Ask the owner.", tool_calls=[], stop_reason="end_turn"),
+    )
+
+    await start_stored_conversation(h, "Ev1", "suggest a VPN status edit")
+    await eventually(lambda: h.slack.updates(), timeout=20)
+
+    [result] = h.llm.calls[1]["messages"][-1]["content"]
+    assert result["content"] == VIEW_ONLY.format(drive_account_email(h.google))
+    assert result["is_error"] is True
+    assert h.slack.updates()[-1]["text"] == "Ask the owner."
+    assert cards(h) == []
+
+
+async def test_a_task_on_a_doc_it_can_only_view_posts_how_to_share_it(dharness):
+    """Fails if a task whose Doc became view-only says the Doc was not found, or posts a
+    card."""
+    h = dharness
+    await grant_section(h)
+    handle = await start_replace_task(h, tool="suggest_edit", view_only=True)
+
+    assert await handle.result() == "failed"
+    [told] = [p for p in h.slack.posts() if p["thread_ts"]]
+    assert told["text"] == (
+        "I can't suggest an edit there. " + VIEW_ONLY.format(drive_account_email(h.google))
+    )
+    assert cards(h) == []
 
 
 # The section as the fake serves it: "Status", 7 units, then "The VPN is down.\n" at [7, 24).

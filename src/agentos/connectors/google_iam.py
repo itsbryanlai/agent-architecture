@@ -138,6 +138,19 @@ DRIVE_QUOTA_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded", "
 DRIVE_DISABLED_REASONS = frozenset({"SERVICE_DISABLED", "accessNotConfigured"})
 
 
+def view_only_error(email: str, *, suggestions: bool) -> GoogleError:
+    """A Doc the account may only view, with what to do: share it with its address.
+
+    ``suggestions`` is a read made to suggest an edit, for which Commenter is enough."""
+    role = (
+        "as Commenter or Editor." if suggestions else "as Editor (Commenter for suggestions only)."
+    )
+    return GoogleError(
+        "view_only",
+        f"The agent can only view this document. Ask its owner to share it with {email} {role}",
+    )
+
+
 def problem_text(code: str | None) -> str:
     """The plain words for a stored error code; an unknown code still reads as a problem."""
     return PROBLEM_TEXT.get(code or "", "Google Drive reported a problem.")
@@ -1729,6 +1742,8 @@ class RealGoogleAccounts:
                     headers={"Authorization": f"Bearer {token}"},
                     params=params,
                 )
+                if suggestions:
+                    self._check_view_only(session, email, token, file_id, response)
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
@@ -1737,7 +1752,7 @@ class RealGoogleAccounts:
                     insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
                     # Google leaves the revisionId out for an account that can only view.
                     if "revisionId" not in body and "documentId" in body:
-                        raise GoogleError("view_only")
+                        raise view_only_error(email, suggestions=suggestions)
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
@@ -1754,6 +1769,42 @@ class RealGoogleAccounts:
                     session.close()
 
         return await self._with_token(email, call)
+
+    def _check_view_only(
+        self,
+        session: requests.Session,
+        email: str,
+        token: str,
+        file_id: str,
+        refused: requests.Response,
+    ) -> None:
+        """Google refuses the suggestions view (403 or 404) to an account that may only
+        view the Doc. A plain read that works says so; otherwise the refusal stands as it is,
+        and ``_check_drive`` classifies it."""
+        if refused.status_code not in (403, 404):
+            return
+        reason = _drive_reason(refused) if refused.status_code == 403 else None
+        if reason in DRIVE_QUOTA_REASONS or reason in DRIVE_DISABLED_REASONS:
+            return
+        # The account's local part names the tenant's account; never the Doc's title or text.
+        log.warning(
+            "google docs suggestions view refused account=%s status=%s reason=%s",
+            email.partition("@")[0],
+            refused.status_code,
+            reason,
+        )
+        try:
+            plain = self._send(
+                session,
+                "GET",
+                f"{DOCS}/documents/{quote(file_id, safe='')}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"fields": "documentId"},
+            )
+        except GoogleError:
+            return
+        if plain.status_code < 400:
+            raise view_only_error(email, suggestions=True)
 
     async def replace_doc_section(
         self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
@@ -2642,6 +2693,8 @@ class FakeGoogleAccounts:
         # check has something to catch.
         self.fill_reaches_segments = True
         self.drive_refused: set[str] = set()
+        # Docs the account may only view: a read for a write is refused as Google's is.
+        self.viewer_only: set[str] = set()
         # The comments each file carries, as Google returns them (id, content, author).
         # ``comment_calls`` and ``comment_list_calls`` record the (email, file ID) of every
         # create and list, so a test can see whose account wrote and that a lookup ran.
@@ -3295,6 +3348,8 @@ class FakeGoogleAccounts:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         if file_id not in self.drive_files:
             raise GoogleError("not_found", status=404)
+        if file_id in self.viewer_only:
+            raise view_only_error(email, suggestions=suggestions)
         doc = self.docs.get(file_id)
         if doc is None:
             # A Doc added without a structural model: its export text as normal paragraphs.

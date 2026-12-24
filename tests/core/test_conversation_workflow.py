@@ -2,9 +2,11 @@ import json
 
 import pytest
 
+from agentos.approval_policy import NO_APPROVAL
 from agentos.models import LLMResponse, ToolCall
 from agentos.workflows.conversation import ConversationWorkflow
-from tests.conftest import ALICE, DB_ID, TENANT, eventually, title_prop
+from tests.conftest import ALICE, BOB, DB_ID, TENANT, eventually, title_prop
+from tests.helpers.agents import republish
 from tests.helpers.conversation import (
     CHANNEL,
     inbound,
@@ -12,6 +14,8 @@ from tests.helpers.conversation import (
     start_conversation,
     start_stored_conversation,
 )
+from tests.helpers.drive import DRIVE_SECTION, grant_section
+from tests.helpers.tasks import seed_filing
 
 
 async def test_text_reply_and_duplicate_event_dropped(harness):
@@ -101,37 +105,59 @@ async def test_create_item_starts_task_and_dms_card(harness):
     assert h.notion.count("create_page") == 0
 
 
+CARD = f"sent <@{ALICE}> an approval card"
+NO_CARD = "nobody needs to approve"
+UNKNOWN = "You do not know which"
+
+
 @pytest.mark.parametrize(
-    ("tool", "claims_card", "says_not_yet"),
-    [("add_comment", False, False), ("create_item", True, True)],
-    ids=["comment-may-need-no-card", "a-request-always-has-a-card"],
+    ("case", "expected"),
+    [
+        ("request", CARD),
+        ("comment, default policy", CARD),
+        ("comment on own item, approval off", NO_CARD),
+        ("comment on another's item, approval off", CARD),
+        ("comment on an item that cannot be resolved, approval off", UNKNOWN),
+        ("suggested edit, approval off", NO_CARD),
+    ],
+    ids=["request", "default", "own", "not-mine", "unresolved", "suggest-off"],
 )
-async def test_the_model_is_told_only_what_is_true_of_a_drafted_write(
-    harness, tool, claims_card, says_not_yet
-):
-    """Fails if the model is told a card was sent for a comment that may run without one, or
-    is not told that an item waiting for its card does not exist yet."""
-    h = harness
+async def test_the_model_is_told_whether_a_drafted_write_needs_approval(dharness, case, expected):
+    """Fails if the model is told a card was sent for a write that runs without one, is told
+    nobody needs to approve a write that shows a card, or claims to know when the platform
+    could not find out."""
+    h = dharness
     page = h.notion.add_page(DB_ID, {"Name": title_prop("Laptop")})
-    inputs = {
-        "add_comment": {"item": page["id"], "comment": "Any update?"},
-        "create_item": {"title": "New monitor", "details": "Mine flickers."},
-    }
+    tool, args = "add_comment", {"item": page["id"], "comment": "Any update?"}
+    if case == "request":
+        tool, args = "create_item", {"title": "New monitor", "details": "Mine flickers."}
+    elif case == "suggested edit, approval off":
+        await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["suggest_edit"]))
+        await grant_section(h)
+        await h.acts.policies.set(TENANT, "suggest_edit", NO_APPROVAL)
+        tool, args = "suggest_edit", {"section": DRIVE_SECTION, "text": "The VPN is back up."}
+    elif case != "comment, default policy":
+        await h.acts.policies.set(TENANT, "add_comment", NO_APPROVAL)
+        if case == "comment on own item, approval off":
+            await seed_filing(h, page["id"], ALICE)
+        elif case == "comment on another's item, approval off":
+            await seed_filing(h, page["id"], BOB)
+        else:
+            args["item"] = "00000000-0000-0000-0000-000000000000"
     h.llm.queue(
         LLMResponse(
             text=None,
-            tool_calls=[ToolCall(id="tu_w", name=tool, input=inputs[tool])],
+            tool_calls=[ToolCall(id="tu_w", name=tool, input=args)],
             stop_reason="tool_use",
         ),
         LLMResponse(text="Done.", tool_calls=[], stop_reason="end_turn"),
     )
 
     await start_stored_conversation(h, "Ev1", "please do it")
-    await eventually(lambda: h.slack.updates())
+    await eventually(lambda: len(h.llm.calls) == 2, timeout=20)
 
     told = h.llm.calls[1]["messages"][-1]["content"][0]["content"]
-    assert (f"sent <@{ALICE}> an approval card" in told) is claims_card
-    assert ("does not exist yet" in told) is says_not_yet
+    assert [p for p in (CARD, NO_CARD, UNKNOWN) if p in told] == [expected]
 
 
 async def _state_is(handle, expected: str) -> bool:

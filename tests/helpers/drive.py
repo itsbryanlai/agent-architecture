@@ -10,6 +10,7 @@ from agentos.connectors.google_iam import (
     FakeGoogleAccounts,
 )
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
+from tests.helpers.agents import republish
 
 DRIVE_FOLDER = "drive-folder-0001"
 DRIVE_DOC = "drive-doc-0001"
@@ -257,3 +258,14 @@ async def run_drive_index(h, scope=DRIVE_SCOPE, root=DRIVE_FOLDER, suffix="", co
         id=ids.drive_index_workflow_id(TENANT, scope) + suffix,
         task_queue=TASK_QUEUE,
     )
+
+
+async def grant_section(h) -> int:
+    """Publish it-helper with the VPN guide's Status section grant, and serve the Doc."""
+    record = await republish(
+        h.agent_store,
+        "it-helper",
+        lambda d: d["grants"].setdefault("drive", {}).update(sections=[section_grant_block()]),
+    )
+    add_section_doc(h.google)
+    return record.version

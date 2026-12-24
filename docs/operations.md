@@ -1106,8 +1106,10 @@ Exactly-once writes need `scripts/migrations/018_external_writes.sql` (the `exte
 the script applies it with the rest.
 
 The worker, the gateway and the console check `schema_migrations` at start-up and
-exit, naming the missing migrations, when the database is behind the code. Run the script
-before restarting them after you pull a change that adds a migration.
+exit, naming the missing migrations, when the database is behind the code. The worker
+exits at once; the gateway and the console first wait up to 210 seconds for the
+migrations to arrive. Run the script before restarting them after you pull a change that
+adds a migration.
 
 A database built before `scripts/migrate.py` existed has the migrations but no record of
 them. Record the ones it has, then run the script for the rest. The earlier migrations
@@ -1523,8 +1525,11 @@ creates the app role with `AGENTOS_APP_DB_PASSWORD` and applies what the
 database lacks. The first deploy needs nothing else: on an empty database the
 script builds the whole schema from `scripts/init_db.sql` and records every
 migration as applied, so one command brings a fresh Railway Postgres current.
-The gateway and console refuse a behind schema at start-up, so deploy the
-worker first when a change adds a migration.
+A release can start all services at once. The gateway and console wait up to 210
+seconds, checking every 2 seconds, for the migration to be applied (a database that does
+not answer yet counts as not ready), and do not answer `/healthz` while they wait, so a
+change that adds a migration needs no deploy order and no manual redeploy. If the schema
+is still behind after the wait they exit, naming the missing migrations.
 
 Volumes are declared in `.railway/railway.ts`: `postgres-data`,
 `temporal-data` and `ollama-models`. Railway mounts a volume root-owned. The
@@ -1555,7 +1560,8 @@ merging work into `main` deploys nothing. Each release is a pull request from
 every service then builds and deploys that commit. The local pre-push hook
 allows only feature branches, so the branch is never pushed from a checkout.
 
-Deploy the worker first when the release adds a migration (see step 5).
+A release that adds a migration needs no deploy order: the gateway and console wait
+for the worker's pre-deploy command to apply it (see step 5).
 
 ### Logs
 

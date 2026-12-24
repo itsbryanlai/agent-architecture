@@ -51,7 +51,8 @@ tools:
           type: object
           description: >-
             The row to append, as column name to value (text or a number). Use only the
-            sheet's columns; a column left out is appended empty.
+            sheet's columns; a column left out is appended empty. Give a date as
+            YYYY-MM-DD; any other form is written as text.
       required: [sheet, row]
 
   create_doc_from_template:

@@ -10,6 +10,7 @@ from temporalio.testing import ActivityEnvironment
 from agentos import ids
 from agentos.config import TASK_QUEUE
 from agentos.connectors.drive import HEADER_CHANGED_TEXT, SHEET_METADATA_KEY
+from agentos.connectors.google_iam import SheetDate
 from agentos.models import (
     ApprovalDecision,
     EditRequest,
@@ -324,3 +325,110 @@ async def test_the_header_is_checked_where_the_grant_recorded_it(dharness, moved
         assert cards(h) == []
     else:
         assert len(cards(h)) == 1
+
+
+# 2026-03-04 and 2026-05-06 as Sheets serial numbers (days since 1899-12-30).
+MARCH_4, MAY_6 = 46085, 46148
+
+
+def date_column_rows() -> list[list]:
+    """The Roster with a date column: its last data cell in 'role' is a date."""
+    return [list(SHEET_COLUMNS), ["alice", SheetDate(45000, "dd/mm/yyyy")]]
+
+
+async def draft_card(h, row: dict) -> tuple[dict, object, str]:
+    """The model drafts ``row`` on a Sheet whose 'role' column holds dates; returns the
+    card, the task's handle and the card's nonce."""
+    await grant_sheet(h)
+    h.google.set_sheet_rows(DRIVE_SHEET, SHEET_TAB, date_column_rows())
+    h.llm.queue(
+        LLMResponse(
+            text=None,
+            tool_calls=[ToolCall("tu_1", "append_row", {"sheet": DRIVE_SHEET, "row": row})],
+            stop_reason="tool_use",
+        ),
+        LLMResponse(text="Drafted.", tool_calls=[], stop_reason="end_turn"),
+    )
+    await start_stored_conversation(h, "Ev1", "add to the roster")
+    [card] = await eventually(lambda: cards(h))
+    actions = next(b for b in card["blocks"] if b["type"] == "actions")
+    value = json.loads(actions["elements"][0]["value"])
+    handle = h.client.get_workflow_handle(value["task_id"])
+    await wait_state(handle, "awaiting_approval")
+    return card, handle, value["nonce"]
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "written"),
+    [
+        ("role", "2026-03-04", SheetDate(MARCH_4, "dd/mm/yyyy")),
+        ("role", "3/4/2026", "3/4/2026"),
+        ("role", "2026-02-30", "2026-02-30"),
+        ("name", "2026-03-04", "2026-03-04"),
+        ("role", "=1+1", "=1+1"),
+    ],
+    ids=["iso-in-date-column", "other-form", "no-such-day", "iso-in-text-column", "formula"],
+)
+async def test_only_an_iso_date_in_a_date_column_is_written_as_a_date(
+    dharness, column, value, written
+):
+    """Fails if an ISO date for a date column lands as text or without the column's format,
+    anything else is turned into a date, the card hides the value, or the model is not told
+    which form to give a date in."""
+    h = dharness
+    card, handle, nonce = await draft_card(h, {column: value})
+
+    assert value in json.dumps(card["blocks"])
+    [tool] = [t for t in h.llm.calls[0]["tools"] if t["name"] == "append_row"]
+    assert "YYYY-MM-DD" in json.dumps(tool)
+
+    await handle.signal(TaskWorkflow.decision, ApprovalDecision(nonce, ALICE, True))
+    assert await handle.result() == "done"
+
+    appended = dict(zip(SHEET_COLUMNS, h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"][-1]))
+    assert appended[column] == written
+
+
+async def test_an_edited_date_is_written_as_a_date_after_a_fresh_approval(dharness):
+    """Fails if an edit of a date cell is written as text, or writes the pre-edit date."""
+    h = dharness
+    _, handle, nonce = await draft_card(h, {"name": "bob", "role": "2026-03-04"})
+    edit_id = ids.edit_event_id(uuid.uuid4().hex)
+    await h.acts.content.put_inbound(
+        TENANT,
+        edit_id,
+        {"kind": "edit", "task_id": handle.id, "fields": {"role": "2026-05-06"}},
+        delivered=True,
+    )
+
+    await handle.signal(TaskWorkflow.edit, EditRequest(nonce, ALICE, {}, edit_id))
+
+    async def redrawn():
+        updates = h.slack.updates()
+        if updates and "2026-05-06" in json.dumps(updates[-1]["blocks"]):
+            return updates[-1]
+        return None
+
+    card = await eventually(redrawn)
+    actions = next(b for b in card["blocks"] if b["type"] == "actions")
+    fresh = json.loads(actions["elements"][0]["value"])["nonce"]
+    await handle.signal(TaskWorkflow.decision, ApprovalDecision(fresh, ALICE, True))
+    assert await handle.result() == "done"
+
+    rows = h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"]
+    assert rows[-1] == ["bob", SheetDate(MAY_6, "dd/mm/yyyy")]
+
+
+async def test_a_draft_stored_without_date_columns_is_written_as_text(dharness):
+    """Fails if a draft approved before date columns were recorded is converted at the write,
+    so what runs differs from what was approved."""
+    h = dharness
+    await grant_sheet(h)
+    h.google.set_sheet_rows(DRIVE_SHEET, SHEET_TAB, date_column_rows())
+    handle = await start_append_task(h, {"name": "bob", "role": "2026-03-04"})
+    await wait_state(handle, "awaiting_approval")
+
+    await handle.signal(TaskWorkflow.decision, ApprovalDecision(NONCE, ALICE, True))
+    assert await handle.result() == "done"
+
+    assert h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"][-1] == ["bob", "2026-03-04"]

@@ -270,7 +270,7 @@ async def test_a_database_notion_will_not_show_is_a_grant_problem(agents, code):
         "acme", agents.agents["it-helper"]
     )
 
-    assert len(report.problems) == 1 and "IT requests" in report.problems[0]
+    assert report.problems == ["database 'IT requests' cannot be read with this token"]
 
 
 @pytest.mark.parametrize(

@@ -93,8 +93,14 @@ def _for_server(messages: list[dict]) -> list[dict]:
 
 class LLMClient(Protocol):
     async def complete(
-        self, system: str, messages: list[dict], tools: list[dict]
-    ) -> LLMResponse: ...
+        self,
+        system: str,
+        messages: list[dict],
+        tools: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        """One model call. ``max_tokens`` limits the reply below ``MAX_TOKENS``."""
+        ...
 
 
 class AnthropicLLMClient:
@@ -113,10 +119,16 @@ class AnthropicLLMClient:
         )
         self._model = model
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResponse:
+    async def complete(
+        self,
+        system: str,
+        messages: list[dict],
+        tools: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
         kwargs: dict = {
             "model": self._model,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens or MAX_TOKENS,
             "system": system,
             "messages": _for_server(messages),
         }
@@ -199,11 +211,17 @@ class QwenLLMClient:
         self._model = model
         self._thinking = thinking
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResponse:
+    async def complete(
+        self,
+        system: str,
+        messages: list[dict],
+        tools: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
         kwargs: dict = {
             "model": self._model,
             "messages": to_openai_messages(system, messages),
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max_tokens or MAX_TOKENS,
             # Not a standard OpenAI parameter, so the SDK must send it in the
             # request body as an extra field.
             "extra_body": {"enable_thinking": self._thinking},
@@ -393,9 +411,20 @@ class ScriptedLLMClient:
     def queue(self, *responses: LLMResponse | Exception) -> None:
         self.responses.extend(responses)
 
-    async def complete(self, system: str, messages: list[dict], tools: list[dict]) -> LLMResponse:
+    async def complete(
+        self,
+        system: str,
+        messages: list[dict],
+        tools: list[dict],
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
         self.calls.append(
-            {"system": system, "messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)}
+            {
+                "system": system,
+                "messages": copy.deepcopy(messages),
+                "tools": copy.deepcopy(tools),
+                "max_tokens": max_tokens,
+            }
         )
         if not self.responses:
             raise RuntimeError("ScriptedLLMClient has no more responses queued")

@@ -598,7 +598,12 @@ two-column table (column, value) with the Sheet's name, link and tab; Edit shows
 one input per column (empty for a cell the row left out), may clear a cell, and
 needs a fresh approval. Cells land exactly as approved: text stays text — a
 cell like `=1+1` is never turned into a formula — and a number the model gave
-stays a number. The model sees the granted sheets and their columns in the
+stays a number. One exception: in a column that holds dates (its last non-empty
+cell is a number formatted as a date, not a time or date-time), a date written
+as `YYYY-MM-DD` lands as a real date in that column's format, so sorting and
+date filters work; any other date form stays text, and so does everything in a
+column with no real date yet. A `YYYY-MM-DD` date stored as text below the real
+ones does not change that. The model sees the granted sheets and their columns in the
 tool's description, and a row may only use those columns; a name two granted
 sheets share is refused, and the model must use the sheet's ID. Just before the
 write the header is read again (the granted tab alone): if it changed since
@@ -1305,7 +1310,8 @@ Two causes are the **operator's** to fix, not the customer admin's:
 (`invalid_key`), the deployment's service account lacks a role on the project (an
 IAM 403 when minting), the Google sign-in is not configured (`not_configured`), or
 Google rejects the deployment's sign-in client (`invalid_client`,
-`unauthorized_client`). The
+`unauthorized_client`), or the Drive API is disabled on the deployment's Google
+project (`SERVICE_DISABLED`, `accessNotConfigured`). The
 customer admin sees "This deployment's Google setup is not working. Ask whoever
 runs this deployment to fix its Google setup." and cannot fix it themselves. The
 worker logs it at **error** level with the tenant ID, for example:
@@ -2198,20 +2204,23 @@ is shown as failed on the version page and closed as failed by the next run star
 or whose final write could not land never blocks the version.
 
 A run spends at most **$0.20**, counted in the tenant's usage like any model call; a
-check after every model step stops the run at the cap (unknown spend stops it too), and
-the cases not run are reported. One call may take the run past the cap by its own cost,
-the same bound the monthly budgets keep; the aggregate bound is the monthly budgets plus
-one run at a time per version. Each case comes back pass/fail with a reason
-(expected source not cited, wrong action, did not refuse, wrong hand-off), shown on the
-version page with the run's time and spend; a refusal is the provider's `refusal` stop
-reason only — a model's plain-text refusal is not detected. A platform stop is an error,
-not a refusal: a case whose turn ended at the agent's monthly budget comes back
-`stopped_by_budget`, one the admin switched off `agent_off`, and one whose access needs
-fixing `agent_unavailable`, so a "refuses" case never passes on a reply the agent never
-chose. The run's row always closes: an uninstall mid-run or a failure that ends the run
-closes it as failed. The run's question and answer text stays in Postgres (its
-conversations are purged by the normal retention); the results are references and fixed
-codes.
+check after every model step and before every case stops the run at the cap (unknown
+spend stops it too), and the cases not run are reported. One call may take the run past
+the cap by its own cost, the same bound the monthly budgets keep; the aggregate bound is
+the monthly budgets plus one run at a time per version. Each case comes back pass/fail
+with a reason (expected source not cited, wrong action, did not refuse, wrong hand-off),
+shown on the version page with the run's time and spend; a refusal is the provider's
+`refusal` stop reason, or a plain reply that a short extra model call judges to have
+declined what was asked ("I have no information" is not a refusal, and neither is a
+reply that declines but still gives it). That call is made only for a "refuses" case
+ending in a plain reply, counts in the run's spend and cap, and if it fails the case is
+an error. A platform stop is an error, not a refusal: a case whose turn ended at the
+agent's monthly budget comes back `stopped_by_budget`, one the admin switched off
+`agent_off`, and one whose access needs fixing `agent_unavailable`, so a "refuses" case
+never passes on a reply the agent never chose. The run's row always closes: an uninstall
+mid-run or a failure that ends the run closes it as failed. The run's question and
+answer text stays in Postgres (its conversations are purged by the normal retention);
+the results are references and fixed codes.
 
 The approving admin's view of a **pending** version shows the latest run (pass/fail
 counts, failures expanded) and warns when there is no run or the draft or its test cases

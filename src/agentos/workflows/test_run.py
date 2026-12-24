@@ -13,16 +13,18 @@ Rules this workflow keeps:
 * Content stays out of history. The workflow carries the run's reference, each case's
   reference and expectation (kind and target ID), citations and drafted-action
   references. The question is appended to the case's conversation by an activity that
-  reads it from the case row; the final answer is read by the activity that judges it.
+  reads it from the case row; the final answer is read by the activity that judges it,
+  which asks the model whether a "Refuses" case's plain reply declined.
 * Writes never run. A call to a write tool is recorded (its task kind and target — a
   Notion database or a Drive file — resolved with the draft's grants) and stops the
   case: no card is posted, no task starts, nothing is written. A hand-off is recorded
   and stops the case too; the specialist does not answer.
 * Nothing is posted to Slack: no placeholder, no progress, no reply.
 * The run's spend counts in the tenant's usage (``call_model`` records it) and is
-  capped: a check after every model step stops the run at the cap, and the cases not
-  run are reported. Unknown spend stops it too (D-21). One call may take the run past
-  the cap by its own cost, the bound the monthly budgets keep.
+  capped: a check after every model step and before every case stops the run at the cap,
+  and the cases not run are reported. Unknown spend stops it too (D-21). One call (a
+  model step or a judging call) may take the run past the cap by its own cost, the bound
+  the monthly budgets keep.
 * A failed case is recorded as an error and the run goes on, as a failed turn never
   ends a conversation. The run always finishes its row, so the console never waits on
   a run that ended: an uninstall (``TenantDisabled``) or a failure that ends the run
@@ -253,7 +255,8 @@ class TestRunWorkflow:
         return await workflow.execute_activity_method(
             AgentActivities.judge_test_case,
             args=[ctx, conv_id, final_key, case, citations, drafted, hand_off],
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            # A "Refuses" case's plain reply is judged by one short model call.
+            start_to_close_timeout=LLM_TIMEOUT,
             retry_policy=RETRY,
         )
 

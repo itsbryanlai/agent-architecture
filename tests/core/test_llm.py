@@ -230,7 +230,7 @@ def test_require_qwen_key_names_variable(monkeypatch):
 async def test_build_llm_calls_the_chosen_provider_with_the_chosen_model(
     monkeypatch, provider, host, settings
 ):
-    """Fails if the provider setting builds the other provider's client, or drops the configured model."""
+    """Fails if the provider setting builds the other provider's client, or drops the model or the reply limit."""
     import anthropic
     import httpx
     import httpx2
@@ -285,12 +285,13 @@ async def test_build_llm_calls_the_chosen_provider_with_the_chosen_model(
     monkeypatch.setattr(module, name, local)
 
     client = worker.build_llm(Settings(llm_provider=provider, model="chosen-model", **settings))
-    reply = await client.complete("sys", [{"role": "user", "content": "hi"}], [])
+    reply = await client.complete("sys", [{"role": "user", "content": "hi"}], [], max_tokens=64)
 
     assert reply.text == "hello"
     [request] = seen
     assert request.url.host == host
-    assert json.loads(request.content)["model"] == "chosen-model"
+    body = json.loads(request.content)
+    assert (body["model"], body["max_tokens"]) == ("chosen-model", 64)
 
 
 class AnthropicServer:

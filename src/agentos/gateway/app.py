@@ -89,6 +89,7 @@ from agentos.feedback import (
     THANKS,
     AnswerFeedback,
     FeedbackStore,
+    voted_blocks,
 )
 from agentos.gateway.notion_signature import verify_notion_signature
 from agentos.models import (
@@ -1075,7 +1076,7 @@ async def _feedback_clicked(
     A second click replaces the voter's earlier vote. Every click is audited as its own event
     (the key carries the vote's time), and the vote and its event commit in one transaction, so
     a failed audit insert leaves no vote behind. A 👎 also opens the reason form. The vote stands
-    even when the form or the ephemeral thanks cannot be shown; a failed store write propagates
+    even when the form or the thanks cannot be shown; a failed store write propagates
     and the click is told to try again.
     """
     ref = _feedback_ref(tenant, action)
@@ -1133,7 +1134,7 @@ async def _feedback_clicked(
                     tenant,
                     type(err).__name__,
                 )
-    await _thank_voter(d, tenant, payload, clicker)
+    await _thank_voter(d, tenant, payload, clicker, vote)
 
 
 def _reason_view(conversation_id: str, answer_ts: str) -> dict:
@@ -1195,13 +1196,21 @@ async def _feedback_reason_submitted(d: GatewayDeps, tenant: str, payload: dict)
     return Response(status_code=200)
 
 
-async def _thank_voter(d: GatewayDeps, tenant: str, payload: dict, clicker: str) -> None:
-    """Acknowledge the vote to the voter alone; best effort, the vote is already stored."""
+async def _thank_voter(d: GatewayDeps, tenant: str, payload: dict, clicker: str, vote: str) -> None:
+    """Acknowledge the vote to the voter alone; best effort, the vote is already stored.
+
+    A DM is the voter's alone and Slack may not show an ephemeral message in a thread, so
+    there the vote is shown on the answer; the ephemeral is the fallback, and the only way
+    in a channel, where others see the answer.
+    """
     channel = (payload.get("channel") or {}).get("id") or (payload.get("container") or {}).get(
         "channel_id"
     )
-    thread_ts = (payload.get("message") or {}).get("thread_ts")
+    message = payload.get("message") or {}
+    thread_ts = message.get("thread_ts")
     if d.slack_for is None or not channel:
+        return
+    if channel.startswith("D") and await _show_vote(d, tenant, channel, message, vote):
         return
     try:
         async with asyncio.timeout(NOTICE_TIMEOUT_SECONDS):
@@ -1211,6 +1220,29 @@ async def _thank_voter(d: GatewayDeps, tenant: str, payload: dict, clicker: str)
         log.warning(
             "tenant_id=%s feedback thanks not shown error_type=%s", tenant, type(err).__name__
         )
+
+
+async def _show_vote(d: GatewayDeps, tenant: str, channel: str, message: dict, vote: str) -> bool:
+    """Show the vote on the clicked answer. False when it could not be shown.
+
+    The message's metadata is left out of the edit, which keeps it: the post's marker stays.
+    """
+    ts, text = message.get("ts"), message.get("text")
+    blocks = voted_blocks(message.get("blocks"), vote)
+    if d.slack_for is None or not ts or not isinstance(text, str) or blocks is None:
+        return False
+    try:
+        async with asyncio.timeout(NOTICE_TIMEOUT_SECONDS):
+            slack = await d.slack_for(tenant)
+            await slack.update_message(channel, ts, text, blocks=blocks)
+    except Exception as err:  # noqa: BLE001 - the vote stands; the ephemeral is tried instead
+        log.warning(
+            "tenant_id=%s feedback vote not shown on the answer error_type=%s",
+            tenant,
+            type(err).__name__,
+        )
+        return False
+    return True
 
 
 async def _writes_off(d: GatewayDeps, tenant: str) -> bool:

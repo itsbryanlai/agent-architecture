@@ -11,8 +11,9 @@ click by the same person replaces their vote; another person's vote is separate.
 Rows live in ``answer_feedback``, one per (tenant, conversation, answer ts, voter), and
 follow the tenant's ``tool_outputs_days`` retention. The reason is the only free text
 and is purged with the row. Each vote is audited as ``feedback`` (the vote and the agent,
-never the reason text), and the voter is told ``THANKS`` ephemerally; nothing is posted
-in the thread.
+never the reason text). The voter is acknowledged with ``THANKS``: in a DM, on the answer
+itself (their button highlighted, the line under the buttons); in a channel, where others
+see the message, ephemerally. Nothing is posted in the thread.
 
 No model call, no connector call: feedback is the user's action, not the agent's, so
 the agent-effect gate does not apply.
@@ -35,6 +36,8 @@ FEEDBACK_ACTIONS = {"answer_feedback_up": "up", "answer_feedback_down": "down"}
 FEEDBACK_CALLBACK = "answer_feedback_reason"
 REASON_MAX = 300
 THANKS = "Thanks — noted."
+# The line under the buttons of a voted answer, found again when the vote changes.
+THANKS_BLOCK_ID = "answer_feedback_thanks"
 
 # Slack renders a message's blocks instead of its text, so an answer with buttons carries
 # its text in section blocks; one section holds at most this many characters.
@@ -70,6 +73,40 @@ def feedback_blocks(
             ],
         }
     ]
+
+
+def voted_blocks(blocks: Any, vote: str) -> list[dict] | None:
+    """A clicked answer's blocks showing ``vote``: its button highlighted and one ``THANKS``
+    line under the buttons; every other block as it was. None when ``blocks`` (from the
+    click's payload) hold no feedback buttons, so there is nothing to show the vote on.
+    """
+    if not isinstance(blocks, list):
+        return None
+    shown: list[dict] = []
+    found = False
+    for block in blocks:
+        if block.get("block_id") == THANKS_BLOCK_ID:
+            continue
+        elements = block.get("elements") or []
+        if block.get("type") != "actions" or not any(
+            e.get("action_id") in FEEDBACK_ACTIONS for e in elements
+        ):
+            shown.append(block)
+            continue
+        found = True
+        buttons = [{k: v for k, v in e.items() if k != "style"} for e in elements]
+        for button in buttons:
+            if FEEDBACK_ACTIONS.get(button.get("action_id")) == vote:
+                button["style"] = "primary"
+        shown.append({**block, "elements": buttons})
+        shown.append(
+            {
+                "type": "context",
+                "block_id": THANKS_BLOCK_ID,
+                "elements": [{"type": "mrkdwn", "text": THANKS}],
+            }
+        )
+    return shown if found else None
 
 
 def _fence_lang_after(text: str, lang: str | None) -> str | None:

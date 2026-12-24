@@ -64,6 +64,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from agentos import ids
+from agentos.access_log import hide_query_strings
 from agentos.agent_store import AgentStore, startup_agent_failure
 from agentos.audit import AuditStore
 from agentos.config import (
@@ -217,6 +218,7 @@ def create_app(
     google: GoogleAccounts | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
+    hide_query_strings()
     app = FastAPI(lifespan=lifespan)
     if settings is not None:
         # A vote and its audit event commit together; the in-memory stores roll back as one
@@ -1150,7 +1152,7 @@ def _reason_view(conversation_id: str, answer_ts: str) -> dict:
                 "type": "input",
                 "block_id": "reason",
                 "optional": True,
-                "label": {"type": "plain_text", "text": "What was wrong? (optional)"},
+                "label": {"type": "plain_text", "text": "What was wrong?"},
                 "element": {
                     "type": "plain_text_input",
                     "action_id": "value",

@@ -330,8 +330,9 @@ class NotionItem:
 # item; the approval card shows a field in a section field (2000) or a section's
 # text (3000) behind a bold label, with ``&``, ``<`` and ``>`` encoded.
 NOTION_TEXT_MAX = 2000
-# What a comment's signature ("— <agent name>, ref <64 hex>") may add: 4 characters
-# before the name, 6 between name and ref, 64 for the ref, so 100 leaves 26 for the name.
+# What a comment's signature ("— <agent name>, ref <12 hex>") may add: 4 characters
+# before the name, 6 between name and ref, 12 for the ref. The limit keeps the room the
+# former 64-character ref needed, so what a draft accepted stays accepted.
 COMMENT_SIGNATURE_MAX = 100
 SIGNATURE_NAME_MAX = 26
 

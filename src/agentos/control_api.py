@@ -45,6 +45,7 @@ from psycopg import ProgrammingError
 from psycopg.conninfo import conninfo_to_dict
 from pydantic import BaseModel, ConfigDict
 
+from agentos.access_log import hide_query_strings
 from agentos.agent_store import AgentNotFound
 from agentos.config import ConfigError, Settings, TenantsConfig, load_settings
 from agentos.control import ControlPlane
@@ -261,6 +262,7 @@ def create_app(
     With a ``console`` the app also serves the web pages, and ``identity`` should be
     ``SlackSession()``. The Host and Origin allowlists then include the console URL.
     """
+    hide_query_strings()
     deps = ControlDeps(plane, as_source(tenants), sessions, console, picker, install, google_signin)
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.deps = deps

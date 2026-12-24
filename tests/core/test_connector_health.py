@@ -162,6 +162,11 @@ def admin_world(notion=None, clock=None) -> World:
             TRANSIENT,
         ),
         (DRIVE, GoogleError("unavailable", status=500), TRANSIENT),
+        (
+            DRIVE,
+            GoogleError("permission_denied", status=403, reason="accessNotConfigured"),
+            DEPLOYMENT_SETUP,
+        ),
     ],
     ids=[
         "notion-unauthorized",
@@ -184,6 +189,7 @@ def admin_world(notion=None, clock=None) -> World:
         "drive-sharing-lost",
         "drive-quota",
         "drive-server-error",
+        "drive-api-disabled",
     ],
 )
 def test_the_classifier_sorts_each_connector_error_into_its_cause(connector, error, cause):

@@ -248,6 +248,11 @@ class TenantCredentials:
         """Whether the tenant has a stored Notion credential. Reads no token value."""
         return await self._store.get(tenant_id, NOTION) is not None
 
+    async def notion_stored_at(self, tenant_id: str) -> datetime | None:
+        """When the tenant's Notion credential was last stored. Reads no token value."""
+        row = await self._store.get(tenant_id, NOTION)
+        return None if row is None else row.updated_at
+
     async def google_user_token(self, tenant_id: str) -> str | None:
         """The agent's Google user refresh token, or None when the tenant uses the
         deployment-created service account. A row that cannot be decrypted raises

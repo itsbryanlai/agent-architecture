@@ -1046,6 +1046,50 @@ async def watch_done(r: Rig, stored: bool) -> list[Recorded]:
     return [await current(r, "", handle.id)]
 
 
+async def watch_unreadable(r: Rig, stored: bool) -> list[Recorded]:
+    thread = thread_ts(432 if stored else 431)
+    if stored:
+        handle, nonce = await stored_task(r, thread)
+    else:
+        handle = await start_legacy_task(r, thread)
+        nonce = "nonce-1"
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    r.notion.trash_page(r.notion.all_pages(DB_ID)[0]["id"])
+    await r.env.sleep(timedelta(minutes=16))
+    assert await handle.result() == "done"
+    assert (await r.acts.tasks.get(TENANT, handle.id)).state == "untracked"
+    return [await current(r, "", handle.id)]
+
+
+async def watch_limit(r: Rig, stored: bool) -> list[Recorded]:
+    """The watch runs out with the item still open. One day, polled twice."""
+    thread = thread_ts(442 if stored else 441)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: d.update(follow_up={"max_watch_days": 1, "poll_interval_minutes": 720}),
+    )
+    if stored:
+        handle, nonce = await stored_task(r, thread)
+    else:
+        spec = legacy_spec(thread)
+        handle = await r.client.start_workflow(
+            TaskWorkflow.run,
+            dataclasses.replace(spec, ctx=dataclasses.replace(spec.ctx, agent_version=2)),
+            id=ids.task_id(TENANT, f"replay-{thread}"),
+            task_queue=TASK_QUEUE,
+        )
+        await wait_state(handle, "awaiting_approval")
+        nonce = "nonce-1"
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await r.env.sleep(timedelta(days=1, minutes=1))
+    assert await handle.result() == "done"
+    assert (await r.acts.tasks.get(TENANT, handle.id)).state == "untracked"
+    return [await current(r, "", handle.id)]
+
+
 async def task_hop(r: Rig, stored: bool) -> list[Recorded]:
     thread = thread_ts(102 if stored else 101)
     if stored:
@@ -2216,6 +2260,8 @@ for _name, _fn in {
     "task_expired": task_expired,
     "watch_done": watch_done,
     "task_reoffer": task_reoffer,
+    "watch_unreadable": watch_unreadable,
+    "watch_limit": watch_limit,
     "task_hop": task_hop,
     "task_card_update_failure": task_card_update_failure,
     "task_unavailable_write": task_unavailable_write,

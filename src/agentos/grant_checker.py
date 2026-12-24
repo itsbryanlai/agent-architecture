@@ -22,6 +22,7 @@ client, because agents run with tenant-level credentials.
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Protocol
@@ -43,6 +44,14 @@ from agentos.connectors.notion import (
 # timeout, any httpx transport failure, and the OS-level connection errors and
 # timeouts (not every OSError: a file or permission error is a bug, not an outage).
 TRANSPORT_ERRORS = (httpx.TransportError, RequestTimeoutError, ConnectionError, TimeoutError)
+
+
+log = logging.getLogger("agentos.grant_checker")
+
+
+def _log_notion_error(tenant_id: str, err: BaseException) -> None:
+    """The error's class, for the operator; the words people read leave it out."""
+    log.warning("tenant_id=%s grant check failed error_type=%s", tenant_id, type(err).__name__)
 
 
 class GrantCheckUnavailable(Exception):
@@ -169,6 +178,14 @@ def _is_grant_problem(err: Exception) -> bool:
     return isinstance(getattr(err, "status", None), int) and not is_transient(err)
 
 
+def unreadable_database_problem(name: str, err: Exception) -> str | None:
+    """The problem line for a database Notion refused to show, or None when the failure
+    is not a grant problem (a transient one, or a bug)."""
+    if not _is_grant_problem(err):
+        return None
+    return f"database '{name}' cannot be read with this token"
+
+
 class _ReadErrors:
     """Wraps a Notion client and remembers the errors ``retrieve_page`` raised.
 
@@ -207,35 +224,35 @@ class NotionGrantChecker:
             raise
         except Exception as err:
             if is_transient(err) or isinstance(err, psycopg.OperationalError):
-                raise GrantCheckUnavailable(
-                    f"could not resolve the tenant's Notion client ({type(err).__name__})"
-                ) from err
+                _log_notion_error(tenant_id, err)
+                raise GrantCheckUnavailable("could not resolve the tenant's Notion client") from err
             raise
         try:
-            return await self._reports(api, grants, pages)
+            return await self._reports(tenant_id, api, grants, pages)
         except Exception as err:
             if is_transient(err):
+                _log_notion_error(tenant_id, err)
                 raise GrantCheckUnavailable(
-                    "could not read the granted databases and pages from Notion "
-                    f"({type(err).__name__})"
+                    "could not read the granted databases and pages from Notion"
                 ) from err
             raise
 
     @staticmethod
-    async def _reports(api: NotionAPI, grants, pages) -> list[GrantReport]:
+    async def _reports(tenant_id: str, api: NotionAPI, grants, pages) -> list[GrantReport]:
         reports = []
         for grant in grants:
             try:
                 result = await check_grant(api, grant, require_ids=True)
             except Exception as err:
-                if not _is_grant_problem(err):
+                problem = unreadable_database_problem(grant.name, err)
+                if problem is None:
                     raise
-                what = f"database '{grant.name}' cannot be read with this token"
+                _log_notion_error(tenant_id, err)
                 reports.append(
                     GrantReport(
                         grant.name,
                         grant.id,
-                        problems=[f"{what} ({type(err).__name__})"],
+                        problems=[problem],
                         reason=_reason_of(err),
                     )
                 )
@@ -254,6 +271,7 @@ class NotionGrantChecker:
             for err in seen.errors:
                 if not _is_grant_problem(err):
                     raise err
+                _log_notion_error(tenant_id, err)
             reason = None
             if problems:
                 reason = _reason_of(seen.errors[0]) if seen.errors else NOT_FOUND

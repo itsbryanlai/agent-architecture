@@ -18,6 +18,8 @@ object means the defaults below. What is purged:
 * the drafts of a task whose newest revision is older than the tool-output limit;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
+* names of a workspace's people, channels and user groups (``slack_directory``) that no complete
+  listing has returned for 30 days;
 * idempotency records older than the limit;
 * sessions, a number of days after they expired (a session is purged at login too).
 
@@ -96,6 +98,8 @@ DEFAULT_DAYS = {
 }
 # An owner is mentioned in a refusal once a day for each person and place; a row is read only for that.
 OWNER_PING_DAYS = 2
+# Stored Slack names no complete listing has returned for this long: the listing keeps failing.
+SLACK_DIRECTORY_DAYS = 30
 # Kinds a live task may still need are held to the tenant's longest task life.
 TASK_BOUND = ("messages_days", "tool_outputs_days", "idempotency_days")
 # The longest a task can live: three of the largest approval window a definition may hold (the
@@ -198,6 +202,7 @@ class PurgeCounts:
     threads: int = 0
     owner_pings: int = 0
     answer_feedback: int = 0
+    slack_directory: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -211,6 +216,7 @@ class PurgeCounts:
         self.threads += other.threads
         self.owner_pings += other.owner_pings
         self.answer_feedback += other.answer_feedback
+        self.slack_directory += other.slack_directory
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -342,6 +348,20 @@ class PostgresRetentionStore:
                 },
             )
             counts.owner_pings = cur.rowcount
+            cur = await conn.execute(
+                """
+                DELETE FROM slack_directory
+                WHERE (tenant_id, kind, slack_id) IN (
+                  SELECT tenant_id, kind, slack_id FROM slack_directory
+                  WHERE tenant_id = %(t)s AND seen_at < %(cutoff)s LIMIT %(limit)s)
+                """,
+                {
+                    "t": tenant_id,
+                    "cutoff": now - timedelta(days=SLACK_DIRECTORY_DAYS),
+                    "limit": limit,
+                },
+            )
+            counts.slack_directory = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM conversation_messages

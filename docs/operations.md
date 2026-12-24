@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -277,7 +277,8 @@ uv run python -m agentos.tenant_store import
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
   served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
-  schedule (04:00 UTC) and creator-access schedule (05:00 UTC) at start-up, and
+  schedule (04:00 UTC), creator-access schedule (05:00 UTC) and Slack directory
+  schedule (06:00 UTC plus up to an hour) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
   wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
@@ -360,7 +361,8 @@ When a workspace removes the app, Slack sends `app_uninstalled` (and
 workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
-user, its `google_user` credential, revoked at Google best effort), and
+user, its `google_user` credential, revoked at Google best effort) and the
+stored Slack names (`slack_directory`), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1174,9 +1176,24 @@ ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
-refusal (`owner_pings`) is purged after two days. Audit and usage rows are kept (append-only by
+refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
+days in which no complete listing returned it. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
+
+## Slack directory
+
+A daily Temporal schedule (between 06:00 and 07:00 UTC) lists each tenant's people, channels and
+user groups from Slack and stores their IDs and names in `slack_directory`, so the console finds
+them by name (D-59). Migration `048_slack_directory.sql` adds the table: apply it as the owner role
+before starting the new worker, gateway and console. There is no command to run: the worker
+creates the schedule, and starts the first run at once for a tenant with no names stored. The
+runs have their own task queue (`agentos-slack-directory`), polled by the same worker process,
+four listings at a time.
+
+It uses scopes the app already has (`users:read`, `channels:read`, `groups:read`,
+`usergroups:read`). The worker logs each kind's counts, or `slack directory not refreshed` with
+Slack's error code and the missing scope when Slack names one; that kind keeps the rows it had.
 
 ## Creator access
 

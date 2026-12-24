@@ -82,6 +82,10 @@ TASK_QUEUE = "agentos-main"
 # Test runs poll their own queue, so a burst of them never parks the turns and tasks
 # of the main queue; the worker registers the test-run workflow on it.
 TEST_TASK_QUEUE = "agentos-tests"
+# The daily Slack listings poll their own queue with a few slots: a large workspace's listing
+# holds its slot for many minutes, and must never hold one a turn or a task needs.
+SLACK_DIRECTORY_TASK_QUEUE = "agentos-slack-directory"
+SLACK_DIRECTORY_SLOTS = 4
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
 # second provider selectable for testing.

@@ -28,6 +28,7 @@ from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
 from agentos.sessions import InMemorySessionStore
+from agentos.slack_directory import InMemorySlackDirectoryStore
 from agentos.slack_signin import (
     ISSUER,
     TEAM_CLAIM,
@@ -172,6 +173,7 @@ class ConsoleHarness:
         )
         self.knowledge = InMemoryKnowledgeStore()
         self.knowledge_reads = InMemoryKnowledgeReadStore()
+        self.slack_directory = InMemorySlackDirectoryStore()
         self.plane = ControlPlane(
             self.agents,
             self.members,
@@ -201,6 +203,7 @@ class ConsoleHarness:
             name_lookup_seconds=name_lookup_seconds,
             knowledge=self.knowledge,
             knowledge_reads=self.knowledge_reads,
+            slack_directory=self.slack_directory,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

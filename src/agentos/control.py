@@ -270,6 +270,12 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
+from agentos.slack_directory import (
+    InMemorySlackDirectoryStore,
+    SlackDirectoryStore,
+    SlackFinder,
+    SlackMatches,
+)
 from agentos.slack_names import LOOKUP_SECONDS, PageNames, SlackNames
 from agentos.switches import (
     CONNECTORS,
@@ -565,6 +571,7 @@ class ControlPlane:
         name_lookup_seconds: float = LOOKUP_SECONDS,
         knowledge: KnowledgeStore | None = None,
         knowledge_reads: KnowledgeReadStore | None = None,
+        slack_directory: SlackDirectoryStore | None = None,
     ):
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
@@ -594,7 +601,9 @@ class ControlPlane:
         self._webhook_tokens = webhook_tokens
         self._slack_for = slack_for
         # Names for the console's pages; without a Slack client they show IDs.
-        self._names = SlackNames(slack_for, clock, name_lookup_seconds)
+        directory = InMemorySlackDirectoryStore() if slack_directory is None else slack_directory
+        self._names = SlackNames(slack_for, clock, name_lookup_seconds, directory)
+        self._finder = SlackFinder(directory, slack_for, name_lookup_seconds, clock)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -632,6 +641,14 @@ class ControlPlane:
         """Slack names for one page of the console. Display only: it grants nothing, and
         the caller shows them only beside what the reader's role already let it read."""
         return self._names.page(tenant_id)
+
+    async def find_in_slack(
+        self, tenant_id: str, actor: Actor, kind: str, query: str = "", cursor: str | None = None
+    ) -> SlackMatches:
+        """People, channels or user groups whose name holds ``query``, ten at a time. Anyone
+        with a role. A private channel is named only to someone Slack says is in it."""
+        who = await self._require(tenant_id, actor, *ROLES)
+        return await self._finder.find(tenant_id, who.user_id, kind, query, cursor)
 
     # --- roles ---------------------------------------------------------------
 

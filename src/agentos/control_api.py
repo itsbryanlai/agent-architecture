@@ -574,6 +574,19 @@ def create_app(
         await deps.plane.drop_member(tenant_id, actor, user_id, rid)
         return out({"user_id": user_id, "removed": True})
 
+    # --- finding people, channels and user groups ---
+
+    @app.get("/tenants/{tenant_id}/slack-directory")
+    async def find_in_slack(
+        tenant_id: Tenant,
+        actor: Actor,
+        kind: Annotated[str, Query()],
+        query: Annotated[str, Query(max_length=200)] = "",
+        cursor: Annotated[str | None, Query(max_length=4000)] = None,
+    ) -> JSONResponse:
+        """``kind`` is person, channel or group. ``next_cursor`` asks for the next page."""
+        return out(await deps.plane.find_in_slack(tenant_id, actor, kind, query, cursor))
+
     # --- usage ---
 
     @app.get("/tenants/{tenant_id}/usage")
@@ -722,6 +735,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.schema_version import require_current_schema
     from agentos.sessions import PostgresSessionStore
     from agentos.slack_client import RealSlackPoster
+    from agentos.slack_directory import PostgresSlackDirectoryStore
     from agentos.stores import PostgresIdempotencyStore
     from agentos.switches import PostgresSwitchStore
     from agentos.temporal_client import build_temporal_client
@@ -870,6 +884,7 @@ async def _real_lifespan(app: FastAPI):
             connector_health=connector_checker,
             knowledge=PostgresKnowledgeStore(pool),
             knowledge_reads=PostgresKnowledgeReadStore(pool),
+            slack_directory=PostgresSlackDirectoryStore(pool),
         )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:

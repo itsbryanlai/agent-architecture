@@ -39,6 +39,8 @@ from agentos.budgets import BudgetGuard, PostgresBudgetStore
 from agentos.config import (
     EMBED_DIMENSIONS,
     PROVIDER_QWEN,
+    SLACK_DIRECTORY_SLOTS,
+    SLACK_DIRECTORY_TASK_QUEUE,
     TASK_QUEUE,
     TEST_TASK_QUEUE,
     AgentsConfig,
@@ -81,6 +83,7 @@ from agentos.retention import PostgresRetentionStore, RetentionActivities
 from agentos.schedules import refresh_schedules_once, run_schedule_refresh
 from agentos.schema_version import require_current_schema
 from agentos.slack_client import RealSlackPoster, SlackPoster
+from agentos.slack_directory import PostgresSlackDirectoryStore, SlackDirectoryActivities
 from agentos.stores import (
     PostgresExternalWriteStore,
     PostgresHistoryStore,
@@ -104,6 +107,7 @@ from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.retention import RetentionWorkflow
+from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
 
@@ -397,6 +401,7 @@ async def main() -> None:
         knowledge = PostgresKnowledgeStore(pool)
         picks = PostgresGrantPickStore(pool)
         reads = PostgresKnowledgeReadStore(pool)
+        slack_directory = PostgresSlackDirectoryStore(pool)
         if embedder is not None:
             await warn_pages_without_model(knowledge, registry.tenants(), log)
         budget_guard = BudgetGuard(PostgresBudgetStore(pool), PostgresUsageStore(pool))
@@ -492,7 +497,7 @@ async def main() -> None:
                 reads,
             ).all()
         client = await build_temporal_client(settings, keys)
-        # Every served tenant's nightly schedules (index, retention, creator-access) are
+        # Every served tenant's nightly schedules (index, retention, creator-access, the Slack directory) are
         # ensured here and kept current by the refresh below, so a tenant added by
         # "Add to Slack" needs no operator command. One tenant's failure is logged with
         # its ID and retried on the next pass; it never stops start-up or serving.
@@ -500,7 +505,7 @@ async def main() -> None:
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(
-            client, registry, agent_store, ensured_schedules, picks, reading
+            client, registry, agent_store, ensured_schedules, picks, reading, slack_directory
         )
         worker = Worker(
             client,
@@ -519,11 +524,19 @@ async def main() -> None:
             activities=all_activities,
             max_concurrent_activities=settings.max_concurrent_activities,
         )
+        directory_worker = Worker(
+            client,
+            task_queue=SLACK_DIRECTORY_TASK_QUEUE,
+            workflows=[SlackDirectoryWorkflow],
+            activities=SlackDirectoryActivities(registry, slack_directory).all(),
+            max_concurrent_activities=SLACK_DIRECTORY_SLOTS,
+        )
         log.info(
-            "tenants=%s worker started on %s and %s",
+            "tenants=%s worker started on %s, %s and %s",
             ",".join(registry.tenants()),
             TASK_QUEUE,
             TEST_TASK_QUEUE,
+            SLACK_DIRECTORY_TASK_QUEUE,
         )
         # A tenant added to, changed in or disabled in the database is picked up here,
         # without a restart. Its own start-up work (the key check) runs when it first
@@ -561,10 +574,11 @@ async def main() -> None:
                 TENANT_SYNC_SECONDS,
                 picks,
                 reading,
+                slack_directory,
             )
         )
         try:
-            await asyncio.gather(worker.run(), test_worker.run())
+            await asyncio.gather(worker.run(), test_worker.run(), directory_worker.run())
         finally:
             refresher.cancel()
             health_refresher.cancel()

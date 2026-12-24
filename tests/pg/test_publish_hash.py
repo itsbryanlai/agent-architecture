@@ -307,3 +307,39 @@ def test_migrate_applies_046_over_published_rows(databases: Databases):
         assert kept == [(True,)]
         with pytest.raises(errors.RaiseException):
             conn.execute("UPDATE agent_versions SET changed_at = now()")
+
+
+def test_migrate_applies_047_over_existing_versions(databases: Databases):
+    """Fails if 047 cannot run over existing versions, claims to know who changed them, or
+    leaves the previous release unable to write a version without the new column."""
+    migrate = load_migrate()
+    database, files = database_at(databases, "046")
+    with database.owner() as conn:
+        seed_version(conn, "t", "aa", "published")
+        migrate.migrate(conn, files, log=lambda _line: None)
+        seed_version(conn, "t", "bb", "published")
+        rows = conn.execute("SELECT agent_id, changed_by FROM agent_versions").fetchall()
+    assert sorted(rows) == [("aa", None), ("bb", None)]
+
+
+async def test_two_people_opening_a_draft_at_once_get_the_same_one(pool, tenant: str):
+    """Fails if the second request does not wait for the first to commit, so it makes a
+    second draft or fails on the version number."""
+    store = PostgresAgentStore(pool)
+    await store.create_agent(tenant, "aa", helper_block(), "U1")
+    await store.submit(tenant, "aa", 1, "U1")
+    await store.publish(tenant, "aa", 1, "U2")
+
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        first, _ = await store.open_draft(tenant, "aa", "U1", conn=conn)
+        waiting = asyncio.create_task(store.open_draft(tenant, "aa", "U2"))
+        blocked = 0
+        while not blocked and not waiting.done():
+            cur = await conn.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE pg_backend_pid() "
+                "= ANY (pg_blocking_pids(pid))"
+            )
+            [blocked] = await cur.fetchone()
+    second, created = await waiting
+
+    assert (second.version, second.created_by, created) == (first.version, "U1", False)

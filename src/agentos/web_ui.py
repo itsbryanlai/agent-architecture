@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -39,7 +40,19 @@ from agentos import ids
 from agentos.access_diff import WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections
 from agentos.agent_feedback import FEEDBACK_DAYS
-from agentos.agent_store import PENDING, AgentNotFound, VersionChanged
+from agentos.agent_store import (
+    DRAFT,
+    PENDING,
+    AgentNotFound,
+    AgentStoreError,
+    AgentVersionRecord,
+    DraftChanged,
+    Replaces,
+    VersionChanged,
+    WaitingForApproval,
+    live_version,
+    open_version,
+)
 from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
@@ -179,6 +192,9 @@ REFUSED = {
     "version-changed": "The version changed since you opened it; review it again and publish.",
 }
 
+# The notice of a new draft that found one open. It names a person, so the page words it.
+ALREADY_OPEN = "already-open"
+
 _TEMPLATES = Path(__file__).parent / "templates"
 _env = Environment(
     loader=FileSystemLoader(_TEMPLATES),
@@ -197,6 +213,16 @@ def _usd(value: Decimal) -> str:
 
 def _usd2(value: Decimal) -> str:
     return f"${value:,.2f}"
+
+
+def _ago(then: datetime, now: datetime) -> str:
+    """How long ago in words, in the largest whole unit."""
+    minutes = int((now - then).total_seconds() // 60)
+    for unit, size in (("day", 24 * 60), ("hour", 60), ("minute", 1)):
+        if minutes >= size:
+            count = minutes // size
+            return f"{count} {unit}{'' if count == 1 else 's'} ago"
+    return "just now"
 
 
 _env.filters["stamp"] = _stamp
@@ -349,6 +375,7 @@ def _bad_ids(*values: str) -> bool:
     return any(value and not DRIVE_ID.fullmatch(value) for value in values)
 
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _NOT_A_DRIVE_ID = "That is not an item from the Drive list. Choose from Google Drive again."
 
 
@@ -374,6 +401,14 @@ def _message(title: str, text: str, status: int, ctx: Ctx | None = None, back: s
 
 def _cookie_options(secure: bool) -> dict[str, Any]:
     return {"httponly": True, "secure": secure, "samesite": "lax"}
+
+
+class PageOutOfDate(AgentStoreError):
+    """A form that does not say which definition it was made from, such as one loaded
+    before the console asked. Nobody changed anything, so nobody is named."""
+
+    def __init__(self) -> None:
+        super().__init__("This page is out of date. Copy your text and open the latest.")
 
 
 class WebUI:
@@ -571,7 +606,15 @@ class WebUI:
         if status is None:
             log.error("console error: %s", type(err).__name__)
             return _message("Something went wrong", "Internal error.", 500, ctx, back)
+        if message is None and isinstance(err, DraftChanged):
+            message = await self.changed_text(ctx, err)
         text = message if message is not None else _console_refusal(err) or str(err)
+        if (
+            rerender is None
+            and isinstance(err, (DraftChanged, WaitingForApproval, PageOutOfDate))
+            and "version" in request.path_params
+        ):
+            rerender = self.latest_version(request, ctx, _offers_latest(err))
         if rerender is not None:
             try:
                 return await rerender(status, text)
@@ -579,6 +622,28 @@ class WebUI:
                 # The page to show again is one this person may not read.
                 pass
         return _message(_TITLES.get(status, "Refused"), text, status, ctx, back)
+
+    @staticmethod
+    async def changed_text(
+        ctx: Ctx, err: DraftChanged, outcome: str = "Your changes were not saved."
+    ) -> str:
+        await ctx.names.resolve(users=[err.changed_by])
+        who = ctx.names.users.get(err.changed_by, err.changed_by) or "Someone"
+        when = "" if err.changed_at is None else f" {_ago(err.changed_at, ctx.now)}"
+        return f"{who} changed this agent{when}. {outcome}"
+
+    def latest_version(
+        self, request: Request, ctx: Ctx, stale: bool
+    ) -> Callable[[int, str], Awaitable]:
+        """The draft's page as it is now, for a refused step that has no form to give back."""
+        params = request.path_params
+
+        async def again(status: int, message: str) -> Response:
+            return await self.version_page(
+                request, ctx, params["agent_id"], params["version"], status, message, stale=stale
+            )
+
+        return again
 
     def base(self, ctx: Ctx) -> str:
         return f"/ui/{quote(ctx.tenant_id, safe='')}"
@@ -892,6 +957,16 @@ class WebUI:
         return next((a.created_by for a in agents if a.agent_id == agent_id), None)
 
     @staticmethod
+    async def form_base(ctx: Ctx, agent_id: str) -> str:
+        """The hash of the definition the form was made from. A person who may not edit is
+        told that first, whatever the form carries."""
+        base = ctx.get("base_sha256")
+        if not _SHA256.fullmatch(base):
+            await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
+            raise PageOutOfDate()
+        return base
+
+    @staticmethod
     def can_edit(ctx: Ctx, owner: str | None) -> bool:
         """Whether to show editing controls: an admin, or the creator of this agent.
 
@@ -899,12 +974,52 @@ class WebUI:
         return ctx.role == ADMIN or (ctx.role == CREATOR and owner == ctx.user_id)
 
     async def new_draft(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
-        raw = ctx.get("from_version").strip()
+        """Go to the agent's open version, or to a new draft. Copying a named version while
+        another change is open asks first; the answer names the change it replaces."""
+        raw, replaced = ctx.get("from_version").strip(), ctx.get("replaces_version")
         from_version = int(raw) if raw.isdigit() else None
-        record = await ctx.plane.new_draft(
-            ctx.tenant_id, ctx.user_id, agent_id, from_version, _form_request_id(ctx)
+        replaces = None
+        if replaced.isdigit():
+            replaces = Replaces(int(replaced), ctx.get("replaces_sha256"))
+        try:
+            record, created = await ctx.plane.open_draft(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                from_version,
+                _form_request_id(ctx),
+                replaces,
+            )
+        except DraftChanged as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.agent_page(request, ctx, agent_id, status, message)
+
+            text = await self.changed_text(ctx, err, "Nothing new was started.")
+            return await self.failure(request, ctx, err, rerender=again, message=text)
+        if not created and from_version not in (None, record.version):
+            return await self.start_again_page(ctx, agent_id, from_version, record)
+        done = "draft" if created else ALREADY_OPEN
+        return _redirect(self.version_url(ctx, agent_id, record.version, done))
+
+    async def start_again_page(
+        self, ctx: Ctx, agent_id: str, from_version: int, current: AgentVersionRecord
+    ) -> Response:
+        source = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, from_version)
+        if source is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {from_version}")
+        await ctx.names.resolve(users=[current.created_by])
+        return _page(
+            "start_again.html",
+            ctx=ctx,
+            agent_id=agent_id,
+            agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
+            current=current,
+            current_url=self.version_url(ctx, agent_id, current.version),
+            started_by=ctx.names.users.get(current.created_by, current.created_by),
+            source=source,
+            day=_day(source.published_at or source.created_at),
         )
-        return _redirect(self.version_url(ctx, agent_id, record.version, "draft"))
 
     async def version(self, request: Request, ctx: Ctx, agent_id: str, version: int) -> Response:
         return await self.version_page(
@@ -928,11 +1043,26 @@ class WebUI:
         text: str | None = None,
         reports: list | None = None,
         case_form: dict[str, str] | None = None,
+        actions: list[str] | None = None,
+        typed_base: str = "",
+        stale: bool = False,
     ) -> Response:
+        """The version page. After a refused save it gives back what was typed: ``text`` (the
+        definition) or ``actions`` (the ticks), with ``typed_base``, the hash they were made
+        from, so saving them again is still compared with what the person saw. ``stale``
+        offers the latest version."""
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         editor = self.can_edit(ctx, await self.owner_of(ctx, agent_id))
+        newer, can_go_live = None, True
+        if record.status in (DRAFT, PENDING):
+            # An open version that is not the agent's current one says which one is.
+            rows = await ctx.plane.versions(ctx.tenant_id, ctx.principal, agent_id)
+            live, current = live_version(rows), open_version(rows)
+            can_go_live = live is None or version > live.version
+            if current is None or current.version != version:
+                newer = current or live
         audience = await ctx.plane.audience_view(
             ctx.tenant_id,
             ctx.principal,
@@ -977,6 +1107,7 @@ class WebUI:
         run = run_review.run if run_review else None
         await ctx.names.resolve(
             users=[record.created_by, record.submitted_by, record.approved_by]
+            + ([newer.created_by] if newer else [])
             + ([run.started_by] if run else [])
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
             channels=[*audience.effective.channels]
@@ -984,6 +1115,19 @@ class WebUI:
             + [v.pause.channel for v in paused]
             + [c.channel for c in (review.diff.changes if review and review.diff else [])],
         )
+        if notice is None and request.query_params.get("done") == ALREADY_OPEN:
+            who = ctx.names.users.get(record.created_by, record.created_by)
+            notice = f"There is already an open change, started by {who}."
+        sections = action_sections(record.agent())
+        ticked = None
+        if actions is not None and record.status != DRAFT:
+            # The page shows the version's own list; what was ticked is given back beside it.
+            ticked = [row.label for s in sections for row in s.rows if row.name in actions]
+        elif actions is not None:
+            sections = [
+                replace(s, rows=[replace(row, on=row.name in actions) for row in s.rows])
+                for s in sections
+            ]
         return _page(
             "version.html",
             status,
@@ -993,7 +1137,17 @@ class WebUI:
             review=review,
             grant_rows=grant_rows(record.agent(), review, creator_access),
             drive_grants=record.agent().grants.drive,
-            action_sections=action_sections(record.agent()),
+            action_sections=sections,
+            ticked=ticked,
+            page_base=record.base_sha256,
+            newer=newer,
+            newer_url=self.version_url(ctx, agent_id, newer.version) if newer else "",
+            newer_by=ctx.names.users.get(newer.created_by, newer.created_by) if newer else "",
+            can_go_live=can_go_live,
+            # A refused step shows the stored version, which may be another person's work:
+            # it is submitted from its own page, not from beside what was typed.
+            can_submit=text is None and actions is None and not stale,
+            actions_base=record.base_sha256 if actions is None else typed_base,
             action_hints=action_hints(record.agent()),
             drive_configured=drive_configured,
             drive_connected=drive_connected,
@@ -1002,7 +1156,10 @@ class WebUI:
             creator_consented=creator_consented,
             paused=paused,
             reading=reading,
-            definition=text if text is not None else definition_text(record.definition),
+            definition=definition_text(record.definition),
+            typed=text,
+            definition_base=record.base_sha256 if text is None else typed_base,
+            stale=stale,
             instructions=record.agent().system_prompt,
             editor=editor,
             is_draft=record.status == "draft",
@@ -1033,31 +1190,54 @@ class WebUI:
                 version,
                 definition,
                 request_id=_form_request_id(ctx),
+                base_sha256=await self.form_base(ctx, agent_id),
             )
         except REFUSALS as err:
+            refused = err
 
             async def again(status: int, message: str) -> Response:
                 return await self.version_page(
-                    request, ctx, agent_id, version, status, message, text=text
+                    request,
+                    ctx,
+                    agent_id,
+                    version,
+                    status,
+                    message,
+                    text=text,
+                    typed_base=ctx.get("base_sha256"),
+                    stale=_offers_latest(refused),
                 )
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "saved"))
 
     async def set_actions(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        actions = ctx.getlist("action")
         try:
             await ctx.plane.set_draft_actions(
                 ctx.tenant_id,
                 ctx.user_id,
                 agent_id,
                 version,
-                ctx.getlist("action"),
+                actions,
                 request_id=_form_request_id(ctx),
+                base_sha256=await self.form_base(ctx, agent_id),
             )
         except REFUSALS as err:
+            refused = err
 
             async def again(status: int, message: str) -> Response:
-                return await self.version_page(request, ctx, agent_id, version, status, message)
+                return await self.version_page(
+                    request,
+                    ctx,
+                    agent_id,
+                    version,
+                    status,
+                    message,
+                    actions=actions,
+                    typed_base=ctx.get("base_sha256"),
+                    stale=_offers_latest(refused),
+                )
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "actions-saved"))
@@ -1363,10 +1543,20 @@ class WebUI:
     def _drive_unavailable(self, ctx: Ctx, err: GoogleError, back: str):
         return _message("Google Drive unavailable", str(err), page_status(502), ctx, back=back)
 
+    async def _picked_from(self, request: Request, ctx: Ctx, agent_id: str, version: int) -> str:
+        """The hash of the draft when this picking began. Each step carries it: the query on
+        a page, a hidden field on a form. The first page takes the draft as it is now."""
+        carried = ctx.get("base_sha256") or request.query_params.get("base_sha256", "")
+        if _SHA256.fullmatch(carried):
+            return carried
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        return "" if record is None else record.base_sha256
+
     async def drive_pick_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         if _bad_ids(folder):
             return self._choose_again(ctx, back)
         try:
@@ -1380,7 +1570,8 @@ class WebUI:
             folder=folder,
             location=location,
             page_url=f"{back}/drive/pick",
-            extra="",
+            base_sha256=base,
+            extra=f"&base_sha256={base}",
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -1391,6 +1582,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         ticked = ctx.getlist("pick")
         if _bad_ids(folder, *ticked):
             return self._choose_again(ctx, back)
@@ -1404,12 +1596,14 @@ class WebUI:
         others = [item for item in chosen if item.kind != "sheet"]
         if others:
             await ctx.plane.add_drive_grants(
-                ctx.tenant_id, ctx.user_id, agent_id, version, others, _form_request_id(ctx)
+                ctx.tenant_id, ctx.user_id, agent_id, version, others, _form_request_id(ctx), base
             )
         if not sheets:
             return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
         # A Sheet is granted for one tab: the next step reads its tabs and asks which one.
-        query = urlencode([("sheet", item.id) for item in sheets] + [("folder", folder)])
+        query = urlencode(
+            [("sheet", item.id) for item in sheets] + [("folder", folder), ("base_sha256", base)]
+        )
         return _redirect(f"{back}/drive/pick/tabs?{query}")
 
     async def drive_tab_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
@@ -1417,6 +1611,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         wanted = request.query_params.getlist("sheet")
         if _bad_ids(folder, *wanted):
             return self._choose_again(ctx, back)
@@ -1441,6 +1636,7 @@ class WebUI:
         return _page(
             "drive_tabs.html",
             ctx=ctx,
+            base_sha256=base,
             sheets=sheets,
             folder=folder,
             agent_id=agent_id,
@@ -1453,6 +1649,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         sheet_ids = []
         while sheet_id := ctx.get(f"sheet_id_{len(sheet_ids)}"):
             sheet_ids.append(sheet_id)
@@ -1497,7 +1694,7 @@ class WebUI:
             i += 1
         if chosen:
             await ctx.plane.add_drive_grants(
-                ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx)
+                ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
             )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
@@ -1509,6 +1706,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         template_id = request.query_params.get("template", "")
         if _bad_ids(folder, template_id):
             return self._choose_again(ctx, back)
@@ -1536,7 +1734,9 @@ class WebUI:
             folder=folder,
             location=location,
             page_url=f"{back}/drive/pick/template",
-            extra=f"&template={quote(template_id)}" if template_id else "",
+            base_sha256=base,
+            extra=f"&base_sha256={base}"
+            + (f"&template={quote(template_id)}" if template_id else ""),
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -1547,6 +1747,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         template_id, dest_id = ctx.get("template"), ctx.get("dest")
         here = ctx.get("here") == "yes"
         if not template_id or _bad_ids(folder, template_id, dest_id):
@@ -1565,7 +1766,8 @@ class WebUI:
                 return _message(
                     "Choose again", "Pick a template Doc from the Drive list.", 409, ctx, back=back
                 )
-            return _redirect(f"{back}/drive/pick/template?template={quote(template.id)}")
+            query = urlencode({"template": template.id, "base_sha256": base})
+            return _redirect(f"{back}/drive/pick/template?{query}")
         # Step two: the destination, then the template is read again.
         destination_text = "Pick a destination folder inside a shared drive from the Drive list."
         try:
@@ -1602,7 +1804,7 @@ class WebUI:
             )
         ]
         await ctx.plane.add_drive_grants(
-            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx)
+            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
         )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
@@ -1612,6 +1814,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         if _bad_ids(folder):
             return self._choose_again(ctx, back)
         try:
@@ -1626,7 +1829,8 @@ class WebUI:
             folder=folder,
             location=location,
             page_url=f"{back}/drive/pick/section",
-            extra="",
+            base_sha256=base,
+            extra=f"&base_sha256={base}",
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -1640,6 +1844,7 @@ class WebUI:
         await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
+        base = await self._picked_from(request, ctx, agent_id, version)
         if _bad_ids(folder, ctx.get("doc")):
             return self._choose_again(ctx, back)
         try:
@@ -1679,6 +1884,7 @@ class WebUI:
             return _page(
                 "drive_section_heading.html",
                 ctx=ctx,
+                base_sha256=base,
                 doc=doc,
                 folder=folder,
                 headings=headings,
@@ -1697,7 +1903,7 @@ class WebUI:
             )
         ]
         await ctx.plane.add_drive_grants(
-            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx)
+            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
         )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
@@ -1725,6 +1931,8 @@ class WebUI:
             return _message("Not found", "There is no such action.", 404, ctx)
         call, done = moves[action]
         extra = {}
+        if action == "submit":
+            extra["base_sha256"] = await self.form_base(ctx, agent_id)
         if action == "publish":
             extra["confirm_audience"] = _audience_confirmation(ctx)
             # The hash of the version the approver's page showed; the plane refuses a
@@ -1752,6 +1960,9 @@ class WebUI:
             )
         except GrantCheckUnavailable:
             return await self.notion_down(request, ctx, agent_id, version)
+        except DraftChanged as err:
+            text = await self.changed_text(ctx, err, "Nothing was submitted.")
+            return await self.failure(request, ctx, err, message=text)
         except VersionChanged:
             return _redirect(self.version_url(ctx, agent_id, version) + "?refused=version-changed")
         return _redirect(self.version_url(ctx, agent_id, version, done))
@@ -2312,6 +2523,16 @@ def _form_request_id(ctx: Ctx) -> str | None:
     if not (token.isalnum() and 16 <= len(token) <= 64):
         return None
     return hashlib.sha256(f"{ctx.user_id}\n{token}".encode()).hexdigest()
+
+
+def _offers_latest(err: Exception) -> bool:
+    """Whether the refused page is behind the stored version, so it links to the latest."""
+    return isinstance(err, (DraftChanged, PageOutOfDate))
+
+
+def _day(value: datetime) -> str:
+    value = value.astimezone(UTC)
+    return f"{value.day} {value:%B %Y}"
 
 
 def _same(a: str, b: str) -> bool:

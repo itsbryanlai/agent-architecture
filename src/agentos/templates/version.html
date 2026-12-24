@@ -12,10 +12,16 @@
   {% if record.definition_sha256 %}<tr><th>Definition hash</th><td colspan="3"><code title="{{ record.definition_sha256 }}">{{ record.definition_sha256[:12] }}</code> <span class="muted">Publishing approves exactly this definition; if it changes you are asked to reload.</span></td></tr>{% endif %}
 </table>
 
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if error %}<p class="error">{{ error }}{% if stale %} <a href="{{ version_url }}">Show the latest</a>{% endif %}</p>{% endif %}
 
+{% if newer %}
+<p class="warn">{% if can_go_live %}{{ newer_by }} started a newer change. This one can't go live once that one does.{% else %}A newer version is already live, so this one can't go live.{% endif %} <a href="{{ newer_url }}">{% if newer.status == "published" %}Open the live version{% else %}Open the newer change{% endif %}</a></p>
+{% endif %}
 <div class="actions">
-  {% if editor and is_draft %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit for approval", {"request_id": new_token()}) }}{% endif %}
+  {% if editor and newer %}
+    {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}
+  {% endif %}
+  {% if editor and is_draft and can_submit and not newer %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit for approval", {"request_id": new_token(), "base_sha256": page_base}) }}{% endif %}
   {% if editor and is_pending %}{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}) }}{% endif %}
   {% if ctx.is_admin and is_pending %}
     {{ post_button(version_url ~ "/reject", ctx.csrf, "Reject", {"request_id": new_token()}) }}
@@ -52,9 +58,10 @@
       <button type="submit">Choose from Notion</button>
     </form>
   {% endif %}
-  {% if editor and not is_draft %}
+  {% if editor and not newer and not is_draft %}
     {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}
   {% endif %}
+  {% if editor and is_draft and can_submit and newer and can_go_live %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit this older change anyway", {"request_id": new_token(), "base_sha256": page_base}) }}{% endif %}
 </div>
 
 {% if editor and picker_enabled and creator_consented %}
@@ -131,6 +138,7 @@
 <form method="post" action="{{ version_url }}/actions">
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
+  <input type="hidden" name="base_sha256" value="{{ actions_base }}">
   {% for section in action_sections %}
   <fieldset><legend>{{ section.service }}</legend>
     {% for a in section.rows %}<div><label><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}> {{ a.label }}</label></div>{% endfor %}
@@ -144,6 +152,7 @@
   {% for a in section.rows if a.on %}{{ a.label }}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">none</span>{% endfor %}</p>
 {% endfor %}
 {% endif %}
+{% if ticked is not none %}<p>What you ticked, not saved: {{ ticked | join(", ") or "nothing" }}</p>{% endif %}
 {% for h in action_hints %}<p class="warn" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
 
 {% if review and review.diff and review.diff.changes %}
@@ -313,10 +322,15 @@
 <form method="post" action="{{ version_url }}/edit">
   <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
   <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <textarea name="definition" spellcheck="false">{{ definition }}</textarea>
+  <input type="hidden" name="base_sha256" value="{{ definition_base }}">
+  <textarea name="definition" spellcheck="false">{{ definition if typed is none else typed }}</textarea>
   <p><button type="submit">Save draft</button></p>
 </form>
 {% else %}
+{% if typed is not none %}
+<p><label for="typed">What you typed, not saved</label>
+<textarea id="typed" readonly spellcheck="false">{{ typed }}</textarea></p>
+{% endif %}
 <pre>{{ definition }}</pre>
 {% endif %}
 {% endblock %}

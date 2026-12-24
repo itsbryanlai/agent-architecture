@@ -21,7 +21,7 @@ from agentos.grant_checker import NotionGrantChecker
 from agentos.members import InMemoryMemberStore
 from agentos.switches import InMemorySwitchStore, set_switch
 from tests.conftest import TENANT, make_fake_notion
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
     ADMIN2,
     OWNER,
@@ -73,7 +73,7 @@ async def replace_pending(plane, **changes) -> None:
     """The creator withdraws version 1, edits it and submits the same number again."""
     await plane.withdraw_version(TENANT, OWNER, "it-helper", 1)
     edited = helper_block() | {"actions": []} | changes
-    await plane.edit_draft(TENANT, OWNER, "it-helper", 1, edited)
+    await edit_now(plane, OWNER, 1, edited)
     await plane.submit_version(TENANT, OWNER, "it-helper", 1)
 
 
@@ -295,9 +295,7 @@ CHANGES = {
     "edit_draft": (
         "agent_edit",
         lambda w: w.draft(),
-        lambda w: w.plane.edit_draft(
-            TENANT, OWNER, "it-helper", 1, helper_block() | {"actions": [], "max_steps": 3}
-        ),
+        lambda w: edit_now(w.plane, OWNER, 1, helper_block() | {"actions": [], "max_steps": 3}),
     ),
     "submit": (
         "agent_submit",
@@ -493,16 +491,25 @@ async def test_a_retried_new_draft_makes_one_draft_and_one_event(h, surface):
     assert [e.kind for e in h.audit.events].count("agent_draft") == 1
 
 
-async def test_a_different_request_makes_a_different_draft(h):
-    """Fails if distinct new-draft requests are collapsed into one draft."""
+@pytest.mark.parametrize("submitted", [False, True], ids=["draft", "waiting for approval"])
+async def test_another_new_draft_request_returns_the_open_version_and_records_nothing(h, submitted):
+    """Fails if a second person's new-draft request makes a second version beside an open
+    one, copies test cases onto it, or is audited as a draft of theirs."""
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, "q one", "refuse")
     await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
+    first = await h.plane.new_draft(TENANT, OWNER, "it-helper", None, "one")
+    if submitted:
+        first = await h.plane.submit_version(TENANT, OWNER, "it-helper", first.version)
+    cases = await h.test_sets.cases(TENANT, "it-helper", first.version)
 
-    await h.plane.new_draft(TENANT, OWNER, "it-helper", None, "one")
-    await h.plane.new_draft(TENANT, OWNER, "it-helper", None, "two")
+    second = await h.plane.new_draft(TENANT, ROOT, "it-helper", 1, "two")
 
-    assert len(await h.agents.versions(TENANT, "it-helper")) == 3
+    assert second == first
+    assert len(await h.agents.versions(TENANT, "it-helper")) == 2
+    assert await h.test_sets.cases(TENANT, "it-helper", first.version) == cases
+    assert [e.kind for e in h.audit.events].count("agent_draft") == 1
 
 
 async def test_a_request_id_cannot_be_reused_for_another_agent(h):

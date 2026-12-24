@@ -16,7 +16,7 @@ from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.grant_checker import NotionGrantChecker
 from agentos.members import InMemoryMemberStore, InvalidMember, MemberError
 from tests.conftest import TENANT, make_fake_notion
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.control_plane_tenants import tenants
 from tests.helpers.keys import RefreshableKeyStore
 
@@ -167,20 +167,26 @@ async def test_draft_edit_submit_and_withdraw_are_for_the_agents_creator_or_an_a
     changed = {**helper_block(), "actions": [], "name": "Renamed"}
 
     async def attempt():
-        await plane.edit_draft(TENANT, actor, "it-helper", 1, changed)
+        await edit_now(plane, actor, 1, changed)
         await plane.submit_version(TENANT, actor, "it-helper", 1)
-        await plane.withdraw_version(TENANT, actor, "it-helper", 1)
+        seen = await plane.withdraw_version(TENANT, actor, "it-helper", 1)
         await plane.new_draft(TENANT, actor, "it-helper", from_version=1)
-        await plane.set_draft_actions(TENANT, actor, "it-helper", 1, ["create_item"])
+        await plane.set_draft_actions(
+            TENANT, actor, "it-helper", 1, ["create_item"], base_sha256=seen.base_sha256
+        )
 
     if allowed:
         await attempt()
-        assert [v.status for v in await agents.versions(TENANT, "it-helper")] == ["draft", "draft"]
+        assert [v.status for v in await agents.versions(TENANT, "it-helper")] == ["draft"]
     else:
-        await refused(plane.edit_draft(TENANT, actor, "it-helper", 1, changed))
+        await refused(edit_now(plane, actor, 1, changed))
         await refused(plane.submit_version(TENANT, actor, "it-helper", 1))
         await refused(plane.new_draft(TENANT, actor, "it-helper", from_version=1))
-        await refused(plane.set_draft_actions(TENANT, actor, "it-helper", 1, ["create_item"]))
+        await refused(
+            plane.set_draft_actions(
+                TENANT, actor, "it-helper", 1, ["create_item"], base_sha256="0" * 64
+            )
+        )
         assert [v.status for v in await agents.versions(TENANT, "it-helper")] == ["draft"]
 
 
@@ -237,9 +243,7 @@ async def test_rollback_is_a_new_draft_from_the_old_version_then_submit_and_publ
     await plane.submit_version(TENANT, OWNER, "it-helper", 1)
     await plane.publish_version(TENANT, ROOT, "it-helper", 1)
     v2 = await plane.new_draft(TENANT, OWNER, "it-helper")
-    await plane.edit_draft(
-        TENANT, OWNER, "it-helper", v2.version, {**helper_block(), "actions": [], "name": "V2"}
-    )
+    await edit_now(plane, OWNER, v2.version, {**helper_block(), "actions": [], "name": "V2"})
     await plane.submit_version(TENANT, OWNER, "it-helper", 2)
     await plane.publish_version(TENANT, ROOT, "it-helper", 2)
     assert (await agents.published(TENANT, "it-helper")).name == "V2"
@@ -365,7 +369,7 @@ async def lifecycle():
         ("agent_create", plane.add_agent(TENANT, OWNER, "it-helper", definition)),
         ("agent_submit", plane.submit_version(TENANT, OWNER, "it-helper", 1)),
         ("agent_withdraw", plane.withdraw_version(TENANT, OWNER, "it-helper", 1)),
-        ("agent_edit", plane.edit_draft(TENANT, OWNER, "it-helper", 1, definition)),
+        ("agent_edit", edit_now(plane, OWNER, 1, definition)),
         ("agent_submit", plane.submit_version(TENANT, OWNER, "it-helper", 1)),
         ("agent_reject", plane.reject_version(TENANT, ROOT, "it-helper", 1)),
         ("agent_submit", plane.submit_version(TENANT, OWNER, "it-helper", 1)),
@@ -492,7 +496,7 @@ async def test_an_edit_of_a_draft_must_state_its_actions(change, refused):
     into every action the grants allow, or if an edit that states it is refused."""
     plane, *_ = await make_plane()
     await plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
-    edit = plane.edit_draft(TENANT, OWNER, "it-helper", 1, helper_block() | change)
+    edit = edit_now(plane, OWNER, 1, helper_block() | change)
 
     if refused:
         with pytest.raises(ConfigError, match="Keep the actions line"):

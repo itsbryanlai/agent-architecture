@@ -46,7 +46,7 @@ from psycopg.conninfo import conninfo_to_dict
 from pydantic import BaseModel, ConfigDict
 
 from agentos.access_log import hide_query_strings
-from agentos.agent_store import AgentNotFound
+from agentos.agent_store import AgentNotFound, AgentVersionRecord, DraftChanged, Replaces
 from agentos.config import ConfigError, Settings, TenantsConfig, load_settings
 from agentos.control import ControlPlane
 from agentos.control_errors import STATUS_BY_ERROR
@@ -182,12 +182,32 @@ class NewAgent(_Body):
     definition: dict[str, Any]
 
 
+class ReplacedVersion(_Body):
+    version: int
+    base_sha256: str
+
+
 class NewDraft(_Body):
+    """``replaces`` names the open version, as the caller read it, that the new draft takes
+    the place of; without it an open version is returned instead of making a draft."""
+
     from_version: int | None = None
+    replaces: ReplacedVersion | None = None
+
+
+class Submit(_Body):
+    """``base_sha256`` is that of the version record the submitter read."""
+
+    base_sha256: str
 
 
 class Definition(_Body):
+    """The edit body. ``base_sha256`` is that of the version record the edit was made from
+    (every response that is a version carries it); the edit is refused when the draft
+    changed since."""
+
     definition: dict[str, Any]
+    base_sha256: str
 
 
 class AudienceCounts(_Body):
@@ -363,6 +383,9 @@ def create_app(
         async def handle(request: Request, err: Exception) -> JSONResponse:
             if isinstance(err, GrantProblems):
                 return _error(status, str(err), grants=jsonable_encoder(err.reports))
+            if isinstance(err, DraftChanged):
+                who = {"changed_by": err.changed_by, "changed_at": err.changed_at}
+                return _error(status, str(err), **jsonable_encoder(who))
             return _error(status, str(err))
 
         return handle
@@ -414,7 +437,10 @@ def create_app(
     RequestId = Annotated[str | None, Depends(request_id)]
 
     def out(value: Any, status: int = 200) -> JSONResponse:
-        return JSONResponse(jsonable_encoder(value), status_code=status)
+        body = jsonable_encoder(value)
+        if isinstance(value, AgentVersionRecord):
+            body["base_sha256"] = value.base_sha256
+        return JSONResponse(body, status_code=status)
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -457,8 +483,15 @@ def create_app(
     async def new_draft(
         tenant_id: Tenant, actor: Actor, rid: RequestId, agent_id: str, body: NewDraft | None = None
     ) -> JSONResponse:
-        from_version = None if body is None else body.from_version
-        return out(await deps.plane.new_draft(tenant_id, actor, agent_id, from_version, rid), 201)
+        body = body or NewDraft()
+        replaces = None
+        if body.replaces is not None:
+            replaces = Replaces(body.replaces.version, body.replaces.base_sha256)
+        record, created = await deps.plane.open_draft(
+            tenant_id, actor, agent_id, body.from_version, rid, replaces
+        )
+        # 200 with the version that was already open; 201 with one this request made.
+        return out(record, 201 if created else 200)
 
     @app.put("/tenants/{tenant_id}/agents/{agent_id}/versions/{version}")
     async def edit_draft(
@@ -470,14 +503,26 @@ def create_app(
         body: Definition,
     ) -> JSONResponse:
         return out(
-            await deps.plane.edit_draft(tenant_id, actor, agent_id, version, body.definition, rid)
+            await deps.plane.edit_draft(
+                tenant_id,
+                actor,
+                agent_id,
+                version,
+                body.definition,
+                rid,
+                base_sha256=body.base_sha256,
+            )
         )
 
     @app.post("/tenants/{tenant_id}/agents/{agent_id}/versions/{version}/submit")
     async def submit(
-        tenant_id: Tenant, actor: Actor, rid: RequestId, agent_id: str, version: int
+        tenant_id: Tenant, actor: Actor, rid: RequestId, agent_id: str, version: int, body: Submit
     ) -> JSONResponse:
-        return out(await deps.plane.submit_version(tenant_id, actor, agent_id, version, rid))
+        return out(
+            await deps.plane.submit_version(
+                tenant_id, actor, agent_id, version, rid, base_sha256=body.base_sha256
+            )
+        )
 
     @app.post("/tenants/{tenant_id}/agents/{agent_id}/versions/{version}/withdraw")
     async def withdraw(
@@ -732,7 +777,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.knowledge.store import PostgresKnowledgeStore
     from agentos.members import PostgresMemberStore
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
-    from agentos.schema_version import require_current_schema
+    from agentos.schema_version import wait_for_current_schema
     from agentos.sessions import PostgresSessionStore
     from agentos.slack_client import RealSlackPoster
     from agentos.slack_directory import PostgresSlackDirectoryStore
@@ -747,11 +792,11 @@ async def _real_lifespan(app: FastAPI):
 
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
+    await wait_for_current_schema(settings.require("database_url"))
     pool = AsyncConnectionPool(settings.require("database_url"), open=False, **settings.pool_args())
     await pool.open()
     key_refresh: asyncio.Task | None = None
     try:
-        await require_current_schema(pool)
         tenant_store = PostgresTenantStore(pool)
         directory = TenantDirectory(tenant_store)
         # A tenant with no Notion token is served Slack-only; its grant checks fail at

@@ -101,7 +101,7 @@ async def test_the_temporal_client_encrypts_with_the_key_variable(monkeypatch):
 async def start_gateway(monkeypatch, settings):
     monkeypatch.setattr("agentos.config.load_settings", lambda: settings)
     monkeypatch.setattr("psycopg_pool.AsyncConnectionPool", FakePool)
-    monkeypatch.setattr("agentos.schema_version.require_current_schema", noop)
+    monkeypatch.setattr("agentos.schema_version.wait_for_current_schema", noop)
     monkeypatch.setattr("agentos.tenant_store.startup_tenants", acme_tenant)
     monkeypatch.setattr(gateway_app, "startup_agent_failure", noop)
     monkeypatch.setattr("agentos.gateway.relay.InboundRelay", FakeRelay)

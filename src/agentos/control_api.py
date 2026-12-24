@@ -777,7 +777,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.knowledge.store import PostgresKnowledgeStore
     from agentos.members import PostgresMemberStore
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
-    from agentos.schema_version import require_current_schema
+    from agentos.schema_version import wait_for_current_schema
     from agentos.sessions import PostgresSessionStore
     from agentos.slack_client import RealSlackPoster
     from agentos.slack_directory import PostgresSlackDirectoryStore
@@ -792,11 +792,11 @@ async def _real_lifespan(app: FastAPI):
 
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
+    await wait_for_current_schema(settings.require("database_url"))
     pool = AsyncConnectionPool(settings.require("database_url"), open=False, **settings.pool_args())
     await pool.open()
     key_refresh: asyncio.Task | None = None
     try:
-        await require_current_schema(pool)
         tenant_store = PostgresTenantStore(pool)
         directory = TenantDirectory(tenant_store)
         # A tenant with no Notion token is served Slack-only; its grant checks fail at

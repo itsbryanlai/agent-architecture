@@ -9,9 +9,11 @@ from decimal import Decimal
 
 import pytest
 
+from agentos import ids
 from agentos.agent_health import agent_unavailable_text
 from agentos.budgets import STOP_REASON, stop_text
 from agentos.connectors.notion import normalize_id
+from agentos.knowledge.store import PageSync
 from agentos.models import LLMResponse, ToolCall, Usage
 from agentos.switches import SWITCHED_OFF, agent_off_text
 from agentos.test_sets import (
@@ -33,9 +35,25 @@ from agentos.test_sets import (
     WRONG_ACTION,
     WRONG_HAND_OFF,
 )
-from tests.conftest import ALICE, DB_ID, PAGE_A1, PAGE_B1, ROOT_B, TENANT, title_prop
+from tests.conftest import (
+    ALICE,
+    DB_ID,
+    PAGE_A1,
+    PAGE_A2,
+    PAGE_B1,
+    ROOT_A,
+    ROOT_B,
+    TENANT,
+    title_prop,
+)
 from tests.helpers.agents import helper_block
-from tests.helpers.drive import DRIVE_DOC
+from tests.helpers.drive import (
+    DRIVE_DOC,
+    DRIVE_FOLDER,
+    DRIVE_NESTED_DOC,
+    DRIVE_SHARED,
+    DRIVE_SUBFOLDER,
+)
 from tests.helpers.test_runs import (
     PRICE_MODEL,
     answer,
@@ -332,3 +350,110 @@ async def test_the_verdict_names_why_a_case_failed(rh, expect, target, responses
     )
 
     assert [(r.outcome, r.reason) for r in run.results] == [(outcome, reason)]
+
+
+def pages(*ids_: str):
+    return lambda definition: definition["grants"].update(
+        notion={"pages": [{"id": i, "name": "wiki"} for i in ids_]}
+    )
+
+
+def drive_folder_and_shared_drive(definition):
+    definition["grants"] = {
+        "drive": {
+            "folders": [{"id": DRIVE_FOLDER, "name": "Team folder"}],
+            "shared_drives": [{"id": DRIVE_SHARED, "name": "Team drive"}],
+        }
+    }
+
+
+def drive_folder_and_subfolder(definition):
+    definition["grants"] = {
+        "drive": {
+            "folders": [
+                {"id": DRIVE_FOLDER, "name": "Team folder"},
+                {"id": DRIVE_SUBFOLDER, "name": "Policies"},
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "query", "target", "outcome"),
+    [
+        pytest.param(
+            pages(ROOT_A), "swollen batteries", normalize_id(ROOT_A), PASS, id="under-root"
+        ),
+        pytest.param(
+            pages(ROOT_A, PAGE_A1),
+            "swollen batteries",
+            normalize_id(PAGE_A1),
+            PASS,
+            id="under-a-granted-sub-page",
+        ),
+        pytest.param(
+            pages(ROOT_A, PAGE_A2),
+            "laptops replaced",
+            normalize_id(PAGE_A2),
+            FAIL,
+            id="above-the-target",
+        ),
+        pytest.param(
+            pages(ROOT_A, ROOT_B),
+            "swollen batteries",
+            normalize_id(ROOT_B),
+            FAIL,
+            id="under-another-grant",
+        ),
+        pytest.param(
+            drive_folder_and_shared_drive,
+            "laptops replaced",
+            DRIVE_FOLDER,
+            PASS,
+            id="inside-the-drive-folder",
+        ),
+        pytest.param(
+            drive_folder_and_shared_drive,
+            "laptops replaced",
+            DRIVE_SHARED,
+            FAIL,
+            id="inside-another-drive-grant",
+        ),
+        pytest.param(
+            drive_folder_and_subfolder,
+            "laptops replaced",
+            DRIVE_SUBFOLDER,
+            PASS,
+            id="inside-a-granted-folder-within-a-granted-folder",
+        ),
+    ],
+)
+async def test_a_cite_case_counts_a_source_that_sits_under_its_target(
+    rh, change, query, target, outcome
+):
+    """Fails if a cited page or file under the case's target does not count, or one outside it does."""
+    # Indexed under both folders it sits in; the outer one's passage is the nearer, so [1].
+    for folder, text in (
+        (DRIVE_FOLDER, "Laptops are replaced every three years."),
+        (DRIVE_SUBFOLDER, "Laptops are replaced every three years, says the policy folder."),
+    ):
+        [vector] = await rh.acts.embedder.embed([text])
+        await rh.acts.knowledge.replace_page(
+            TENANT,
+            ids.drive_scope(folder),
+            DRIVE_NESTED_DOC,
+            "Laptops",
+            "https://docs.example/laptops",
+            "hash",
+            [(text, vector)],
+            PageSync(embed_model=rh.acts.embedder.model),
+        )
+    version = await make_draft(rh, change=change)
+    rh.llm.queue(
+        tool_turn(ToolCall("tu_s", "search_knowledge", {"query": query})),
+        answer("Here is what I found [1]."),
+    )
+
+    run = await run_cases(rh, [case("q", CITE, target, version=version)], version=version)
+
+    assert [r.outcome for r in run.results] == [outcome]

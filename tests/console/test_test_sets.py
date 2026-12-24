@@ -1,6 +1,7 @@
 """Creator test sets through the console: roles, validation, runs, the submit view,
 and the feedback page's "Make a test case". Everything is in memory."""
 
+import copy
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -11,6 +12,7 @@ from agentos.agent_store import AgentStoreError, InMemoryAgentStore
 from agentos.audit import InMemoryAuditStore, canonical_sha256
 from agentos.connectors.notion import normalize_id
 from agentos.control import ControlPlane, Forbidden
+from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.grant_checker import NotionGrantChecker
 from agentos.grant_picks import GrantNotPicked, PickedObject
 from agentos.members import InMemoryMemberStore
@@ -32,6 +34,7 @@ from agentos.test_sets import (
     TestRun,
     TestSetError,
     case_set_sha256,
+    run_definition_sha256,
 )
 from agentos.usage import utcnow
 from tests.conftest import DB_ID, ROOT_A, TENANT, make_fake_notion
@@ -50,9 +53,17 @@ from tests.helpers.console_harness import (
 from tests.helpers.control_plane_tenants import tenants
 from tests.helpers.drive import (
     DRIVE_DOC,
+    DRIVE_FOLDER,
     DRIVE_SECTION,
+    DRIVE_SHARED,
     DRIVE_SHEET,
     DRIVE_TEMPLATE,
+    SHEET_TAB,
+    TEMPLATE_FOLDER,
+    add_roster_sheet,
+    add_section_doc,
+    add_template_tree,
+    make_drive_google,
     section_grant_block,
     sheet_grant_block,
     template_grant_block,
@@ -100,6 +111,8 @@ def granting_block() -> dict:
     block = helper_block()
     block["grants"]["notion"]["pages"] = [{"id": ROOT_A, "name": "IT wiki"}]
     block["grants"]["drive"] = {
+        "folders": [{"id": DRIVE_FOLDER, "name": "Team folder"}],
+        "shared_drives": [{"id": DRIVE_SHARED, "name": "Team drive"}],
         "files": [{"id": DRIVE_DOC, "name": "Guide"}],
         "sheets": [sheet_grant_block()],
         "templates": [template_grant_block()],
@@ -148,6 +161,9 @@ async def test_only_the_agents_creator_and_admins_may_change_cases_or_run_them(a
         ("q", CITE, DRIVE_DOC, True),
         ("q", CITE, DRIVE_TEMPLATE, False),
         ("q", CITE, DRIVE_SECTION, True),
+        ("q", CITE, DRIVE_FOLDER, True),
+        ("q", CITE, DRIVE_SHARED, True),
+        ("q", CITE, "drive-folder-9999", False),
         ("q", WRITE, DB_ID, True),
         ("q", WRITE, ROOT_A, False),
         ("q", WRITE, DRIVE_DOC, True),
@@ -172,6 +188,9 @@ async def test_only_the_agents_creator_and_admins_may_change_cases_or_run_them(a
         "cite granted Drive file",
         "cite a Drive template",
         "cite granted Drive section",
+        "cite granted Drive folder",
+        "cite granted shared drive",
+        "cite an ungranted Drive folder",
         "write granted database",
         "write a page",
         "write granted Drive file",
@@ -194,9 +213,8 @@ async def test_a_case_needs_a_question_and_a_target_the_draft_grants(
         stored = (await sets.cases(TENANT, "it-helper", 1))[0]
         assert stored.case_id == case.case_id
         if expect == CITE:
-            assert stored.target == (
-                target if target in (DRIVE_DOC, DRIVE_SECTION) else normalize_id(ROOT_A)
-            )
+            drive_targets = (DRIVE_DOC, DRIVE_SECTION, DRIVE_FOLDER, DRIVE_SHARED)
+            assert stored.target == (target if target in drive_targets else normalize_id(ROOT_A))
         if expect == REFUSE:
             assert stored.target == ""
         if expect == WRITE and target in (DRIVE_DOC, DRIVE_SHEET, DRIVE_TEMPLATE, DRIVE_SECTION):
@@ -361,7 +379,7 @@ async def test_the_submit_view_shows_the_latest_run_and_warns_when_missing_or_st
     await make_pending(h)
     record = await h.agents.get_version(TENANT, "it-helper", 1)
     if state != "none":
-        await seed_run(h, record.definition_sha256)
+        await seed_run(h, run_definition_sha256(record.agent()))
     if state == "stale":
         await h.plane.withdraw_version(TENANT, OWNER, "it-helper", 1)
         block = helper_block() | {"actions": []}
@@ -384,6 +402,65 @@ async def test_the_submit_view_shows_the_latest_run_and_warns_when_missing_or_st
         assert ("The draft or its test cases changed after its last test run" in page) is (
             state in ("stale", "cases")
         )
+
+
+def edit_prompt(definition: dict) -> None:
+    definition["system_prompt"] = "Edited after the run."
+
+
+def edit_model_steps(definition: dict) -> None:
+    definition["max_steps"] += 1
+
+
+def repoint_template(definition: dict) -> None:
+    definition["grants"]["drive"]["templates"][0]["folder_id"] = DRIVE_FOLDER
+
+
+def drop_section(definition: dict) -> None:
+    definition["grants"]["drive"]["sections"] = []
+
+
+@pytest.mark.parametrize(
+    ("edit", "stale"),
+    [
+        (None, False),
+        (edit_prompt, True),
+        (edit_model_steps, True),
+        (repoint_template, True),
+        (drop_section, True),
+    ],
+    ids=["submit only", "prompt", "max steps", "grant pointed elsewhere", "grant removed"],
+)
+async def test_a_run_is_stale_after_an_edit_and_not_after_a_submit_alone(edit, stale):
+    """Fails if what submit reads from Google into the draft marks its test run stale, or a real edit does not."""
+    google = make_drive_google()
+    add_roster_sheet(google)
+    add_template_tree(google)
+    add_section_doc(google)
+    h = ConsoleHarness(
+        drive=InMemoryDriveConnectionStore(), google=google, start_test_run=Starter()
+    )
+    await h.seed_members()
+    await h.plane.connect_drive(TENANT, ROOT)
+    block = helper_block()
+    template = template_grant_block()
+    del template["blanks"], template["drive_id"]
+    block["grants"]["drive"] = {
+        "sheets": [{"id": DRIVE_SHEET, "name": "Roster", "tab": SHEET_TAB}],
+        "templates": [template],
+        "sections": [section_grant_block()],
+    }
+    assert template["folder_id"] == TEMPLATE_FOLDER
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", block)
+    await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, "q", REFUSE)
+    await h.plane.run_tests(TENANT, OWNER, "it-helper", 1)
+    if edit is not None:
+        definition = copy.deepcopy((await h.agents.get_version(TENANT, "it-helper", 1)).definition)
+        edit(definition)
+        await h.plane.edit_draft(TENANT, OWNER, "it-helper", 1, definition)
+    await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
+    review = await h.plane.test_run_review(TENANT, ADMIN2, "it-helper", 1)
+    assert review.stale is stale
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ and search endpoints.
 
 import copy
 import json
+import re
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,6 +27,7 @@ from agentos.creator_access import (
 )
 from agentos.grant_picks import GrantNotPicked
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
+from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import DB_ID, TENANT, agents_dict, parse_agents_config
 from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
@@ -33,6 +35,7 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_token,
     forwarded_to,
     post,
@@ -159,6 +162,7 @@ BASE = EffectiveAudience(True, ("C111",), False, (), False)
     ("grant_change", "audience", "widens"),
     [
         ("add_page", BASE, True),
+        ("add_page_with_the_id_of_the_database", BASE, True),
         ("add_drive_folder", BASE, True),
         ("add_drive_sheet", BASE, True),
         ("sheet_changed_tab", BASE, True),
@@ -192,6 +196,8 @@ def test_which_changes_widen_access(grant_change, audience, widens):
     new = copy.deepcopy(old)
     if grant_change == "add_page":
         new.grants.notion_pages.append(NotionPageGrant(PAGE, "Handbook"))
+    elif grant_change == "add_page_with_the_id_of_the_database":
+        new.grants.notion_pages.append(NotionPageGrant(DB_ID, "IT requests"))
     elif grant_change == "add_drive_folder":
         new.grants.drive.append(DriveGrant(DRIVE_FOLDER, "Team folder", "folder"))
     elif grant_change == "add_drive_sheet":
@@ -371,19 +377,21 @@ def test_a_changed_setting_is_listed(before, after, old_audience, audience, line
 
 
 @pytest.mark.parametrize(
-    ("hr_audience", "front_specialists", "grows"),
+    ("hr_audience", "front_specialists", "mapped", "where"),
     [
-        (None, ["hr"], True),
-        ({"dm": "everyone"}, ["hr"], False),
-        (None, [], False),
+        (None, ["hr"], {}, "every channel the tenant file does not map"),
+        (None, ["hr"], {"C0FRONT": "it-helper", "C0OTHER": "hr"}, "channel C0FRONT"),
+        ({"dm": "everyone"}, ["hr"], {}, None),
+        (None, [], {}, None),
     ],
 )
 async def test_naming_a_specialist_that_then_answers_in_more_places_needs_the_tick(
-    h, hr_audience, front_specialists, grows
+    h, hr_audience, front_specialists, mapped, where
 ):
     """Fails if listing an agent with no audience of its own under the default agent, which
     lets it answer wherever that one does, publishes without the acknowledgement or does not
     say where; or if a specialist whose reach stays the same asks for it."""
+    h.tenants.get(TENANT).channels.update(mapped)
     await publish_first(h)
     hr = helper_block() | {"description": "HR questions", "actions": []}
     if hr_audience is not None:
@@ -393,12 +401,127 @@ async def test_naming_a_specialist_that_then_answers_in_more_places_needs_the_ti
     await h.plane.publish_version(TENANT, ROOT, "hr", 1, acknowledge_widening=True)
     version = await second_version(h, lambda d: d.update(specialists=front_specialists))
 
-    if grows:
-        words = "agent 'hr', .* will also answer in every channel the tenant file does not map"
+    if where:
+        words = f"agent 'hr', which this one may hand over to, will also answer in {where}(;|\\.)"
         with pytest.raises(WideningNotAcknowledged, match=words):
             await h.plane.publish_version(TENANT, ROOT, "it-helper", version)
-    await h.plane.publish_version(TENANT, ROOT, "it-helper", version, acknowledge_widening=grows)
+    await h.plane.publish_version(
+        TENANT, ROOT, "it-helper", version, acknowledge_widening=where is not None
+    )
 
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
+
+
+@pytest.mark.parametrize("surface", ["console", "api", "api without the digest"])
+async def test_an_acknowledgement_covers_only_the_reach_that_was_shown(h, surface):
+    """Fails if a tick given before a specialist was published also approves where that
+    specialist will now answer, if the refusal does not say to look again and show it, or if
+    the approver who then looked cannot publish."""
+    own = {"audience": {"channels": ["C0FRONT"], "dm": "everyone"}, "actions": []}
+    h.tenants.get(TENANT).channels.update({"C0FRONT": "it-helper"})
+    await pending(h, helper_block() | own)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    version = await second_version(
+        h, lambda d: d.update(specialists=["hr"], actions=["create_item"])
+    )
+    path = f"/agents/it-helper/versions/{version}"
+    api = api_client(h, ROOT)
+    browser = await h.signed_in(ROOT)
+    async with api, using(browser):
+        csrf = await csrf_token(browser)
+
+        async def look() -> dict:
+            read = (await api.get(f"{API}{path}/review")).json()
+            page = (await browser.get(f"/ui/{TENANT}{path}")).text
+            assert f'name="reviewed_access" value="{read["access_sha256"]}"' in page
+            return {
+                "definition_sha256": await hash_of(h, version),
+                "reviewed_published": read["published"],
+                "reviewed_access": read["access_sha256"],
+            }
+
+        async def publish(seen: dict):
+            if surface == "console":
+                return await post(
+                    browser, f"/ui/{TENANT}{path}/publish", csrf, widening="yes", **seen
+                )
+            if surface == "api without the digest":
+                seen = {k: v for k, v in seen.items() if k != "reviewed_access"}
+            return await api.post(
+                f"{API}{path}/publish", json={**seen, "acknowledge_widening": True}
+            )
+
+        seen = await look()
+        await pending(h, helper_block() | {"description": "HR", "actions": []}, "hr")
+        await h.plane.publish_version(TENANT, ROOT, "hr", 1, acknowledge_widening=True)
+
+        refused = await publish(seen)
+
+        assert refused.status_code == 409
+        assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "pending"
+        if surface == "console":
+            again = "What this agent can reach changed since you opened this page. Look again."
+            assert again in refused.text
+            assert "will also answer in channel" in refused.text
+        else:
+            assert "send its access_sha256 as reviewed_access" in refused.json()["error"]
+        surface = "console" if surface == "console" else "api"
+        assert (await publish(await look())).status_code in (200, 303)
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
+
+
+@pytest.mark.parametrize("surface", ["console", "api", "api without the digest"])
+@pytest.mark.parametrize("change", [{"actions": ["create_item"]}, {"max_steps": 3}])
+async def test_a_channel_routed_after_the_review_asks_to_look_again(change, surface):
+    """Fails if a version is published into a channel routed to its agent after the approver
+    looked, whether or not it widens anything, or if looking again shows the old channels or
+    leaves the approver refused, because the page reads settings the publish does not."""
+    raw = agents_dict() | {"admins": [ROOT]}
+    # An hour's cache: a page that read it would show the channels of the first look.
+    h = ConsoleHarness(
+        tenant_store=InMemoryTenantStore(parse_agents_config(raw)), directory_ttl=3600
+    )
+    await h.seed_members()
+    await pending(h, helper_block() | {"actions": []})
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    version = await second_version(h, lambda d: d.update(change))
+    path = f"/agents/it-helper/versions/{version}"
+    app = create_app(h.plane, h.plane._tenants, Admin(ROOT))
+    api = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8100", headers=JSON
+    )
+    browser = await h.signed_in(ROOT)
+
+    async with api, using(browser):
+        csrf = await csrf_token(browser)
+
+        async def look() -> tuple[str, dict]:
+            read = (await api.get(f"{API}{path}/review")).json()
+            page = (await browser.get(f"/ui/{TENANT}{path}")).text
+            shown = re.search(r'name="reviewed_access" value="(\w+)"', page).group(1)
+            assert shown == read["access_sha256"]
+            seen = {"definition_sha256": await hash_of(h, version), "reviewed_published": "1"}
+            return page, seen | {"reviewed_access": shown}
+
+        async def publish(seen: dict):
+            if surface == "console":
+                url = f"/ui/{TENANT}{path}/publish"
+                return await post(browser, url, csrf, widening="yes", **seen)
+            return await api.post(
+                f"{API}{path}/publish", json={**seen, "acknowledge_widening": True}
+            )
+
+        before, seen = await look()
+        if surface == "api without the digest":
+            del seen["reviewed_access"]
+        await h.plane.set_tenant_routing(TENANT, ROOT, "it-helper", {"C0ROUTED": "it-helper"})
+        refused = await publish(seen)
+        assert refused.status_code == 409
+        assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "pending"
+
+        after, seen = await look()
+        assert "C0ROUTED" not in before and "C0ROUTED" in after
+        assert (await publish(seen)).status_code in (200, 303)
     assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
 
 
@@ -444,6 +567,7 @@ async def test_a_widening_publish_needs_the_acknowledgement(h):
         assert 'name="reviewed_published" value="1"' in page
         csrf = await csrf_token(c)
         assert (await post(c, f"{path}/publish", csrf, **bound)).status_code == 409
+        bound["reviewed_access"] = await access_shown(h.plane, version)
         allowed = await post(c, f"{path}/publish", csrf, widening="yes", **bound)
         assert allowed.status_code == 303
     assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"

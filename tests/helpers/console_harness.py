@@ -257,6 +257,13 @@ class ConsoleHarness:
         return client
 
 
+async def access_shown(plane, version: int = 1, agent: str = "it-helper") -> str:
+    """The digest an admin's version page carries now, or "none" for a missing version."""
+    if await plane.get_version(TENANT, ROOT, agent, version) is None:
+        return "none"
+    return (await plane.version_review(TENANT, ROOT, agent, version)).diff.access_sha256
+
+
 @asynccontextmanager
 async def using(client: httpx.AsyncClient):
     """Close a client that ``signed_in`` already used."""

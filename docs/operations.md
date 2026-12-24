@@ -1851,6 +1851,7 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `PUT /tenants/{t}/agents/{a}/versions/{v}` | replace a draft (`{definition, base_sha256}`, the hash from the version you read); 409 with `changed_by` and `changed_at` if it changed since |
 | `POST .../versions/{v}/submit` | submit a draft (`{base_sha256}`, the hash from the version you read); 409 as above if it changed since |
 | `POST .../versions/{v}/withdraw`, `reject`, `publish` | lifecycle |
+| `GET .../versions/{v}/review` | what the version changes about access, for its editor or an admin: `changes`, `widens`, `reach`, `access_sha256`, `published`, and for an admin the live grants |
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
 | `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own) |
@@ -1862,7 +1863,17 @@ version, adding an existing member), 422 for an invalid definition or request.
 `publish` takes the hash of the version you read (`{"definition_sha256": "..."}`, the
 `definition_sha256` of the version record) and is refused with 409 when the version carries
 another, which a withdraw, an edit and a resubmit under the same number produces; a
-publish without it is refused with 422. It runs the grant check next (with the tenant's
+publish without it is refused with 422. Read `GET .../versions/{v}/review` first and send
+two more fields from it: `reviewed_published` (its `published`, required) and
+`reviewed_access` (its `access_sha256`, which names what you were shown: what the version
+widens, and `reach`, where it will answer). When `widens` is true, `acknowledge_widening: true`
+is needed as well. If either is no longer what that review said, the answer is 409, also for a
+version that widens nothing: read the review again. A caller that leaves `reviewed_access` out
+is still accepted when both follow from the version and the published one alone. It is refused
+with 409 when they also depend on other agents or the workspace's channels: when the version or
+the published one has no `audience` of its own, or hands over to an agent that will then answer
+in more places. A version withdrawn and submitted again while the publish runs is refused with
+409, even unchanged. The publish runs the grant check next (with the tenant's
 Notion token) and is refused with 409 and the problems while any database or page grant has one (a
 page must be readable and not in the trash). If Notion cannot be read right now
 (a network error, a rate limit, a server error) the answer is 502 and nothing is

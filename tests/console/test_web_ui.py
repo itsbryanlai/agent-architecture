@@ -45,6 +45,7 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_in,
     csrf_token,
     fake_slack_for,
@@ -94,6 +95,7 @@ async def shown(h, action: str) -> dict[str, str]:
         "definition_sha256": record.definition_sha256,
         "widening": "yes",
         "reviewed_published": "none" if now is None else str(now.version),
+        "reviewed_access": await access_shown(h.plane),
     }
 
 
@@ -884,6 +886,7 @@ async def test_a_console_page_is_never_a_502_or_a_504():
 @pytest.mark.parametrize("path", ["publish", "check-grants"])
 async def test_an_unexpected_error_is_a_plain_500_page(h, path):
     await make_pending(h)
+    fields = await shown(h, path)
 
     class Buggy:
         async def retrieve_schema(self, database_id):
@@ -892,7 +895,7 @@ async def test_an_unexpected_error_is_a_plain_500_page(h, path):
     h.notion = Buggy()
     c = await h.signed_in(ROOT)
     async with using(c):
-        response = await post(c, f"{VERSION}/{path}", await csrf_token(c), **await shown(h, path))
+        response = await post(c, f"{VERSION}/{path}", await csrf_token(c), **fields)
     assert response.status_code == 500
     assert "Internal error." in response.text
     assert "secret" not in response.text and "RuntimeError" not in response.text

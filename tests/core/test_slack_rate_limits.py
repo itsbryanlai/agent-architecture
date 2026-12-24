@@ -12,11 +12,12 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from agentos.activities import AgentActivities
-from agentos.agent_store import seeded_agent_store
+from agentos.agent_store import InMemoryAgentStore, seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import Settings, parse_agents_config
 from agentos.llm import ScriptedLLMClient
 from agentos.models import TurnContext
+from agentos.review_notices import ReviewNotices
 from agentos.slack_client import (
     MAX_PAGES,
     FakeSlack,
@@ -38,6 +39,7 @@ from agentos.stores import (
 )
 from agentos.tenants import TenantRegistry, runtime_for
 from tests.conftest import ALICE, TEAM, TENANT, make_fake_notion
+from tests.helpers.agents import helper_block
 from tests.helpers.audience import THREAD, tenant_dict
 
 
@@ -110,6 +112,57 @@ async def test_lookup_429_carries_retry_after_and_is_not_retried_in_process(serv
     assert (err.value.transient, err.value.retry_after) == (True, 7.0)
     assert server.requests == ["users.info"]
     assert no_waiting == []
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "requests"),
+    [
+        # Two waits, each far longer than one person's limit.
+        (
+            "60",
+            ["conversations.open", "conversations.open", "chat.postMessage", "chat.postMessage"],
+        ),
+        # Two waits longer together than the whole notice may take.
+        ("200", ["conversations.open", "conversations.open", "chat.postMessage"]),
+    ],
+)
+async def test_a_wait_slack_asks_for_does_not_count_against_the_person(
+    serve, monkeypatch, retry_after, requests
+):
+    """Fails if an admin is not asked because Slack asked for a wait longer than a person's
+    limit, or if such waits can keep a notice going without end."""
+    loop, real_sleep = asyncio.get_running_loop(), asyncio.sleep
+    real_time, waited = loop.time, []
+
+    async def advance(seconds, *args):
+        waited.append(seconds)
+        await real_sleep(0.001)  # lets a limit the wait ran past end the call
+
+    monkeypatch.setattr(loop, "time", lambda: real_time() + sum(waited))
+    monkeypatch.setattr("slack_sdk.http_retry.builtin_async_handlers.asyncio.sleep", advance)
+    limited = (429, retry_after, {"ok": False, "error": "ratelimited"})
+    server, url = await serve(
+        [
+            limited,
+            (200, None, {"ok": True, "channel": {"id": "D1"}}),
+            limited,
+            (200, None, {"ok": True, "ts": "1.0"}),
+        ]
+    )
+
+    async def slack_for(tenant_id):
+        return RealSlackPoster("xoxb-test", TENANT, base_url=url)
+
+    async def admins(tenant_id):
+        return [ALICE]
+
+    notices = ReviewNotices(slack_for, admins, role_of=None)
+    record = await InMemoryAgentStore().create_agent(TENANT, "it-helper", helper_block(), "U0B")
+
+    notices.submitted(record, "U0B")
+    await notices.drain(1000)
+
+    assert server.requests == requests
 
 
 async def test_activity_hands_retry_after_to_temporal():

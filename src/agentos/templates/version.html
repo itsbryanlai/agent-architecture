@@ -37,6 +37,7 @@
       <input type="hidden" name="request_id" value="{{ new_token() }}">
       <input type="hidden" name="definition_sha256" value="{{ record.definition_sha256 }}">
       <input type="hidden" name="reviewed_published" value="{{ review.diff.published if review and review.diff else 'unknown' }}">
+      <input type="hidden" name="reviewed_access" value="{{ review.diff.access_sha256 if review and review.diff else 'unknown' }}">
       {% if widens %}
       <div class="error"><strong>This version widens access.</strong>
         <ul>{% for c in review.diff.changes if c.widens %}<li>{{ change_what(c) }} ({{ c.kind }})</li>{% endfor %}</ul>
@@ -134,7 +135,7 @@
 <h2>Reading</h2>
 <table>
   {% for label, line in reading %}
-  <tr><th>{{ label }}</th><td>{{ line }}</td></tr>
+  <tr><th>{{ label | reveal }}</th><td>{{ line }}</td></tr>
   {% endfor %}
 </table>
 {% endif %}
@@ -298,6 +299,8 @@
     {% for c in eff.channels %}{{ channel(c, ctx.names) }}{% if not loop.last %}, {% endif %}{% endfor %}
     {% if not eff.channels and not eff.any_unmapped_channel %}none{% endif %}
     {% if eff.any_unmapped_channel %}{% if eff.channels %}, and {% endif %}any channel the tenant file does not map (this is the default agent){% endif %}
+    {% set elsewhere = eff.mapped | reject("in", eff.channels) | list if eff.any_unmapped_channel else [] %}
+    {% if elsewhere %}<details><summary>Not in {{ elsewhere | length }} mapped to other agents</summary>{% for c in elsewhere %}<code>{{ c }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endif %}
   </td></tr>
   <tr><th>Direct messages</th><td>
     {% if eff.dm_everyone %}Everyone (full members of the workspace)

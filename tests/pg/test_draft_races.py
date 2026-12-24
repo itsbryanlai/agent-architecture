@@ -7,7 +7,13 @@ import asyncio
 import pytest
 from psycopg_pool import AsyncConnectionPool
 
-from agentos.agent_store import DraftChanged, PostgresAgentStore, WaitingForApproval
+from agentos.access_diff import AccessChanged
+from agentos.agent_store import (
+    AgentStoreError,
+    DraftChanged,
+    PostgresAgentStore,
+    WaitingForApproval,
+)
 from agentos.audit import PostgresAuditStore, canonical_sha256
 from agentos.config import TenantsConfig, parse_agents_config
 from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
@@ -110,6 +116,67 @@ async def test_the_second_of_two_changes_at_once_is_refused_and_the_first_is_kep
     assert {g.id: g.columns for g in now.agent().grants.drive} == grants
     frozen = canonical_sha256(now.definition) if status == "pending" else None
     assert now.definition_sha256 == frozen
+
+
+async def test_a_specialist_published_while_an_approval_waits_refuses_the_approval(pool, tenant):
+    """Fails if what a version widens is compared before the publish holds the tenant's lock,
+    so a specialist published in between answers in places the approver was not shown."""
+    plane, _ = drive_plane(pool, tenant)
+    await plane.add_agent(tenant, ROOT, "it-helper", helper_block() | {"specialists": ["hr"]})
+    await plane.submit_version(tenant, ROOT, "it-helper", 1)
+    await plane.add_agent(tenant, ROOT, "hr", helper_block() | {"description": "HR"})
+    await plane.submit_version(tenant, ROOT, "hr", 1)
+    shown = (await plane.version_review(tenant, ROOT, "it-helper", 1)).diff
+
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        approval = asyncio.create_task(
+            plane.publish_version(tenant, ROOT, "it-helper", 1, reviewed_access=shown.access_sha256)
+        )
+        await queued(conn, 1)
+        await PostgresAgentStore(pool).publish(tenant, "hr", 1, ROOT, conn=conn)
+
+    with pytest.raises(AccessChanged):
+        await approval
+    assert (await plane.get_version(tenant, ROOT, "it-helper", 1)).status == "pending"
+
+
+@pytest.mark.parametrize(
+    ("withdrawn", "refusal"),
+    [("before the approval", "is draft"), ("while the approval waits", "changed since you opened")],
+)
+async def test_a_version_submitted_again_while_its_approval_runs_is_refused(
+    pool, tenant, withdrawn, refusal
+):
+    """Fails if a version withdrawn and submitted again unchanged is published by an approval
+    that checked it before, or that found it withdrawn and so checked nothing."""
+    plane, _ = drive_plane(pool, tenant)
+    store = PostgresAgentStore(pool)
+    await plane.add_agent(tenant, ROOT, "it-helper", helper_block())
+    seen = await plane.submit_version(tenant, ROOT, "it-helper", 1)
+    if withdrawn == "before the approval":
+        await store.withdraw(tenant, "it-helper", 1)
+
+    async with PostgresUnitOfWork(pool).begin(tenant) as conn:
+        approval = asyncio.create_task(
+            plane.publish_version(
+                tenant, ROOT, "it-helper", 1, reviewed_sha256=seen.definition_sha256
+            )
+        )
+        # Refused before it asks for the lock, or waiting for it.
+        await asyncio.wait(
+            [approval, waiting := asyncio.create_task(queued(conn, 1))],
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if withdrawn != "before the approval":
+            await store.withdraw(tenant, "it-helper", 1, conn=conn)
+        again = await store.submit(tenant, "it-helper", 1, ROOT, conn=conn)
+
+    assert again.definition_sha256 == seen.definition_sha256
+    with pytest.raises(AgentStoreError, match=refusal):
+        await approval
+    assert await plane.get_version(tenant, ROOT, "it-helper", 1) == again
 
 
 HANDBOOK = PickedObject("cccccccc000000000000000000000001", "page", "Handbook")

@@ -2841,10 +2841,11 @@ class AgentActivities:
                     if error := check_field(kind, column, str(value)):
                         return DraftOutcome(error=error)
                     clean_row[column] = value
-            # Read the header now so a changed sheet refuses the draft and the model can
-            # re-draft (D-48); the write reads it again just before appending.
+            # Read the tab now so a changed header refuses the draft and the model can
+            # re-draft (D-48), and to see which columns hold dates; the write reads it
+            # again just before appending.
             try:
-                await connector.read_checked_sheet(grant, header_only=True)
+                sheet = await connector.read_checked_sheet(grant)
             except ConnectorError as err:
                 return DraftOutcome(error=str(err))
             except Exception as err:
@@ -2858,6 +2859,8 @@ class AgentActivities:
                 "tab": grant.tab,
                 "columns": columns,
                 "row": clean_row,
+                # Which columns are dates, and in what format: the write follows these.
+                "dates": sheet.dates,
             }
         elif kind == "create_doc":
             template_ref = tool_input.get("template")

@@ -3,8 +3,10 @@
 Everything is in memory: the stores, a fake Notion and a fake Slack sign-in.
 """
 
+import asyncio
 import html
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,8 +19,9 @@ from agentos.config import parse_agent
 from agentos.feedback import AnswerFeedback
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
+from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.web_ui import SKELETON, definition_text, parse_definition
-from tests.conftest import DB_ID, GLOBEX, TENANT, default_schema
+from tests.conftest import DB_ID, GLOBEX, TEAM, TENANT, default_schema
 from tests.helpers.agents import helper_block
 from tests.helpers.console_harness import (
     ADMIN2,
@@ -29,6 +32,7 @@ from tests.helpers.console_harness import (
     ConsoleHarness,
     csrf_in,
     csrf_token,
+    fake_slack_for,
     post,
     using,
 )
@@ -1278,3 +1282,149 @@ async def test_the_feedback_window_is_one_of_the_fixed_choices(h, raw, days):
     assert f'<option value="{days}" selected>' in page
     total = 2 if days >= 90 else 1
     assert f'<span class="muted">({total})</span>' in page
+
+
+# --- people and channels by name ------------------------------------------------------
+
+NAMES = {ROOT: "Robin Root", ADMIN2: "Ada Admin", OWNER: "Olive Owner"}
+
+
+def directory(names=NAMES, cls=FakeSlack) -> FakeSlack:
+    slack = cls()
+    slack.users = {u: SlackUser(u, TEAM, display_name=n) for u, n in names.items()}
+    return slack
+
+
+async def named_harness(slack, **options) -> ConsoleHarness:
+    harness = ConsoleHarness(slack_for=fake_slack_for(slack), **options)
+    await harness.seed_members()
+    return harness
+
+
+def looked_up(slack) -> list[str]:
+    return [kw["user_id"] for name, kw in slack.calls if name == "user_info"]
+
+
+def named(user_id: str) -> str:
+    return f'<span title="{user_id}">{NAMES[user_id]}</span>'
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("agents", [named(OWNER)]),
+        ("agents/it-helper", [named(OWNER), named(ROOT)]),
+        ("agents/it-helper/versions/1", [named(OWNER), named(ROOT)]),
+        ("members", [named(ROOT), named(OWNER)]),
+        ("switches", [named(ROOT)]),
+        (
+            "audit",
+            [
+                f'Olive Owner <small class="muted">{OWNER}</small>',
+                f'Robin Root <small class="muted">{ROOT}</small>',
+            ],
+        ),
+    ],
+    ids=["agents", "agent", "version", "members", "switches", "audit"],
+)
+async def test_a_page_names_the_people_on_it_and_keeps_their_ids_in_reach(path, expected):
+    """Fails if a page shows a person, or the signed-in user, as a bare Slack ID when
+    Slack can name them, or drops the ID altogether."""
+    h = await named_harness(directory())
+    await make_pending(h)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
+    await h.plane.turn_off(TENANT, ROOT, "writes")
+    seed_event(h, "write", approver=ROOT)
+    h.audit.events[-1] = replace(h.audit.events[-1], requester_user_id=OWNER)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = await c.get(f"{UI}/{path}")
+    assert page.status_code == 200
+    assert named(ADMIN2) in page.text  # the signed-in user, in the header
+    for fragment in expected:
+        assert fragment in page.text, fragment
+
+
+class HangingSlack(FakeSlack):
+    async def user_info(self, user_id):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("failure", ["error", "hang"])
+async def test_a_page_renders_with_ids_when_slack_cannot_name_people(failure):
+    """Fails if a Slack error, or a lookup that never returns, breaks or stalls a page
+    instead of leaving the IDs."""
+    slack = directory(cls=HangingSlack if failure == "hang" else FakeSlack)
+    if failure == "error":
+        slack.fail_lookups(SlackLookupError("ratelimited", transient=True))
+    h = await named_harness(slack, name_lookup_seconds=0.05)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        async with asyncio.timeout(10):
+            page = await c.get(f"{UI}/members")
+    assert page.status_code == 200
+    assert f"<td>{OWNER}</td>" in page.text
+    assert "Olive Owner" not in page.text
+
+
+async def test_a_name_is_looked_up_once_until_it_expires():
+    """Fails if a second page view inside the expiry asks Slack again, or a view after it
+    keeps the old name."""
+    slack = directory()
+    h = await named_harness(slack)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        await c.get(f"{UI}/members")
+        await c.get(f"{UI}/members")
+        assert looked_up(slack).count(OWNER) == 1
+        slack.users[OWNER] = SlackUser(OWNER, TEAM, display_name="Olive Renamed")
+        h.clock.advance(minutes=11)
+        page = await c.get(f"{UI}/members")
+    assert "Olive Renamed" in page.text
+    assert looked_up(slack).count(OWNER) == 2
+
+
+async def test_a_cached_name_never_reaches_another_tenant():
+    """Fails if a name cached for one tenant is shown for the same user ID in another."""
+    theirs = {TENANT: directory({OWNER: "Acme Name"}), GLOBEX: directory({OWNER: "Globex Name"})}
+
+    async def slack_for(tenant_id):
+        return theirs[tenant_id]
+
+    h = ConsoleHarness(slack_for=slack_for)
+    seen = {}
+    for tenant in (TENANT, GLOBEX):
+        names = h.plane.page_names(tenant)
+        await names.resolve(users=[OWNER])
+        seen[tenant] = names.users
+    assert seen == {TENANT: {OWNER: "Acme Name"}, GLOBEX: {OWNER: "Globex Name"}}
+
+
+async def test_a_yaml_import_reads_imported_and_is_never_sent_to_slack():
+    """Fails if "import:yaml" is looked up in Slack or shown raw."""
+    slack = directory()
+    h = await named_harness(slack)
+    await h.members.add_member(TENANT, "U_SEEDED", "creator", "import:yaml")
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(f"{UI}/members")).text
+    assert '<span title="import:yaml">Imported</span>' in page
+    assert "U_SEEDED" in looked_up(slack)  # the page's people were looked up
+    assert "import:yaml" not in looked_up(slack)
+
+
+@pytest.mark.parametrize("path", ["agents/it-helper", "agents/it-helper/versions/1"])
+async def test_a_channel_the_app_can_list_shows_by_name_and_another_keeps_its_id(path):
+    """Fails if a channel the app is in shows as a bare ID, or one it cannot list loses it."""
+    slack = directory()
+    slack.channels = {"C_OPS": "ops"}
+    h = await named_harness(slack)
+    definition = helper_block() | {"audience": {"channels": ["C_OPS", "C_PRIVATE"]}}
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+    await h.pauses.open_pause(TENANT, "it-helper", "C_OPS", "guest_joined", h.clock())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(f"{UI}/{path}")).text
+    assert '<code title="C_OPS">#ops</code>' in page
+    if "versions" in path:
+        assert "<code>C_PRIVATE</code>" in page

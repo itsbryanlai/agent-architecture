@@ -279,14 +279,14 @@ async def test_settings_names_who_connected_notion(slack_reads):
     fails to render (or drops who connected) when Slack cannot be read."""
     h = await build_harness({})
     h.directory.users[ROOT] = SlackUser(ROOT, TEAM, display_name="Robin Root")
+    if not slack_reads:
+        h.directory.fail_lookups(SlackLookupError("ratelimited", transient=True))
     admin = await h.signed_in(ROOT)
     async with using(admin):
         assert (await connect_flow(admin)).status_code == 303
-        if not slack_reads:
-            h.directory.fail_lookups(SlackLookupError("ratelimited", transient=True))
         page = await admin.get(SETTINGS)
     assert page.status_code == 200
-    expected = "Robin Root" if slack_reads else ROOT
+    expected = f'<span title="{ROOT}">Robin Root</span>' if slack_reads else ROOT
     assert f"Connected by {expected}, " in page.text
 
 

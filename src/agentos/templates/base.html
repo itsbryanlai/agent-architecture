@@ -1,4 +1,4 @@
-{% from "macros.html" import post_button %}
+{% from "macros.html" import post_button, person %}
 <!doctype html>
 <html lang="en">
 <head>
@@ -49,7 +49,7 @@
     {% endif %}
   </nav>
   <div class="who">
-    <span>{{ ctx.user_id }} ({{ ctx.role }})</span>
+    <span>{{ person(ctx.user_id, ctx.names) }} ({{ ctx.role }})</span>
     {{ post_button("/logout", ctx.csrf, "Sign out") }}
   </div>
   {% endif %}

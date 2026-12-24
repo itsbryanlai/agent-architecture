@@ -288,6 +288,7 @@ from agentos.test_sets import (
     TestSetError,
     TestSetStore,
     case_set_sha256,
+    run_definition_sha256,
 )
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
@@ -1833,7 +1834,7 @@ class ControlPlane:
                 version,
                 RUNNING,
                 actor,
-                canonical_sha256(record.definition),
+                run_definition_sha256(record.agent()),
                 case_set_sha256(cases),
             )
             await self._test_sets.start_run(tenant_id, run, conn=conn)
@@ -1869,7 +1870,7 @@ class ControlPlane:
             # Shown as failed; the page only reads, the next run start closes the row.
             run = replace(run, status=FAILED)
         stale = run is not None and (
-            run.definition_sha256 != canonical_sha256(record.definition)
+            run.definition_sha256 != run_definition_sha256(record.agent())
             or run.cases_sha256
             != case_set_sha256(await self._test_sets.cases(tenant_id, agent_id, version))
         )
@@ -1938,8 +1939,9 @@ class ControlPlane:
     @staticmethod
     def _validated_expectation(expect: str, target: str, agent: AgentVersion) -> tuple[str, str]:
         """The case's expectation as stored: a known kind, and a target this draft grants
-        (a page, a database, a Drive file) or lists (a specialist). Notion IDs are
-        normalized; a Drive file ID is kept as it is."""
+        (a page, a database, a Drive file; for a citation also a Drive folder or shared
+        drive) or lists (a specialist). Notion IDs are normalized; a Drive ID is kept as
+        it is."""
         expect, target = expect.strip(), target.strip()
         if expect and expect not in EXPECT_KINDS:
             raise TestSetError(f"unknown expected behaviour '{expect}'")
@@ -1950,12 +1952,11 @@ class ControlPlane:
         if expect == CITE:
             # A template's boilerplate is not knowledge (D-49): it is never cited. A section's
             # Doc is granted as for reads (D-50), so it is cited by its Doc ID.
-            drive_files = {g.id for g in agent.grants.drive if g.kind in ("file", "sheet")}
-            drive_files |= {g.doc_id for g in agent.grants.drive if g.kind == "section"}
-            if target in drive_files:
+            drive_ids = {g.id for g in agent.grants.drive if g.kind != "template"}
+            if target in drive_ids:
                 return expect, target
             granted = {normalize_id(g.id) for g in agent.grants.notion_pages}
-            what = "a page or Drive file granted to this draft"
+            what = "a page, or a Drive file, folder or shared drive, granted to this draft"
         elif expect == WRITE:
             drive_files = {
                 g.id for g in agent.grants.drive if g.kind in ("file", "sheet", "template")

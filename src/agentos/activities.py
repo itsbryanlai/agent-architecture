@@ -232,6 +232,7 @@ from agentos.tenants import TenantDisabled, TenantRegistry, TenantRuntime, Unkno
 from agentos.test_sets import (
     AGENT_OFF,
     AGENT_UNAVAILABLE,
+    CITE,
     RUN_CAP_USD,
     STOPPED_BY_BUDGET,
     CaseRef,
@@ -2325,7 +2326,10 @@ class AgentActivities:
                 stopped = AGENT_OFF
             elif text == agent_unavailable_text(agent.name):
                 stopped = AGENT_UNAVAILABLE
-            cited_pages = [c.page_id for c in cited_markers(text, citations)]
+            cited = cited_markers(text, citations)
+            cited_pages = await self._cited_and_above(
+                ctx.tenant_id, cited, case.target if case.expect == CITE else ""
+            )
         return judge_case(
             case.case_id,
             case.expect,
@@ -2336,6 +2340,30 @@ class AgentActivities:
             refused=refused,
             stopped=stopped,
         )
+
+    async def _cited_and_above(
+        self, tenant_id: str, cited: list[Citation], target: str
+    ) -> list[str]:
+        """Each cited page or file and what it sits under, as the index has it: the granted
+        root its scope is named after, for a Notion page its stored ancestors, and
+        ``target`` when the index also holds the page under that grant (grants may nest)."""
+        found: list[str] = []
+        for citation in cited:
+            found += [citation.page_id, ids.scope_root(citation.scope)]
+            if self.knowledge is not None:
+                state = await self.knowledge.page_state(tenant_id, citation.scope, citation.page_id)
+                if state is not None:
+                    found += state.sync.ancestors
+                if target:
+                    name = (
+                        ids.drive_scope
+                        if ids.is_drive_scope(citation.scope)
+                        else ids.knowledge_scope
+                    )
+                    scope = name(target)
+                    if await self.knowledge.page_state(tenant_id, scope, citation.page_id):
+                        found.append(target)
+        return found
 
     @activity.defn(name="test_run_spend")
     async def test_run_spend(self, tenant_id: str, conversation_ids: list[str]) -> RunSpend:

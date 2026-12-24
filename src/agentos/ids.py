@@ -43,6 +43,11 @@ def drive_scope(granted_id: str) -> str:
     return f"drive:{granted_id}"
 
 
+def scope_root(scope: str) -> str:
+    """The granted ID a scope from ``knowledge_scope`` or ``drive_scope`` is named after."""
+    return scope.rsplit(":", 1)[-1]
+
+
 def is_drive_scope(scope: str) -> bool:
     """True for a scope ``drive_scope`` built: a Drive folder, file or shared drive."""
     return scope.startswith("drive:")

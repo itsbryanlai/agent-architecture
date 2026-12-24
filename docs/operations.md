@@ -2163,7 +2163,8 @@ query per section over the rows the worker and the gateway already write
 per-agent indexes): no new data collection.
 
 **Creator test sets.** On a draft's version page, the agent's creator and admins write
-test cases: a question and an expected behaviour — answers citing a granted page, drafts
+test cases: a question and an expected behaviour — answers citing a granted page, Drive
+file, folder or shared drive (or anything under it), drafts
 a write to a granted database, refuses, or hands off to a listed specialist (the target
 must be one the draft grants or lists). Cases are stored per version and copied forward
 when a new draft is made. **Run tests** runs them against the **draft** definition, not
@@ -2200,7 +2201,8 @@ codes.
 The approving admin's view of a **pending** version shows the latest run (pass/fail
 counts, failures expanded) and warns when there is no run or the draft or its test cases
 changed after it ran — the run records the definition and case-set hashes it ran against
-(a withdraw and resubmit alone changes neither). Cases and runs are audited
+(a withdraw and resubmit alone changes neither, nor does what submit reads from Google
+into the definition: a sheet's columns, a template's blanks, a section's marker). Cases and runs are audited
 (`test_case`, `test_run`) with references and hashes only; a run's reads write no
 `tool_call` rows, so a creator's tests stay out of the feedback page. Run
 `uv run python scripts/migrate.py` for migration `041` on an existing database. The

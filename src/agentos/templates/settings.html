@@ -39,10 +39,12 @@
   {% if not view.published %}<p class="muted">No published agents yet. Create one on the <a href="{{ base }}/agents">Agents</a> page and publish it.</p>{% endif %}
   <table>
     <tr><th>Channel</th><th>Agent</th></tr>
+    {# One lookup table: searching the whole list once per row stalls a large workspace. #}
+    {% set slack_names = {} %}
+    {% for c in view.slack_channels or [] %}{% set _ = slack_names.update({c.id: c.name}) %}{% endfor %}
     {% for channel, agent_id in view.channels.items() %}
-    {% set matches = (view.slack_channels or []) | selectattr("id", "equalto", channel) | list %}
     <tr>
-      <td>{% if matches %}<span title="{{ channel }}">#{{ matches[0].name }}</span>{% else %}<code>{{ channel }}</code>{% endif %}</td>
+      <td>{% if channel in slack_names %}<span title="{{ channel }}">#{{ slack_names[channel] }}</span>{% else %}<code>{{ channel }}</code>{% endif %}</td>
       <td>
         <select name="route_{{ channel }}">
           <option value="">— remove —</option>

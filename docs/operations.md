@@ -1226,10 +1226,10 @@ setup for the organisation, because what was spent is then not known: add the pr
 [price the month again](#usage-and-cost). Setup's rows on the usage records carry the agent ID
 `builtin-setup`.
 
-`AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Trying always needs the person's own
-pick of each Notion page or list that the published version does not have, and an admin for such a
-Google Drive file. The flag still decides, on the console, whether a version can be submitted, or
-its test cases run, with Notion pages or lists nobody picked.
+`AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Only an admin can try a draft with
+Notion or Google Drive content that the published version does not have, and for a Notion page or
+list it must be that admin's own pick. The flag still decides, on the console, whether a version can
+be submitted, or its test cases run, with Notion pages or lists nobody picked.
 
 The logs name the tenant, the agent, the turn's workflow and the tool, never what was written:
 `setup turn failed` (the workflow's error type), `setup turn did not start` (Temporal was not

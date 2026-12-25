@@ -30,7 +30,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Protocol
+from typing import Any, Protocol
 
 from agentos.models import LLMResponse, ToolCall, Usage
 from agentos.workflows import LLM_TIMEOUT
@@ -103,6 +103,17 @@ class LLMClient(Protocol):
         ...
 
 
+class UnreadableReply(Exception):
+    """The provider answered, and billed, but its reply is not one we can read."""
+
+
+def _read(convert: Callable[[Any], LLMResponse], resp: Any) -> LLMResponse:
+    try:
+        return namespace_tool_calls(convert(resp))
+    except Exception as err:
+        raise UnreadableReply(type(err).__name__) from err
+
+
 class AnthropicLLMClient:
     """Calls Claude with the agent's system prompt, history and tools."""
 
@@ -135,7 +146,7 @@ class AnthropicLLMClient:
         if tools:
             kwargs["tools"] = tools
         resp = await self._client.messages.create(**kwargs)
-        return namespace_tool_calls(to_llm_response(resp))
+        return _read(to_llm_response, resp)
 
 
 def to_llm_response(resp) -> LLMResponse:
@@ -229,7 +240,7 @@ class QwenLLMClient:
         if tools:
             kwargs["tools"] = to_openai_tools(tools)
         resp = await self._client.chat.completions.create(**kwargs)
-        return namespace_tool_calls(from_openai_response(resp))
+        return _read(from_openai_response, resp)
 
 
 def to_openai_tools(tools: list[dict]) -> list[dict]:

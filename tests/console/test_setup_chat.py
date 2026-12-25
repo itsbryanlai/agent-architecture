@@ -9,8 +9,7 @@ import secrets
 from datetime import timedelta
 from decimal import Decimal
 
-import anthropic
-import httpx
+import httpx2
 import pytest
 
 from agentos.agent_store import DRAFT
@@ -20,7 +19,9 @@ from agentos.connectors.notion import normalize_id
 from agentos.control import Forbidden
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.grant_picks import GrantNotPicked, PickedObject
+from agentos.llm import AnthropicLLMClient
 from agentos.models import LLMResponse, ToolCall
+from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.setup_assistant import SETUP_TOOLS
 from agentos.setup_chat import CardItem, UnfinishedSetup
 from agentos.setup_errors import SetupBusy, SetupPaused, SetupRefused
@@ -42,6 +43,7 @@ from tests.helpers.console_harness import ADMIN2, OTHER, OWNER, ROOT, ConsoleHar
 from tests.helpers.drive import drive_account_email
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.setup_chat import read_wiki, reader_block, says, setup_harness, uses
+from tests.helpers.test_runs import PRICE_MODEL
 
 NOTION_ENV = two_tenant_dicts()[0]["secrets"]["notion_token_env"]
 SECRET_WORDS = "the salary review of Dana"
@@ -264,12 +266,14 @@ async def test_a_channel_name_that_gives_orders_reaches_the_model_as_escaped_dat
 
 
 ORG_PAUSE = (
-    "Your organisation has used this month's share of setup by conversation, so it is paused "
-    "until 1 December. You can still change the agent on its page."
+    "Your organisation has used its share of setup by conversation for this month, so it is "
+    "paused until 1 December. Messages that got no answer may count too. The people who run this "
+    "service can raise the limit. You can still change the agent on its page."
 )
 OWN_PAUSE = (
     "You have used your share of setup by conversation for this month, so it is paused for you "
-    "until 1 December. You can still change the agent on its page."
+    "until 1 December. Messages that got no answer may count too. The people who run this service "
+    "can raise the limit. You can still change the agent on its page."
 )
 UNKNOWN_PAUSE = (
     "What was spent this month can't be measured, so setup by conversation is paused until "
@@ -350,34 +354,39 @@ async def test_a_limit_reached_inside_a_turn_ends_it_with_the_reason(h):
     assert view.lines[-1].text == OWN_PAUSE
 
 
-REQUEST = httpx.Request("POST", "https://model.example.com")
+def never_sent(request):
+    raise httpx2.ConnectError("made up")
 
 
-def refused_connection() -> Exception:
-    err = anthropic.APIConnectionError(request=REQUEST)
-    err.__cause__ = httpx.ConnectError("made up")
-    return err
+def too_slow(request):
+    raise httpx2.ReadTimeout("made up")
 
 
-def answered_with(status: int) -> Exception:
-    return anthropic.InternalServerError(
-        "made up", response=httpx.Response(status, request=REQUEST), body=None
-    )
+async def model_error(answer) -> Exception:
+    """What the real Claude client raises when its request ends like this."""
+    transport = httpx2.MockTransport(answer)
+    async with httpx2.AsyncClient(transport=transport) as http:
+        client = AnthropicLLMClient("made-up", PRICE_MODEL, http)
+        with pytest.raises(Exception) as raised:
+            await client.complete("sys", [{"role": "user", "content": "hi"}], [])
+    return raised.value
 
 
 @pytest.mark.parametrize(
-    ("error", "calls_counted"),
+    ("answer", "calls_counted"),
     [
-        pytest.param(anthropic.APITimeoutError(REQUEST), 2, id="timed-out"),
-        pytest.param(answered_with(504), 2, id="reply-lost-at-a-gateway"),
-        pytest.param(answered_with(529), 0, id="refused-by-the-provider"),
-        pytest.param(refused_connection(), 0, id="never-sent"),
+        pytest.param(too_slow, 2, id="timed-out"),
+        pytest.param(lambda _: httpx2.Response(504), 2, id="reply-lost-at-a-gateway"),
+        pytest.param(lambda _: httpx2.Response(200, text="cut o"), 2, id="unreadable-reply"),
+        pytest.param(lambda _: httpx2.Response(529), 0, id="refused-by-the-provider"),
+        pytest.param(never_sent, 0, id="never-sent"),
     ],
 )
-async def test_a_model_call_that_may_be_billed_without_a_reply_is_counted(h, error, calls_counted):
+async def test_a_model_call_that_may_be_billed_without_a_reply_is_counted(h, answer, calls_counted):
     """Fails if a call whose reply was lost costs nothing towards the limits or counts more than
     once an attempt, or a call that was never answered counts."""
     agent = await h.draft()
+    error = await model_error(answer)
     h.llm.queue(error, error)
 
     view = await h.say("hello", agent)
@@ -392,8 +401,8 @@ async def test_a_model_call_that_may_be_billed_without_a_reply_is_counted(h, err
 
 
 async def test_a_failed_turn_is_closed_and_its_message_can_be_answered_again(h):
-    """Fails if a failed model leaves the page waiting, or trying again stores the message
-    twice."""
+    """Fails if a failed model leaves the page waiting, trying again stores the message twice,
+    or a call that failed before it was sent is counted."""
     agent = await h.draft()
     h.llm.queue(RuntimeError("down"), RuntimeError("down"), says("Here I am."))
 
@@ -405,6 +414,7 @@ async def test_a_failed_turn_is_closed_and_its_message_can_be_answered_again(h):
     assert (failed.state, failed.problem) == (FAILED, "That didn't work. Try again.")
     assert (view.state, view.problem) == (WAITING, None)
     assert [line.text for line in view.lines] == ["hello", "Here I am."]
+    assert len(h.console.usage.events) == 1
 
 
 async def test_a_turn_whose_workflow_is_missing_is_started_again_under_its_own_id(h):
@@ -472,11 +482,11 @@ async def test_a_turn_ends_after_eight_steps_with_what_is_left(h):
     assert len(h.llm.calls) == 8
 
 
-async def card_shown(h) -> tuple[str, str]:
+async def card_shown(h, member: str = OWNER) -> tuple[str, str]:
     """A draft whose conversation shows the card to choose a list; the card's reference."""
-    agent = await h.draft()
+    agent = await h.draft(member=member)
     h.llm.queue(uses("offer_picker", what="list"), says("Choose a list."))
-    view = await h.say("it files requests", agent)
+    view = await h.say("it files requests", agent, member)
     [card] = [line for line in view.lines if line.card]
     return agent, card.card_ref
 
@@ -514,22 +524,22 @@ async def test_a_card_used_while_a_turn_runs_is_answered_after_it(h, monkeypatch
     """Fails if what a person did with a card during the last model step of a turn, or while
     another turn of theirs runs, is never answered or is answered twice."""
     monkeypatch.setenv(NOTION_ENV, "made-up")
-    agent, ref = await card_shown(h)
+    agent, ref = await card_shown(h, ADMIN2)
     h.llm.queue(says("Still here."), says("You declined."), says("not reached"))
     states = []
 
     async def click():
-        view = await h.chat.record_card(TENANT, OWNER, agent, ref, "declined")
+        view = await h.chat.record_card(TENANT, ADMIN2, agent, ref, "declined")
         states.append(view.state)
 
     h.llm.run_after(3, click)
     if running == "this-conversation":
-        await h.say("wait", agent)
+        await h.say("wait", agent, ADMIN2)
     else:
-        await h.ask("hello?", agent)
+        await h.ask("hello?", agent, ADMIN2)
     await h.finished()
 
-    view = await h.chat.read(TENANT, OWNER, agent)
+    view = await h.chat.read(TENANT, ADMIN2, agent)
     assert (states, view.state, view.lines[-1].text) == ([WORKING], WAITING, "You declined.")
     assert len(h.llm.calls) == 4
     assert "The person declined." in json.dumps(h.llm.calls[3]["messages"])
@@ -639,21 +649,21 @@ def as_it_is(block: dict) -> None:
 
 
 PICKED = [PickedObject(ROOT_A, "page"), PickedObject(DB_ID, "database")]
-NOT_CHOSEN = "You can't try this agent yet, because it reads something in Notion that you have not"
-ONLY_ADMINS = "Only an admin can try this agent now, because it uses something in Google Drive"
+NOT_CHOSEN = "that you have not chosen from your own Notion: .* Choosing from Notion is not set up"
+ONLY_ADMINS = "that no admin has approved: .* press 'Submit for approval'"
 
 
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize(
     ("published", "change", "picks", "asks", "refusal"),
     [
-        pytest.param(None, as_it_is, {OWNER: PICKED}, OWNER, None, id="own-picks"),
-        pytest.param(None, as_it_is, {}, OWNER, NOT_CHOSEN, id="nobody-picked"),
-        pytest.param(None, as_it_is, {ADMIN2: PICKED}, OWNER, NOT_CHOSEN, id="a-colleague-picked"),
-        pytest.param(None, as_it_is, {OWNER: PICKED}, ADMIN2, NOT_CHOSEN, id="admin-did-not-pick"),
+        pytest.param(None, as_it_is, {OWNER: PICKED}, OWNER, ONLY_ADMINS, id="creators-own-picks"),
+        pytest.param(None, as_it_is, {ADMIN2: PICKED}, ADMIN2, None, id="admins-own-picks"),
+        pytest.param(None, as_it_is, {}, ADMIN2, NOT_CHOSEN, id="nobody-picked"),
+        pytest.param(None, as_it_is, {OWNER: PICKED}, ADMIN2, NOT_CHOSEN, id="a-colleague-picked"),
         pytest.param([as_it_is], as_it_is, {}, OWNER, None, id="approved"),
         pytest.param([as_it_is], labelled_otherwise, {}, OWNER, None, id="only-the-label-differs"),
-        pytest.param([as_it_is], pointed_elsewhere, {}, OWNER, NOT_CHOSEN, id="other-column"),
+        pytest.param([as_it_is], pointed_elsewhere, {}, OWNER, ONLY_ADMINS, id="other-column"),
         pytest.param([as_it_is], with_a_folder, {}, OWNER, ONLY_ADMINS, id="drive-creator"),
         pytest.param([as_it_is], with_a_folder, {}, ADMIN2, None, id="drive-admin"),
         pytest.param([with_a_folder], with_a_folder, {}, OWNER, None, id="drive-approved"),
@@ -665,8 +675,9 @@ ONLY_ADMINS = "Only an admin can try this agent now, because it uses something i
 async def test_a_try_reads_only_what_an_admin_approved_or_the_person_may_see(
     temporal_scope, keys, flag, published, change, picks, asks, refusal
 ):
-    """Fails if a person can try a draft that reads what nobody approved and they did not choose
-    themselves, whatever the picker setting says, or is refused one they may try."""
+    """Fails if a creator can try a draft that reads what no admin approved, or an admin one that
+    reads Notion content they did not choose themselves, whatever the picker setting says, or
+    either is refused one they may try."""
     console = ConsoleHarness(require_grant_picker=flag)
     scope = temporal_scope
     async with setup_harness(scope.client, scope.task_queue, keys, console) as h:
@@ -701,6 +712,32 @@ async def test_a_try_reads_only_what_an_admin_approved_or_the_person_may_see(
             assert await h.kept("it-helper", asks, TRY) == []
 
 
+@pytest.mark.parametrize(
+    ("asks", "status", "way_on"),
+    [
+        (OWNER, "pending", "Version 1 is waiting for an admin. You can try it when an admin has"),
+        (ADMIN2, "draft", "Open version 1 on the agent's page, press 'Choose from Notion', then"),
+        (ADMIN2, "pending", "Publish it, or open version 1 on the agent's page, press 'Withdraw'"),
+    ],
+)
+async def test_who_may_not_try_is_told_what_they_can_do_now(
+    temporal_scope, keys, asks, status, way_on
+):
+    """Fails if a person is sent to a button their page does not have for this version."""
+    config = PickerConfig("made-up", "made-up")
+    console = ConsoleHarness(picker=Picker(config, HttpNotionOAuth(config)))
+    scope = temporal_scope
+    async with setup_harness(scope.client, scope.task_queue, keys, console) as h:
+        await console.plane.add_agent(TENANT, OWNER, "it-helper", reader_block())
+        if status == "pending":
+            await console.agents.submit(TENANT, "it-helper", 1, OWNER)
+
+        with pytest.raises(GrantNotPicked) as refused:
+            await h.chat.ask_draft(TENANT, asks, "it-helper", "hello?", "t1")
+
+    assert way_on in str(refused.value)
+
+
 async def test_a_grant_added_while_a_try_runs_is_not_read(h):
     """Fails if the worker reads with a grant the person may not try because the question was
     allowed before the draft got it."""
@@ -721,7 +758,7 @@ async def test_a_grant_added_while_a_try_runs_is_not_read(h):
     view = await h.chat.read(TENANT, OWNER, agent, thread=TRY)
     kept = json.dumps([m.body for m in await h.kept(agent, thread=TRY)])
     assert SECRET_WORDS not in kept
-    assert view.lines[-1].text.startswith(NOT_CHOSEN)
+    assert view.lines[-1].text == "What you may try changed while I was answering. Ask again."
     assert len(h.llm.calls) == 1
 
 
@@ -738,15 +775,15 @@ async def test_instructions_too_long_to_be_meant_are_not_tried(h):
 
 async def test_a_try_answers_from_the_drafts_documents_with_its_sources(h, temporal_scope):
     """Fails if a try answers without the draft's documents or does not name its sources."""
-    agent = await h.draft()
+    agent = await h.draft(member=ADMIN2)
     await read_wiki(h, temporal_scope.task_queue)
     h.llm.queue(
         uses("search_knowledge", "s1", query="laptops replaced"), says("Every three years [1].")
     )
 
-    await h.ask("When are laptops replaced?", agent)
+    await h.ask("When are laptops replaced?", agent, ADMIN2)
 
-    view = await h.chat.read(TENANT, OWNER, agent, thread=TRY)
+    view = await h.chat.read(TENANT, ADMIN2, agent, thread=TRY)
     answer = view.lines[-1]
     assert answer.text == "Every three years [1]."
     assert [(s["marker"], s["title"]) for s in answer.sources] == [("1", "Laptops")]
@@ -756,53 +793,53 @@ async def test_a_try_answers_from_the_drafts_documents_with_its_sources(h, tempo
 
 async def test_a_try_files_and_posts_nothing(h):
     """Fails if a try writes to Notion or Slack, or its answer lands in the conversation."""
-    agent = await h.draft()
+    agent = await h.draft(member=ADMIN2)
     h.llm.queue(
         uses("create_item", "w1", title="New laptop", details="Mine is old."),
         says("I would file a request."),
     )
 
-    await h.ask("I need a laptop", agent)
+    await h.ask("I need a laptop", agent, ADMIN2)
 
-    view = await h.chat.read(TENANT, OWNER, agent, thread=TRY)
+    view = await h.chat.read(TENANT, ADMIN2, agent, thread=TRY)
     assert view.lines[-1].text == "I would file a request."
     assert "nothing is sent or filed" in json.dumps(h.llm.calls[1]["messages"])
     assert h.slack.posts() == []
     assert [n for n, _ in h.console.notion.calls if n in ("create_page", "create_comment")] == []
-    assert await h.kept(agent, thread=TALK) == []
+    assert await h.kept(agent, ADMIN2, thread=TALK) == []
 
 
 async def test_a_try_is_counted_as_setup_spend(h):
     """Fails if a question to the draft is free, or is charged to the agent."""
-    agent = await h.draft()
+    agent = await h.draft(member=ADMIN2)
     h.llm.queue(says("Hello.", dollars=1))
 
-    await h.ask("hello?", agent)
+    await h.ask("hello?", agent, ADMIN2)
 
     start = h.console.clock().replace(day=1, hour=0)
     totals = await h.console.usage.month_totals(TENANT, start)
     assert [(t.agent_id, t.cost) for t in totals] == [(SETUP_ID, 1)]
-    assert (await h.store.member_spend(TENANT, OWNER, start))[0] == 1
+    assert (await h.store.member_spend(TENANT, ADMIN2, start))[0] == 1
 
 
 async def test_what_a_try_reads_is_audited_without_content(h):
     """Fails if a read made for a try leaves no trace, the trace holds what was asked or read, or
     it shows up as a question people asked the agent."""
-    agent = await h.draft()
+    agent = await h.draft(member=ADMIN2)
     h.llm.queue(uses("search_knowledge", "s1", query=SECRET_WORDS), says("I don't know."))
 
-    await h.ask(SECRET_WORDS, agent)
+    await h.ask(SECRET_WORDS, agent, ADMIN2)
 
     [event] = [e for e in h.console.audit.events if e.kind == "tool_call"]
     assert (event.agent_id, event.agent_version, event.requester_user_id, event.tool) == (
         agent,
         1,
-        OWNER,
+        ADMIN2,
         "search_knowledge",
     )
     assert event.identity == f"agent:{agent}"
     assert SECRET_WORDS not in repr(event)
-    page = await h.console.plane.agent_feedback(TENANT, OWNER, agent)
+    page = await h.console.plane.agent_feedback(TENANT, ADMIN2, agent)
     assert {s.key: s.total for s in page.sections if s.total} == {}
 
 
@@ -816,18 +853,18 @@ async def test_what_a_try_reads_is_audited_without_content(h):
 async def test_a_switched_off_agent_is_not_tried(h, scope, says_so):
     """Fails if a try asks the model while an admin has the agent, or all agents, off, or the
     person is not told why there is no answer."""
-    agent = await h.draft()
+    agent = await h.draft(member=ADMIN2)
     h.starting = False
-    await h.chat.ask_draft(TENANT, OWNER, agent, "hello?", "t1")
+    await h.chat.ask_draft(TENANT, ADMIN2, agent, "hello?", "t1")
     target = agent if scope == AGENT else ""
     await h.console.switches.switch_off(TENANT, scope, target, ROOT, h.console.clock())
     h.starting = True
     h.console.clock.advance(seconds=15)
 
-    await h.chat.read(TENANT, OWNER, agent, thread=TRY)
+    await h.chat.read(TENANT, ADMIN2, agent, thread=TRY)
     await h.finished()
 
-    view = await h.chat.read(TENANT, OWNER, agent, thread=TRY)
+    view = await h.chat.read(TENANT, ADMIN2, agent, thread=TRY)
     assert view.lines[-1].text.startswith(says_so)
     assert h.llm.calls == []
 

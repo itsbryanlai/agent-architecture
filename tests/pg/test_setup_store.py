@@ -186,14 +186,41 @@ async def test_what_is_no_card_takes_no_outcome(store, mine, ref):
 
 
 async def test_a_conversation_begun_again_never_reuses_a_turn(store, mine):
-    """Fails if start again keeps a message or gives an old turn its number back."""
+    """Fails if start again keeps a message or gives an old turn its number back, or a turn that
+    was running then and never ended holds its person for more than five minutes."""
     await store.begin(mine, "r1", {"text": "hi"}, NOW)
     await store.clear(mine, NOW)
     assert await store.messages(mine) == []
 
-    row, _ = await store.begin(mine, "r1", {"text": "again"}, NOW)
+    row, _ = await store.begin(mine, "r1", {"text": "again"}, NOW + timedelta(minutes=5))
 
-    assert row.turn_no == 3
+    assert (row.turn_no, row.state) == (3, WORKING)
+
+
+async def test_starting_again_pays_for_no_second_turn_beside_the_first(store, mine, tenant):
+    """Fails if a person can begin a turn while the model call of a conversation they started
+    again may still run, or has to wait after it ended."""
+    other = SetupThread(tenant, "bb", "U1")
+    await store.begin(mine, "r1", {"text": "hi"}, NOW)
+    await store.clear(mine, NOW)
+    await store.clear(mine, NOW)
+
+    for thread in (mine, other):
+        with pytest.raises(SetupBusy, match="You started again while I was still answering"):
+            await store.begin(thread, "r2", {"text": "hi"}, NOW)
+    await store.finish(mine, 1, WAITING, NOW)
+
+    assert (await store.begin(other, "r2", {"text": "hi"}, NOW))[1]
+
+
+async def test_a_person_waiting_for_a_card_is_told_so(store, mine):
+    """Fails if a person who used a card is told that a message of theirs is being answered."""
+    await with_card(store, mine)
+    await store.finish(mine, 1, WAITING, NOW)
+    await store.settle_card(mine, "c1", {"choice": "chosen"}, NOW)
+
+    with pytest.raises(SetupBusy, match="I'm still working on your last click. "):
+        await store.begin(mine, "r2", {"text": "hi"}, NOW)
 
 
 async def test_spend_is_summed_per_person_from_the_start_of_the_month(store, tenant):

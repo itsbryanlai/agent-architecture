@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-import httpx
 from temporalio import activity
 
 from agentos import ids
@@ -39,7 +38,7 @@ from agentos.connectors.manifest import TOOLS, screen
 from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
-from agentos.llm import MAX_TOKENS, LLMClient
+from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
 from agentos.models import READ_KIND, Citation, ToolCall, TurnContext, Usage
 from agentos.setup_assistant import (
     LAST_STEP,
@@ -119,14 +118,26 @@ def _step_of(message: SetupMessage) -> SetupStep:
     )
 
 
+# Why a request never left. By name: each model SDK brings its own HTTP library, and the two
+# libraries' errors share names, not classes.
+NEVER_SENT = {"ConnectError", "ConnectTimeout", "PoolTimeout", "ProxyError", "UnsupportedProtocol"}
+
+
 def _may_be_billed(err: BaseException) -> bool:
-    """Whether a failed call may have been answered, and billed, without us seeing the reply. A
-    provider's own error is not billed; a gateway's says the reply was lost, and so may
-    everything without a status, except a request that never left."""
-    if isinstance(err.__cause__, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+    """Whether a failed call may have been answered, and billed, without us reading the reply:
+    the reply was cut off or lost, or is not what a reply looks like. A provider's own error is
+    not billed, nor is a call that failed before its request left."""
+    if isinstance(err, UnreadableReply | json.JSONDecodeError):
+        return True
+    if isinstance(err, TimeoutError | asyncio.CancelledError):
+        return True
+    if type(err.__cause__).__name__ in NEVER_SENT:
         return False
     status = getattr(err, "status_code", None)
-    return status is None or status in (408, 502, 504)
+    if status is not None:
+        return status < 400 or status in (408, 502, 504)
+    # Both SDKs' connection errors carry the request they made; an error without one is ours.
+    return getattr(err, "request", None) is not None
 
 
 def _most_it_used(system: str, messages: list[dict], tools: list[dict]) -> Usage:

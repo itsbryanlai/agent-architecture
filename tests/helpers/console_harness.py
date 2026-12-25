@@ -188,6 +188,7 @@ class ConsoleHarness:
             pauses=self.pauses,
             switches=self.switches,
             require_grant_picker=require_grant_picker,
+            can_choose_from_notion=picker is not None,
             credentials=credentials,
             tenant_store=tenant_store,
             webhook_tokens=webhook_tokens,

@@ -35,6 +35,7 @@ from agentos.connectors.manifest import (
 )
 from agentos.control import ADMIN, ControlPlane, Forbidden, Within
 from agentos.control_errors import REFUSALS
+from agentos.grant_picks import GrantNotPicked
 from agentos.knowledge.search import escape_attribute, escape_untrusted
 from agentos.request_lists import ListPlan
 from agentos.setup_chat import SetupChat, instructions
@@ -338,8 +339,9 @@ def _plan_text(plan: ListPlan) -> str:
     if plan.missing:
         names = ", ".join(item(m) for m in plan.missing)
         lines.append(
-            f"Columns are missing: {names}. The person can add them on the agent's page, or "
-            "have a new list made."
+            f"Columns are missing: {names}. The person can add them: they open the draft from "
+            "the agent's page, follow the link that sets up the lists they chose, and press 'Add "
+            "the missing columns'. Or offer to make a new list."
         )
     for q in plan.questions:
         options = ", ".join(item(o) for o in q.options)
@@ -559,10 +561,16 @@ def plain_refusal(err: Exception) -> tuple[str, str]:
         return "not_allowed", "The person may no longer change this agent."
     if isinstance(err, WaitingForApproval):
         sentence = (
-            "The change is waiting for an admin's approval, so the draft cannot be changed. The "
-            "person can withdraw it on the agent's page."
+            "The change is waiting for an admin's approval, so it cannot be changed. The person "
+            "can open the waiting version from the agent's page and press 'Withdraw'."
         )
         return "waiting", sentence
+    if isinstance(err, GrantNotPicked):
+        sentence = (
+            "The person has not chosen this page or list from their own Notion. Show them the "
+            "card to choose it with offer_picker."
+        )
+        return "not_chosen", sentence
     return "refused", f"This is why: {item(str(err))}"
 
 
@@ -572,9 +580,12 @@ def person_refusal(err: Exception) -> str:
         return "You can't change this agent any more. Ask an admin if you still need to."
     if isinstance(err, WaitingForApproval):
         return (
-            "This change is waiting for an admin's approval. To change it again, withdraw it on "
-            "the agent's page first."
+            "This change is waiting for an admin's approval. To change it again, open the "
+            "waiting version from the agent's page and press 'Withdraw'."
         )
+    if isinstance(err, GrantNotPicked):
+        # The question was allowed when it was asked. Asked again, it is refused with the way on.
+        return "What you may try changed while I was answering. Ask again."
     return str(err)
 
 

@@ -9,7 +9,8 @@ thread each, and no method reads one by anything less than the person's whole ke
   that ended, so work that outlived its turn changes nothing.
 * A person has one running turn at a time, whatever the agent and the thread: a unique index
   says so. What begins a turn holds the person's lock, so it either begins or sees which runs.
-  A turn that never ended stops counting after ``GIVE_UP_AFTER``.
+  A turn that never ended stops counting after ``GIVE_UP_AFTER``. One that ran when its
+  conversation was started again (``ending_turn``) writes nothing more, but counts until it ends.
 * A card that is used begins a turn by itself, once. While a turn runs the card waits
   (``card_waiting``) until a step reads its outcome or the turn has ended.
 * Every message has a key: the request that sent it, the model step that wrote it, or the tool
@@ -94,6 +95,8 @@ class Conversation:
     last_at: datetime
     # A card was used while another turn ran, and no step has read its outcome yet.
     card_waiting: bool = False
+    # The turn that ran when the conversation was started again, until it has ended.
+    ending_turn: int | None = None
 
     @property
     def started(self) -> int:
@@ -113,15 +116,21 @@ class SetupMessage:
     at: datetime | None = None
 
 
-def _running(thread: SetupThread, other: SetupThread) -> str:
-    """What the turn that runs is answering, for the person who sent something to ``thread``."""
-    if other == thread:
-        return "your last message"
+def _busy(thread: SetupThread, other: SetupThread, ending: bool, role: str | None) -> SetupBusy:
+    """What the turn that runs in ``other`` is for, told to the person who sent something to
+    ``thread``. ``role`` says what began it: a message or a card."""
+    if ending:
+        return SetupBusy(None)
     if other.agent_id != thread.agent_id:
-        return "what you wrote about another agent"
-    if other.thread == TRY:
-        return "the question you put to the agent"
-    return "your last message about this agent"
+        return SetupBusy(
+            "your last click for another agent"
+            if role == CARD
+            else "what you wrote about another agent"
+        )
+    if other.thread == TRY and thread.thread != TRY:
+        return SetupBusy("the question you put to the agent")
+    here = "" if other == thread else " about this agent"
+    return SetupBusy(f"your last {'click' if role == CARD else 'message'}{here}")
 
 
 class SetupStore(Protocol):
@@ -171,7 +180,8 @@ class SetupStore(Protocol):
         ...
 
     async def finish(self, thread: SetupThread, turn_no: int, state: str, at: datetime) -> bool:
-        """End the turn. False when it is not running any more."""
+        """End the turn. False when it is not running any more; one whose conversation was
+        started again stops counting as running."""
         ...
 
     async def settle_card(
@@ -199,7 +209,8 @@ class SetupStore(Protocol):
         ...
 
     async def clear(self, thread: SetupThread, at: datetime) -> None:
-        """Delete the messages. The row stays, so a turn number is never used twice."""
+        """Delete the messages. The row stays, so a turn number is never used twice, and a turn
+        that runs counts as running until it ends or is given up."""
         ...
 
     async def delete_tenant(self, tenant_id: str, conn: Any = None) -> None: ...
@@ -238,7 +249,9 @@ class _Sealed:
         return json.loads(plain)
 
 
-_CONVERSATION = "state, turn_no, last_seq, created_at, turn_at, last_at, card_waiting"
+_CONVERSATION = "state, turn_no, last_seq, created_at, turn_at, last_at, card_waiting, ending_turn"
+# A turn that counts as running.
+_RUNS = f"(state = '{WORKING}' OR ending_turn IS NOT NULL)"
 _MESSAGE = "seq, turn_no, role, step_key, body_encrypted, key_version, tool, tool_ref, at"
 _THREAD = "tenant_id = %s AND agent_id = %s AND member_id = %s AND thread = %s"
 
@@ -301,29 +314,40 @@ class PostgresSetupStore(_Sealed):
     async def _next_turn(db, thread: SetupThread, at: datetime) -> Conversation | None:
         """Under the member's lock. None when another turn of the person runs."""
         await db.execute(
-            f"UPDATE setup_conversations SET state = '{FAILED}' WHERE tenant_id = %s "
-            f"AND member_id = %s AND state = '{WORKING}' AND turn_at <= %s",
+            f"UPDATE setup_conversations SET ending_turn = NULL, "
+            f"state = CASE WHEN state = '{WORKING}' THEN '{FAILED}' ELSE state END "
+            f"WHERE tenant_id = %s AND member_id = %s AND {_RUNS} AND turn_at <= %s",
             (thread.tenant_id, thread.member_id, at - GIVE_UP_AFTER),
         )
         cur = await db.execute(
             f"UPDATE setup_conversations SET state = '{WORKING}', turn_no = turn_no + 1, "
             f"turn_at = %s, last_at = %s, card_waiting = false WHERE {_THREAD} AND NOT EXISTS ("
-            "SELECT 1 FROM setup_conversations o WHERE o.tenant_id = %s AND o.member_id = %s "
-            f"AND o.state = '{WORKING}') RETURNING {_CONVERSATION}",
+            "SELECT 1 FROM setup_conversations WHERE tenant_id = %s AND member_id = %s "
+            f"AND {_RUNS}) RETURNING {_CONVERSATION}",
             (at, at, *thread.key, thread.tenant_id, thread.member_id),
         )
         row = await cur.fetchone()
         return None if row is None else Conversation(*row)
 
     @staticmethod
-    async def _busy(db, thread: SetupThread) -> SetupBusy:
+    async def _refusal(db, thread: SetupThread) -> SetupBusy:
         cur = await db.execute(
-            "SELECT tenant_id, agent_id, member_id, thread FROM setup_conversations "
-            f"WHERE tenant_id = %s AND member_id = %s AND state = '{WORKING}'",
+            f"""
+            SELECT agent_id, thread, ending_turn IS NOT NULL,
+                   (SELECT m.role FROM setup_messages m
+                    WHERE m.tenant_id = c.tenant_id AND m.agent_id = c.agent_id
+                      AND m.member_id = c.member_id AND m.thread = c.thread
+                      AND m.role IN ('{PERSON}', '{CARD}') ORDER BY m.seq DESC LIMIT 1)
+            FROM setup_conversations c WHERE tenant_id = %s AND member_id = %s AND {_RUNS}
+            """,
             (thread.tenant_id, thread.member_id),
         )
         row = await cur.fetchone()
-        return SetupBusy(_running(thread, thread if row is None else SetupThread(*row)))
+        if row is None:  # it ended just now
+            return SetupBusy("your last message")
+        agent_id, name, ending, role = row
+        other = SetupThread(thread.tenant_id, agent_id, thread.member_id, name)
+        return _busy(thread, other, ending, role)
 
     async def _card_turn(self, db, thread: SetupThread, at: datetime) -> Conversation | None:
         row = await self._next_turn(db, thread, at)
@@ -358,7 +382,7 @@ class PostgresSetupStore(_Sealed):
                 return row, False
             row = await self._next_turn(db, thread, at)
             if row is None:
-                raise await self._busy(db, thread)
+                raise await self._refusal(db, thread)
             seq = await self._insert(db, thread, row.turn_no, PERSON, key, sealed, at)
             return replace(row, last_seq=seq), True
 
@@ -370,7 +394,7 @@ class PostgresSetupStore(_Sealed):
                 return None
             row = await self._next_turn(db, thread, at)
             if row is None:
-                raise await self._busy(db, thread)
+                raise await self._refusal(db, thread)
             return row
 
     async def begin_step(self, thread, turn_no):
@@ -426,7 +450,14 @@ class PostgresSetupStore(_Sealed):
                 f"WHERE {_THREAD} AND turn_no = %s AND state = '{WORKING}'",
                 (state, at, *thread.key, turn_no),
             )
-            return cur.rowcount == 1
+            if cur.rowcount == 1:
+                return True
+            await db.execute(
+                f"UPDATE setup_conversations SET ending_turn = NULL "
+                f"WHERE {_THREAD} AND ending_turn = %s",
+                (*thread.key, turn_no),
+            )
+            return False
 
     async def settle_card(self, thread, tool_ref, outcome, at, answer=True):
         async with tenant_transaction(self._pool, thread.tenant_id) as db:
@@ -490,6 +521,7 @@ class PostgresSetupStore(_Sealed):
             await db.execute(f"DELETE FROM setup_messages WHERE {_THREAD}", thread.key)
             await db.execute(
                 f"UPDATE setup_conversations SET state = '{WAITING}', turn_no = turn_no + 1, "
+                "ending_turn = CASE WHEN state = 'working' THEN turn_no ELSE ending_turn END, "
                 f"last_at = %s, card_waiting = false WHERE {_THREAD}",
                 (at, *thread.key),
             )
@@ -567,16 +599,19 @@ class InMemorySetupStore(_Sealed):
         for other, row in list(self._threads.items()):
             if (other.tenant_id, other.member_id) != (thread.tenant_id, thread.member_id):
                 continue
-            if row.state == WORKING:
+            if row.state == WORKING or row.ending_turn is not None:
                 if row.turn_at > at - GIVE_UP_AFTER:
                     return other
-                self._threads[other] = replace(row, state=FAILED)
+                state = FAILED if row.state == WORKING else row.state
+                self._threads[other] = replace(row, state=state, ending_turn=None)
         return None
 
     def _next_turn(self, thread: SetupThread, at: datetime) -> Conversation:
         running = self._working(thread, at)
         if running is not None:
-            raise SetupBusy(_running(thread, running))
+            begun = [m.role for m, _ in self._messages.get(running, []) if m.role in (PERSON, CARD)]
+            ending = self._threads[running].ending_turn is not None
+            raise _busy(thread, running, ending, begun[-1] if begun else None)
         row = self._threads.get(thread) or Conversation(WAITING, 0, 0, at, at, at)
         row = replace(
             row,
@@ -641,6 +676,8 @@ class InMemorySetupStore(_Sealed):
     async def finish(self, thread, turn_no, state, at):
         row = self._threads.get(thread)
         if row is None or row.state != WORKING or row.turn_no != turn_no:
+            if row is not None and row.ending_turn == turn_no:
+                self._threads[thread] = replace(row, ending_turn=None)
             return False
         self._threads[thread] = replace(row, state=state, last_at=at)
         return True
@@ -688,7 +725,12 @@ class InMemorySetupStore(_Sealed):
         row = self._threads.get(thread)
         if row is not None:
             self._threads[thread] = replace(
-                row, state=WAITING, turn_no=row.turn_no + 1, last_at=at, card_waiting=False
+                row,
+                state=WAITING,
+                turn_no=row.turn_no + 1,
+                last_at=at,
+                card_waiting=False,
+                ending_turn=row.turn_no if row.state == WORKING else row.ending_turn,
             )
 
     async def delete_tenant(self, tenant_id, conn=None):

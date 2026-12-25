@@ -174,6 +174,7 @@ def build_plane(
         unit_of_work=PostgresUnitOfWork(pool),
         grant_picks=PostgresGrantPickStore(pool),
         require_grant_picker=settings.require_grant_picker,
+        can_choose_from_notion=bool(settings.notion_oauth_client_id),
         credentials=credentials,
         tenant_store=PostgresTenantStore(pool),
         webhook_tokens=WebhookTokens(PostgresWebhookTokenStore(pool), keys),

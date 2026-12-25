@@ -16,12 +16,14 @@ _PAUSED = {
         "{resets}, or until the people who run this service add the missing price."
     ),
     ORGANISATION: (
-        "Your organisation has used this month's share of setup by conversation, so it is "
-        "paused until {resets}."
+        "Your organisation has used its share of setup by conversation for this month, so it is "
+        "paused until {resets}. Messages that got no answer may count too. The people who run "
+        "this service can raise the limit."
     ),
     MEMBER: (
         "You have used your share of setup by conversation for this month, so it is paused for "
-        "you until {resets}."
+        "you until {resets}. Messages that got no answer may count too. The people who run this "
+        "service can raise the limit."
     ),
     BUDGET: (
         "Your organisation has reached its monthly budget, so setup by conversation is paused "
@@ -48,12 +50,16 @@ class SetupPaused(SetupRefused):
 
 
 class SetupBusy(SetupRefused):
-    """A turn of this person is still running. ``on`` is what it answers. A turn is given up
-    after five minutes, so waiting that long is always enough."""
+    """A turn of this person is still running. ``on`` is what it answers; None when its
+    conversation was started again, so its answer will not be shown. A turn is given up after
+    five minutes, so waiting that long is always enough."""
 
-    def __init__(self, on: str = "your last message"):
+    def __init__(self, on: str | None):
         super().__init__(
-            f"I'm still working on {on}. Send this when that is answered, which takes five "
+            "You started again while I was still answering, and that answer has to end first. "
+            "Send this again in a moment. It takes five minutes at most."
+            if on is None
+            else f"I'm still working on {on}. Send this when that is answered, which takes five "
             "minutes at most."
         )
 

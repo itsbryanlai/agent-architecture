@@ -1385,11 +1385,15 @@ CREATE TABLE IF NOT EXISTS setup_conversations (
   last_at     timestamptz NOT NULL,   -- retention counts from here
   -- A card was used while a turn of this person ran: the next turn is for it.
   card_waiting boolean    NOT NULL DEFAULT false,
+  -- The turn that ran when the conversation was started again, until it ends: its model call
+  -- may still be paid for, so it counts as running.
+  ending_turn integer,
   PRIMARY KEY (tenant_id, agent_id, member_id, thread)
 );
 -- One running turn a person, whatever the agent and the thread.
 CREATE UNIQUE INDEX IF NOT EXISTS setup_one_turn_a_person
-  ON setup_conversations (tenant_id, member_id) WHERE state = 'working';
+  ON setup_conversations (tenant_id, member_id)
+  WHERE state = 'working' OR ending_turn IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS setup_messages (
   tenant_id       text        NOT NULL,

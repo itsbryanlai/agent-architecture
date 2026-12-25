@@ -289,6 +289,13 @@ def without_folds(page: str) -> str:
     return re.sub(r"<details.*?</details>", "", page, flags=re.DOTALL)
 
 
+def part_in(page: str, part: str) -> str:
+    """One section of a page, by its ID, as it reads in plain sight."""
+    found = re.search(rf'<section[^>]* id="{part}">(.*?)</section>', without_folds(page), re.DOTALL)
+    assert found, f"the page has no part {part}"
+    return words_in(found.group(1))
+
+
 def changes_in(page: str) -> list[tuple[str, str, bool]]:
     """The changes a version's page lists in plain sight: kind, words, marked as more access."""
     found = re.search(r'<ul class="rows changes">(.*?)</ul>', without_folds(page), re.DOTALL)

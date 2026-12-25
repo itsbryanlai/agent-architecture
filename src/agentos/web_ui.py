@@ -39,7 +39,13 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
-from agentos.access_diff import AccessChanged, WideningNotAcknowledged
+from agentos.access_diff import (
+    AccessChanged,
+    WideningNotAcknowledged,
+    drive_key,
+    read_as,
+    same_name,
+)
 from agentos.actions_view import action_hints, action_sections, list_action_rows
 from agentos.activity_view import (
     CONNECTOR_NAMES,
@@ -71,6 +77,8 @@ from agentos.agent_store import (
 from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
+from agentos.budgets import STOP_REASON as BUDGET_REACHED
+from agentos.budgets import TENANT as TENANT_BUDGET
 from agentos.budgets import BudgetNotFound, InvalidBudget
 from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
@@ -153,7 +161,16 @@ from agentos.slack_signin import (
     read_session_cookie,
     session_cookie_value,
 )
-from agentos.test_sets import EXPECT_KINDS, EXPECT_LABELS, PASS, CaseResult, TestCase, TestRun
+from agentos.test_sets import (
+    EXPECT_KINDS,
+    EXPECT_LABELS,
+    FAILED,
+    PASS,
+    RUNNING,
+    CaseResult,
+    TestCase,
+    TestRun,
+)
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
 from agentos.usage import NO_TEAM
 
@@ -357,10 +374,11 @@ def parse_definition(text: str) -> dict[str, Any]:
     return parsed
 
 
-def grant_rows(agent, review, creator_access=None) -> list[dict[str, Any]]:
+def grant_rows(agent, review, creator_access=None, twins=None) -> list[dict[str, Any]]:
     """The version's grants as table rows: the creator's label and ID, who picked each from
     Notion, the nightly creator-access verdict, and (for an admin, on a draft or pending
-    version) the live title and parent."""
+    version) the live title and parent. ``twins`` are the grants that share a name (see
+    ``same_name``)."""
     live = {}
     if review is not None and review.reports:
         live = {normalize_id(r.database_id): r for r in review.reports}
@@ -377,6 +395,7 @@ def grant_rows(agent, review, creator_access=None) -> list[dict[str, Any]]:
                 "label": grant.name,
                 "kind": kind,
                 "id": grant.id,
+                "twin": (twins or {}).get((kind, key)),
                 "pick": picks.get(key),
                 "live": live.get(key),
                 "access": access.get(key),
@@ -496,7 +515,11 @@ class Listing:
     rows: list[Any]
     query: str
     page: int
-    total: int  # how many rows match, on every page
+    matches: list[Any]  # every row that matches, on every page
+
+    @property
+    def total(self) -> int:
+        return len(self.matches)
 
     @property
     def more(self) -> bool:
@@ -516,7 +539,7 @@ class Listing:
             min(max(int(raw), 1), last) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
         )
         start = (page - 1) * LIST_PAGE
-        return cls(found[start : start + LIST_PAGE], query, page, len(found))
+        return cls(found[start : start + LIST_PAGE], query, page, found)
 
 
 # What a version's status is called on the pages, and the tone of its mark.
@@ -532,15 +555,55 @@ PARTS = ("access", "actions", "instructions", "audience", "tests", "definition")
 
 
 @dataclass(frozen=True)
+class LiveState:
+    """Whether an agent that has a published version answers, in words."""
+
+    words: str
+    tone: str = ""
+    need: str = ""  # what is wrong, when someone has to act on this agent
+    answering: bool = False
+
+
+def live_state(
+    *, off: bool, broken: bool, budget: tuple[str, str] | None, paused: int
+) -> LiveState:
+    """The state of a published agent, the same on the list and on its page. ``budget`` is
+    ``BudgetStops.of``. The organisation's budget stops every agent, so it is no need of one
+    agent: the pages say it once."""
+    if off:
+        return LiveState("Turned off")
+    if broken:
+        need = "It can't read something it was given, so it isn't answering."
+        return LiveState("Not working", "bad", need)
+    if budget is not None:
+        scope, reason = budget
+        words = "Over budget" if reason == BUDGET_REACHED else "Cost not known"
+        need = (
+            "It has used up its budget for this month, so it isn't answering."
+            if reason == BUDGET_REACHED
+            else "Some of its cost this month is not known, so it isn't answering."
+        )
+        return LiveState(words, "bad", "" if scope == TENANT_BUDGET else need)
+    if paused:
+        where = "one channel" if paused == 1 else f"{paused} channels"
+        need = f"It stopped answering in {where} until someone confirms who can see it there."
+        return LiveState(f"Paused in {where}", "warn", need, answering=True)
+    return LiveState("On", "ok", answering=True)
+
+
+@dataclass(frozen=True)
 class AgentRow:
-    """An agent in the list: its state in words and what, if anything, someone has to do."""
+    """An agent in the list: its state, and whether its open version waits for this person's
+    approval."""
 
     agent: AgentSummary
     name: str
-    state: str
-    tone: str = ""
-    need: str = ""  # what is wrong or waiting, for the person who can act on it
-    review: bool = False  # whether what waits is the approval of its open version
+    state: LiveState
+    review: bool = False
+
+    @property
+    def needs_you(self) -> bool:
+        return self.review or bool(self.state.need)
 
 
 @dataclass(frozen=True)
@@ -1092,6 +1155,7 @@ class WebUI:
         found = await ctx.plane.agent_summaries(ctx.tenant_id, ctx.principal)
         health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        budgets = await ctx.plane.budget_stops(ctx.tenant_id, ctx.principal)
         paused = Counter(
             p.pause.agent_id
             for p in await ctx.plane.paused_channels(ctx.tenant_id, ctx.principal, count=False)
@@ -1108,12 +1172,15 @@ class WebUI:
                     agent,
                     # Two agents may share a name; those carry their ID too.
                     agent.name if shared[agent.name] == 1 else f"{agent.name} ({agent.agent_id})",
-                    off=agent.agent_id in switches.stopped_by,
-                    broken=row is not None and row.status == UNAVAILABLE,
-                    paused=paused[agent.agent_id],
+                    live_state(
+                        off=agent.agent_id in switches.stopped_by,
+                        broken=row is not None and row.status == UNAVAILABLE,
+                        budget=budgets.of(agent.agent_id),
+                        paused=paused[agent.agent_id],
+                    ),
                 )
             )
-        rows.sort(key=lambda r: (not r.need, search_key(r.name), r.agent.agent_id))
+        rows.sort(key=lambda r: (not r.needs_you, search_key(r.name), r.agent.agent_id))
         listing = Listing.of(
             request,
             ctx,
@@ -1130,9 +1197,10 @@ class WebUI:
             "agents.html",
             ctx=ctx,
             listing=listing,
-            need_total=sum(bool(r.need) for r in rows),
+            need_total=sum(r.needs_you for r in listing.matches),
             total=len(rows),
             stopped=switches.all_agents.off,
+            budget_stop=budgets.tenant,
             writes_off=switches.writes.off,
             notice=notice,
             base=self.base(ctx),
@@ -1193,6 +1261,7 @@ class WebUI:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
         owner = await self.owner_of(ctx, agent_id)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
+        budget_stops = await ctx.plane.budget_stops(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
         health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
         can_edit = self.can_edit(ctx, owner)
@@ -1215,6 +1284,7 @@ class WebUI:
             channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
         )
         row = health.get(agent_id)
+        broken = live is not None and row is not None and row.status == UNAVAILABLE
         return _page(
             "agent.html",
             status,
@@ -1225,7 +1295,17 @@ class WebUI:
             budget=budgets.line_of(agent_id),
             stopped_by=switches.stopped_by.get(agent_id),
             writes_off=switches.writes.off,
-            broken=live is not None and row is not None and row.status == UNAVAILABLE,
+            budget_stop=budget_stops.tenant,
+            broken=broken,
+            state_now=live_state(
+                off=agent_id in switches.stopped_by,
+                broken=broken,
+                budget=budget_stops.of(agent_id),
+                paused=len(paused),
+            )
+            if live
+            else None,
+            held=_held(definition),
             live=live,
             change=change,
             shown=shown,
@@ -1467,7 +1547,10 @@ class WebUI:
                 and pick.chosen_by(ctx.user_id)
                 and pick.notion_id not in held
             ]
-        sections = action_sections(record.agent())
+        agent = record.agent()
+        # A grant that reads like another one, in this version or in the one it would replace.
+        twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
+        sections = action_sections(agent)
         ticked = None
         if actions is not None and record.status != DRAFT:
             # The page shows the version's own list; what was ticked is given back beside it.
@@ -1484,9 +1567,15 @@ class WebUI:
             record=record,
             audience=audience,
             review=review,
-            grant_rows=grant_rows(record.agent(), review, creator_access),
+            grant_rows=grant_rows(agent, review, creator_access, twins),
             unused_lists=unused_lists,
-            drive_grants=record.agent().grants.drive,
+            drive_grants=[(g, twins.get(drive_key(g))) for g in agent.grants.drive],
+            # Where new Docs may go, by the name it was granted under.
+            drive_folders={
+                g.id: (g, twins.get(drive_key(g)))
+                for g in agent.grants.drive
+                if g.kind in ("folder", "shared_drive")
+            },
             action_sections=sections,
             ticked=ticked,
             agent=record.agent(),
@@ -1532,6 +1621,7 @@ class WebUI:
             ),
             case_total=len(cases),
             run_review=run_review,
+            run_doubts=run_doubts(run_review),
             expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
             case_reason=CASE_REASON_TEXT,
@@ -3289,27 +3379,54 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _agent_row(
-    ctx: Ctx, agent: AgentSummary, name: str, *, off: bool, broken: bool, paused: int
-) -> AgentRow:
+def _agent_row(ctx: Ctx, agent: AgentSummary, name: str, live: LiveState) -> AgentRow:
+    """``live`` is the state of its published version, if it has one."""
     waiting = agent.open_status == PENDING
-    if waiting and ctx.is_admin:
-        stays = " The version that is on stays until then." if agent.live_version else ""
-        need = f"A change is waiting for you to check it.{stays}"
-        return AgentRow(agent, name, "Waiting for approval", "warn", need, review=True)
     if agent.live_version is None:
         words = "Waiting for an admin" if waiting else "Not on yet"
-        return AgentRow(agent, name, words, "warn" if waiting else "")
-    if off:
-        return AgentRow(agent, name, "Turned off")
-    if broken:
-        need = "It can't read something it was given, so it isn't answering."
-        return AgentRow(agent, name, "Not working", "bad", need)
-    if paused:
-        where = "one channel" if paused == 1 else f"{paused} channels"
-        need = f"It stopped answering in {where} until someone confirms who can see it there."
-        return AgentRow(agent, name, f"Paused in {where}", "warn", need)
-    return AgentRow(agent, name, "On", "ok")
+        if waiting and ctx.is_admin:
+            words = "Waiting for approval"
+        live = LiveState(words, "warn" if waiting else "")
+    return AgentRow(agent, name, live, review=waiting and ctx.is_admin)
+
+
+def _held(agent) -> list[tuple[str, str, str]]:
+    """What an agent can read, as its page lists it: name, source, and the ID of one whose
+    line would read like another's."""
+    grants = agent.grants
+    rows = [
+        *((g.name, "Notion list", g.id) for g in grants.notion_databases),
+        *((g.name, "Notion", g.id) for g in grants.notion_pages),
+        *((g.name, "Google Drive", g.id) for g in grants.drive),
+    ]
+    lines = Counter((read_as(name), source) for name, source, _ in rows)
+    return [(n, s, i if lines[read_as(n), s] > 1 else "") for n, s, i in rows]
+
+
+def run_doubts(review) -> list[str]:
+    """What the approver should know of the test run beside the publish button; empty when
+    every question passed on what would be published."""
+    run = review.run
+    if run is None:
+        return ["There is no test run yet."]
+    if run.status == RUNNING:
+        doubts = ["The test run is still going."]
+    elif run.status == FAILED:
+        doubts = ["The last test run did not finish."]
+    else:
+        counts = [
+            (run.count("fail"), "failed"),
+            (run.count("error"), "did not finish"),
+            (run.count("not_run"), "not run"),
+        ]
+        said = [f"{n} {words}" for n, words in counts if n]
+        doubts = [f"Test questions: {', '.join(said)}."] if said else []
+    if review.stale:
+        doubts.append(
+            "The draft or its test cases changed after its last test run; "
+            "the results above are older than what runs now."
+        )
+    return doubts
 
 
 def _open_section(request: Request, ctx: Ctx) -> str | None:

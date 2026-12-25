@@ -4,11 +4,13 @@
 {% from "_agent.html" import may_do, where_it_answers %}
 {% block title %}{{ agent.name | reveal | striptags }}{% endblock %}
 {% block body %}
-{% macro change_part(part, what) %}{% if can_edit %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Change", {"request_id": new_token(), "part": part}, "quiet", what) }}{% endif %}{% endmacro %}
+{# While a change waits for approval it can't be edited, so nothing here offers to. #}
+{% set waiting = change and change.status == "pending" %}
+{% macro change_part(part, what) %}{% if can_edit and not waiting %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Change", {"request_id": new_token(), "part": part}, "quiet", what) }}{% endif %}{% endmacro %}
 <p class="crumb"><a href="{{ base }}/agents">Agents</a> · {{ agent.name | reveal }}</p>
 <div class="head line"><div class="grow"><h1>{{ agent.name | reveal }}</h1>
-  <p>{% if live %}{% if stopped_by %}{{ state("Turned off") }}{% elif broken %}{{ state("Not working", "bad") }}{% elif paused %}{{ state("Paused in " ~ (paused | length) ~ " channel" ~ ("" if paused | length == 1 else "s"), "warn") }}{% else %}{{ state("On", "ok") }}{% endif %}{% else %}{{ state(*(shown.status | state_words)) }}{% endif %} <span class="small muted">· {{ agent_id }}</span></p></div>
-  <div class="end">{% if can_edit %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Open the change" if change else "Make a change", {"request_id": new_token()}, "" if change else "primary") }}{% endif %}
+  <p>{% if live %}{{ state(state_now.words, state_now.tone) }}{% else %}{{ state(*(shown.status | state_words)) }}{% endif %} <span class="small muted">· {{ agent_id }}</span></p></div>
+  <div class="end">{% if can_edit and not waiting %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Open the change" if change else "Make a change", {"request_id": new_token()}, "" if change else "primary") }}{% endif %}
   {% if ctx.is_admin %}<a class="btn quiet" href="{{ base }}/switches?{{ {"q": agent_id} | urlencode }}">Turn off or on</a>{% endif %}</div></div>
 {{ error_box(error) }}
 {% if stopped_by == "agent" %}<p class="error">This agent is turned off by an admin and is not answering.</p>
@@ -16,25 +18,22 @@
 {% if writes_off %}<p class="warn">Changes to other systems are turned off by an admin: this agent can prepare them, but none can be submitted.</p>{% endif %}
 {% if broken %}<p class="error">It can't read something it was given, so it isn't answering. Check that its pages are still shared with the app in Notion, or change what it can read. {% if ctx.is_admin %}<a href="{{ base }}/settings#health">See what is wrong</a>{% endif %}</p>{% endif %}
 {{ budget_alerts(budget, agent.name | reveal) }}
+{% if budget_stop %}<p class="error">{% if budget_stop == "budget_reached" %}The organisation has used up its budget for this month{% else %}Some of the organisation's cost this month is not known, so its budget can't be checked{% endif %}. No agent is answering, this one included.{% if ctx.is_admin %} <a href="{{ base }}/usage">See the budget</a>{% endif %}</p>{% endif %}
 {{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf, ctx.names) }}
 {% if change %}
 {% set mine = change.status != "pending" or not ctx.is_admin %}
-<section class="card pending"><h2>{% if live %}A change that isn't on yet{% else %}It isn't on yet{% endif %}</h2>
-  <p class="muted">{% if change.status == "pending" %}{{ person(change.submitted_by, ctx.names) }} sent it for approval, {{ change.submitted_at | day }}.{% else %}{{ person(change.created_by, ctx.names) }} started it, {{ change.created_at | day }}.{% endif %}{% if live %} People still get what is shown under “On now”.{% else %} Nobody can use it until an admin publishes it.{% endif %}</p>
-  <div class="actions gap"><a class="btn primary" href="{{ change_url }}">{% if mine %}{{ "See it" if change.status == "pending" else "Continue" }}{% else %}Review{% endif %}</a></div></section>
+<section class="card pending"><h2>{% if waiting %}A change is waiting for approval{% elif live %}A change that isn't on yet{% else %}It isn't on yet{% endif %}</h2>
+  <p class="muted">{% if change.status == "pending" %}{{ person(change.submitted_by, ctx.names) }} sent it for approval, {{ change.submitted_at | day }}.{% else %}{{ person(change.created_by, ctx.names) }} started it, {{ change.created_at | day }}.{% endif %}{% if live %}{% if state_now.answering %} People still get what is shown under “On now”.{% endif %}{% else %} Nobody can use it until an admin publishes it.{% endif %}{% if waiting and can_edit %} It can't be changed while it waits; withdraw it to change it.{% endif %}</p>
+  <div class="actions gap"><a class="btn primary" href="{{ change_url }}">{% if mine %}{{ "See it" if change.status == "pending" else "Continue" }}{% else %}Review{% endif %}</a>{% if waiting and can_edit %}{{ post_button(change_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}, "quiet", "the change") }}{% endif %}</div></section>
 {% endif %}
 
-<h2 class="sech">{% if not live %}What it will be{% elif stopped_by %}Off now. When it's on:{% else %}On now{% endif %}</h2>
+<h2 class="sech">{% if not live %}What it will be{% elif stopped_by %}Off now. When it's on:{% elif not state_now.answering %}Not answering now. When it does:{% else %}On now{% endif %}</h2>
 <ul class="list">
   <li><div class="line"><h3>What it does</h3>{{ change_part("definition", "what it does") }}</div>
     <p>{% if agent.description %}{{ agent.description | reveal }}{% else %}<span class="muted">No description.</span>{% endif %}</p>
     <p class="small"><a href="{{ shown_url }}#instructions">Read what it is told to do</a></p></li>
   <li><div class="line"><h3>What it can read</h3>{{ change_part("access", "what it can read") }}</div>
-    {% set held = [] %}
-    {% for g in agent.grants.notion_databases %}{% set _ = held.append((g.name, "Notion list")) %}{% endfor %}
-    {% for g in agent.grants.notion_pages %}{% set _ = held.append((g.name, "Notion")) %}{% endfor %}
-    {% for g in agent.grants.drive %}{% set _ = held.append((g.name, "Google Drive")) %}{% endfor %}
-    <ul class="short">{% for name, source in held[:5] %}<li>{{ name | reveal }} <span class="small muted">{{ source }}</span></li>{% else %}<li class="muted">Nothing yet.</li>{% endfor %}</ul>
+    <ul class="short">{% for name, source, id in held[:5] %}<li>{{ name | reveal }} <span class="small muted">{{ source }}{% if id %}, ID <code>{{ id }}</code>{% endif %}</span></li>{% else %}<li class="muted">Nothing yet.</li>{% endfor %}</ul>
     {% if held | length > 5 %}<p class="small"><a href="{{ shown_url }}#access">See all {{ held | length }}</a></p>{% endif %}</li>
   <li><div class="line"><h3>What it may do</h3>{{ change_part("actions", "what it may do") }}</div>{{ may_do(action_sections) }}</li>
   <li><div class="line"><h3>Where it answers</h3>{{ change_part("definition", "where it answers") }}</div>{{ where_it_answers(audience.effective, ctx.names) }}</li>

@@ -8,6 +8,8 @@
 {% set approving = ctx.is_admin and is_pending %}
 {% set diff = review.diff if review else none %}
 {% set where = {"q": listing.query, "page": listing.page} if listing.query or listing.page > 1 else {} %}
+{# Beside a grant whose name another one shares: only the ID tells them apart. #}
+{% macro twin_line(noun, id) %}{% if noun %}<p class="small">Another {{ noun }} has the same name. The ID of this one is <code>{{ id }}</code></p>{% endif %}{% endmacro %}
 {% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ (c.plain or c.what) | reveal }}{% endif %}{% endmacro %}
 
 {# --- approving: the whole form, and only here --- #}
@@ -27,6 +29,7 @@
   {% if seen %}
   <label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent can access<span class="d">{{ seen.total }} people: {{ seen.guests }} guest{{ "" if seen.guests == 1 else "s" }}, {{ seen.external }} from another workspace.</span></span></label>
   {% endif %}
+  {% if run_doubts %}<p class="warn gap">{{ run_doubts | join(" ") }} <a href="#tests">See the test questions</a></p>{% endif %}
   <div class="actions gap">{{ button("Publish", "primary") }}</div>
 </form>
 {% endmacro %}
@@ -34,8 +37,8 @@
 <p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ agent.name | reveal }}</a> · Version {{ record.version }}</p>
 <div class="head"><h1>{% if approving %}Publish {{ "this change to " if diff and diff.baseline }}{{ agent.name | reveal }}?{% elif is_draft or is_pending %}{{ "A change to " if diff and diff.baseline }}{{ agent.name | reveal }}{% else %}{{ agent.name | reveal }}, version {{ record.version }}{% endif %}</h1>
   <p>{{ state(*(record.status | state_words)) }} <span class="small muted">· {{ record.agent_id }}, version {{ record.version }}</span></p>
-  <p>{% if approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. Check what you are agreeing to. {% if diff and diff.baseline %}People get the version that is on until you publish this one.{% else %}Nobody can use it until you publish it.{% endif %} <a href="#finish">Go to Publish or send back</a>
-  {% elif is_pending %}Sent for approval {{ record.submitted_at | day }}. An admin checks it and publishes it.
+  <p>{% if approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. Check what you are agreeing to. {% if diff and diff.baseline %}The version published now stays until you publish this one.{% else %}Nobody can use it until you publish it.{% endif %} <a href="#finish">Go to Publish or send back</a>
+  {% elif is_pending %}Sent for approval {{ record.submitted_at | day }}. An admin checks it and publishes it.{% if editor %} <a href="#next">Take it back</a> to change it.{% endif %}
   {% elif is_draft %}Nothing changes for people until an admin publishes it.{% if editor %} <a href="#next">When it's ready</a>, submit it.{% endif %}
   {% elif record.status == "published" %}Published by {{ person(record.approved_by, ctx.names) }}, {{ record.published_at | day }}.
   {% else %}It was published {{ record.published_at | day }} and has been replaced since.{% endif %}</p></div>
@@ -68,7 +71,7 @@
   {% for g in grant_rows %}
   {% set live_known = review and review.reports %}
   <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.label | reveal }} <span class="small muted">{{ "list" if g.kind == "database" else "page and all under it" }}</span>
-    {% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
+    {{ twin_line(g.twin, g.id) }}{% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
     {% if editing %}{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.label) }}{% endif %}</div>
     {% if live_known %}
     {% if g.live and g.live.live_title is not none %}{% if g.live.label_differs %}<p class="error gap">In Notion this is called “{{ (g.live.live_title or "(untitled)") | reveal }}”. The label does not match the live title: check this is the object you mean to give the agent.</p>{% endif %}
@@ -103,10 +106,11 @@
 
   <h3 class="sech">Google Drive</h3>
   <ul class="rows">
-  {% for g in drive_grants %}
+  {% for g, twin in drive_grants %}
   <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.name | reveal }} <span class="small muted">{{ {"folder": "folder and all in it", "shared_drive": "shared drive and all in it", "sheet": "Sheet it may add rows to", "template": "template for new Docs", "section": "Doc it may replace a section of"}.get(g.kind, g.kind) }}</span>
-    {% if g.kind == "sheet" %}<p class="small muted">Tab {{ g.tab | reveal }}{% if g.columns %}: {{ g.columns | join(", ") | reveal }}{% endif %}</p>
-    {% elif g.kind == "template" and g.blanks %}<p class="small muted">It fills in {{ g.blanks | join(", ") | reveal }}</p>
+    {{ twin_line(twin, g.id) }}{% if g.kind == "sheet" %}<p class="small muted">Tab {{ g.tab | reveal }}{% if g.columns %}: {{ g.columns | join(", ") | reveal }}{% endif %}</p>
+    {% elif g.kind == "template" %}{% set goes = drive_folders.get(g.folder_id) %}<p class="small">New Docs go in {% if goes %}“{{ goes[0].name | reveal }}”{% if goes[1] %} (ID <code>{{ g.folder_id }}</code>){% endif %}{% else %}the folder with the ID <code>{{ g.folder_id }}</code>{% endif %}</p>
+    {% if g.blanks %}<p class="small muted">It fills in {{ g.blanks | join(", ") | reveal }}</p>{% endif %}
     {% elif g.kind == "section" %}<p class="small muted">Under the heading “{{ g.heading | reveal }}”</p>{% endif %}</div>
     {% if editing %}{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.name) }}{% endif %}</div>
     <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.name | reveal }}</span></summary><dl class="facts"><dt>Drive ID</dt><dd><code>{{ g.id }}</code></dd>{% if g.kind == "template" %}<dt>New Docs go in folder</dt><dd><code>{{ g.folder_id }}</code></dd>{% endif %}</dl></details></li>
@@ -142,6 +146,23 @@
   {% for h in action_hints %}<p class="warn gap" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
 </section>
 
+<section class="card part" id="audience"><h2>Where it answers</h2>
+  {% set eff = audience.effective %}
+  {% if audience.summary %}
+  {% set sm = audience.summary %}
+  <p><strong>{{ sm.total }} people</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. <span class="muted">Counted from Slack just now.</span></p>
+  {% elif audience.problem %}<p class="error gap">Could not count the people who can reach this agent: {{ audience.problem }}.</p>{% endif %}
+  {{ where_it_answers(eff, ctx.names) }}
+  {% if eff.explicit and not eff.dm_everyone and not eff.dm_user_groups %}<p class="warn gap">Nobody can use it by direct message. {% if editing %}To let every full member, <a href="#definition">change where it answers</a>: add the line <code>dm: everyone</code> under <code>audience</code>.{% else %}This is set under Advanced, in <a href="#definition">its full definition</a>.{% endif %}</p>{% endif %}
+  {% if audience.summary %}
+  <ul class="rows gap">{% for p in audience.summary.places %}
+    <li class="line"><span class="grow">{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</span><span class="small">{{ p.total }} people, {{ p.guests }} guest{{ "" if p.guests == 1 else "s" }}, {{ p.external }} from another workspace</span></li>
+  {% endfor %}</ul>
+  <p class="small muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
+  {% endif %}
+  {% if editing %}<p class="small gap"><a href="#definition">Change where it answers</a></p>{% endif %}
+</section>
+
 <section class="card part" id="instructions"><h2>What it is told to do</h2>
   {% if hidden_instructions %}<p class="error gap">These instructions contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
   {% set compared = diff and diff.instructions %}
@@ -156,23 +177,6 @@
   {% elif diff and diff.baseline %}<p class="muted">The same as in the version that is on now.</p>{% endif %}
   <div class="instructions">{{ instructions | reveal }}</div>
   {% if editing %}<p class="small gap"><a href="#definition">Change what it is told to do</a></p>{% endif %}
-</section>
-
-<section class="card part" id="audience"><h2>Where it answers</h2>
-  {% set eff = audience.effective %}
-  {% if audience.summary %}
-  {% set sm = audience.summary %}
-  <p><strong>{{ sm.total }} people</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. <span class="muted">Counted from Slack just now.</span></p>
-  {% elif audience.problem %}<p class="error gap">Could not count the people who can reach this agent: {{ audience.problem }}.</p>{% endif %}
-  {{ where_it_answers(eff, ctx.names) }}
-  {% if eff.explicit and not eff.dm_everyone and not eff.dm_user_groups %}<p class="warn gap">Nobody can use it by direct message. To keep direct messages open, add <code>dm: everyone</code> to its definition.</p>{% endif %}
-  {% if audience.summary %}
-  <ul class="rows gap">{% for p in audience.summary.places %}
-    <li class="line"><span class="grow">{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</span><span class="small">{{ p.total }} people, {{ p.guests }} guest{{ "" if p.guests == 1 else "s" }}, {{ p.external }} from another workspace</span></li>
-  {% endfor %}</ul>
-  <p class="small muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
-  {% endif %}
-  {% if editing %}<p class="small gap"><a href="#definition">Change where it answers</a></p>{% endif %}
 </section>
 
 <section class="card part" id="tests"><h2>Test questions</h2>
@@ -222,7 +226,6 @@
 
 {% if approving %}
 <section class="card part" id="finish"><h2>Publish or send back</h2>
-  {% if run_review.run and run_review.stale %}<p class="warn gap">The draft or its test cases changed after its last test run; the results above are older than what runs now.</p>{% endif %}
   <p class="muted">You publish exactly what this page shows. If it changes first, you are asked to look again.</p>
   <div class="gap">{{ publish_form() }}</div>
   <div class="actions gap">{{ post_button(version_url ~ "/reject", ctx.csrf, "Send back", {"request_id": new_token()}) }}<span class="small muted">It becomes a draft again for {{ person(record.created_by, ctx.names) }} to change.</span></div>

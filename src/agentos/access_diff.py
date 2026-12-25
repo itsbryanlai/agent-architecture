@@ -19,6 +19,7 @@ line by line.
 
 from __future__ import annotations
 
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -27,7 +28,7 @@ from typing import Any
 
 from agentos.audience import EffectiveAudience, effective_audience
 from agentos.audit import canonical_sha256
-from agentos.config import AgentsConfig, AgentVersion, Grants, effective_actions
+from agentos.config import AgentsConfig, AgentVersion, DriveGrant, Grants, effective_actions
 from agentos.connectors.manifest import selectable_actions
 from agentos.connectors.notion import normalize_id
 
@@ -40,6 +41,10 @@ class WideningNotAcknowledged(Exception):
 class AccessChanged(WideningNotAcknowledged):
     """A publish was refused because what the version widens, or where it will answer, is no
     longer what the approver was shown."""
+
+
+# What identifies a grant: its kind, and its ID as it is compared.
+GrantKey = tuple[str, str]
 
 
 @dataclass
@@ -83,6 +88,8 @@ class AccessDiff:
     # Whether the widening or the reach also follows from other agents or the tenant's channels,
     # which change without this version or the published one changing.
     depends_on_others: bool = False
+    # The grants of either version whose name another one of them shares (see ``same_name``).
+    same_name: dict[GrantKey, str] = field(default_factory=dict)
 
     @cached_property
     def instructions(self) -> list[InstructionBlock]:
@@ -138,17 +145,51 @@ _SAID = {
 }
 
 
-def _said(kind: str, label: str) -> str:
-    return f"{_SAID[kind]} '{label}'"
+_NOUNS = {
+    "database": "list",
+    "page": "page",
+    "drive folder": "folder",
+    "drive file": "file",
+    "drive shared drive": "shared drive",
+    "drive sheet": "Sheet",
+    "drive template": "template",
+    "drive section": "section",
+}
+
+
+def _said(key: GrantKey, label: str, twins: dict[GrantKey, str]) -> str:
+    said = f"{_SAID[key[0]]} '{label}'"
+    if key not in twins:
+        return said
+    return f"{said}, a different {twins[key]} with the same name (ID {key[1]})"
+
+
+def read_as(label: str) -> str:
+    """``label`` as a person reads it: case and surrounding or repeated spaces don't count."""
+    return " ".join(unicodedata.normalize("NFC", label).casefold().split())
+
+
+def drive_key(grant: DriveGrant) -> GrantKey:
+    return _DRIVE_KIND_LABELS[grant.kind], grant.id
+
+
+def same_name(*agents: AgentVersion) -> dict[GrantKey, str]:
+    """The grants of these versions that read the same as another one of the same kind, each
+    with what to call it. Only their IDs tell them apart."""
+    named: dict[tuple[str, str], set[GrantKey]] = {}
+    for agent in agents:
+        for key, (label, _) in _grants(agent).items():
+            named.setdefault((key[0], read_as(label)), set()).add(key)
+    return {key: _NOUNS[key[0]] for keys in named.values() if len(keys) > 1 for key in keys}
 
 
 # What a grant is pointed at: what an approver calls each part -> (what identifies it, its name).
 _Mapping = dict[str, tuple[str, str]]
 
 
-def _grants(agent: AgentVersion) -> dict[tuple[str, str], tuple[str, _Mapping]]:
+def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
     """(kind, normalised ID) -> (label, mapping) of every Notion and Drive grant."""
-    found: dict[tuple[str, str], tuple[str, _Mapping]] = {}
+    found: dict[GrantKey, tuple[str, _Mapping]] = {}
     for db in agent.grants.notion_databases:
         # A property is identified by its ID, so a renamed column is no change.
         columns = {
@@ -177,7 +218,7 @@ def _grants(agent: AgentVersion) -> dict[tuple[str, str], tuple[str, _Mapping]]:
         elif grant.kind == "section":
             parts = {"heading": grant.heading}
         mapping = {part: (value, value) for part, value in parts.items()}
-        found[_DRIVE_KIND_LABELS[grant.kind], grant.id] = (grant.name, mapping)
+        found[drive_key(grant)] = (grant.name, mapping)
     return found
 
 
@@ -265,7 +306,7 @@ def diff_instructions(old: str, new: str) -> list[InstructionBlock]:
     return blocks
 
 
-def _settings(agent: AgentVersion) -> dict[Any, tuple[str, Any]]:
+def _settings(agent: AgentVersion, twins: dict[GrantKey, str]) -> dict[Any, tuple[str, Any]]:
     """What an approver calls each setting that changes what the agent does, and its value.
     The grants, actions and audience are compared on their own; ``team`` only labels cost."""
     follow_up, approval = agent.follow_up, agent.approval
@@ -284,32 +325,40 @@ def _settings(agent: AgentVersion) -> dict[Any, tuple[str, Any]]:
         "most nudges for one request": follow_up.max_nudges,
     }
     settings: dict[Any, tuple[str, Any]] = {label: (label, v) for label, v in values.items()}
+
+    def named(key: GrantKey, label: str) -> str:
+        return f"'{label}' (ID {key[1]})" if key in twins else f"'{label}'"
+
     # Settings of one grant that are not what it is pointed at.
     for db in agent.grants.notion_databases:
-        label = f"statuses that count as done in '{db.name}'"
+        which = named(("database", normalize_id(db.id)), db.name)
+        label = f"statuses that count as done in {which}"
         settings["done", normalize_id(db.id)] = (label, ", ".join(db.done_values))
     for grant in agent.grants.drive:
         if grant.kind == "sheet":
             # A grant from before the place was recorded means row 1, column A.
             place = f"{grant.first_column or 'A'}{grant.header_row or 1}"
             settings["header", grant.id] = (
-                f"where the header of sheet '{grant.name}' starts",
+                f"where the header of sheet {named(drive_key(grant), grant.name)} starts",
                 place,
             )
         elif grant.kind == "section":
-            label = f"style that marks the heading of section '{grant.name}'"
+            which = named(drive_key(grant), grant.name)
+            label = f"style that marks the heading of section {which}"
             settings["marker", grant.id] = (label, grant.marker)
     return settings
 
 
-def _setting_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:
+def _setting_changes(
+    old: AgentVersion | None, new: AgentVersion, twins: dict[GrantKey, str]
+) -> list[AccessChange]:
     """The settings that differ, or that come with a new grant; all of them for a first
     version (``old`` None)."""
     changes = []
     if old is not None and old.system_prompt != new.system_prompt:
         changes.append(AccessChange("changed", "what it is told to do (its instructions)", False))
-    before = {} if old is None else _settings(old)
-    for key, (label, now) in _settings(new).items():
+    before = {} if old is None else _settings(old, twins)
+    for key, (label, now) in _settings(new, twins).items():
         if key not in before:
             if now not in ("", None):
                 changes.append(AccessChange("added", f"{label}: {now}", False))
@@ -364,12 +413,13 @@ def diff_access(
         old_audience = EffectiveAudience(True, (), False, (), False)
     changes: list[AccessChange] = []
     before, after = _grants(old), _grants(new)
+    twins = same_name(old, new)
     for key, (label, mapping) in after.items():
         kind, nid = key
         if key not in before:
             changes.append(
                 AccessChange(
-                    "added", f"{kind} grant '{label}' ({nid})", True, plain=_said(kind, label)
+                    "added", f"{kind} grant '{label}' ({nid})", True, plain=_said(key, label, twins)
                 )
             )
             continue
@@ -386,13 +436,10 @@ def diff_access(
                     False,
                 )
             )
-    for (kind, nid), (label, _) in before.items():
-        if (kind, nid) not in after:
-            changes.append(
-                AccessChange(
-                    "removed", f"{kind} grant '{label}' ({nid})", False, plain=_said(kind, label)
-                )
-            )
+    for key, (label, _) in before.items():
+        if key not in after:
+            what = f"{key[0]} grant '{label}' ({key[1]})"
+            changes.append(AccessChange("removed", what, False, plain=_said(key, label, twins)))
 
     # Compared as effective actions, so a legacy version and an explicit list equal to what
     # it offered show no change (D-52).
@@ -432,7 +479,10 @@ def diff_access(
         # with the way to keep them open, rather than as a technical comparison.
         changes.append(
             AccessChange(
-                "changed", "direct messages: nobody (add dm: everyone to keep them open)", False
+                "changed",
+                "direct messages: nobody (add dm: everyone to keep them open)",
+                False,
+                plain="Nobody can use it by direct message",
             )
         )
     elif new_audience.dm_everyone != old_audience.dm_everyone:
@@ -462,7 +512,10 @@ def diff_access(
                 new_audience.guests,
             )
         )
-    changes += _setting_changes(old if baseline else None, new)
+    changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
-        baseline=baseline, changes=changes, prompts=(old.system_prompt, new.system_prompt)
+        baseline=baseline,
+        changes=changes,
+        prompts=(old.system_prompt, new.system_prompt),
+        same_name=twins,
     )

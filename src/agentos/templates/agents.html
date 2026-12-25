@@ -3,9 +3,10 @@
 {% from "macros.html" import pager, person, search_field, state %}
 {% block title %}Agents{% endblock %}
 {% block body %}
-<div class="head line"><h1>Agents</h1><a class="btn{% if not listing.rows or not listing.rows[0].need %} primary{% endif %}" href="{{ base }}/new-agent">New agent</a></div>
+<div class="head line"><h1>Agents</h1><a class="btn{% if not listing.rows or not listing.rows[0].needs_you %} primary{% endif %}" href="{{ base }}/new-agent">New agent</a></div>
 {% if stopped %}<p class="warn">All agents are turned off, so none is answering.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>
 {% elif writes_off %}<p class="warn">Changes to other systems are turned off. Agents still answer.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>{% endif %}
+{% if budget_stop and not stopped %}<p class="error">{% if budget_stop == "budget_reached" %}The organisation has used up its budget for this month{% else %}Some of the organisation's cost this month is not known, so its budget can't be checked{% endif %}. No agent is answering.{% if ctx.is_admin %} <a href="{{ base }}/usage">See the budget</a>{% endif %}</p>{% endif %}
 {% if total > page_size or listing.query %}{{ search_field(base ~ "/agents", "Search agents", listing) }}{% endif %}
 {% macro row(r) %}
 {% set a = r.agent %}
@@ -14,18 +15,20 @@
   <div class="grow"><a class="go" href="{{ url }}">{{ r.name | reveal }}</a>
     {% if a.description %}<p class="small muted">{{ a.description | truncate(160, True) | reveal }}</p>{% endif %}
     <p class="small muted">{% if a.created_by == "import:yaml" %}Set up outside the console{% else %}Looked after by {{ person(a.created_by, ctx.names) }}{% endif %}{% if a.changed_at or a.published_at %}, last change {{ (a.changed_at or a.published_at) | day }}{% endif %}</p></div>
-  {{ state(r.state, r.tone) }}</div>
-  {% if r.need %}<div class="line need"><p class="grow small">{{ r.need }}{% if r.review and a.open_by %} Sent by {{ person(a.open_by, ctx.names) }}.{% endif %}</p>
-    <a class="btn" href="{{ url }}{% if r.review %}/versions/{{ a.open_version }}{% endif %}">{% if r.review %}Review{% else %}See what to do{% endif %}<span class="sr">: {{ r.name | reveal }}</span></a></div>{% endif %}</li>
+  <div class="end">{{ state(r.state.words, r.state.tone) }}{% if r.review and a.live_version %}{{ state("Waiting for approval", "warn") }}{% endif %}</div></div>
+  {% if r.state.need %}<div class="line need"><p class="grow small">{{ r.state.need }}</p>
+    <a class="btn" href="{{ url }}">See what to do<span class="sr">: {{ r.name | reveal }}</span></a></div>{% endif %}
+  {% if r.review %}<div class="line need"><p class="grow small">A change is waiting for you to check it.{% if r.state.answering %} The version that is on stays until then.{% endif %}{% if a.open_by %} Sent by {{ person(a.open_by, ctx.names) }}.{% endif %}</p>
+    <a class="btn" href="{{ url }}/versions/{{ a.open_version }}">Review<span class="sr">: {{ r.name | reveal }}</span></a></div>{% endif %}</li>
 {% endmacro %}
-{% set need = listing.rows | selectattr("need") | list %}
-{% set rest = listing.rows | rejectattr("need") | list %}
+{% set need = listing.rows | selectattr("needs_you") | list %}
+{% set rest = listing.rows | rejectattr("needs_you") | list %}
 {% if need %}
 <h2 class="sech">Needs you ({{ need_total }})</h2>
 <ul class="list">{% for r in need %}{{ row(r) }}{% endfor %}</ul>
 {% endif %}
 {% if rest %}
-{% if need_total %}<h2 class="sech">Everything else ({{ total - need_total }})</h2>{% endif %}
+{% if need_total %}<h2 class="sech">Everything else ({{ listing.total - need_total }})</h2>{% endif %}
 <ul class="list">{% for r in rest %}{{ row(r) }}{% endfor %}</ul>
 {% elif not need %}
 <p class="muted">{% if listing.query %}No agent by that name.{% else %}No agents yet.{% endif %}</p>

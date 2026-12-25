@@ -16,6 +16,7 @@ import pytest
 from agentos import ids
 from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_health import AVAILABLE, UNAVAILABLE, AgentHealth
+from agentos.audience_pauses import CHANNEL_SHARED
 from agentos.audit import canonical_sha256
 from agentos.config import ASSISTANT_ID, parse_agent
 from agentos.control import Forbidden
@@ -38,7 +39,7 @@ from tests.conftest import (
     knowledge_agents_dict,
 )
 from tests.helpers.agents import edit_now, helper_block, make_published
-from tests.helpers.budgets import usage_row
+from tests.helpers.budgets import D, usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
     CONSOLE_URL,
@@ -144,6 +145,98 @@ async def test_the_agents_list_badges_an_unavailable_agent(h, status):
     async with using(c):
         page = (await c.get(f"{UI}/agents")).text
     assert ("Not working" in page) is (status == UNAVAILABLE)
+
+
+async def turn_it_off(h):
+    await h.plane.turn_off(TENANT, ROOT, "agent", "it-helper")
+
+
+async def break_it(h):
+    await h.health.record(AgentHealth(TENANT, "it-helper", 1, UNAVAILABLE, None, h.clock()))
+
+
+async def pause_it(h):
+    await h.pauses.open_pause(TENANT, "it-helper", "C_OPS", CHANNEL_SHARED, h.clock())
+
+
+def spend(cost, budget_of):
+    async def happen(h):
+        await h.plane.set_budget(TENANT, ROOT, budget_of, D("10"))
+        await h.usage.record(usage_row("1", cost=cost))
+
+    return happen
+
+
+@pytest.mark.parametrize(
+    ("happen", "state", "answering", "needs_someone"),
+    [
+        (None, "On", True, False),
+        (turn_it_off, "Turned off", False, False),
+        (break_it, "Not working", False, True),
+        (pause_it, "Paused in one channel", True, True),
+        (spend("9", "it-helper"), "On", True, False),
+        (spend("10", "it-helper"), "Over budget", False, True),
+        (spend(None, "it-helper"), "Cost not known", False, True),
+        (spend("10", None), "Over budget", False, False),
+    ],
+    ids=[
+        "on",
+        "off",
+        "not working",
+        "paused",
+        "within budget",
+        "over budget",
+        "unpriced",
+        "organisation over budget",
+    ],
+)
+async def test_the_state_of_an_agent_is_true_with_and_without_a_change_waiting(
+    h, happen, state, answering, needs_someone
+):
+    """Fails if an agent that is stopped reads as on, on the list or on its page, if a change
+    that waits for the admin hides that state, or if it says the version that is on stays
+    when none is answering."""
+    await make_published(h.agents)
+    if happen is not None:
+        await happen(h)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        before = (await c.get(f"{UI}/agents")).text
+        own_page = (await c.get(f"{UI}/agents/it-helper")).text
+        await h.agents.create_draft(TENANT, "it-helper", OWNER)
+        await h.agents.submit(TENANT, "it-helper", 2, OWNER)
+        waiting = (await c.get(f"{UI}/agents")).text
+
+    def states(page):
+        return re.findall(r'<span class="state[^"]*">([^<]*)</span>', page)
+
+    assert states(before) == [state] and states(own_page)[0] == state
+    assert ("Needs you (1)" in before) is needs_someone
+    assert states(waiting) == [state, "Waiting for approval"]
+    assert f'href="{UI}/agents/it-helper/versions/2"' in waiting
+    assert ("The version that is on stays until then." in waiting) is answering
+
+
+async def test_a_change_that_waits_is_withdrawn_from_the_agents_page_not_changed(h):
+    """Fails if the page of an agent offers to change it while a change waits for approval,
+    which only opens a page to read, or gives its creator no way to take that change back."""
+    await make_published(h.agents, definition=helper_block())
+    await h.members.add_member(TENANT, "U_EDITOR", "creator", ROOT)
+    await h.agents.create_draft(TENANT, "it-helper", "U_EDITOR")
+    c = await h.signed_in("U_EDITOR")
+    async with using(c):
+        drafting = (await c.get(f"{UI}/agents/it-helper")).text
+        await h.plane.submit_version(TENANT, "U_EDITOR", "it-helper", 2)
+        waiting = (await c.get(f"{UI}/agents/it-helper")).text
+        withdraw = f"{UI}/agents/it-helper/versions/2/withdraw"
+        token = form_field(waiting, withdraw, "csrf")
+        await post(c, withdraw, token)
+
+    assert ">Change<" in drafting
+    assert ">Change<" not in waiting and "Open the change" not in waiting
+    assert "A change is waiting for approval" in waiting
+    assert f'href="{UI}/agents/it-helper/versions/2"' in waiting
+    assert await status_of_version(h, 2) == "draft"
 
 
 async def test_the_agent_page_lists_its_pending_version_and_its_creator(h):
@@ -2040,7 +2133,8 @@ async def test_read_progress_is_refused_to_a_creator_of_another_agent(h):
 
 async def test_a_long_list_of_agents_is_paged_searched_and_led_by_what_waits(h):
     """Fails if a change that waits for the admin is not first, a page shows every agent, an
-    agent is on no page, or the search does not find one by what it does."""
+    agent is on no page, the search does not find one by what it does, or the groups count
+    agents that were not searched for."""
     for n in range(45):
         block = helper_block() | {"name": f"Agent {n:02}", "description": f"Does job {n:02}."}
         await make_published(h.agents, f"a{n:02}", block)
@@ -2051,17 +2145,21 @@ async def test_a_long_list_of_agents_is_paged_searched_and_led_by_what_waits(h):
     async with using(c):
         pages = [(await c.get(f"{UI}/agents?page={n}")).text for n in (1, 2, 3)]
         found = (await c.get(f"{UI}/agents?q=job+31")).text
+        both = (await c.get(f"{UI}/agents?q=job+4")).text
 
     shown = [re.findall(r'data-agent="(\w+)"', page) for page in pages]
     assert shown[0][0] == "a44" and f'href="{UI}/agents/a44/versions/2"' in pages[0]
     assert [len(ids) for ids in shown] == [20, 20, 5]
     assert sorted(agent for page in shown for agent in page) == [f"a{n:02}" for n in range(45)]
     assert re.findall(r'data-agent="(\w+)"', found) == ["a31"]
+    assert "Needs you" not in found and "Everything else" not in found
+    assert "Needs you (1)" in both and "Everything else (4)" in both
 
 
 async def test_an_approver_sees_every_widening_line_and_warning_before_the_button(h):
     """Fails if a line that gives more access, a warning or the count of people is folded
-    away, comes after the publish button, or is missing."""
+    away, comes after the publish button, or is missing, or if instructions of any length come
+    before who it will answer."""
     await make_published(h.agents)
     await h.plane.new_draft(TENANT, ROOT, "it-helper")
     block = helper_block() | {"system_prompt": "Help.\u200b", "audience": {"channels": ["C_OPS"]}}
@@ -2086,3 +2184,4 @@ async def test_an_approver_sees_every_widening_line_and_warning_before_the_butto
     assert "contains hidden characters" in before
     assert "This version has no test run yet." in before
     assert "Nobody can use it by direct message." in before
+    assert before.index('id="audience"') < before.index('id="instructions"')

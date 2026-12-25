@@ -526,6 +526,19 @@ async def test_a_creator_sees_the_budgets_of_their_own_agents_and_no_tenant_line
     assert view.tenant is None
 
 
+async def test_a_creator_learns_which_budgets_stop_their_own_agents_only(h):
+    """Fails if a creator is told that another creator's agent is stopped by its budget, or
+    is not told that their own is or that the organisation's budget stops them all."""
+    for scope in ("mine", "theirs", None):
+        await h.plane.set_budget(TENANT, ROOT, scope, D("10"))
+    await seed_spend(h, "mine", "10")
+    await seed_spend(h, "theirs", "10")
+
+    stops = await h.plane.budget_stops(TENANT, OWNER)
+
+    assert stops.agents == {"mine": "budget_reached"} and stops.tenant == "budget_reached"
+
+
 async def test_someone_with_no_role_may_not_read_budgets(h):
     with pytest.raises(Forbidden):
         await h.plane.budgets(TENANT, "U_NOBODY")

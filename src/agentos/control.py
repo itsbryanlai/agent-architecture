@@ -195,6 +195,7 @@ from agentos.budgets import (
     AGENT_KINDS,
     Budget,
     BudgetLine,
+    BudgetStops,
     BudgetStore,
     BudgetsView,
     InMemoryBudgetStore,
@@ -1010,6 +1011,28 @@ class ControlPlane:
         ]
         tenant = BudgetLine.of(None, rows.get(None), spend.tenant) if who.role == ADMIN else None
         return BudgetsView(label, tenant, lines)
+
+    async def budget_stops(self, tenant_id: str, actor: Actor) -> BudgetStops:
+        """The budgets that stop agents now, for saying why one is not answering.
+
+        A creator gets their own agents, and whether the tenant's budget stops all of them,
+        never its amount. It reads the month's rollup, so a list of agents may ask for it.
+        """
+        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
+        rows = await self._budgets.list(tenant_id)
+        if not rows:
+            return BudgetStops()
+        start, _, _ = month_bounds(None, self._clock())
+        spend = month_spend(await self._usage.month_totals(tenant_id, start))
+        stops = BudgetStops()
+        for row in rows:
+            if row.agent_id is None:
+                stops.tenant = BudgetLine.of(None, row, spend.tenant).stop_reason
+            elif who.sees(row.agent_id) and (
+                reason := BudgetLine.of(row.agent_id, row, spend.of(row.agent_id)).stop_reason
+            ):
+                stops.agents[row.agent_id] = reason
+        return stops
 
     async def switches(self, tenant_id: str, actor: Actor) -> SwitchesView:
         """Every switch and its state. An admin sees every agent; a creator their own."""

@@ -29,7 +29,7 @@ from agentos.grant_picks import GrantNotPicked
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import DB_ID, TENANT, agents_dict, parse_agents_config
-from tests.helpers.agents import edit_now, helper_block
+from tests.helpers.agents import edit_now, helper_block, make_published
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
@@ -39,6 +39,7 @@ from tests.helpers.console_harness import (
     changes_in,
     csrf_token,
     forwarded_to,
+    part_in,
     post,
     using,
 )
@@ -50,6 +51,7 @@ from tests.helpers.drive import (
     DRIVE_TEMPLATE,
     TEMPLATE_FOLDER,
     TEMPLATE_PLAIN_FOLDER,
+    template_grant_block,
 )
 
 API = f"/tenants/{TENANT}"
@@ -526,6 +528,122 @@ async def test_a_channel_routed_after_the_review_asks_to_look_again(change, surf
     assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
 
 
+async def test_the_page_shows_one_reach_when_a_channel_is_routed_while_it_is_read():
+    """Fails if "Where it answers" is read apart from the reach the publish form names, so a
+    channel routed in between is shown as if the form had counted it, or the other way round."""
+    raw = agents_dict() | {"admins": [ROOT]}
+    h = ConsoleHarness(tenant_store=InMemoryTenantStore(parse_agents_config(raw)))
+    await h.seed_members()
+    await publish_first(h)
+    version = await second_version(h, lambda d: d.update(max_steps=3))
+    path = f"/ui/{TENANT}/agents/it-helper/versions/{version}"
+    # Notion is read between the two: that is when the channel is routed here.
+    read_notion = h.notion.retrieve_database
+
+    async def route_then_read(database_id):
+        await h.plane.set_channel_agent(TENANT, ROOT, "C0ROUTED", "it-helper")
+        return await read_notion(database_id)
+
+    h.notion.retrieve_database = route_then_read
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        during = (await c.get(path)).text
+        after = (await c.get(path)).text
+
+    assert "C0ROUTED" not in part_in(during, "audience")
+    assert "C0ROUTED" in part_in(after, "audience")
+
+
+def drive_folders(*folders):
+    return {"drive": {"folders": [{"id": i, "name": name} for i, name in folders]}}
+
+
+def notion_pages(*pages):
+    return {"notion": {"pages": [{"id": i, "name": name} for i, name in pages]}}
+
+
+FOLDER = "Google Drive folder and all in it"
+PAGES = "Notion page and all under it"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changes", "in_view"),
+    [
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", " team  Folder")),
+            [
+                (
+                    "added",
+                    f"{FOLDER} ' team Folder', a different folder with the same name (ID folder-0002)",
+                ),
+                (
+                    "removed",
+                    f"{FOLDER} 'Team folder', a different folder with the same name (ID folder-0001)",
+                ),
+            ],
+            ["folder-0002"],
+        ),
+        (
+            notion_pages(("a1", "Handbook")),
+            notion_pages(("a1", "Handbook"), ("b2", "Handbook")),
+            [("added", f"{PAGES} 'Handbook', a different page with the same name (ID b2)")],
+            ["a1", "b2"],
+        ),
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", "Other folder")),
+            [("added", f"{FOLDER} 'Other folder'"), ("removed", f"{FOLDER} 'Team folder'")],
+            [],
+        ),
+    ],
+    ids=["folder swapped for its namesake", "two pages of one name", "names differ"],
+)
+async def test_grants_that_read_the_same_are_told_apart_in_plain_sight(
+    h, before, after, changes, in_view
+):
+    """Fails if an approver can't see, without opening anything, that a grant was swapped for
+    another one of the same name or that two share a name, or if IDs are shown when the names
+    already tell them apart."""
+    await make_published(h.agents, definition=helper_block() | {"grants": before, "actions": []})
+    draft = await h.agents.create_draft(TENANT, "it-helper", OWNER)
+    await h.agents.replace_draft(
+        TENANT, "it-helper", draft.version, draft.definition | {"grants": after}
+    )
+    await h.agents.submit(TENANT, "it-helper", draft.version, OWNER)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/2")).text
+
+    assert [(kind, said) for kind, said, _ in changes_in(page)] == changes
+    shown = re.findall(r"The ID of this one is ([\w-]+)", part_in(page, "access"))
+    assert shown == in_view
+
+
+@pytest.mark.parametrize(
+    ("folders", "line"),
+    [
+        ([{"id": TEMPLATE_FOLDER, "name": "Offers"}], "New Docs go in “Offers”"),
+        (
+            [{"id": TEMPLATE_FOLDER, "name": "Offers"}, {"id": DRIVE_FOLDER, "name": "offers"}],
+            f"New Docs go in “Offers” (ID {TEMPLATE_FOLDER} )",
+        ),
+        ([], f"New Docs go in the folder with the ID {TEMPLATE_FOLDER}"),
+    ],
+    ids=["a granted folder", "one of two of that name", "a folder it was not granted"],
+)
+async def test_an_approver_sees_where_a_template_puts_new_docs(h, folders, line):
+    """Fails if the folder a template writes to is missing from the page or folded away."""
+    grants = {"drive": {"folders": folders, "templates": [template_grant_block()]}}
+    block = helper_block() | {"grants": grants, "actions": []}
+    await h.agents.create_agent(TENANT, "it-helper", block, OWNER)
+    await h.agents.submit(TENANT, "it-helper", 1, OWNER)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+    assert line in part_in(page, "access")
+
+
 async def test_a_first_publish_needs_the_acknowledgement(h):
     """Fails if a version with nothing published before it, which adds every grant and the whole
     audience, publishes without the acknowledgement, or its page does not list them as added."""
@@ -639,7 +757,7 @@ async def test_a_draft_closing_direct_messages_warns_plainly(h, audience, warns)
         page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/{version}")).text
     warning = "Nobody can use it by direct message."
     assert (warning in page) is warns
-    line = "direct messages: nobody (add dm: everyone to keep them open)"
+    line = "Nobody can use it by direct message"
     assert (("changed", line, False) in changes_in(page)) is warns
 
 

@@ -1055,16 +1055,19 @@ def pending_edit_error(doc: DocRead, planned: list[PlannedEdit]) -> str | None:
     return None
 
 
-def inline_edits(doc: DocRead, planned: list[PlannedEdit]) -> list[DocEdit]:
-    """The changes to send, last in the Doc first. A ``DocRead`` is indexed as the Doc was
-    before any pending suggestion; Google takes the indexes of the inline view, where the text
-    pending suggestions insert counts, so each change moves on by what was inserted before it."""
-    return [
-        one.change.moved(
-            sum(utf16_len(run.text) for run in doc.insertions if run.start_index < one.start)
+def inline_edits(doc: DocRead, edits: list[DocEdit]) -> list[DocEdit]:
+    """``edits`` as Google takes them, for the moment of sending only. A ``DocRead`` is indexed
+    as the Doc was before any pending suggestion; Google takes the indexes of the inline view,
+    where the text pending suggestions insert counts, so each edit moves on by what was
+    inserted before it. The caller has refused an insertion inside what an edit touches."""
+
+    def moved(edit: DocEdit) -> DocEdit:
+        at = edit.insert_index if edit.insert_text else edit.delete_start
+        return edit.moved(
+            sum(utf16_len(run.text) for run in doc.insertions if run.start_index < at)
         )
-        for one in reversed(planned)
-    ]
+
+    return [moved(edit) for edit in edits]
 
 
 def _reads_as_approved(doc: DocRead, edit: dict) -> bool:
@@ -1669,7 +1672,9 @@ class DriveConnector:
         try:
             return ",".join(
                 await self._reader.suggest_doc_section(
-                    doc_id, payload["revision_id"], inline_edits(doc, planned)
+                    doc_id,
+                    payload["revision_id"],
+                    inline_edits(doc, [one.change for one in reversed(planned)]),
                 )
             )
         except GoogleError as err:
@@ -1910,7 +1915,9 @@ class DriveConnector:
                 SECTION_PENDING_TEXT.format(heading=payload["heading"], doc=doc.title)
             )
         try:
-            return await self._reader.replace_doc_section(doc_id, payload["revision_id"], edits)
+            return await self._reader.replace_doc_section(
+                doc_id, payload["revision_id"], inline_edits(doc, edits)
+            )
         except GoogleError as err:
             if err.code != "revision_mismatch":
                 raise
@@ -1976,7 +1983,9 @@ class DriveConnector:
             )
         try:
             return ",".join(
-                await self._reader.suggest_doc_section(doc_id, payload["revision_id"], edits)
+                await self._reader.suggest_doc_section(
+                    doc_id, payload["revision_id"], inline_edits(doc, edits)
+                )
             )
         except GoogleError as err:
             if err.code != "revision_mismatch":

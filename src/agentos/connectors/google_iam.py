@@ -482,10 +482,13 @@ class DocEdit(NamedTuple):
 
     def moved(self, by: int) -> DocEdit:
         """The same edit ``by`` index units further on."""
+        styled = by if self.style_end > self.style_start else 0
         return self._replace(
             insert_index=self.insert_index + by,
             delete_start=self.delete_start + by,
             delete_end=self.delete_end + by,
+            style_start=self.style_start + styled,
+            style_end=self.style_end + styled,
         )
 
 
@@ -2381,18 +2384,34 @@ def _fake_segments(paragraphs: list[dict]) -> tuple[DocSegment, ...]:
     return tuple(found)
 
 
-def _fake_from_inline(edits: list[DocEdit], insertions: list[DocSuggestedText]) -> list[DocEdit]:
+def _fake_from_inline(edits: list[DocEdit], doc: dict) -> list[DocEdit]:
     """Edits in the inline view's indexes, the only ones Google takes, in the indexes of the
     Doc without its pending suggestions, which the fake keeps its text in."""
+    insertions = [t for sg in doc.get("suggestions", []) for t in sg["insertions"]]
     moved: list[DocEdit] = []
     for edit in edits:
         old_start, old_end = edit.old_range
         at = edit.insert_index if old_start == old_end else old_start
         back = 0
         for run in sorted(insertions, key=lambda run: run.start_index):
-            if run.start_index + back + utf16_len(run.text) <= at:
+            first = run.start_index + back
+            if first + utf16_len(run.text) <= at:
                 back += utf16_len(run.text)
-        moved.append(edit.moved(-back))
+            elif first < at:
+                # Google would edit the suggested text, which this fake cannot hold.
+                raise GoogleError("refused", "An edit inside suggested text.", status=400)
+        # Every index of the edit, mapped here and not by ``DocEdit.moved``, which the caller
+        # used to get there: a field it forgets must show as a write in the wrong place.
+        styled = back if edit.style_end > edit.style_start else 0
+        moved.append(
+            edit._replace(
+                insert_index=edit.insert_index - back,
+                delete_start=edit.delete_start - back,
+                delete_end=edit.delete_end - back,
+                style_start=edit.style_start - styled,
+                style_end=edit.style_end - styled,
+            )
+        )
     return moved
 
 
@@ -3558,6 +3577,7 @@ class FakeGoogleAccounts:
                 "The document changed since this write was drafted.",
                 status=400,
             )
+        edits = _fake_from_inline(edits, doc)
         # Google's structural rules, in request order: insert first (the new paragraphs take
         # the style at the insertion index), then delete the shifted old range (never the
         # body's final newline), then normalise an empty part's inserted range to
@@ -3592,9 +3612,7 @@ class FakeGoogleAccounts:
                 "The document changed since this write was drafted.",
                 status=400,
             )
-        edits = _fake_from_inline(
-            edits, [t for sg in doc.get("suggestions", []) for t in sg["insertions"]]
-        )
+        edits = _fake_from_inline(edits, doc)
         # The batch must be one Google would accept, so the edits run on a copy exactly as a
         # replace runs them; the Doc's own paragraphs are never changed (the owner accepts or
         # rejects), and a refused request leaves the Doc as it was.

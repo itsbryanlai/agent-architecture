@@ -379,7 +379,7 @@ class DocCell:
     UTF-16 range ``[start_index, end_index)`` of that text, which a cell write deletes and
     refills. ``plain`` is False for a cell holding several paragraphs or anything but text,
     which the section write does not edit; ``why`` names what it holds ("an image", "several
-    paragraphs", "other content") (D-50)."""
+    paragraphs") (D-50)."""
 
     text: str
     start_index: int
@@ -395,6 +395,33 @@ class DocTable:
     start_index: int
     end_index: int
     rows: tuple[tuple[DocCell, ...], ...]
+
+
+# Stands for one index unit of a paragraph element that is not text (an image, a chip, an
+# equation, a footnote mark, a line), so a segment's text keeps Google's indexes.
+OBJECT_MARK = "\ufffc"
+# What Google puts in a text run, one index unit each, where something is not text.
+GOOGLE_OBJECT_CHAR = "\ue907"
+
+
+class DocForeign(NamedTuple):
+    """Something of the body that is not text, a horizontal line or a table: the UTF-16 range
+    it fills and what a person calls it ("a page break")."""
+
+    start_index: int
+    end_index: int
+    what: str
+
+
+class DocSegment(NamedTuple):
+    """One unbroken stretch of the body's text (D-62): the paragraphs between two tables or
+    section breaks, or the content of one table cell. A character's index in the Doc is
+    ``start_index`` plus the UTF-16 length of the text before it; ``OBJECT_MARK`` holds the
+    place of what is not text."""
+
+    start_index: int
+    text: str
+    cell: bool = False
 
 
 class DocSuggestedText(NamedTuple):
@@ -416,28 +443,36 @@ class DocRead:
     text the draft freezes; the revisionId is what the write's ``writeControl`` names (D-50).
 
     ``paragraphs`` are the body's top-level paragraphs (a table's cell paragraphs are in
-    ``tables``). ``foreign`` is the UTF-16 index ranges of the body's other non-paragraph
-    elements (section breaks) and inline images: a section whose content range overlaps one is
-    not plain text, so the replace refuses it (D-50).
+    ``tables``). ``foreign`` is everything else in the body, in a paragraph (images, chips, page
+    breaks, equations, footnote marks) or between two (section breaks), the Doc's own and what a
+    suggestion adds: the section's text cannot show it and a replace would delete it, so a
+    section whose content range overlaps one is refused (D-50).
 
     The Doc is always read as it was before any pending suggestion — inserted text left out,
     deleted text kept, every index as it was — so a section's layout is the same with or
     without a suggestion pending (D-54). The text pending suggestions insert is in
     ``insertions`` and the text they delete in ``deletions``, both at the index it had before
-    any suggestion. Only a suggestion of text is listed: a style-only suggestion is not seen."""
+    any suggestion. Only a suggestion of text is listed: a style-only suggestion is not seen.
+
+    ``segments`` is the same text as unbroken stretches, every table cell included, for an
+    edit anywhere in the body. ``tabs`` is how many tabs the Doc has, counted only by a read
+    that asked for it; the rest is always the first tab's (D-62)."""
 
     revision_id: str
     title: str
     paragraphs: tuple[DocParagraph, ...]
-    foreign: tuple[tuple[int, int], ...] = ()
+    foreign: tuple[DocForeign, ...] = ()
     tables: tuple[DocTable, ...] = ()
     insertions: tuple[DocSuggestedText, ...] = ()
     deletions: tuple[DocSuggestedText, ...] = ()
+    segments: tuple[DocSegment, ...] = ()
+    tabs: int = 1
 
 
 class DocEdit(NamedTuple):
-    """One edit of a section write, in the Doc's indices as read. The text is inserted first,
-    then the shifted old range ``[delete_start, delete_end)`` deleted, then the inserted range
+    """One edit of a Doc write, in the Doc's indices as read. The text is inserted first,
+    then the old range ``[delete_start, delete_end)`` deleted (its indices are those after the
+    insertion: shifted when the text went in before it), then the inserted range
     ``[style_start, style_end)`` has its bold and underline switched off, and with
     ``paragraphs`` its paragraphs set to NORMAL_TEXT with their bullets cleared. A write
     carries its edits last-in-the-Doc first, so each one's indices still hold when it runs
@@ -450,6 +485,40 @@ class DocEdit(NamedTuple):
     style_start: int = 0
     style_end: int = 0
     paragraphs: bool = False
+
+    @property
+    def old_range(self) -> tuple[int, int]:
+        """The deleted range in the Doc's indices as read, before the text was inserted."""
+        shift = utf16_len(self.insert_text) if self.insert_index <= self.delete_start else 0
+        return self.delete_start - shift, self.delete_end - shift
+
+    @property
+    def span(self) -> tuple[int, int]:
+        """Where the edit starts and ends in the Doc's indices as read, whatever it does: an
+        insertion alone is one place, a deletion alone its range."""
+        if self.delete_end <= self.delete_start:
+            return self.insert_index, self.insert_index
+        start, end = self.old_range
+        if not self.insert_text:
+            return start, end
+        return min(start, self.insert_index), max(end, self.insert_index)
+
+    def moved(self, by: int) -> DocEdit:
+        """The same edit ``by`` index units further on."""
+        styled = by if self.style_end > self.style_start else 0
+        return self._replace(
+            insert_index=self.insert_index + by,
+            delete_start=self.delete_start + by,
+            delete_end=self.delete_end + by,
+            style_start=self.style_start + styled,
+            style_end=self.style_end + styled,
+        )
+
+
+def in_write_order(edits: list[DocEdit]) -> list[DocEdit]:
+    """The edits in the order a write runs them: last in the Doc first, so none moves the text
+    a later one names. Of two that start at one place, the one that reaches further runs first."""
+    return sorted(edits, key=lambda edit: edit.span, reverse=True)
 
 
 def utf16_len(text: str) -> int:
@@ -614,13 +683,16 @@ class GoogleAccounts(Protocol):
         blank read and the post-fill check use this instead (D-49)."""
         ...
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
         """One ``documents.get`` of a Doc: its revisionId, title and body paragraphs (each
         with its text, named style and UTF-16 start/end index). The section write reads the
         heading and the text under it from this, and locks the write to its revisionId
-        (D-50). With ``suggestions`` the read asks for ``SUGGESTIONS_INLINE`` explicitly; the
-        text pending suggestions insert or delete is listed either way (``DocRead.insertions``
-        and ``deletions``, D-54). A Doc that is gone or
+        (D-50). Every read asks for ``SUGGESTIONS_INLINE``; the text pending suggestions insert
+        or delete is listed apart (``DocRead.insertions`` and ``deletions``, D-54);
+        ``suggestions`` words the view-only refusal. With ``count_tabs`` the same request also says how many tabs
+        the Doc has (``DocRead.tabs``, D-62). A Doc that is gone or
         unreadable raises ``GoogleError`` with its status."""
         ...
 
@@ -1728,13 +1800,28 @@ class RealGoogleAccounts:
 
         return await self._with_token(email, call)
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
+        """Always the inline suggestions view, the one whose indexes batchUpdate takes;
+        Google's default view depends on the caller's access. ``suggestions`` only words
+        the view-only refusal."""
+
         def call(token: str) -> DocRead:
             session = self._drive_session_for_call()
             try:
-                params = {"fields": "documentId,title,revisionId,body.content"}
-                if suggestions:
-                    params["suggestionsViewMode"] = "SUGGESTIONS_INLINE"
+                params = {
+                    "fields": "documentId,title,revisionId,body.content",
+                    "suggestionsViewMode": "SUGGESTIONS_INLINE",
+                }
+                if count_tabs:
+                    # Google then puts the body under its tab, so one read has both.
+                    params["includeTabsContent"] = "true"
+                    params["fields"] = (
+                        "documentId,title,revisionId,tabs(tabProperties(tabId),"
+                        "childTabs(tabProperties(tabId)),documentTab(body(content)))"
+                    )
+                params["fields"] += ",suggestionsViewMode"
                 response = self._send(
                     session,
                     "GET",
@@ -1742,17 +1829,26 @@ class RealGoogleAccounts:
                     headers={"Authorization": f"Bearer {token}"},
                     params=params,
                 )
-                if suggestions:
-                    self._check_view_only(session, email, token, file_id, response)
+                self._check_view_only(
+                    session, email, token, file_id, response, suggestions=suggestions
+                )
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
-                    doc_body = body.get("body", {})
+                    doc_body, tabs = body.get("body", {}), 1
+                    if count_tabs and "tabs" in body:
+                        doc_body = body["tabs"][0]["documentTab"]["body"]
+                        tabs = sum(1 + len(tab.get("childTabs", [])) for tab in body["tabs"])
                     paragraphs, foreign, tables = _doc_body(doc_body)
-                    insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
+                    original = _original_index_of(doc_body)
+                    insertions, deletions = _doc_pending(doc_body, original)
                     # Google leaves the revisionId out for an account that can only view.
                     if "revisionId" not in body and "documentId" in body:
                         raise view_only_error(email, suggestions=suggestions)
+                    view = body.get("suggestionsViewMode", "SUGGESTIONS_INLINE")
+                    if view != "SUGGESTIONS_INLINE":
+                        # Another view's indexes would put a write in the wrong place.
+                        raise GoogleError("unavailable")
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
@@ -1761,6 +1857,8 @@ class RealGoogleAccounts:
                         tables=tables,
                         insertions=insertions,
                         deletions=deletions,
+                        segments=_doc_segments(doc_body.get("content", []), original),
+                        tabs=tabs,
                     )
                 except (KeyError, TypeError, ValueError, AttributeError) as err:
                     raise GoogleError("unavailable") from err
@@ -1777,6 +1875,8 @@ class RealGoogleAccounts:
         token: str,
         file_id: str,
         refused: requests.Response,
+        *,
+        suggestions: bool,
     ) -> None:
         """Google refuses the suggestions view (403 or 404) to an account that may only
         view the Doc. A plain read that works says so; one that is refused too leaves the
@@ -1802,7 +1902,7 @@ class RealGoogleAccounts:
         )
         if plain.status_code not in (403, 404):
             self._check_drive(plain)
-            raise view_only_error(email, suggestions=True)
+            raise view_only_error(email, suggestions=suggestions)
 
     async def replace_doc_section(
         self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
@@ -1837,7 +1937,7 @@ class RealGoogleAccounts:
                 # (``_is_revision_mismatch``) and nothing is written. A suggestion (D-54) sends the
                 # same requests with ``writeMode: SUGGEST``.
                 requests: list[dict] = []
-                for edit in edits:
+                for edit in in_write_order(edits):
                     if edit.insert_text:
                         requests.append(
                             {
@@ -2054,16 +2154,74 @@ def _doc_pending(
     return tuple(inserted), tuple(deleted)
 
 
+def _doc_segments(content: list, original, cell: bool = False) -> tuple[DocSegment, ...]:
+    """A body's text as unbroken stretches, as it was before any pending suggestion (D-62).
+    A table, a table of contents or a section break ends a stretch, and each table cell is
+    stretches of its own; a table of contents is generated, so its text is left out."""
+    found: list[DocSegment] = []
+    joined = False
+    for element in content:
+        if "paragraph" not in element:
+            joined = False
+            for row in element.get("table", {}).get("tableRows", []):
+                for one in row.get("tableCells", []):
+                    found += _doc_segments(one.get("content", []), original, cell=True)
+            continue
+        at = int(element.get("startIndex", 0))
+        for run in element["paragraph"].get("elements", []):
+            content_text = str(run.get("textRun", {}).get("content", ""))
+            first = int(run.get("startIndex", at))
+            at = int(run.get("endIndex", first + (utf16_len(content_text) or 1)))
+            if _inserted(run):
+                continue
+            start = original(first)
+            if "textRun" in run:
+                text = content_text.replace(GOOGLE_OBJECT_CHAR, OBJECT_MARK)
+            else:
+                text = OBJECT_MARK * (original(at) - start)
+            last = found[-1] if joined else None
+            if last is not None and last.start_index + utf16_len(last.text) == start:
+                found[-1] = last._replace(text=last.text + text)
+            else:
+                found.append(DocSegment(start, text, cell))
+            joined = True
+    return tuple(found)
+
+
+_FOREIGN_WORDS = {
+    "inlineObjectElement": "an image",
+    "person": "a person chip",
+    "dateElement": "a date chip",
+    "dropdown": "a dropdown",
+    "richLink": "a link or file chip",
+    "pageBreak": "a page break",
+    "columnBreak": "a column break",
+    "equation": "an equation",
+    "footnoteReference": "a footnote",
+    "autoText": "a page number or other automatic text",
+    "horizontalRule": "a horizontal line",
+    "sectionBreak": "a section break",
+    "tableOfContents": "a table of contents",
+}
+
+
+def _foreign_words(element: dict) -> str:
+    """What a person calls an element that is not text. A kind Google adds later, or one it
+    only marks inside a text run (``GOOGLE_OBJECT_CHAR``), has no name here and still counts."""
+    found = (words for kind, words in _FOREIGN_WORDS.items() if kind in element)
+    return next(found, "something other than text")
+
+
 def _doc_body(
     body: dict,
-) -> tuple[tuple[DocParagraph, ...], tuple[tuple[int, int], ...], tuple[DocTable, ...]]:
+) -> tuple[tuple[DocParagraph, ...], tuple[DocForeign, ...], tuple[DocTable, ...]]:
     """A Doc body's structural elements as paragraphs, foreign ranges and tables: each
     paragraph's text (its text runs joined), its named style, whether its text is wholly bold
     or underlined, whether it is a horizontal line, and its UTF-16 start/end index; a table
-    becomes a ``DocTable`` of its cells' text and ranges; any other non-paragraph element (a
-    section break) contributes its index range to ``foreign``, and an inline image run
-    contributes its range, so a section overlapping one is refused as not plain text (D-50). A
-    non-text run contributes no text.
+    becomes a ``DocTable`` of its cells' text and ranges; anything else, between paragraphs or in
+    one (a ``GOOGLE_OBJECT_CHAR`` in a text run too), contributes its index range to ``foreign``
+    and no text, so a section overlapping it is refused (D-50). An image that floats beside a
+    paragraph has no index of its own: it counts over its paragraph, which it is deleted with.
 
     The Doc is read as it was before any pending suggestion (D-54): the text suggestions insert
     is left out and every index is the one it had without them. A paragraph made only of
@@ -2072,7 +2230,7 @@ def _doc_body(
     its style."""
     original = _original_index_of(body)
     paragraphs: list[DocParagraph] = []
-    foreign: list[tuple[int, int]] = []
+    foreign: list[DocForeign] = []
     tables: list[DocTable] = []
     # A paragraph whose closing newline a suggestion inserts, waiting for the paragraph that
     # holds the original one: its text, the styles of its runs, whether it is a line, its start.
@@ -2105,7 +2263,7 @@ def _doc_body(
                     _doc_table(element["table"], original(start), original(end), original)
                 )
             else:
-                foreign.append((original(start), original(end)))
+                foreign.append(DocForeign(original(start), original(end), _foreign_words(element)))
             continue
         text = ""
         styled: list[tuple[bool, bool]] = []
@@ -2116,7 +2274,12 @@ def _doc_body(
             continue
         for run in kept:
             if "textRun" in run:
-                content = run["textRun"].get("content", "")
+                raw = run["textRun"].get("content", "")
+                at = int(run.get("startIndex", start))
+                for mark in re.finditer(GOOGLE_OBJECT_CHAR, raw):
+                    index = original(at + utf16_len(raw[: mark.start()]))
+                    foreign.append(DocForeign(index, index + 1, _foreign_words(run)))
+                content = raw.replace(GOOGLE_OBJECT_CHAR, "")
                 text += content
                 if content.strip():
                     style = run["textRun"].get("textStyle", {})
@@ -2130,8 +2293,11 @@ def _doc_body(
                     )
             elif "horizontalRule" in run:
                 rule = True
-            elif "inlineObjectElement" in run:
-                foreign.append((original(int(run["startIndex"])), original(int(run["endIndex"]))))
+            else:
+                at, to = int(run.get("startIndex", start)), int(run.get("endIndex", end))
+                foreign.append(DocForeign(original(at), original(to), _foreign_words(run)))
+        if paragraph.get("positionedObjectIds") or paragraph.get("suggestedPositionedObjectIds"):
+            foreign.append(DocForeign(original(start), original(end), "an image"))
         first = original(start)
         if carry is not None:
             text, styled, rule, first = (
@@ -2153,14 +2319,12 @@ def _doc_body(
 
 def _cell_why(content: list) -> str:
     """What stops a table cell being plain text, or "" when it is one paragraph of text runs:
-    an inline image, several paragraphs, or any other element (D-50)."""
+    several paragraphs, or the element that is not text (D-50)."""
     if len(content) != 1 or "paragraph" not in content[0]:
-        return "several paragraphs" if len(content) > 1 else "other content"
+        return "several paragraphs" if len(content) > 1 else "something other than text"
     for run in content[0]["paragraph"].get("elements", []):
-        if "inlineObjectElement" in run:
-            return "an image"
-        if "textRun" not in run:
-            return "other content"
+        if "textRun" not in run or GOOGLE_OBJECT_CHAR in run["textRun"].get("content", ""):
+            return _foreign_words(run)
     return ""
 
 
@@ -2273,6 +2437,80 @@ def _fake_apply_edits(paragraphs: list[dict], edits: list[DocEdit]) -> list[dict
     return result
 
 
+def _fake_suggestion(suggestion_id: str, edits: list[DocEdit], paragraphs: list[dict]) -> dict:
+    """One pending suggestion as the fake keeps it: its edits, and what the inline view shows
+    of them."""
+    return {
+        "id": suggestion_id,
+        "edits": list(edits),
+        "insertions": [
+            DocSuggestedText((suggestion_id,), edit.insert_text, edit.insert_index)
+            for edit in reversed(edits)
+            if edit.insert_text
+        ],
+        "deletions": [
+            DocSuggestedText((suggestion_id,), text, at)
+            for edit in reversed(edits)
+            if edit.delete_end > edit.delete_start
+            for at, text in _fake_text_runs(paragraphs, *edit.old_range)
+        ],
+    }
+
+
+def _fake_segments(paragraphs: list[dict]) -> tuple[DocSegment, ...]:
+    """The fake Doc's text as ``DocRead.segments`` lists it."""
+    bounds, _, _, _ = _fake_doc_index(paragraphs)
+    found: list[DocSegment] = []
+    joined = False
+    for p, (start, _) in zip(paragraphs, bounds):
+        if p.get("kind") == "table":
+            joined = False
+            for row, cells in zip(
+                p.get("rows", []), _fake_table_cells(p, start) if "rows" in p else []
+            ):
+                found += [DocSegment(at, text + "\n", True) for text, (at, _) in zip(row, cells)]
+            continue
+        text = (OBJECT_MARK if p.get("rule") else "") + p["text"]
+        if joined:
+            found[-1] = found[-1]._replace(text=found[-1].text + text)
+        else:
+            found.append(DocSegment(start, text))
+        joined = True
+    return tuple(found)
+
+
+def _fake_from_inline(edits: list[DocEdit], doc: dict) -> list[DocEdit]:
+    """Edits in the inline view's indexes, the only ones Google takes, in the indexes of the
+    Doc without its pending suggestions, which the fake keeps its text in. They come back in
+    the order the real client sends them, whatever order the caller gave."""
+    insertions = [t for sg in doc.get("suggestions", []) for t in sg["insertions"]]
+    moved: list[DocEdit] = []
+    for edit in in_write_order(edits):
+        old_start, old_end = edit.old_range
+        at = edit.insert_index if old_start == old_end else old_start
+        back = 0
+        for run in sorted(insertions, key=lambda run: run.start_index):
+            first = run.start_index + back
+            if first + utf16_len(run.text) <= at:
+                back += utf16_len(run.text)
+            elif first < at:
+                # Google would edit the suggested text, which this fake cannot hold.
+                raise GoogleError("refused", "An edit inside suggested text.", status=400)
+        # Every index of the edit, mapped here and not by ``DocEdit.moved``, which the caller
+        # used to get there: a field it forgets must show as a write in the wrong place.
+        styled = back if edit.style_end > edit.style_start else 0
+        moved.append(
+            edit._replace(
+                insert_index=edit.insert_index - back,
+                delete_start=edit.delete_start - back,
+                delete_end=edit.delete_end - back,
+                style_start=edit.style_start - styled,
+                style_end=edit.style_end - styled,
+            )
+        )
+    return moved
+
+
 def _fake_text_runs(paragraphs: list[dict], start: int, end: int) -> list[tuple[int, str]]:
     """The text of ``[start, end)`` as the runs Google would split it into: one per paragraph
     (its newline included) or table cell the range touches, each as ``(index, text)``."""
@@ -2306,20 +2544,20 @@ def _fake_doc_index(paragraphs: list[dict]):
     newline); an ``image`` paragraph carries an inline image (D-50)."""
     bounds: list[tuple[int, int]] = []
     table_starts: list[int] = []
-    foreign: list[tuple[int, int]] = []
+    foreign: list[DocForeign] = []
     idx = 0
     for p in paragraphs:
         if p.get("kind") == "table":
             size = _fake_table_size(p)
             table_starts.append(idx)
             if "rows" not in p:
-                foreign.append((idx, idx + size))
+                foreign.append(DocForeign(idx, idx + size, "something other than text"))
             bounds.append((idx, idx + size))
             idx += size
         else:
             end = idx + utf16_len(p["text"]) + (1 if p.get("rule") else 0)
             if p.get("image"):
-                foreign.append((idx, end))
+                foreign.append(DocForeign(idx, end, "an image"))
             bounds.append((idx, end))
             idx = end
     return bounds, table_starts, foreign, idx
@@ -2442,7 +2680,7 @@ def _fake_delete(paragraphs: list[dict], delete_start: int, delete_end: int) -> 
             para_attrs = new_attrs[cu]
             have_attrs = True
         buf.extend(pair)
-        if pair.decode("utf-16-le") == "\n":
+        if pair == "\n".encode("utf-16-le"):
             result.append({**para_attrs, "text": bytes(buf).decode("utf-16-le")})
             buf = bytearray()
             have_attrs = False
@@ -2695,6 +2933,8 @@ class FakeGoogleAccounts:
         self.drive_refused: set[str] = set()
         # Docs the account may only view: a read for a write is refused as Google's is.
         self.viewer_only: set[str] = set()
+        # How many tabs a Doc has, when more than one: file ID -> count.
+        self.doc_tabs: dict[str, int] = {}
         # The comments each file carries, as Google returns them (id, content, author).
         # ``comment_calls`` and ``comment_list_calls`` record the (email, file ID) of every
         # create and list, so a test can see whose account wrote and that a lookup ran.
@@ -2739,7 +2979,6 @@ class FakeGoogleAccounts:
         # lives in its Doc's model (``docs[id]["suggestions"]``), outside ``paragraphs``, so the
         # plain text is unchanged until the owner accepts.
         self.doc_suggest_calls: list[tuple[str, str]] = []
-        self.doc_read_inline: list[bool] = []
         self.export_calls: list[tuple[str, str]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_calls: list[tuple[str, str]] = []
@@ -3341,9 +3580,10 @@ class FakeGoogleAccounts:
         body = [s.text for s in self.drive_content.get(file_id, [])]
         return "\n".join(body + self.drive_segments.get(file_id, []))
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
         self.doc_read_calls.append((email, file_id))
-        self.doc_read_inline.append(suggestions)
         if self._doc_read_hangs:
             await self._doc_read_hangs.pop(0).wait()
         if file_id in self.drive_refused:
@@ -3398,8 +3638,8 @@ class FakeGoogleAccounts:
                         ),
                     )
                 )
-        # A pending suggestion is listed as Google's inline view lists it, whichever way the
-        # read asked: its text at the index it has in the Doc without suggestions.
+        # Every read asks for the inline view, so a pending suggestion is listed as that view
+        # lists it: its text at the index it has in the Doc without suggestions.
         suggestions_pending = (doc or {}).get("suggestions", [])
         return DocRead(
             revision_id,
@@ -3409,6 +3649,8 @@ class FakeGoogleAccounts:
             tuple(tables),
             tuple(t for sg in suggestions_pending for t in sg["insertions"]),
             tuple(t for sg in suggestions_pending for t in sg["deletions"]),
+            _fake_segments(paragraphs),
+            tabs=self.doc_tabs.get(file_id, 1) if count_tabs else 1,
         )
 
     async def replace_doc_section(
@@ -3429,6 +3671,7 @@ class FakeGoogleAccounts:
                 "The document changed since this write was drafted.",
                 status=400,
             )
+        edits = _fake_from_inline(edits, doc)
         # Google's structural rules, in request order: insert first (the new paragraphs take
         # the style at the insertion index), then delete the shifted old range (never the
         # body's final newline), then normalise an empty part's inserted range to
@@ -3463,34 +3706,16 @@ class FakeGoogleAccounts:
                 "The document changed since this write was drafted.",
                 status=400,
             )
+        edits = _fake_from_inline(edits, doc)
         # The batch must be one Google would accept, so the edits run on a copy exactly as a
         # replace runs them; the Doc's own paragraphs are never changed (the owner accepts or
         # rejects), and a refused request leaves the Doc as it was.
         _fake_apply_edits(doc["paragraphs"], edits)
         suggestion_id = f"suggest.{uuid.uuid4().hex[:12]}"
         # What the inline view shows of this suggestion: the text it inserts at its index and
-        # the text it deletes, each at the index it has in the Doc without suggestions. The
-        # edits' deletions are in the shifted indexes of the request, so they shift back.
+        # the text it deletes, each at the index it has in the Doc without suggestions.
         doc.setdefault("suggestions", []).append(
-            {
-                "id": suggestion_id,
-                "edits": list(edits),
-                "insertions": [
-                    DocSuggestedText((suggestion_id,), edit.insert_text, edit.insert_index)
-                    for edit in reversed(edits)
-                    if edit.insert_text
-                ],
-                "deletions": [
-                    DocSuggestedText((suggestion_id,), text, at)
-                    for edit in reversed(edits)
-                    if edit.delete_end > edit.delete_start
-                    for at, text in _fake_text_runs(
-                        doc["paragraphs"],
-                        edit.delete_start - utf16_len(edit.insert_text),
-                        edit.delete_end - utf16_len(edit.insert_text),
-                    )
-                ],
-            }
+            _fake_suggestion(suggestion_id, edits, doc["paragraphs"])
         )
         # A suggestion moves the revision, as a direct write does.
         doc["revision_id"] = uuid.uuid4().hex
@@ -3498,13 +3723,29 @@ class FakeGoogleAccounts:
         await self._after_write("suggest")
         return (suggestion_id,)
 
-    def accept_suggestions(self, file_id: str) -> None:
-        """The Doc's owner accepting every pending suggestion: their edits become the Doc's
-        text and the revision moves (D-54)."""
+    def accept_suggestions(self, file_id: str, only: str | None = None) -> None:
+        """The Doc's owner accepting every pending suggestion, or ``only`` the changes that
+        insert this text: they become the Doc's text, the others move with it and stay
+        pending, and the revision moves (D-54)."""
         doc = self.docs[file_id]
+        pending = []
         for suggestion in doc.get("suggestions", []):
-            doc["paragraphs"] = _fake_apply_edits(doc["paragraphs"], suggestion["edits"])
-        doc["suggestions"] = []
+            taken = [e for e in suggestion["edits"] if only is None or e.insert_text == only]
+            doc["paragraphs"] = _fake_apply_edits(doc["paragraphs"], taken)
+            left = [
+                edit.moved(
+                    sum(
+                        utf16_len(t.insert_text) - (t.delete_end - t.delete_start)
+                        for t in taken
+                        if t.old_range[0] < edit.old_range[0]
+                    )
+                )
+                for edit in suggestion["edits"]
+                if edit not in taken
+            ]
+            if left:
+                pending.append(_fake_suggestion(suggestion["id"], left, doc["paragraphs"]))
+        doc["suggestions"] = pending
         doc["revision_id"] = uuid.uuid4().hex
         self.set_drive_version(file_id, doc["revision_id"])
         self.drive_content[file_id] = [

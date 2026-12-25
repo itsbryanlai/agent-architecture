@@ -76,7 +76,7 @@ from agentos.config import (
     TenantsConfig,
     read_secret,
 )
-from agentos.connectors.drive import fill_markup_error
+from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
@@ -94,6 +94,7 @@ from agentos.feedback import (
 )
 from agentos.gateway.notion_signature import verify_notion_signature
 from agentos.models import (
+    DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
     ApprovalDecision,
     AudienceEvent,
@@ -103,8 +104,10 @@ from agentos.models import (
     ExternalUpdate,
     NudgeRequest,
     blank_limits,
+    doc_edit_fields,
     field_error,
     row_limits,
+    with_doc_edit_fields,
 )
 from agentos.notion_webhook import WebhookTokens
 from agentos.own_assistant_store import AssistantStore
@@ -924,6 +927,8 @@ async def _stored_fields(d: GatewayDeps, tenant: str, task_id: str, draft: Draft
         # cell the row left out — the same set apply_edit checks against.
         row = stored.get("row", {})
         return {column: str(row.get(column, "")) for column in stored.get("columns", [])}
+    if draft.tool_name == "suggest_doc_edit":
+        return doc_edit_fields(stored.get("edits", []))
     if draft.tool_name == "create_doc":
         # A create-from-template's editable fields are the title and its draft's blanks —
         # one input each, empty for a blank the values left out — the same set apply_edit
@@ -958,10 +963,12 @@ def _edit_view(task_id: str, draft: DraftView, fields: dict) -> dict:
         limits = row_limits(list(fields))
     elif draft.tool_name == "create_doc":
         limits = blank_limits(list(fields))
+    elif draft.tool_name == "suggest_doc_edit":
+        limits = dict.fromkeys(fields, DOC_EDIT_TEXT_MAX)
     else:
         limits = EDITABLE_FIELDS[draft.tool_name]
     blocks = []
-    dynamic = draft.tool_name in ("append_row", "create_doc")
+    dynamic = draft.tool_name in ("append_row", "create_doc", "suggest_doc_edit")
     for name, current in fields.items():
         # A dynamic form's fields are the sheet's columns / the template's blanks: they keep
         # their own names (a blank named "text" is not the section replace's new text). Only
@@ -981,11 +988,14 @@ def _edit_view(task_id: str, draft: DraftView, fields: dict) -> dict:
                     "initial_value": current,
                     "max_length": limits[name],
                     "multiline": name in MULTILINE_FIELDS
-                    or draft.tool_name == "append_row"
+                    or draft.tool_name in ("append_row", "suggest_doc_edit")
                     or (draft.tool_name == "create_doc" and name != "title"),
                 },
             }
         )
+        if draft.tool_name == "suggest_doc_edit":
+            # An empty new text deletes the old one; Slack refuses an empty required input.
+            blocks[-1]["optional"] = True
     return {
         "type": "modal",
         "callback_id": EDIT_CALLBACK,
@@ -1017,11 +1027,13 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
         log.warning("tenant_id=%s ignored edit form for another tenant", tenant)
         return Response(status_code=200)
     values = (view.get("state") or {}).get("values") or {}
+    draft = await _query_draft(d, tenant, task_id)
+    # Spaces and line breaks at the ends of a suggested change are part of it.
+    exact = draft is not None and draft.tool_name == "suggest_doc_edit"
     fields: dict[str, str] = {}
     for block_id, actions in values.items():
         raw = (actions.get("value") or {}).get("value")
-        fields[block_id] = raw.strip() if isinstance(raw, str) else ""
-    draft = await _query_draft(d, tenant, task_id)
+        fields[block_id] = (raw if exact else raw.strip()) if isinstance(raw, str) else ""
     errors: dict[str, str] = {}
     if draft is None:
         errors = {next(iter(fields), ""): "This request is no longer open."}
@@ -1031,7 +1043,7 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
         errors = {next(iter(fields), ""): "This request can no longer be edited."}
     else:
         # The workflow checks every field again; this is the same check, shown here.
-        dynamic = draft.tool_name in ("append_row", "create_doc")
+        dynamic = draft.tool_name in ("append_row", "create_doc", "suggest_doc_edit")
         blanks: list[str] = []
         if draft.tool_name == "create_doc" and draft.revision and d.content is not None:
             stored = await d.content.get_draft(tenant, task_id, draft.revision) or {}
@@ -1047,6 +1059,11 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
                 errors[name] = message
             if draft.tool_name == "create_doc" and (message := fill_markup_error(value, blanks)):
                 errors[name] = message
+        if exact and not errors and draft.revision and d.content is not None:
+            stored = await d.content.get_draft(tenant, task_id, draft.revision) or {}
+            edits = with_doc_edit_fields(stored.get("edits", []), fields)
+            if problem := doc_edits_form_error(edits):
+                errors = {problem[0]: problem[1]}
     if errors:
         return _form_errors(errors)
     clicker = (payload.get("user") or {}).get("id", "")

@@ -1667,6 +1667,49 @@ async def _drive_suggest_edit_with_card(r: Rig, thread_number: int) -> list[Reco
     ]
 
 
+async def drive_suggest_doc_edit(r: Rig) -> list[Recorded]:
+    """Suggested edits anywhere in a granted Doc (D-62): the model drafts two edits, the
+    requester approves the card, and both are put in the Doc as pending suggestions, the Doc's
+    text unchanged."""
+    thread = thread_ts(329)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"]
+            .setdefault("drive", {})
+            .update(files=[{"id": DRIVE_SECTION, "name": "VPN guide"}]),
+            d.update(actions=["suggest_doc_edit"]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 26, tzinfo=UTC)
+    )
+    add_section_doc(r.google)
+    edits = [
+        {"find": "The VPN is down", "replace": "The VPN is up"},
+        {"find": "Keep this.", "replace": "Keep it."},
+    ]
+    r.llm.queue(
+        tool_turn(ToolCall("tu_dde", "suggest_doc_edit", {"file": DRIVE_SECTION, "edits": edits})),
+        answer("Sent you a card."),
+    )
+    await start_conversation(r, "it-helper", thread, "suggest two VPN guide edits", stored=True)
+    cards = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    actions = next(b for b in cards[0]["blocks"] if b["type"] == "actions")
+    value = json.loads(actions["elements"][0]["value"])
+    handle = r.client.get_workflow_handle(value["task_id"])
+    await wait_state(handle, "awaiting_approval")
+    await approve(handle, value["nonce"])
+    assert await handle.result() == "done"
+    assert r.google.docs[DRIVE_SECTION]["paragraphs"][1]["text"] == "The VPN is down.\n"
+    assert len(r.google.doc_suggest_calls) == 1
+    return [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
 async def drive_suggest_edit_policy(r: Rig) -> list[Recorded]:
     """A Drive suggested edit under the admin's policy (D-43, D-54): approval is turned off for
     suggest_edit, so the task puts the suggestion in the Doc at once, with no card."""
@@ -2407,6 +2450,8 @@ SCENARIOS["drive_suggest_edit"] = drive_suggest_edit
 SCENARIOS["drive_suggest_edit_policy"] = drive_suggest_edit_policy
 # The carded shape recorded after the policy question existed: its history holds the marker.
 SCENARIOS["drive_suggest_edit_default_policy"] = drive_suggest_edit_default_policy
+# Suggested edits anywhere in a Doc: a new task kind, one shape (the stored draft).
+SCENARIOS["drive_suggest_doc_edit"] = drive_suggest_doc_edit
 # A Doc that became view-only: the task's own words for it (one shape, stored).
 SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).

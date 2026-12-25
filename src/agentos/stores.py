@@ -302,12 +302,26 @@ class ExternalWriteStore(Protocol):
         """
         ...
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
-        """End the lease now if ``token`` still holds it, keeping what is known."""
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
+        """End the lease now if ``token`` still holds it, keeping what is known.
+
+        ``unsent`` says the holder knows that nothing was written, though it marked the
+        write issued (the target refused it): the mark is taken back.
+        """
         ...
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
         """The stored result, or None while the write is not done."""
+        ...
+
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        """Whether an attempt sent the write, or holds a live lease and may be sending it now.
+
+        Read without taking the key, by a caller that holds no lease on it. False with no
+        row, and for a claim that ended before the write was sent.
+        """
         ...
 
 
@@ -377,14 +391,18 @@ class PostgresExternalWriteStore:
             row = await cur.fetchone()
             return row[0] if row else None
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             await conn.execute(
                 """
-                UPDATE external_writes SET lease_until = now(), updated_at = now()
+                UPDATE external_writes
+                SET state = CASE WHEN %s THEN 'claimed' ELSE state END,
+                    lease_until = now(), updated_at = now()
                 WHERE tenant_id = %s AND idem_key = %s AND lease_token = %s AND state <> 'done'
                 """,
-                (tenant_id, idem_key, token),
+                (unsent, tenant_id, idem_key, token),
             )
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
@@ -398,6 +416,18 @@ class PostgresExternalWriteStore:
             )
             row = await cur.fetchone()
             return row[0] if row else None
+
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT 1 FROM external_writes
+                WHERE tenant_id = %s AND idem_key = %s
+                  AND (state IN ('issued', 'done') OR lease_until > now())
+                """,
+                (tenant_id, idem_key),
+            )
+            return await cur.fetchone() is not None
 
 
 class PostgresToolOutputStore:
@@ -587,14 +617,24 @@ class InMemoryExternalWriteStore:
         stored = self.rows.get((tenant_id, idem_key))
         return stored["result_ref"] if stored else None
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
         row = self._holds(tenant_id, idem_key, token)
         if row is not None:
             row["lease_until"] = self._clock()
+            if unsent:
+                row["state"] = "claimed"
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
         row = self.rows.get((tenant_id, idem_key))
         return row["result_ref"] if row and row["state"] == "done" else None
+
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        row = self.rows.get((tenant_id, idem_key))
+        return row is not None and (
+            row["state"] in ("issued", "done") or row["lease_until"] > self._clock()
+        )
 
 
 class InMemoryTaskLinkStore:

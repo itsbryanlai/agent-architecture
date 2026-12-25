@@ -53,12 +53,16 @@ DOC_MOVED_NO_APPROVAL_TEXT = (
 SUGGEST_ALREADY_ACCEPTED = "suggest_already_accepted"
 FAILED_SUGGEST_EDIT = "failed_suggest_edit"
 NOT_CONFIRMED_SUGGEST_EDIT = "not_confirmed_suggest_edit"
+# Suggested edits anywhere in a Doc (D-62); a failure uses the suggested edit's lines above.
+SUGGESTED_IN_DOC = "suggested_in_doc"
+SUGGEST_IN_DOC_ALREADY_ACCEPTED = "suggest_in_doc_already_accepted"
 # The fixed line a card shows when a write is stopped before it runs; a policy write
 # has no card, so the line goes to the thread as it is.
 STOPPED_COMMENT = "stopped_comment"
 NUDGED = "nudged"
 NUDGE_COMMENTED = "nudge_commented"
 NUDGE_NO_DM = "nudge_no_dm"
+NUDGE_DM_NOT_CONFIRMED = "nudge_dm_not_confirmed"
 NUDGE_SELF = "nudge_self"
 NUDGE_PREPARE_FAILED = "nudge_prepare_failed"
 
@@ -82,7 +86,7 @@ ITEM_NOTICES = (FILED, STOPPED_WATCH, STOPPED_UNREADABLE, DONE, STALE, CREATED)
 
 def subject(tool_name: str, payload: dict) -> str:
     """The short name of what a task is about, for card and thread lines."""
-    if tool_name in ("add_comment", "append_row", "nudge", "replace_section"):
+    if tool_name in ("add_comment", "append_row", "nudge", "replace_section", "suggest_doc_edit"):
         return payload.get("item_title") or payload.get("item") or ""
     return payload.get("title", "")
 
@@ -97,6 +101,7 @@ def notice_text(
     requester: str = "",
     days: int = 0,
     write_started: bool = False,
+    count: int = 0,
 ) -> str:
     """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped."""
     name = escape_slack(subject)
@@ -166,6 +171,14 @@ def notice_text(
         )
     if kind == SUGGEST_ALREADY_ACCEPTED:
         return f"The section of {name} already reads as approved, so nothing is left to suggest ({url})."
+    if kind == SUGGESTED_IN_DOC:
+        word = "edit" if count == 1 else "edits"
+        return (
+            f"Suggested your {word} in {name}. Its owner accepts or rejects "
+            f"{'it' if count == 1 else 'them'} in the Doc ({url})."
+        )
+    if kind == SUGGEST_IN_DOC_ALREADY_ACCEPTED:
+        return f"{name} already has these changes, so nothing is left to suggest ({url})."
     if kind == FAILED_SUGGEST_EDIT:
         return f"I couldn't suggest an edit in '{name}': {escape_slack(reason)}"
     if kind == NOT_CONFIRMED_SUGGEST_EDIT:
@@ -178,6 +191,8 @@ def notice_text(
         return f"Commented on '{name}' as a nudge."
     if kind == NUDGE_NO_DM:
         return f"Commented on '{name}', but I couldn't DM the assignee."
+    if kind == NUDGE_DM_NOT_CONFIRMED:
+        return f"Commented on '{name}', but I couldn't confirm whether the DM was sent."
     if kind == NUDGE_SELF:
         return f"The assignee of '{name}' is you, so there's nobody to nudge."
     if kind == NUDGE_PREPARE_FAILED:

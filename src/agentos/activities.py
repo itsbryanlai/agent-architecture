@@ -4848,20 +4848,21 @@ def _card_text(spec: TaskSpec, payload: dict, db_name: str) -> str:
 
 # Errors Slack answers with when it cannot say whether the request took effect.
 _SLACK_UNSURE = frozenset(
-    {"internal_error", "fatal_error", "service_unavailable", "request_timeout"}
+    {"internal_error", "fatal_error", "service_unavailable", "request_timeout", "unknown_error"}
 )
 
 
 def _slack_refused(err: Exception) -> bool:
     """Whether Slack read the request and turned it down. A timeout, a lost connection, a
-    5xx or an unreadable answer leaves it unknown."""
+    5xx, an unreadable answer or one that names no error leaves it unknown."""
     if not isinstance(err, SlackApiError):
         return False
     status = getattr(err.response, "status_code", None)
     data = getattr(err.response, "data", None)
-    if status is None or status >= 500 or not isinstance(data, dict):
+    if status is None or status == 408 or status >= 500 or not isinstance(data, dict):
         return False
-    return data.get("ok") is False and data.get("error") not in _SLACK_UNSURE
+    error = data.get("error")
+    return data.get("ok") is False and bool(error) and error not in _SLACK_UNSURE
 
 
 def _nudge_dm_text(payload: dict) -> str:

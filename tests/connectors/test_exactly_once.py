@@ -1325,12 +1325,24 @@ async def nudge_line(h, spec: TaskSpec, task_id: str) -> str:
             "I couldn't confirm whether the DM was sent.",
         ),
         ((slack_error("internal_error"),), "I couldn't confirm whether the DM was sent."),
+        ((slack_error(""),), "I couldn't confirm whether the DM was sent."),
+        (
+            (slack_error("timed_out", status_code=408),),
+            "I couldn't confirm whether the DM was sent.",
+        ),
         (
             (slack_error("unavailable", status_code=503),),
             "I couldn't confirm whether the DM was sent.",
         ),
     ],
-    ids=["refused", "lost, then refused", "Slack unsure", "server error"],
+    ids=[
+        "refused",
+        "lost, then refused",
+        "Slack unsure",
+        "no error named",
+        "request timeout",
+        "server error",
+    ],
 )
 async def test_the_nudge_line_says_a_dm_is_unsent_only_when_slack_refused_it(
     harness, answers, line

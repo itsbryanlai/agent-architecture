@@ -12,6 +12,7 @@ and agents change for different reasons and are checked by different rules. Only
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -44,6 +45,20 @@ class MemberRecord:
     role: str
     added_by: str
     added_at: datetime | None = None
+
+
+def role_in(
+    user_id: str, config_admins: Collection[str], member: MemberRecord | None
+) -> str | None:
+    if user_id in config_admins:
+        return ADMIN
+    return None if member is None else member.role
+
+
+def may_edit_agent(role: str | None, user_id: str, created_by: str | None) -> bool:
+    """Whether someone with this role may open an agent's versions and change them: an admin,
+    or the creator who made it."""
+    return role == ADMIN or (role == CREATOR and created_by == user_id)
 
 
 def check_member(user_id: str, role: str) -> None:

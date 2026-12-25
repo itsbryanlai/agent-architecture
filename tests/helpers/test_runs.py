@@ -12,10 +12,11 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from temporalio.client import WorkflowHandle
+from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
 from agentos import ids
@@ -91,6 +92,11 @@ def refusal(usage: Usage | None = None) -> LLMResponse:
 
 def tool_turn(*calls: ToolCall) -> LLMResponse:
     return LLMResponse(text=None, tool_calls=list(calls), stop_reason="tool_use")
+
+
+def busy() -> ApplicationError:
+    """A model that can't answer now; the call is tried again after 20 minutes."""
+    return ApplicationError("busy", next_retry_delay=timedelta(minutes=20))
 
 
 def case(
@@ -208,8 +214,11 @@ async def start_run(
     agent: str = "it-helper",
     version: int = 2,
     started_by: str = ALICE,
+    page_url: str = "",
+    refused: bool = False,
 ) -> tuple[TestRun, WorkflowHandle]:
     """Store the cases and the run's row and start the workflow; return both, not waiting.
+    ``refused``: the console closed the row first, as it does when a start seems to fail.
 
     A test that changes the world mid-run (an uninstall) holds the handle; one that
     only wants the verdict awaits it, as ``run_cases`` does.
@@ -228,9 +237,11 @@ async def start_run(
         case_set_sha256(await h.sets.cases(TENANT, agent, version)),
     )
     await h.sets.start_run(TENANT, run)
+    if refused:
+        await h.sets.fail_run(TENANT, run.run_id)
     handle = await h.client.start_workflow(
         TestRunWorkflow.run,
-        args=[TENANT, run.run_id],
+        args=[TENANT, run.run_id, page_url],
         id=run.run_id,
         task_queue=TASK_QUEUE,
     )

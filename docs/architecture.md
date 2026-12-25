@@ -76,7 +76,7 @@ Conversations and tasks are separate workflows, because **a conversation ends bu
 | `RetentionWorkflow` | `{tenant}:retention` | One run per night, started by a schedule | Purges one tenant's expired rows, a batch per activity (§10) |
 | `CreatorAccessWorkflow` | `{tenant}:creator-access` | One run per night, started by a schedule the worker ensures (05:00 UTC, overlap skipped); one activity per published agent, then the combined health check | Re-reads each picked grant with its creator's stored sign-in; an object the creator lost suspends the agent through agent health (§5, D-40) |
 | `SlackDirectoryWorkflow` | `{tenant}:slack-directory` | One run per day on its own task queue (`agentos-slack-directory`, four activities at once), started by a schedule the worker ensures (06:00 UTC plus up to an hour, overlap skipped), and one at once for a tenant with no names stored; one activity per kind (people, channels, user groups) | Replaces the stored names of a kind after a complete listing; a kind that fails keeps its rows. History carries kinds and counts only (D-59) |
-| `TestRunWorkflow` | `{tenant}:test-run:{uuid}` | One run of a draft version's test cases, on its own task queue; a one-hour execution timeout, and the run's row always closes | Runs each case as a turn against the draft with the draft's grants; a write stops at the drafted action, nothing posts to Slack (§11, D-44) |
+| `TestRunWorkflow` | `{tenant}:test-run:{uuid}` | One run of a draft version's test cases, on its own task queue; a one-hour execution timeout, and the run's row always closes | Runs each case as a turn against the draft with the draft's grants; a write stops at the drafted action, the cases post nothing to Slack and the starter gets one message when the run ends (§11, D-44) |
 
 The conversation starts a task as a **child workflow with `ABANDON` as its parent-close policy**, so the task keeps running after the conversation closes. The task posts back to the original thread through activities.
 
@@ -491,7 +491,7 @@ Status: **target** for Worker Versioning and OpenTelemetry; evals are partial (c
 
 - **Workflow versioning.** Today: `workflow.patched` for every change to the commands a workflow issues, with recorded histories replayed in tests. Target: Temporal Worker Versioning, small workflow code with logic in activities, and continue-as-new so long-running workflows pick up new code.
 - **Observability.** Target: OpenTelemetry traces through the gateway, workflow, activities, LLM and connectors, tagged with tenant and agent; dashboards for cost and latency per tenant.
-- **Evals.** Built: each agent version has a test set that its creator and admins run against the draft before publishing — cases copy forward to a new draft, a write stops at the drafted action, nothing posts to Slack, and a run's spend is capped at $0.20; the approving admin's pending view warns on no run or a stale one (D-44). Target: regression tests on prompt and model changes.
+- **Evals.** Built: each agent version has a test set that its creator and admins run against the draft before publishing — cases copy forward to a new draft, a write stops at the drafted action, the questions post nothing to Slack, the person who started the run gets one message when it ends, and a run's spend is capped at $0.20; the approving admin's pending view warns on no run or a stale one (D-44). Target: regression tests on prompt and model changes.
 
 ## 12. Connector health and self-repair
 

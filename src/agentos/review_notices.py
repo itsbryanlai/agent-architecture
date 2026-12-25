@@ -24,9 +24,8 @@ from urllib.parse import quote
 
 from agentos.agent_store import AgentVersionRecord
 from agentos.audience_watch import _is_user_id
-from agentos.hidden_text import mark_hidden
 from agentos.slack_client import SlackPoster, on_rate_limit_wait
-from agentos.slack_format import escape_slack
+from agentos.slack_format import escape_slack, name_as_code
 
 log = logging.getLogger("agentos.review_notices")
 
@@ -36,13 +35,6 @@ PERSON_SECONDS = 8.0
 # For everyone in one notice, the waits Slack asks for included.
 NOTICE_SECONDS = 300.0
 AT_ONCE = 5
-
-
-def _agent_name(record: AgentVersionRecord) -> str:
-    """The agent's name as code, on one line: Slack turns no address in code into a link, and
-    a name cannot pass itself off as more of the message."""
-    name = mark_hidden(" ".join(record.agent().name.split()))
-    return f"`{escape_slack(name.replace('`', chr(39)))}`"
 
 
 def _person(user_id: str) -> str:
@@ -155,7 +147,9 @@ class ReviewNotices:
             recipients = [p for p in dict.fromkeys(await people()) if _is_user_id(p)]
             if not recipients:
                 return
-            message = text.replace("{agent}", _agent_name(record)) + self._link(record)
+            message = text.replace("{agent}", name_as_code(record.agent().name)) + self._link(
+                record
+            )
             slack = await self._slack_for(record.tenant_id)
         except Exception as err:  # noqa: BLE001 - the change stands whatever happens here
             self._failed(record, err)
@@ -178,14 +172,18 @@ class ReviewNotices:
         except TimeoutError as err:
             self._failed(record, err)
 
-    def _link(self, record: AgentVersionRecord) -> str:
+    def page_url(self, record: AgentVersionRecord) -> str:
+        """The address of a version's page, or "" without console pages."""
         if self._console_url is None:
             return ""
-        path = (
-            f"/ui/{quote(record.tenant_id, safe='')}/agents/{quote(record.agent_id, safe='')}"
-            f"/versions/{record.version}"
+        return (
+            f"{self._console_url}/ui/{quote(record.tenant_id, safe='')}"
+            f"/agents/{quote(record.agent_id, safe='')}/versions/{record.version}"
         )
-        return f" <{self._console_url}{path}|Open it in the console>"
+
+    def _link(self, record: AgentVersionRecord) -> str:
+        url = self.page_url(record)
+        return f" <{url}|Open it in the console>" if url else ""
 
     @staticmethod
     def _failed(record: AgentVersionRecord, err: Exception) -> None:

@@ -56,12 +56,15 @@ Nothing is on until the creator ticks it, and an admin approves the list when th
 | Add a row to a Sheet | Editor access. The columns are fixed when the agent is published | Always |
 | Create a Doc from a template | A template with `{{blanks}}`, and Content manager access to the shared drive that holds the destination folder | Always |
 | Replace a section of a Doc | Editor access and a section chosen by its heading | Always |
-| Suggest an edit to a section of a Doc | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
+| Suggest edits in a Google Doc | Commenter access or higher to any Doc the agent can read (not a template). The Doc's owner accepts or rejects them | Always |
+| Suggest an edit to a section of a Doc (only on agents that already have it) | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
 
 - **What was approved is what runs.** If the Doc, the Sheet's columns or the template changed after the card was sent, nothing is written and the agent says why.
 - **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
 - Changes appear under the app's name in Notion and under the agent's Google address in Drive, not under the requester's name.
-- A section can hold text, tables and horizontal lines. One with an image is refused.
+- A section can hold text, tables and horizontal lines. One with an image, a chip, a page break,
+  an equation or a footnote is refused.
+- Suggested edits mark only the words that change, up to 10 changes on one card. They reach paragraphs, lists and table cells, not headers, footers or footnotes, and not a Doc with several tabs.
 - If a connection is lost after approval, the agent offers the same change again once it is back.
 
 ## Building an agent, for creators

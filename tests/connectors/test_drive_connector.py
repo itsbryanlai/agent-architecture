@@ -1,6 +1,7 @@
 """The Drive connector's grant boundary: a reference resolves only to a granted, live file
 under a granted root, and the comment marker counts only the account's own comments."""
 
+import copy
 import hashlib
 import re
 
@@ -8,8 +9,14 @@ import pytest
 
 from agentos.config import DriveGrant, NotionPageGrant
 from agentos.connectors.base import ConnectorError, GrantDenied, UnknownItem
-from agentos.connectors.drive import DriveConnector, DriveReader
-from agentos.connectors.google_iam import MIME_DOC, DriveSection, FakeGoogleAccounts, GoogleError
+from agentos.connectors.drive import SECTION_PENDING_TEXT, DriveConnector, DriveReader
+from agentos.connectors.google_iam import (
+    MIME_DOC,
+    DocEdit,
+    DriveSection,
+    FakeGoogleAccounts,
+    GoogleError,
+)
 from agentos.connectors.notion import FakeNotionAPI, NotionConnector, comment_ref
 from tests.helpers.drive import DRIVE_SHARED, DRIVE_SHARED_DOC, add_shared_drive_tree
 
@@ -555,6 +562,129 @@ async def test_a_table_is_edited_cell_by_cell_and_never_reshaped(body, text, out
     payload = {"heading": "Status", "text": text, "revision_id": section["revision_id"]}
     await conn.replace_section(SECTION_DOC, payload, "idem")
     assert _shape(google) == outcome
+
+
+# A colleague's pending suggestions elsewhere in the Doc: Google counts the text they insert in
+# every index after it.
+
+AROUND = [
+    _p("Intro\n", "HEADING_1"),
+    _bold("Caf\u00e9 \U0001f600 notes.\n"),
+    _p("Status\n", "HEADING_1"),
+    _p("Old \U0001f600 one.\n"),
+    _p("Old two.\n"),
+    _p("Other\n", "HEADING_1"),
+    _p("Keep.\n"),
+]
+TABLED = [
+    _p("Intro\n", "HEADING_1"),
+    _p("Status\n", "HEADING_1"),
+    _p("Intro.\n"),
+    _rule(),
+    _p("Mid.\n"),
+    _table(["Item", "Qty"], ["Pens", "2"]),
+    _p("After.\n"),
+    _p("Other\n", "HEADING_1"),
+]
+NEW = "New \U0001f680 text."
+WRITTEN = [
+    "Intro\n",
+    "*Caf\u00e9 \U0001f600 notes.\n",
+    "Status\n",
+    "New \U0001f680 text.\n",
+    "Other\n",
+    "Keep.\n",
+]
+
+
+def _added(paragraph: int, text: str = "Very \U0001f600 new. ") -> tuple:
+    """A pending insertion at the start of a paragraph."""
+    return (paragraph, text)
+
+
+@pytest.mark.parametrize("tool", ["replace_section", "suggest_edit"])
+@pytest.mark.parametrize(
+    ("paragraphs", "inserted", "deleted", "text", "after"),
+    [
+        pytest.param(AROUND, [_added(1)], None, NEW, WRITTEN, id="an insertion before"),
+        pytest.param(AROUND, [_added(6)], None, NEW, WRITTEN, id="an insertion after"),
+        pytest.param(AROUND, [_added(1), _added(0)], None, NEW, WRITTEN, id="two before"),
+        pytest.param(
+            AROUND,
+            [_added(2, "Added line.\n")],
+            None,
+            NEW,
+            WRITTEN,
+            id="one ending where the heading starts",
+        ),
+        pytest.param(AROUND, [], 1, NEW, WRITTEN, id="a deletion before"),
+        pytest.param(
+            TABLED,
+            [_added(0)],
+            None,
+            "New intro.\n---\nNew mid.\n| Item | Qty |\n| Ink \U0001f58a | 12 |\nNew after.",
+            [
+                "Intro\n",
+                "Status\n",
+                "New intro.\n",
+                "---",
+                "New mid.\n",
+                [["Item", "Qty"], ["Ink \U0001f58a", "12"]],
+                "New after.\n",
+                "Other\n",
+            ],
+            id="a table and a line",
+        ),
+        pytest.param(
+            AROUND, [_added(3)], None, NEW, None, id="an insertion where the section starts"
+        ),
+        pytest.param(
+            AROUND, [_added(5)], None, NEW, None, id="an insertion where the section ends"
+        ),
+    ],
+)
+async def test_a_section_write_changes_only_its_section_beside_pending_suggestions(
+    tool, paragraphs, inserted, deleted, text, after
+):
+    """Fails if a replace or a suggested edit lands at indexes that leave out the text pending
+    suggestions insert earlier in the Doc (writing or restyling outside the section), or goes
+    ahead when a pending insertion sits on the section's edge."""
+    conn, google, _ = section_conn(copy.deepcopy(paragraphs), marker="HEADING_1")
+    doc = google.docs[SECTION_DOC]
+    read = await google.read_doc(EMAIL, SECTION_DOC)
+    # A table is not a paragraph of the read; every row names a paragraph before it.
+    starts = [p.start_index for p in read.paragraphs]
+    # One batch, last in the Doc first, as Google applies it.
+    pending = [DocEdit(starts[at], words, 0, 0) for at, words in sorted(inserted, reverse=True)]
+    if deleted is not None:
+        pending.append(DocEdit(0, "", starts[deleted], starts[deleted] + 4))
+    await google.suggest_doc_section(EMAIL, SECTION_DOC, read.revision_id, pending)
+    before = _marked(google)
+    payload = {"heading": "Status", "text": text, "revision_id": doc["revision_id"]}
+
+    if after is None:
+        with pytest.raises(ConnectorError) as refused:
+            await conn.write(tool, SECTION_DOC, payload, "idem", agent_name="IT helper")
+        assert str(refused.value) == SECTION_PENDING_TEXT.format(heading="Status", doc="VPN guide")
+        assert _marked(google) == before
+        assert len(doc["suggestions"]) == 1
+        return
+
+    await conn.write(tool, SECTION_DOC, payload, "idem", agent_name="IT helper")
+    if tool == "suggest_edit":
+        assert _marked(google) == before
+        # The colleague's suggestion is rejected and ours accepted.
+        del doc["suggestions"][0]
+        google.accept_suggestions(SECTION_DOC)
+    assert _marked(google) == after
+
+
+def _marked(google) -> list:
+    """``_shape`` with a ``*`` before a bold line."""
+    return [
+        "*" + line if p.get("bold") else line
+        for p, line in zip(google.docs[SECTION_DOC]["paragraphs"], _shape(google))
+    ]
 
 
 def notion_comments():

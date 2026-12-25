@@ -12,6 +12,7 @@ from agentos.connectors.manifest import load_manifest
         ("write_reversible", "marker_text", True, True),
         ("write_reversible", "marker_text", False, False),
         ("write_reversible", "revision_suggest", True, True),
+        ("write_reversible", "revision_suggest_edits", True, "refused"),
         ("write_irreversible", "revision", True, "refused"),
         ("write_irreversible", "marker_property", True, "refused"),
         ("write_reversible", "marker_property", True, "refused"),
@@ -24,6 +25,7 @@ from agentos.connectors.manifest import load_manifest
         "comment",
         "comment-default",
         "suggest",
+        "suggest-anywhere-in-a-doc",
         "replace-section",
         "create",
         "create-reversible",
@@ -36,7 +38,8 @@ from agentos.connectors.manifest import load_manifest
 def test_the_low_risk_flag_is_accepted_only_on_a_comment_action(
     tmp_path, risk, idempotency, flag, expected
 ):
-    """Fails if low_risk is accepted on a create, append or replace, or refused on a suggestion."""
+    """Fails if low_risk is accepted on a create, append or replace, or refused on a suggestion;
+    suggested edits anywhere in a Doc must stay refused."""
     spec = {"risk": risk, "description": "An action."}
     if idempotency is not None:
         spec["idempotency"] = idempotency

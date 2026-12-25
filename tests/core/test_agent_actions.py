@@ -5,6 +5,7 @@ import pytest
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
+from agentos.actions_view import action_sections
 from agentos.config import LEGACY_ACTIONS
 from agentos.connectors.manifest import TOOLS
 from agentos.models import LLMResponse, ToolCall, TurnContext
@@ -53,6 +54,7 @@ async def publish(h, actions, with_sheet=False, with_section=False):
         (["suggest_edit"], False, True, {"suggest_edit", "read_section", "my_tasks"}),
         (["suggest_edit"], False, False, set()),
         (["append_row"], True, True, {"append_row", "my_tasks"}),
+        (["suggest_doc_edit"], False, False, {"suggest_doc_edit", "read_doc", "my_tasks"}),
     ],
     ids=[
         "legacy",
@@ -64,6 +66,7 @@ async def publish(h, actions, with_sheet=False, with_section=False):
         "suggest alone brings its read",
         "suggest without its grant",
         "section granted but its action not chosen",
+        "suggest in any Doc of a granted folder brings its read",
     ],
 )
 async def test_a_tool_is_offered_only_when_its_action_is_chosen_and_its_grant_is_there(
@@ -82,6 +85,29 @@ async def test_a_tool_is_offered_only_when_its_action_is_chosen_and_its_grant_is
     # Knowledge search follows the page and Drive grants, not the chosen actions.
     names = {t["name"] for t in h.llm.calls[0]["tools"]} - {"search_knowledge"}
     assert names == offered
+
+
+@pytest.mark.parametrize(
+    ("chosen", "listed"),
+    [
+        (["suggest_edit"], {"suggest_edit": True, "suggest_doc_edit": False}),
+        (["suggest_doc_edit"], {"suggest_doc_edit": True}),
+        ([], {"suggest_doc_edit": False}),
+    ],
+    ids=["has the section one", "has the new one", "has none"],
+)
+async def test_a_creator_sees_one_suggest_action_unless_the_version_has_the_older_one(
+    dharness, chosen, listed
+):
+    """Fails if a creator is offered two suggest actions, or a version that has the older one
+    can no longer show or drop it."""
+    h = dharness
+    ctx = await publish(h, chosen)
+    record = await h.agent_store.get_version(TENANT, "it-helper", ctx.agent_version)
+
+    rows = [row for section in action_sections(record.agent()) for row in section.rows]
+
+    assert {r.name: r.on for r in rows if r.name.startswith("suggest")} == listed
 
 
 @pytest.mark.parametrize(

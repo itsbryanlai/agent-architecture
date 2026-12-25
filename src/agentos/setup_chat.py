@@ -252,6 +252,25 @@ class SetupChat:
         self._clock = clock
         self._retried: dict[str, datetime] = {}
 
+    async def offered(self, tenant_id: str, member_id: str, installing: bool = False) -> bool:
+        """Whether this person can begin a setup by conversation now. Where not, the console
+        leads to the ordinary pages. ``installing``: the person is an admin by an install that
+        was just made, which their role may not show yet."""
+        if installing:
+            try:
+                await self._limits.check(tenant_id, member_id, has_agent=False)
+            except SetupRefused:
+                return False
+            return True
+        try:
+            return await self._why_paused(tenant_id, member_id, has_agent=False) is None
+        except RoleForbidden:
+            return False
+
+    async def begun(self, tenant_id: str, member_id: str, agent_id: str) -> bool:
+        """Whether this person has a conversation about the agent."""
+        return await self._store.get(SetupThread(tenant_id, agent_id, member_id)) is not None
+
     async def open(
         self, tenant_id: str, member_id: str, agent_id: str | None = None, thread: str = TALK
     ) -> SetupView:
@@ -287,8 +306,9 @@ class SetupChat:
         after: int = 0,
     ) -> SetupView:
         """Say something to the setup assistant. With no ``agent_id`` the agent is created as
-        a draft with this first message, once per ``request_id``. ``SetupBusy`` while anything
-        this person wrote is being answered, ``SetupPaused`` over a limit: nothing is stored."""
+        a draft with this first message, once per ``request_id``; other words with the same
+        one go on in that agent's conversation. ``SetupBusy`` while anything this person wrote
+        is being answered, ``SetupPaused`` over a limit: nothing is stored."""
         text = self._checked(text)
         if agent_id is not None:
             thread = SetupThread(tenant_id, agent_id, member_id)
@@ -304,7 +324,11 @@ class SetupChat:
 
             async def first_message(conn: Any) -> None:
                 row, _ = await self._store.begin(
-                    thread, ids.setup_request_key(request_id), {"text": text}, self._clock(), conn
+                    thread,
+                    ids.setup_request_key(request_id, text),
+                    {"text": text},
+                    self._clock(),
+                    conn,
                 )
                 begun.append(row)
 
@@ -393,21 +417,29 @@ class SetupChat:
         choice: Literal["chosen", "declined"],
         items: Sequence[CardItem] = (),
         after: int = 0,
+        waiting: Sequence[CardItem] = (),
     ) -> SetupView:
         """Remember what the person did with a card, after the route behind it did its work,
-        and let the assistant go on, once for each card. The first record of a card stands.
+        and let the assistant go on, once for each card. ``waiting`` was chosen and is not in
+        the draft, because something has to be answered first. The first record of a card stands.
         While a turn of this person runs, the card waits for it. While setup is paused the
         outcome is kept for the next message and the view says why. The card's own line comes
         first in the view, also when it is not after ``after``."""
         await self._access.plane.require_agent_editor(tenant_id, member_id, agent_id)
         thread = SetupThread(tenant_id, agent_id, member_id)
         paused = await self._why_paused(tenant_id, member_id)
-        kept = [{"id": i.id[:200], "name": i.name[:200]} for i in items[:MAX_CARD_ITEMS]]
+
+        def kept(chosen: Sequence[CardItem]) -> list[dict[str, str]]:
+            return [{"id": i.id[:200], "name": i.name[:200]} for i in chosen[:MAX_CARD_ITEMS]]
+
+        outcome: dict[str, Any] = {"choice": choice, "items": kept(items)}
+        if waiting:
+            outcome["waiting"] = kept(waiting)
         settled = (
             await self._store.settle_card(
                 thread,
                 card_ref,
-                {"choice": choice, "items": kept},
+                outcome,
                 self._clock(),
                 answer=paused is None,
             )
@@ -452,7 +484,7 @@ class SetupChat:
     async def _say(
         self, thread: SetupThread, text: str, request_id: str, after: int, **more: Any
     ) -> SetupView:
-        key = ids.setup_request_key(request_id)
+        key = ids.setup_request_key(request_id, text)
         if await self._store.find(thread, key) is None:
             await self._limits.check(thread.tenant_id, thread.member_id)
             row, began = await self._store.begin(thread, key, {"text": text, **more}, self._clock())

@@ -3,8 +3,7 @@
 {% from "macros.html" import button, error_box, filter_field, hidden %}
 {% block title %}Choose from Notion{% endblock %}
 {% block body %}
-{# Opened from a card of the setup conversation, the forms carry it along. #}
-{% set carried = {"card": card} if card else {} %}
+{# Opened from the setup conversation, the forms carry the way back along (``carried``). #}
 {% macro actions_for_lists() %}
 {% if list_actions %}
   <fieldset class="gap"><legend>What this agent may do with a list</legend>
@@ -13,25 +12,25 @@
   </fieldset>
 {% endif %}
 {% endmacro %}
-{% if card and talk_url %}<p class="crumb"><a href="{{ talk_url }}#end">Back to the conversation</a></p>
+{% if carried %}<p class="crumb"><a href="{{ talk_url }}#end">Back to the conversation</a></p>
 {% else %}<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ version_url }}">{{ ctx.agent(agent_id) | reveal }}, version {{ version }}</a> · {{ "Your Notion list" if setups is not none else "Choose from Notion" }}</p>{% endif %}
 {# A card that asked for pages, or for lists, shows only those, when the person has any. #}
 {% set only = {"pages": "page", "list": "database"}.get(wanted, "") %}
 {% set only = only if objects and objects | selectattr("kind", "equalto", only) | list else "" %}
 {% if setups is not none %}
-<div class="head"><h1>Set up your Notion list</h1><p>The agent has to know which column is which.</p></div>
+<div class="head"><h1>Set up your Notion list</h1><p>The agent has to know which column is which. The list is added when that is clear.</p></div>
 {{ error_box(error) }}
 {% for s in setups %}
 <section class="card part"><h2>{{ s.title }}</h2>
 {% if s.error %}
 <p class="error gap">{{ s.error }}</p>
-<a class="btn" href="{{ version_url }}/pick?list={{ ([s.database] + waiting | reject("equalto", s.database) | list) | join(",") | urlencode }}">Try again</a>
+<a class="btn" href="{{ version_url }}/pick?list={{ ([s.database] + waiting | reject("equalto", s.database) | list) | join(",") | urlencode }}{{ "&" ~ carried | urlencode if carried }}">Try again</a>
 {% else %}
 {% if s.plan.in_words() %}<ul class="short">{% for line in s.plan.in_words() %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
 {% if s.plan.in_use %}<p>This draft uses this list.</p>
 {% else %}
 <form method="post" action="{{ version_url }}/pick/list">
-  {{ hidden(ctx.csrf, {"request_id": new_token(), "database": s.database, "waiting": waiting | join(",")}) }}
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "database": s.database, "waiting": waiting | join(",")} | merge(carried)) }}
   {% for field, value in s.answered %}<input type="hidden" name="{{ field }}" value="{{ value }}">{% endfor %}
   {% for q in s.plan.questions %}
   {% if q.several %}
@@ -64,7 +63,7 @@
 {% endfor %}
 {% set later = waiting | reject("in", setups | map(attribute="database") | list) | list %}
 {% if later %}<p class="muted gap">{{ later | length }} more to set up after this.</p>{% endif %}
-<p class="gap"><a href="{{ version_url }}">Back to the draft</a></p>
+{% if not carried %}<p class="gap"><a href="{{ version_url }}">Back to the draft</a></p>{% endif %}
 {% else %}
 {% set making = wanted == "create_list" %}
 <div class="head"><h1>{{ "Make a request list" if making else "Choose from Notion" }}</h1>{% if objects and not making %}<p>

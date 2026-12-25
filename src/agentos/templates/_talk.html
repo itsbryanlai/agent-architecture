@@ -14,13 +14,17 @@
 
 {% macro press(do, label, look="") %}<button type="submit" class="btn{{ " " ~ look if look }}" name="do" value="{{ do }}">{{ label }}</button>{% endmacro %}
 
+{% macro names_of(items) %}{% for i in items %}{{ i.name | reveal }}{% if not loop.last %}, {% endif %}{% endfor %}{% endmacro %}
+
 {% macro card(line) %}
 {% set c = line.card %}
 {% if line.outcome %}
 {% set items = line.outcome["items"] %}
+{% set later = line.outcome["waiting"] | default([]) %}
 <p class="did">{% if line.outcome.choice == "declined" %}Not now
+{%- elif later %}{% if items %}Chosen: {{ names_of(items) }}. {% endif %}To set up next: {{ names_of(later) }}
 {%- elif c.kind == "turn_on" %}{{ items[0].name if items else "Done" }}
-{%- else %}{{ {"connect": "Connected", "create_list": "Made the list", "share_files": "Shared"}.get(c.kind, "Chosen") }}{% if items %}: {% for i in items %}{{ i.name | reveal }}{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% endif %}</p>
+{%- else %}{{ {"connect": "Connected", "create_list": "Made the list", "share_files": "Shared"}.get(c.kind, "Chosen") }}{% if items %}: {{ names_of(items) }}{% endif %}{% endif %}</p>
 {% elif c.kind == "try" %}
 <ul class="asks" aria-label="Questions to try">{% for q in c.questions %}<li><a class="btn" href="{{ talk_url }}?ask={{ line.card_ref }}.{{ loop.index0 }}#try" data-ask>{{ q | reveal }}</a></li>{% endfor %}</ul>
 {% else %}
@@ -53,7 +57,7 @@
 {# --- one line of the conversation, and one of the Try box --- #}
 
 {% macro said_line(line) %}
-<div class="turn" id="m-{{ line.seq }}"{% if line.card and line.card.kind == "try" %} data-try-here{% endif %}>
+<div class="turn" id="m-{{ line.seq }}">
 {% if line.who == "person" %}<p class="mine"><span class="sr">You: </span>{{ line.text | reveal }}</p>
 {% elif line.card %}{{ card(line) }}
 {% else %}<div class="say"><span class="sr">Setup assistant: </span>{{ words(line.text) }}</div>{% endif %}
@@ -76,12 +80,13 @@
 
 {% macro send_button() %}<button type="submit" class="send" aria-label="Send"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>{% endmacro %}
 
-{# The Try box: the agent answers here, not the assistant, so it is a box of its own. #}
+{# The Try box: the agent answers here, not the assistant, so it is a box of its own, after the
+   conversation and never inside its live region. #}
 {% macro try_zone(asked, problem) %}
 <section class="tryzone" id="try" aria-labelledby="try-title" data-last="{{ tries.last_seq }}">
   <header><h2 id="try-title">Try {{ "your agent" if unnamed else agent.name | reveal }}</h2><p class="small muted">The agent itself answers here, from what you gave it. It changes nothing and posts nothing.</p></header>
-  <div id="tried">{% for line in tries.lines %}{{ tried_line(line) }}{% endfor %}</div>
-  <div id="try-state">{{ state_of(tries, "try", "#try-end") }}</div>
+  <div id="tried" role="log" aria-labelledby="try-title">{% for line in tries.lines %}{{ tried_line(line) }}{% endfor %}</div>
+  <div id="try-state" role="status">{{ state_of(tries, "try", "#try-end") }}</div>
   <div id="try-problem">{{ problem_box(problem) }}</div>
   <form class="composer" method="post" action="{{ talk_url }}/try" data-send="try">
     {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
@@ -95,7 +100,7 @@
 {# --- "Your agent": the draft as it is now, each part a way to where it is changed --- #}
 
 {% macro panel() %}
-{% set at = version_url if record.status != "published" else agent_url %}
+{% set at = (version_url if record.status != "published" else agent_url) ~ "?talk=yes" %}
 {% macro part(title, place) %}<h3><a class="go" href="{{ at }}{{ place if record.status != "published" }}">{{ title }}</a></h3>{% endmacro %}
 <div class="part-of">{{ part("What it is for", "#instructions") }}
   <p>{% if not unnamed %}<strong>{{ agent.name | reveal }}</strong>{% endif %}{% if agent.description %}{% if not unnamed %}. {% endif %}{{ agent.description | reveal }}{% elif unnamed %}<span class="muted">Not said yet.</span>{% endif %}</p></div>
@@ -115,11 +120,12 @@
   {% if not audience.dm_everyone and not audience.dm_user_groups and not audience.channels and not audience.any_unmapped_channel %}<li class="muted">Nobody yet.</li>{% endif %}
   </ul></div>
 <div class="foot">
-  <p class="small">{% if record.status == "draft" %}Nobody else can use this until an admin turns it on.{% elif record.status == "pending" %}Waiting for an admin to turn it on. <a href="{{ version_url }}">See what was sent</a>{% else %}This is what is on now. A change you ask for starts as a draft.{% endif %}</p>
-  <div class="actions"><a class="btn" href="{{ talk_url }}?try=#try">Try it</a><a class="btn quiet" href="{{ agent_url }}">Open its page</a></div>
+  <p class="small">{% if record.status == "draft" %}Nobody else can use this until an admin turns it on.{% elif record.status == "pending" %}Waiting for an admin to turn it on. <a href="{{ version_url }}?talk=yes">See what was sent</a>{% else %}This is what is on now. A change you ask for starts as a draft.{% endif %}</p>
+  <div class="actions"><a class="btn" href="{{ talk_url }}?try=#try">Try it</a><a class="btn quiet" href="{{ agent_url }}?talk=yes">Open its page</a></div>
   {% call confirm_step("Start this conversation again", talk_url ~ "/again", ctx.csrf, "Start again", look="quiet") %}This clears what you and the assistant wrote. Your agent stays as it is.{% endcall %}
 </div>
 {% endmacro %}
 
 {% macro title_words() %}{{ "Set up your agent" if unnamed else agent.name | reveal }}{% endmacro %}
-{% macro changed_words() %}{% if changed %}<p class="changed small">{{ changed | reveal }}. <a href="{{ version_url }}">See it as it is now</a></p>{% endif %}{% endmacro %}
+{% macro changed_words() %}{% if changed %}<p class="changed small">{{ changed | reveal }}. <a href="{{ version_url }}?talk=yes">See it as it is now</a></p>{% endif %}
+{% if to_set_up %}<p class="changed small">{{ "A Notion list you chose is" if to_set_up | length == 1 else to_set_up | length ~ " Notion lists you chose are" }} not added yet: the agent has to know which column is which. <a href="{{ version_url }}/pick?list={{ to_set_up | join(",") }}&amp;talk=yes">Answer that here</a></p>{% endif %}{% endmacro %}

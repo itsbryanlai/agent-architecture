@@ -11,6 +11,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `gateway/relay.py` | Signals conversation workflows with the events the gateway stored. At least once; one thread's messages are never delivered out of order | `core/test_content_refs.py` |
 | `gateway/notion_signature.py` | Checks Notion's webhook signature in constant time | `connectors/test_notion_webhook.py` |
 | `control_api.py` | The control-plane JSON API, a separate process from the gateway. Loopback only without sign-in; every request acts as one verified user | `console/test_control_api.py` |
+| `web_talk.py` | The console's pages for setting an agent up by conversation: welcome, the conversation with its Try box, and its cards. A card's button uses the page or `ControlPlane` method that does the work elsewhere, then tells the assistant; an admin turns on in one step exactly what the version's page showed | `console/test_web_talk.py` |
 | `web_ui.py`, `templates/` | Server-rendered console over the same `ControlPlane` methods. Decides nothing about roles; sets CSRF and CSP | `console/test_web_ui.py` |
 | `index_knowledge.py` | Command that starts indexing runs, schedules them nightly, or confirms a gone root | `knowledge/test_indexing.py`, `knowledge/test_revoked_grants.py` |
 | `retention.py` | Nightly purge of expired rows per tenant and the command that schedules it. Limits never fall below the longest a task can live | `core/test_retention_schedule.py`, `core/test_retention_workflow.py`, `pg/test_retention.py` |

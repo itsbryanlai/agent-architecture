@@ -109,6 +109,7 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
   var log = document.getElementById("log");
   var scroller = document.getElementById("scroller");
   var lost = document.getElementById("lost");
+  var refused = document.getElementById("refused");
   var say = document.getElementById("say");
   var last = Number(talk.dataset.last);
   var url = talk.dataset.url;
@@ -116,18 +117,64 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
   var timer = null;
   var misses = 0;
 
-  function toEnd() { scroller.scrollTop = scroller.scrollHeight; }
+  // The newest lines, and what follows them (the Try box) as far as those stay in view.
+  function toEnd() {
+    var most = scroller.scrollHeight - scroller.clientHeight;
+    var newest = Array.from(log.children).slice(-2)[0];
+    var place = document.getElementById("try-place");
+    if (newest && place.children.length) {
+      var top = newest.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      most = Math.min(most, scroller.scrollTop + top - 16);
+    }
+    scroller.scrollTop = most;
+  }
 
+  // The changed parts of the page. Fails with ``said`` when a page came that says why not,
+  // and without it when nothing came that the console wrote for this.
   function fetched(address, options) {
     options.headers = { "X-Fragment": "yes" };
     return fetch(address, options).then(function (response) {
-      return response.text();
-    }).then(function (text) {
-      var news = new DOMParser().parseFromString(text, "text/html").getElementById("news");
-      if (!news) { throw new Error("not a part of the page"); }
-      return news;
+      return response.text().then(function (text) {
+        var page = new DOMParser().parseFromString(text, "text/html");
+        var news = page.getElementById("news");
+        if (news) { return news; }
+        var why = page.querySelector("main .error");
+        var failed = new Error("not a part of the page");
+        if (why && response.status < 500) { failed.said = why.textContent; }
+        throw failed;
+      });
     });
   }
+
+  function missed(failed) {
+    refused.hidden = !failed.said;
+    if (failed.said) {
+      refused.querySelector("span").textContent = failed.said;
+      refused.querySelector("a").href = window.location.pathname;
+      lost.hidden = true;
+      working = false;
+      return;
+    }
+    misses += 1;
+  }
+
+  // What was typed waits in this tab while the person signs in or loads the page again.
+  var kept = "talk:" + talk.dataset.me + ":" + window.location.pathname;
+  document.addEventListener("click", function (event) {
+    if (!event.target.closest("[data-keep]")) { return; }
+    var question = document.getElementById("question");
+    try {
+      window.sessionStorage.setItem("talk:" + talk.dataset.me + ":" + window.location.pathname,
+        JSON.stringify([say.value, question ? question.value : ""]));
+    } catch (none) { /* the browser keeps nothing: the words are lost, as on any reload */ }
+  });
+  try {
+    var words = JSON.parse(window.sessionStorage.getItem(kept));
+    window.sessionStorage.removeItem(kept);
+    [say, document.getElementById("question")].forEach(function (box, i) {
+      if (words && box && !box.value) { box.value = words[i]; }
+    });
+  } catch (none) { /* nothing was kept */ }
 
   // The lines of a list by their IDs: a card that changed takes its own place again.
   function add(list, lines) {
@@ -137,11 +184,33 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
     });
   }
 
+  // Put a part in its place. What was open in it stays open, and focus stays where it was.
+  function put(place, part) {
+    var open = Array.from(place.querySelectorAll("details[open] > summary"), function (one) {
+      return one.textContent;
+    });
+    part.querySelectorAll("details > summary").forEach(function (one) {
+      if (open.includes(one.textContent)) { one.parentNode.open = true; }
+    });
+    if (place.innerHTML === part.innerHTML) { return; }
+    var able = "a, button, summary";
+    var at = Array.from(place.querySelectorAll(able)).indexOf(document.activeElement);
+    var name = at < 0 ? "" : document.activeElement.textContent;
+    place.replaceChildren.apply(place, Array.from(part.childNodes));
+    var again = Array.from(place.querySelectorAll(able)).filter(function (one) {
+      return one.textContent === name;
+    })[0];
+    if (at >= 0 && again) { again.focus(); }
+  }
+
   function show(news, mine) {
     var near = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120;
+    lost.hidden = true;
+    refused.hidden = true;
+    if (news.dataset.ended) { working = false; }
     news.querySelectorAll("[data-part]").forEach(function (part) {
       var place = document.getElementById(part.dataset.part);
-      if (place) { place.replaceChildren.apply(place, Array.from(part.childNodes)); }
+      if (place) { put(place, part); }
     });
     if (!news.dataset.url) { return; }
     if (!url) {
@@ -150,22 +219,26 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
       history.replaceState(null, "", url);
     }
     var lines = news.querySelector("[data-lines]");
+    var answered = false;
     var hello = document.getElementById("hello");
     if (hello && lines && lines.children.length) { hello.remove(); }
     if (lines) {
-      var here = Array.from(lines.querySelectorAll("[data-try-here]")).pop();
       add(log, lines);
-      var zone = news.querySelector("[data-zone] > *") || document.getElementById("try");
-      if (zone && here) { here.after(zone); } else if (zone && !zone.isConnected) { log.append(zone); }
+      var zone = news.querySelector("[data-zone] > *");
+      if (zone && !document.getElementById("try")) { document.getElementById("try-place").append(zone); }
       var tried = news.querySelector("[data-tried-lines]");
+      answered = Boolean(tried && tried.children.length);
       if (tried && document.getElementById("tried")) { add(document.getElementById("tried"), tried); }
     }
     last = Math.max(last, Number(news.dataset.last));
     var box = document.getElementById("try");
     if (box) { box.dataset.last = Math.max(Number(box.dataset.last), Number(news.dataset.tried)); }
     working = news.dataset.working === "yes";
-    if (mine === "talk" || (near && lines && mine !== "try")) { toEnd(); }
-    if (mine === "try" && box) { document.getElementById("try-end").scrollIntoView({ block: "nearest" }); }
+    if (box && (mine === "try" || (answered && near))) {
+      document.getElementById("try-end").scrollIntoView({ block: "nearest" });
+    } else if (mine === "talk" || (near && lines && !(box && box.contains(document.activeElement)))) {
+      toEnd();
+    }
   }
 
   function have() {
@@ -173,31 +246,29 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
     return box ? { after: last, tried: box.dataset.last } : { after: last };
   }
 
+  // Each second while an answer is being written; less often, up to each half minute, while
+  // the console does not answer.
   function look() {
     clearTimeout(timer);
     if (!working || !url || document.hidden) { return; }
+    var wait = misses < 5 ? 1000 : Math.min(30000, 1000 * Math.pow(2, misses - 4));
     timer = setTimeout(function () {
       fetched(url + "/messages?" + new URLSearchParams(have()), {}).then(function (news) {
         misses = 0;
         show(news, "");
-        look();
-      }).catch(function () {
-        misses += 1;
-        if (misses < 5) { look(); } else { lost.hidden = false; }
-      });
-    }, 1000);
+      }).catch(function (failed) {
+        missed(failed);
+        if (misses >= 5) { lost.hidden = false; }
+      }).then(look);
+    }, wait);
   }
   document.addEventListener("visibilitychange", look);
 
-  // The token makes a repeat of the same words one message, so other words need another.
-  function token(form, text) {
-    var field = form.elements.request_id;
-    if (form.dataset.sent !== undefined && form.dataset.sent !== text) {
-      field.value = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (byte) {
-        return byte.toString(16).padStart(2, "0");
-      }).join("");
-    }
-    form.dataset.sent = text;
+  // What is sent again from the same form is one message, so the next one needs its own token.
+  function next(form) {
+    form.elements.request_id.value = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+      return byte.toString(16).padStart(2, "0");
+    }).join("");
   }
 
   document.addEventListener("submit", function (event) {
@@ -210,25 +281,30 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
     var box = form.querySelector("textarea");
     var text = box ? box.value : "";
     if (box && !text.trim()) { return; }
-    if (box) { token(form, text); }
     var fields = new URLSearchParams(new FormData(form));
     if (pressed) { fields.set("do", by.value); }
     Object.entries(have()).forEach(function (pair) { fields.set(pair[0], pair[1]); });
     form.dataset.busy = "yes";
     lost.hidden = true;
+    refused.hidden = true;
     fetched(form.action, { method: "POST", body: fields }).then(function (news) {
+      misses = 0;
       show(news, form.dataset.send || "talk");
       if (box && !news.dataset.refused) {
         // Words added while this was on its way stay.
         if (box.value === text) { box.value = ""; }
-        form.dataset.sent = "";
+        next(form);
       }
       if (!box && document.activeElement === document.body) { say.focus(); }
-      misses = 0;
-      look();
-    }).catch(function () {
+    }).catch(function (failed) {
+      missed(failed);
+      if (failed.said) { return; }
       lost.hidden = false;
-    }).then(function () { delete form.dataset.busy; });
+      working = Boolean(url); // it may have arrived: look until the console answers
+    }).then(function () {
+      delete form.dataset.busy;
+      look();
+    });
   });
 
   // Enter sends and Shift+Enter starts a line; on a phone Enter starts a line.

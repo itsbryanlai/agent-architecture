@@ -650,7 +650,7 @@ def as_it_is(block: dict) -> None:
 
 PICKED = [PickedObject(ROOT_A, "page"), PickedObject(DB_ID, "database")]
 NOT_CHOSEN = "that you have not chosen from your own Notion: .* Choosing from Notion is not set up"
-ONLY_ADMINS = "that no admin has approved: .* press 'Submit for approval'"
+ONLY_ADMINS = "that no admin has approved: .* ask an admin with the button you get"
 
 
 @pytest.mark.parametrize("flag", [False, True])
@@ -717,7 +717,7 @@ async def test_a_try_reads_only_what_an_admin_approved_or_the_person_may_see(
     [
         (OWNER, "pending", "Version 1 is waiting for an admin. You can try it when an admin has"),
         (ADMIN2, "draft", "Open version 1 on the agent's page, press 'Choose from Notion', then"),
-        (ADMIN2, "pending", "Publish it, or open version 1 on the agent's page, press 'Withdraw'"),
+        (ADMIN2, "pending", "Turn it on, or open version 1 on the agent's page, press 'Withdraw'"),
     ],
 )
 async def test_who_may_not_try_is_told_what_they_can_do_now(

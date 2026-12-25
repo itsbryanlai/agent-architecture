@@ -97,7 +97,11 @@ In the console, open **People**, search for them by name, tick them, choose **Cr
 
 ### 7. Create the agent
 
-1. Open **Agents** and click **New agent**. Enter a short name such as `it-helper`: lowercase, with dashes. It can't be changed later.
+Open **Agents** and click **New agent**. Say what the agent should do; the setup assistant asks for the rest and shows a button for each step: connecting Notion or Google Drive, choosing what it reads, trying it, and turning it on. As an admin you then check everything on one page and press **Turn on**, and you can go on to step 8.
+
+Or write it yourself. The rest of this step is for that: choose **Write the definition yourself** on that page. Where setup by conversation is turned off or paused, **New agent** opens this form at once.
+
+1. Enter a short name such as `it-helper`: lowercase, with dashes. It can't be changed later.
 2. Fill in the definition. This is a working example for an agent that only answers:
 
    ```yaml

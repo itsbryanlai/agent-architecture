@@ -1,25 +1,31 @@
 """The console's pages for setting an agent up by conversation, over the real functions behind
 them. Fakes only: a scripted model, FakeNotionAPI, FakeGoogleAccounts and a mocked sign-in."""
 
+import html
 import re
 import secrets
+from datetime import UTC, datetime
+from decimal import Decimal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
 
 from agentos import ids
-from agentos.config import parse_agents_config
-from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
+from agentos.config import SETUP_ID, parse_agents_config
+from agentos.connectors.google_iam import MIME_SHEET, DriveItem, FakeGoogleAccounts
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.grant_picks import PickedObject
 from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.store import PageSync
+from agentos.models import LLMResponse
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
+from agentos.slack_client import FakeSlack
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import TENANT, two_tenant_dicts
 from tests.helpers.agents import edit_now, helper_block, make_published
+from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
     OTHER,
@@ -27,6 +33,7 @@ from tests.helpers.console_harness import (
     ROOT,
     ConsoleHarness,
     csrf_token,
+    fake_slack_for,
     forwarded_to,
     post,
     request_id_in,
@@ -41,7 +48,8 @@ NOTION_ENV = two_tenant_dicts()[0]["secrets"]["notion_token_env"]
 UI = f"/ui/{TENANT}"
 AGENT = f"{UI}/agents/it-helper"
 TALK = f"{AGENT}/talk"
-PAGE, FOLDER = "aa" * 16, "drive-folder-0001"
+PAGE, LIST = "aa" * 16, "bb" * 16
+FOLDER, SHEET = "drive-folder-0001", "drive-sheet-00001"
 EVIL = "<img src=x onerror=alert(1)><a href='https://evil.example'>here</a>"
 
 
@@ -56,7 +64,8 @@ def notion_sign_in() -> Picker:
             return httpx.Response(200, json={"object": "user", "id": "b1", "type": "bot"})
         title = {"title": {"type": "title", "title": [{"plain_text": "Handbook"}]}}
         page = {"object": "page", "id": PAGE, "properties": title}
-        return httpx.Response(200, json={"results": [page], "has_more": False})
+        listed = {"object": "database", "id": LIST, "title": [{"plain_text": "Requests"}]}
+        return httpx.Response(200, json={"results": [page, listed], "has_more": False})
 
     config = PickerConfig("made-up-client", "made-up-secret")
     return Picker(config, HttpNotionOAuth(config, httpx.MockTransport(handler)))
@@ -66,7 +75,7 @@ def notion_sign_in() -> Picker:
 async def t():
     keys = RefreshableKeyStore({(TENANT, 1): secrets.token_bytes(32)})
     await keys.refresh()
-    google = FakeGoogleAccounts()
+    google, slack = FakeGoogleAccounts(), FakeSlack()
     acme, globex = two_tenant_dicts()
     acme["admins"] = globex["admins"] = [ROOT]
     console = ConsoleHarness(
@@ -75,11 +84,12 @@ async def t():
         credentials=TenantCredentials(InMemoryCredentialStore(), keys),
         drive=InMemoryDriveConnectionStore(),
         google=google,
+        slack_for=fake_slack_for(slack),
     )
     console.notion.add_free_page(PAGE, "Handbook")
     await console.seed_members()
     harness = await talk_harness(keys, console)
-    harness.google = google
+    harness.google, harness.slack, harness.keys = google, slack, keys
     return harness
 
 
@@ -105,24 +115,114 @@ def log_in(page: str) -> str:
 # --- the conversation ----------------------------------------------------------------
 
 
-async def test_a_first_message_posted_twice_makes_one_agent_and_the_script_is_not_needed(t):
-    """Fails if opening the page makes an agent, a double post makes two agents or messages, or
-    the answer does not show after a plain reload."""
+async def begin(c, *texts):
+    """Send these as the first message, one after the other, from one opened page."""
+    new = await c.get(f"{UI}/agents/new")
+    form = {"request_id": request_id_in(new.text, f"{UI}/agents/new")}
+    token = await csrf_token(c)
+    return [await post(c, f"{UI}/agents/new", token, text=text, **form) for text in texts]
+
+
+async def test_opening_the_page_for_a_new_agent_makes_none(t):
+    """Fails if a person who only looks at the page leaves an agent behind."""
     c = await t.console.signed_in(OWNER)
     async with using(c):
-        new = await c.get(f"{UI}/agents/new")
-        assert await t.console.agents.list_agents(TENANT) == []
-        form = {"text": "an IT helper", "request_id": request_id_in(new.text, f"{UI}/agents/new")}
-        token = await csrf_token(c)
-        first, second = [await post(c, f"{UI}/agents/new", token, **form) for _ in range(2)]
-        await t.answer(says("What should it know?"))
+        assert (await c.get(f"{UI}/agents/new")).status_code == 200
+
+    assert await t.console.agents.list_agents(TENANT) == []
+
+
+async def test_a_first_message_posted_twice_makes_one_agent_with_one_message(t):
+    """Fails if a double post makes two agents or messages."""
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        first, second = await begin(c, "an IT helper", "an IT helper")
         page = await c.get(first.headers["location"])
-        unfinished = await c.get(f"{UI}/agents/new")
 
     assert first.headers["location"] == second.headers["location"]
-    [made] = await t.console.agents.list_agents(TENANT)
-    assert log_in(page.text) == ("You: an IT helper Setup assistant: What should it know?")
-    assert f"{UI}/agents/{made.agent_id}/talk" in unfinished.text
+    assert len(await t.console.agents.list_agents(TENANT)) == 1
+    assert log_in(page.text) == "You: an IT helper"
+
+
+async def test_the_answer_to_a_first_message_shows_without_the_script(t):
+    """Fails if a plain reload does not show the answer."""
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        [sent] = await begin(c, "an IT helper")
+        await t.answer(says("What should it know?"))
+        page = await c.get(sent.headers["location"])
+
+    assert log_in(page.text) == "You: an IT helper Setup assistant: What should it know?"
+
+
+async def test_the_page_for_a_new_agent_leads_to_an_unfinished_conversation(t):
+    """Fails if a person who left a setup half done has to look for it."""
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        [sent] = await begin(c, "an IT helper")
+        await t.answer(says("What should it know?"))
+        new = await c.get(f"{UI}/agents/new")
+
+    assert sent.headers["location"].partition("#")[0] in new.text
+
+
+async def test_a_first_message_changed_after_its_answer_was_lost_makes_no_second_agent(t):
+    """Fails if other words sent from the same page begin another agent, or are lost."""
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        sent, changed = await begin(c, "an IT helper", "an IT helper for Oslo")
+
+    assert len(await t.console.agents.list_agents(TENANT)) == 1
+    assert log_in(changed.text) == "You: an IT helper"
+    talk = sent.headers["location"].partition("#")[0]
+    assert f'action="{talk}"' in changed.text
+    assert re.search(r'<textarea id="say"[^>]*>an IT helper for Oslo</textarea>', changed.text)
+
+
+async def test_try_again_answers_the_message_that_failed(t):
+    """Fails if the person has to write again what was not answered."""
+    await draft(t)
+    await t.chat.send(TENANT, OWNER, "my message", "r1", "it-helper")
+    await t.fail()
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        await submit(c, TALK, f"{TALK}/resend")
+        await t.answer(says("Here it is."))
+        shown = log_in((await c.get(TALK)).text)
+
+    assert shown == "You: my message Setup assistant: Here it is."
+
+
+async def test_start_again_clears_the_words_and_keeps_the_agent(t):
+    """Fails if the old conversation stays, or its agent goes with it."""
+    await draft(t)
+    await said_and_answered(t, OWNER, uses("set_basics", name="Desk helper"), says("Noted."))
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        await submit(c, TALK, f"{TALK}/again")
+        page = (await c.get(TALK)).text
+
+    assert "message 0" not in page and "Noted." not in page
+    record = await t.console.agents.get_version(TENANT, "it-helper", 1)
+    assert record.definition["name"] == "Desk helper"
+
+
+async def test_a_session_that_ended_says_so_and_signing_in_comes_back_here(t):
+    """Fails if the script is sent on to Slack, or the sign-in ends on another page than the
+    conversation, or on one of another site."""
+    await draft(t)
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        c.cookies.clear()
+        ended = await c.get(f"{TALK}/messages?after=0", headers={"X-Fragment": "yes"})
+        way_back = html.unescape(re.search(r'<a href="(/login[^"]*)"', ended.text)[1])
+        back = await t.console.sign_in_as(c, OWNER, begin=way_back)
+        astray = await t.console.sign_in_as(c, OWNER, begin="/login?next=//evil.example/ui/x")
+
+    assert ended.status_code == 401 and "set-cookie" not in ended.headers
+    assert 'data-ended="yes"' in ended.text and "You were signed out" in ended.text
+    assert back.headers["location"] == TALK
+    assert astray.headers["location"] == f"{UI}/agents"
 
 
 @pytest.mark.parametrize(
@@ -200,18 +300,22 @@ async def test_the_page_says_that_someone_else_changed_the_agent(t):
 
 
 async def test_hostile_text_is_shown_as_text(t):
-    """Fails if what a person, the assistant or the agent's name says becomes markup or a link."""
+    """Fails if what a person, the assistant or the agent's name says becomes markup or a link,
+    or a suggested question hides a character in the box it is put in."""
     await draft(t)
     await t.chat.send(TENANT, OWNER, f"mine {EVIL}", "r1", "it-helper")
     await t.answer(
         uses("set_basics", name=EVIL[:60]),
-        uses("suggest_questions", "c2", questions=[f"ask {EVIL}"]),
+        uses("suggest_questions", "c2", questions=[f"ask {EVIL}", "hid\u200bden"]),
         says(f"theirs {EVIL}\n\n- item {EVIL}"),
     )
     c = await t.console.signed_in(OWNER)
     async with using(c):
         shown = [await c.get(TALK), await c.get(f"{TALK}/messages?after=0")]
+        link = re.findall(r'<a class="btn" href="([^"]+)" data-ask', shown[0].text)[1]
+        filled = (await c.get(link)).text
 
+    assert re.search(r'<textarea id="question"[^>]*>hid\[U\+200B\]den</textarea>', filled)
     for page in shown:
         assert "<img" not in page.text and not re.search(r"<a[^>]*evil", page.text)
         for who in ("mine", "theirs", "item", "ask"):
@@ -279,13 +383,25 @@ async def ask_an_admin(t, c, page):
     return await press(c, page, "open")
 
 
-async def turn_on(t, c, page):
-    review = (await press(c, page, "open")).headers["location"]
-    text = (await c.get(review)).text
-    form = re.search(rf'<form[^>]*action="{AGENT}/versions/1/publish".*?</form>', text, re.DOTALL)
+async def agree(c, review: str, action: str = "turn-on"):
+    """Tick what the version's page asks for, and press its button."""
+    text, action = (await c.get(review)).text, f"{AGENT}/versions/1/{action}"
+    form = re.search(rf'<form[^>]*action="{action}".*?</form>', text, re.DOTALL)
     boxes = re.findall(r'<input type="checkbox" name="(\w+)" value="([^"]*)"', form[0])
     ticks = {name: [v for n, v in boxes if n == name] for name, _ in boxes}
-    return await submit(c, review, f"{AGENT}/versions/1/publish", **ticks)
+    return await submit(c, review, action, **ticks)
+
+
+async def turn_on(t, c, page):
+    return await agree(c, (await press(c, page, "open")).headers["location"])
+
+
+async def choose_a_tab(t, c, page):
+    picker = (await press(c, page, "open")).headers["location"]
+    tabs = await submit(c, picker, f"{AGENT}/versions/1/drive/pick/choose", pick=SHEET)
+    assert "Back to the conversation" in (await c.get(tabs.headers["location"])).text
+    step = f"{AGENT}/versions/1/drive/pick/tabs"
+    return await submit(c, tabs.headers["location"], step, tab_0="0")
 
 
 NOTION_PAGES = uses("offer_picker", what="pages")
@@ -295,6 +411,7 @@ CARDS = {
     "connect Drive": (ADMIN2, uses("offer_connect"), connect_drive, "Connected: Google Drive"),
     "pages": (OWNER, NOTION_PAGES, choose_pages, "Chosen: Handbook"),
     "files": (OWNER, FILES, choose_files, "Chosen: Team folder"),
+    "sheet": (OWNER, FILES, choose_a_tab, "Chosen: Roster"),
     "shared": (OWNER, FILES, say_it_is_shared, "Shared"),
     "list": (
         OWNER,
@@ -318,7 +435,7 @@ async def reached(t, case: str) -> object:
         return await plane.drive_connection_state(TENANT, ROOT)
     if case == "pages":
         return [g.name for g in grants.notion_pages]
-    if case == "files":
+    if case in ("files", "sheet"):
         return [g.name for g in grants.drive]
     if case == "list":
         return [g.name for g in grants.notion_databases]
@@ -332,6 +449,7 @@ async def reached(t, case: str) -> object:
         ("connect Drive", (True, True)),
         ("pages", ["Handbook"]),
         ("files", ["Team folder"]),
+        ("sheet", ["Roster"]),
         ("shared", "draft"),
         ("list", ["IT requests"]),
         ("ask", "pending"),
@@ -344,12 +462,18 @@ async def test_a_cards_button_does_its_work_and_comes_back(t, monkeypatch, case,
     member, offer, use, says_done = CARDS[case]
     if case in ("pages", "list"):
         monkeypatch.setenv(NOTION_ENV, "made-up")  # the organisation's Notion is connected
-    if case in ("files", "shared"):
+    if case in ("files", "sheet", "shared"):
         await t.console.plane.connect_drive(TENANT, ROOT)
     if case == "files":
         t.google.shared[drive_account_email(t.google)] = [
             DriveItem(FOLDER, "Team folder", "https://drive.example/f", "folder")
         ]
+    if case == "sheet":
+        t.google.shared[drive_account_email(t.google)] = [
+            DriveItem(SHEET, "Roster", "https://drive.example/s", "sheet")
+        ]
+        t.google.add_drive_file(SHEET, "Roster", MIME_SHEET, FOLDER, [])
+        t.google.add_sheet_tab(SHEET, "Staff", ["name"])
     await draft(t, member)
     await said_and_answered(t, member, offer, says("Here."))
     c = await t.console.signed_in(member)
@@ -381,6 +505,109 @@ async def test_not_now_is_told_to_the_assistant_and_does_nothing_else(t, monkeyp
     assert len(t.started) == 2
 
 
+async def test_a_chosen_list_that_is_not_added_yet_says_so_until_it_is(t, monkeypatch):
+    """Fails if a list with open questions is recorded as chosen like one the agent uses, or the
+    person cannot answer them and come back when the assistant does not go on."""
+    monkeypatch.setenv(NOTION_ENV, "made-up")
+    people = {"Ana": {"id": "a", "type": "people"}, "Bo": {"id": "b", "type": "people"}}
+    texts = {"Agent request ID": {"id": "r", "type": "rich_text"}}
+    title = {"Task": {"id": "title", "type": "title"}}
+    status = {"Status": {"id": "s", "type": "status", "options": ["New", "Done"]}}
+    status["Status"]["complete"] = ["Done"]
+    t.console.notion.add_database(LIST)
+    t.console.notion.set_database_info(LIST, "Requests")
+    t.console.notion.set_schema(LIST, title | status | people | texts)
+    await draft(t)
+    await said_and_answered(t, OWNER, uses("offer_picker", what="list"), says("Here."))
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        back = await through_notion(c, (await c.get(TALK)).text)
+        choose = f"{AGENT}/versions/1/pick/choose"
+        await submit(c, back.headers["location"], choose, pick_1="yes")
+        page = (await c.get(TALK)).text
+        assert "To set up next: Requests" in log_in(page)
+        link = html.unescape(re.search(r'<a href="([^"]*)">Answer that here</a>', page)[1])
+        step = f"{AGENT}/versions/1/pick/list"
+        answers = {"role_requested_by": "=Ana", "role_assignee": "=Bo"}
+        done = await submit(c, link, step, **answers)
+        after = (await c.get(TALK)).text
+
+    assert done.headers["location"] == f"{TALK}#end"
+    assert await reached(t, "list") == ["Requests"]
+    assert "not added yet" not in after
+
+
+async def test_a_card_is_not_closed_by_a_step_it_was_not_for(t, monkeypatch):
+    """Fails if a page opened with another card's reference marks that card as done."""
+    monkeypatch.setenv(NOTION_ENV, "made-up")
+    await draft(t, ADMIN2)
+    await said_and_answered(t, ADMIN2, NOTION_PAGES, says("Here."))
+    c = await t.console.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(TALK)).text
+        ref = re.search(r'name="card" value="([^"]+)"', page)[1]
+        done = await agree(c, f"{AGENT}/versions/1?card={ref}")
+        after = (await c.get(TALK)).text
+
+    assert done.headers["location"] == f"{TALK}#end"
+    assert await reached(t, "turn on") == "published"
+    assert f'action="{TALK}/card"' in after
+
+
+async def test_a_card_without_words_after_it_gets_no_apology(t, monkeypatch):
+    """Fails if a turn that only showed a card says that it has no answer."""
+    monkeypatch.setenv(NOTION_ENV, "made-up")
+    await draft(t)
+    nothing = LLMResponse(text=None, tool_calls=[], stop_reason="end_turn")
+    await said_and_answered(t, OWNER, NOTION_PAGES, nothing)
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(TALK)).text
+
+    assert "Choose pages" in log_in(page)
+    assert "Sorry" not in page
+
+
+async def test_an_admins_button_changes_nothing_until_they_turn_it_on(t):
+    """Fails if opening the review already sends the draft, or other admins are asked about
+    what this admin decides."""
+    await draft(t, ADMIN2)
+    await said_and_answered(t, ADMIN2, uses("offer_turn_on"), says("Here."))
+    c = await t.console.signed_in(ADMIN2)
+    async with using(c):
+        review = (await press(c, (await c.get(TALK)).text, "open")).headers["location"]
+        assert await reached(t, "turn on") == "draft"
+        await agree(c, review)
+
+    assert await reached(t, "turn on") == "published"
+    await t.console.plane.review_notices.drain()
+    assert t.slack.posts() == []
+
+
+@pytest.mark.parametrize(("case", "status"), [("nothing ticked", 409), ("the store fails", 503)])
+async def test_a_turn_on_that_fails_says_so_and_leaves_the_draft(t, monkeypatch, case, status):
+    """Fails if a draft that was sent and not published is left waiting, or the person is not
+    told that it is not on."""
+
+    async def fails(*args, **kwargs):
+        raise RuntimeError("the database went away")
+
+    await draft(t, ADMIN2)
+    c = await t.console.signed_in(ADMIN2)
+    async with using(c):
+        review, action = f"{AGENT}/versions/1?talk=yes", f"{AGENT}/versions/1/turn-on"
+        if case == "nothing ticked":
+            failed = await submit(c, review, action)
+        else:
+            monkeypatch.setattr(t.console.agents, "publish", fails)
+            failed = await agree(c, review)
+
+    assert failed.status_code == status
+    assert "It is not on yet." in words_in(failed.text)
+    assert f'action="{action}"' in failed.text
+    assert await reached(t, "turn on") == "draft"
+
+
 async def test_an_old_turn_on_button_sends_nothing(t):
     """Fails if a draft that changed after the card was shown is sent for approval unseen."""
     await draft(t)
@@ -398,6 +625,22 @@ async def test_an_old_turn_on_button_sends_nothing(t):
 # --- the Try box -----------------------------------------------------------------------
 
 
+async def index_page(t, title: str, address: str) -> None:
+    """What the agent finds when it is asked about the VPN."""
+    text, embedder = "The VPN is a private network.", FakeEmbedder()
+    [vector] = await embedder.embed([text])
+    await t.console.knowledge.replace_page(
+        TENANT,
+        ids.knowledge_scope(PAGE),
+        PAGE,
+        title,
+        address,
+        "hash",
+        [(text, vector)],
+        PageSync(embed_model=embedder.model),
+    )
+
+
 async def test_a_question_to_the_draft_is_answered_in_its_box_with_sources(t):
     """Fails if a suggested question is sent by itself, the agent's answer lands among the
     assistant's words, or its source is not named."""
@@ -405,18 +648,7 @@ async def test_a_question_to_the_draft_is_answered_in_its_box_with_sources(t):
     await t.console.plane.record_grant_picks(
         TENANT, ADMIN2, "it-helper", 1, [PickedObject(PAGE, "page")]
     )
-    text, embedder = "The VPN is a private network.", FakeEmbedder()
-    [vector] = await embedder.embed([text])
-    await t.console.knowledge.replace_page(
-        TENANT,
-        ids.knowledge_scope(PAGE),
-        PAGE,
-        "VPN guide",
-        "https://notion.example/vpn",
-        "hash",
-        [(text, vector)],
-        PageSync(embed_model=embedder.model),
-    )
+    await index_page(t, "VPN guide", "https://notion.example/vpn")
     await said_and_answered(
         t, ADMIN2, uses("suggest_questions", questions=["What is the VPN?"]), says("Try it.")
     )
@@ -444,6 +676,26 @@ async def test_a_question_to_the_draft_is_answered_in_its_box_with_sources(t):
     assert re.search(r'<a href="https://notion.example/vpn"[^>]*>VPN guide</a>', box)
 
 
+@pytest.mark.parametrize("address", ["javascript:alert(1)", "https://[not-an-address"])
+async def test_a_source_is_named_without_a_link_that_is_no_web_page(t, address):
+    """Fails if a document's title becomes markup, or its address a link that runs something or
+    breaks the page."""
+    await draft(t, ADMIN2, [{"id": PAGE, "name": "Handbook"}])
+    await t.console.plane.record_grant_picks(
+        TENANT, ADMIN2, "it-helper", 1, [PickedObject(PAGE, "page")]
+    )
+    await index_page(t, EVIL, address)
+    await t.chat.ask_draft(TENANT, ADMIN2, "it-helper", "What is the VPN?", "t1")
+    await t.answer(uses("search_knowledge", "s1", query="VPN"), says("A private network [1]."))
+    c = await t.console.signed_in(ADMIN2)
+    async with using(c):
+        page = (await c.get(TALK)).text
+
+    sources = re.search(r'<p class="sources small">.*?</p>', page, re.DOTALL)[0]
+    assert words_in(sources) == f"From {EVIL}"
+    assert "<a" not in sources and "<img" not in sources
+
+
 async def test_a_person_who_may_not_try_is_told_what_to_do(t):
     """Fails if a refused try loses the question or does not say how to go on."""
     await t.console.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
@@ -454,7 +706,7 @@ async def test_a_person_who_may_not_try_is_told_what_to_do(t):
         )
 
     box = re.search(r'<section class="tryzone".*?</section>', refused.text, re.DOTALL)[0]
-    assert "You can try it when an admin has published it." in words_in(box)
+    assert "You can try it when an admin has turned it on." in words_in(box)
     assert re.search(r'<textarea id="question"[^>]*>hello agent</textarea>', box)
     assert t.started == []
 
@@ -471,3 +723,33 @@ async def test_the_first_admin_lands_on_the_welcome_page_until_there_is_an_agent
             await make_published(t.console.agents, "it-helper", helper_block())
 
     assert landed == [f"{UI}/welcome", f"{UI}/agents"]
+
+
+@pytest.mark.parametrize("why", ["turned off", "paused"])
+async def test_without_setup_to_offer_the_console_leads_to_the_ordinary_pages(t, why):
+    """Fails if a person is led to a conversation that cannot begin."""
+    if why == "turned off":
+        await talk_harness(t.keys, t.console, Decimal(0))
+    else:
+        now = datetime(2026, 11, 14, 11, 0, tzinfo=UTC)
+        await t.console.usage.record(usage_row("spent", SETUP_ID, cost="5", at=now))
+    async with t.console.client() as c:
+        landed = await t.console.sign_in_as(c, ROOT)
+        led = [await c.get(f"{UI}/{page}") for page in ("agents/new", "welcome")]
+        agents = (await c.get(f"{UI}/agents")).text
+
+    assert landed.headers["location"] == f"{UI}/agents"
+    assert [r.headers["location"] for r in led] == [f"{UI}/new-agent", f"{UI}/agents"]
+    assert f'href="{UI}/new-agent"' in agents and "agents/new" not in agents
+
+
+async def test_a_deployment_without_setup_publishes_on_the_ordinary_page(t):
+    """Fails if a card's reference left in an address breaks a console that has no setup."""
+    await draft(t, ADMIN2)
+    await t.console.plane.submit_version(TENANT, ADMIN2, "it-helper", 1)
+    t.console.app.state.deps.setup = None
+    c = await t.console.signed_in(ADMIN2)
+    async with using(c):
+        done = await agree(c, f"{AGENT}/versions/1?card=20261114120000.1", "publish")
+
+    assert done.headers["location"] == f"{AGENT}/versions/1?done=published"

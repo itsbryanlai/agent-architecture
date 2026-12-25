@@ -91,9 +91,16 @@ class ReviewNotices:
         )
         self._start(record, people, text)
 
-    def installed(self, tenant_id: str, installer: str, slack: SlackPoster) -> None:
-        """Tell the person who installed the app where to begin. ``slack`` is a client on the
-        token that install brought: the tenant's stored one may not be readable yet."""
+    def installed(
+        self,
+        tenant_id: str,
+        installer: str,
+        slack: SlackPoster,
+        offered: Callable[[], Awaitable[bool]],
+    ) -> None:
+        """Tell the person who installed the app where to begin, when setup by conversation is
+        ``offered`` to them. ``slack`` is a client on the token that install brought: the
+        tenant's stored one may not be readable yet."""
         if self._console_url is None:
             return
         url = f"{self._console_url}/ui/{quote(tenant_id, safe='')}/welcome"
@@ -102,6 +109,8 @@ class ReviewNotices:
             try:
                 async with asyncio.timeout(self._person_seconds) as limit:
                     on_rate_limit_wait.set(lambda s: limit.reschedule(limit.when() + s))
+                    if not await offered():
+                        return
                     channel = await slack.open_dm(installer)
                     await slack.post_message(
                         channel, f"Slack is connected. <{url}|Set up your first agent>"

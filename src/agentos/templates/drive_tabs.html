@@ -4,10 +4,11 @@
 {% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
 {% block title %}Choose the tab to add rows to{% endblock %}
 {% block body %}
-{{ crumb(ctx, base, version_url, agent_id, version, "Choose the tab") }}
+{% if carried %}<p class="crumb"><a href="{{ talk_url }}#end">Back to the conversation</a></p>
+{% else %}{{ crumb(ctx, base, version_url, agent_id, version, "Choose the tab") }}{% endif %}
 <div class="head"><h1>Choose the tab to add rows to</h1><p>Pick the one tab of each Sheet this agent may add a row to. Its columns are read when the version is submitted, and an admin approves them before the agent writes.</p></div>
 <form method="post" action="{{ version_url }}/drive/pick/tabs" class="card">
-  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256} | merge({"card": card, "picked": picked} if card else {})) }}
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256} | merge(carried) | merge({"picked": picked} if picked else {})) }}
   {% for s in sheets %}
   <input type="hidden" name="sheet_id_{{ loop.index0 }}" value="{{ s.item.id }}">
   <div class="field"><label for="tab_{{ loop.index0 }}">Tab in {{ s.item.name }}</label>

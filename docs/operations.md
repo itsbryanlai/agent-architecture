@@ -1209,7 +1209,10 @@ turns have their own task queue (`agentos-setup`), polled by the same worker pro
 activities at a time.
 
 Two settings limit what setup may cost in a calendar month (UTC), in US dollars. They are read
-whether or not the organisation has a budget, and `0` turns setup by conversation off:
+whether or not the organisation has a budget, and `0` turns setup by conversation off. While it is
+off, or paused at a limit, the console is as it is without it: sign-in leads to **Agents**, **New
+agent** opens the form, and a new installer gets no message about it. A conversation already begun
+still opens and says why it is paused:
 
 | Variable | Default | Limit |
 |---|---|---|
@@ -1233,7 +1236,9 @@ be submitted, or its test cases run, with Notion pages or lists nobody picked.
 
 The logs name the tenant, the agent, the turn's workflow and the tool, never what was written:
 `setup turn failed` (the workflow's error type), `setup turn did not start` (Temporal was not
-reached; the page offers to try again) and `setup paused` (which limit).
+reached; the page offers to try again), `setup paused` (which limit), `turn on failed` (an admin's
+**Turn on** met an unexpected error; the person is told that the agent is not on) and `not a draft
+again` (after that, the version still waits for approval; its page still turns it on).
 
 ## Slack directory
 

@@ -39,7 +39,7 @@ from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
 from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
-from agentos.models import READ_KIND, Citation, ToolCall, TurnContext, Usage
+from agentos.models import NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
 from agentos.setup_assistant import (
     LAST_STEP,
     SETUP_TOOLS,
@@ -267,6 +267,10 @@ class SetupActivities:
             [tool.definition() for tool in SETUP_TOOLS.values()],
             last,
         )
+        if content == [{"type": "text", "text": NO_ANSWER}] and any(
+            m.body.get("card") for m in self._this_turn(said)
+        ):
+            content = []  # the card it showed is the answer
         return {"content": content, "base": record.base_sha256}
 
     async def _ask_draft(

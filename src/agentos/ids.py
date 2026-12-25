@@ -365,9 +365,10 @@ def setup_turn_workflow_id(
     return f"{tenant}:setup:{agent_id}:{member}:{thread}:{started}:{turn_no}"
 
 
-def setup_request_key(request_id: str) -> str:
-    """The message one POST stored."""
-    return f"request:{request_id}"
+def setup_request_key(request_id: str, text: str) -> str:
+    """The message one POST stored. The page may send other words with the same request, when
+    the answer to the first was lost and the person changed them: that is another message."""
+    return f"request:{hashlib.sha256(f'{request_id}\n{text}'.encode()).hexdigest()}"
 
 
 def setup_card_key(turn_no: int) -> str:

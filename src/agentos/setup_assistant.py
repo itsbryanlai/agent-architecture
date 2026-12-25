@@ -622,7 +622,14 @@ def outcome_text(outcome: dict[str, Any]) -> str:
     if outcome["choice"] == "declined":
         return "The person declined."
     chosen = ", ".join(item(i["name"], id=i["id"]) for i in outcome["items"])
-    return f"The person did it. Chosen: {chosen}" if chosen else "The person did it."
+    waiting = ", ".join(item(i["name"], id=i["id"]) for i in outcome.get("waiting", []))
+    if not waiting:
+        return f"The person did it. Chosen: {chosen}" if chosen else "The person did it."
+    return (
+        (f"The person did it. Added: {chosen}. " if chosen else "")
+        + f"Chosen but NOT added yet: {waiting}. Something about their columns has to be answered "
+        "first. Call use_request_list with the id to see what to ask, and ask the person."
+    )
 
 
 def tool_result(body: dict[str, Any]) -> str:

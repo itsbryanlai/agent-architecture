@@ -155,13 +155,15 @@ class TalkHarness:
         await ActivityEnvironment().run(self.turns.finish_setup_turn, self.started[-1], FAILED)
 
 
-async def talk_harness(keys: KeyStore, h: ConsoleHarness) -> TalkHarness:
+async def talk_harness(
+    keys: KeyStore, h: ConsoleHarness, person_limit: Decimal = PERSON_LIMIT
+) -> TalkHarness:
     started: list[SetupTurnRef] = []
 
     async def start(turn: SetupTurnRef) -> None:
         started.append(turn)
 
-    parts = _setup_parts(h, keys, start, PERSON_LIMIT)
+    parts = _setup_parts(h, keys, start, person_limit)
     h.app.state.deps.setup = parts.chat
     return TalkHarness(h, parts.llm, parts.chat, parts.turns, started)
 

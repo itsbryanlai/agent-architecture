@@ -7,7 +7,7 @@
 {# While a change waits for approval it can't be edited, so nothing here offers to. #}
 {% set waiting = change and change.status == "pending" %}
 {% macro change_part(part, what) %}{% if can_edit and not waiting %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Change", {"request_id": new_token(), "part": part}, "quiet", what) }}{% endif %}{% endmacro %}
-<p class="crumb"><a href="{{ base }}/agents">Agents</a> · {{ agent.name | reveal }}</p>
+<p class="crumb"><a href="{{ base }}/agents">Agents</a> · {{ agent.name | reveal }}{% if carried and talk_url %} · <a href="{{ talk_url }}#end">Back to the conversation</a>{% endif %}</p>
 <div class="head line"><div class="grow"><h1>{{ agent.name | reveal }}</h1>
   <p>{% if live %}{{ state(state_now.words, state_now.tone) }}{% else %}{{ state(*(shown.status | state_words)) }}{% endif %} <span class="small muted">· {{ agent_id }}</span></p></div>
   <div class="end">{% if can_edit and not waiting %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Open the change" if change else "Make a change", {"request_id": new_token()}, "" if change else "primary") }}{% endif %}

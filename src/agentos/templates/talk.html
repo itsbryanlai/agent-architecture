@@ -3,28 +3,29 @@
 {% from "_talk.html" import changed_words, panel, problem_box, said_line, send_button, state_of, title_words, try_zone with context %}
 {% block title %}{% if agent_id %}{{ title_words() | striptags }}{% else %}New agent{% endif %}{% endblock %}
 {% block body %}
-<div class="chat" id="talk" data-url="{{ talk_url }}" data-last="{{ talk.last_seq }}" data-working="{{ "yes" if agent_id and working else "no" }}">
+<div class="chat" id="talk" data-me="{{ ctx.user_id }}" data-url="{{ talk_url }}" data-last="{{ talk.last_seq }}" data-working="{{ "yes" if agent_id and working else "no" }}">
 <div class="conv">
   <div class="top"><h1 id="talk-title">{% if agent_id %}{{ title_words() }}{% else %}Set up a new agent{% endif %}</h1>
     <a class="btn quiet open-panel" href="#panel">Your agent</a></div>
   <div id="changed">{% if agent_id %}{{ changed_words() }}{% endif %}</div>
-  <div class="scroller" id="scroller" tabindex="-1"><div class="col">
+  <div class="scroller" id="scroller" tabindex="0" role="region" aria-label="Conversation"><div class="col">
     {% if not talk.lines %}<div class="say" id="hello">
       {% if agent_id and not unnamed %}<p>What would you like to change? Say it in your own words, such as “it should also answer in our channel for new people”.</p>
       {% else %}<p>What should this agent help people with? Say it in your own words, such as “answer questions about laptops, accounts and the VPN”.</p>
       <p class="small muted">Nobody else can use it until you say it's ready and an admin turns it on.{% if not agent_id %} <a href="{{ base }}/new-agent">Write the definition yourself</a>{% endif %}</p>
       {% if unfinished %}<h2>Go on with one you started</h2>
       <ul class="list">{% for u in unfinished %}<li><a class="go" href="{{ base }}/agents/{{ u.agent_id | urlencode }}/talk">{{ u.name | reveal }}</a> <span class="small muted">{{ u.last_at | day }}</span></li>{% endfor %}</ul>{% endif %}{% endif %}</div>{% endif %}
-    <div id="log" role="log" aria-label="Conversation">
-      {% for line in talk.lines %}{{ said_line(line) }}{% if agent_id and zone_after == loop.index0 %}{{ try_zone(tried, try_problem) }}{% endif %}{% endfor %}
-      {% if agent_id and zone_after == -1 %}{{ try_zone(tried, try_problem) }}{% endif %}
+    <div id="log" role="log" aria-label="Messages">
+      {% for line in talk.lines %}{{ said_line(line) }}{% endfor %}
     </div>
     <div id="state" role="status">{% if agent_id %}{{ state_of(talk, "talk", "#end") }}{% endif %}</div>
     <div id="end"></div>
+    <div id="try-place">{% if agent_id and show_try %}{{ try_zone(tried, try_problem) }}{% endif %}</div>
   </div></div>
   <div class="dock"><div class="col">
     <div id="problem">{{ problem_box(problem) }}</div>
     <p class="error" id="lost" role="alert" hidden>The console can't be reached just now. What you wrote is still here: try again, or reload the page.</p>
+    <p class="error" id="refused" role="alert" hidden><span></span> <a href="{{ talk_url or base ~ "/agents/new" }}" data-keep>Reload this page</a></p>
     <form class="composer" id="composer" method="post" action="{{ talk_url or base ~ "/agents/new" }}" data-send="talk">
       <input type="hidden" name="csrf" value="{{ ctx.csrf }}"><input type="hidden" name="request_id" value="{{ new_token() }}">
       <label class="sr" for="say">Write to the setup assistant</label>

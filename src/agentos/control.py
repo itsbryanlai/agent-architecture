@@ -646,6 +646,8 @@ MAX_TRY_INSTRUCTIONS = 40_000
 # chose it from their own Notion. A pick proves they could open the page then, not that they
 # still can, nor that they can open every page below it, which a search reads.
 CREATORS_TRY_THEIR_PICKS = False
+# The console's page for a new agent is where the page of an agent with this ID would be.
+NEW_AGENT_PATH = "new"
 TRY_CHANGED = "The agent was changed meanwhile. Ask again."
 # The most admins a creator is told to ask.
 MAX_ADMINS_NAMED = 5
@@ -1345,6 +1347,8 @@ class ControlPlane:
         kept with the agent or not at all.
         """
         await self._require_role(tenant_id, actor, ADMIN, CREATOR)
+        if agent_id == NEW_AGENT_PATH:
+            raise ConfigError(f"The console uses the agent ID '{agent_id}' itself. Choose another.")
         if definition.get("actions") is None:
             definition = {**definition, "actions": []}
         async with self._uow.begin(tenant_id) as conn:
@@ -1579,10 +1583,12 @@ class ControlPlane:
         request_id: str | None = None,
         *,
         base_sha256: str | None = None,
+        tell_admins: bool = True,
     ) -> AgentVersionRecord:
         """Submit a draft for approval. ``base_sha256`` is the hash of the definition the
         actor was looking at; ``DraftChanged`` when the draft holds another. Without it the
-        draft is submitted as it is now (a caller that showed nobody a page)."""
+        draft is submitted as it is now (a caller that showed nobody a page). ``tell_admins``
+        is False for an admin who publishes it in the same step, so nobody is asked."""
         await self._require_editor(tenant_id, actor, agent_id)
         read = await self._agents.get_version(tenant_id, agent_id, version)
         if read is None:
@@ -1634,7 +1640,8 @@ class ControlPlane:
             await self._record(
                 "agent_submit", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
-        self.review_notices.submitted(record, actor)
+        if tell_admins:
+            self.review_notices.submitted(record, actor)
         return record
 
     async def _sheet_columns(
@@ -1864,6 +1871,23 @@ class ControlPlane:
                 f"not chosen from your Notion: {names}. Use 'Choose from Notion' on the "
                 f"version page, then {action}."
             )
+
+    async def lists_to_set_up(
+        self, tenant_id: str, actor: Actor, record: AgentVersionRecord
+    ) -> list[str]:
+        """The Notion lists this person chose for a draft that it does not use, such as one
+        whose columns are not clear."""
+        await self._require_editor(tenant_id, actor, record.agent_id)
+        if record.status != DRAFT:
+            return []
+        who = actor.user_id if isinstance(actor, Principal) else actor
+        held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
+        picks = await self._picks.for_agent(tenant_id, record.agent_id)
+        return [
+            pick.notion_id
+            for pick in picks.values()
+            if pick.kind == "database" and pick.chosen_by(who) and pick.notion_id not in held
+        ]
 
     async def record_grant_picks(
         self,
@@ -2657,13 +2681,13 @@ class ControlPlane:
         """For a creator."""
         if record.status == DRAFT:
             return (
-                f"Open version {record.version} on the agent's page and press 'Submit for "
-                "approval'. You can try it when an admin has published it."
+                "You can try it when an admin has turned it on. When it is ready, say so in the "
+                "conversation and ask an admin with the button you get."
             )
         if record.status == PENDING:
             return (
                 f"Version {record.version} is waiting for an admin. You can try it when an admin "
-                "has published it."
+                "has turned it on."
             )
         return TRY_CHANGED
 
@@ -2675,13 +2699,13 @@ class ControlPlane:
                 f"Open {page}, press 'Choose from Notion', then ask again."
                 if self._can_choose
                 else "Choosing from Notion is not set up here, so you can try the agent when "
-                f"version {record.version} is published."
+                f"version {record.version} is turned on."
             )
         if record.status == PENDING:
             return f"Version {record.version} is waiting for approval. " + (
-                f"Publish it, or open {page}, press 'Withdraw' and then 'Choose from Notion'."
+                f"Turn it on, or open {page}, press 'Withdraw' and then 'Choose from Notion'."
                 if self._can_choose
-                else "You can try the agent when it is published."
+                else "You can try the agent when it is turned on."
             )
         return TRY_CHANGED
 

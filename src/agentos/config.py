@@ -82,6 +82,10 @@ TASK_QUEUE = "agentos-main"
 # Test runs poll their own queue, so a burst of them never parks the turns and tasks
 # of the main queue; the worker registers the test-run workflow on it.
 TEST_TASK_QUEUE = "agentos-tests"
+# The daily Slack listings poll their own queue with a few slots: a large workspace's listing
+# holds its slot for many minutes, and must never hold one a turn or a task needs.
+SLACK_DIRECTORY_TASK_QUEUE = "agentos-slack-directory"
+SLACK_DIRECTORY_SLOTS = 4
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
 # second provider selectable for testing.
@@ -1209,13 +1213,14 @@ def channel_audience_problems(
     instead. An agent without an audience has the legacy default and is never listed.
     """
     problems = []
+    # Sets: a list search per mapped channel is quadratic with thousands of channels.
+    listed = {
+        agent_id: set(agent.audience.channels)
+        for agent_id, agent in agents.items()
+        if agent.audience is not None
+    }
     for channel, agent_id in channels.items():
-        agent = agents.get(agent_id)
-        if (
-            agent is not None
-            and agent.audience is not None
-            and channel not in agent.audience.channels
-        ):
+        if agent_id in listed and channel not in listed[agent_id]:
             problems.append(
                 f"channel '{channel}' is mapped to agent '{agent_id}', whose audience does "
                 "not include that channel"

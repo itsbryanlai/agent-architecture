@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -34,6 +34,9 @@ Secrets are read only from the environment. Don't put them in a file.
 In the Notion integration's settings, enable the **Read comments** and
 **Insert comments** capabilities (both are off by default). The agent needs
 them to comment on items.
+
+Creators don't need the following: a list chosen with **Choose from Notion** gets its
+property IDs from the console. It is for a grant written by hand in the YAML file.
 
 After the wizard and the import, with `NOTION_TOKEN` exported, check the Notion grant
 of the agent's draft and get the stable property IDs (paste the `property_ids` block into
@@ -289,7 +292,8 @@ uv run python -m agentos.tenant_store import
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
   served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
-  schedule (04:00 UTC) and creator-access schedule (05:00 UTC) at start-up, and
+  schedule (04:00 UTC), creator-access schedule (05:00 UTC) and Slack directory
+  schedule (06:00 UTC plus up to an hour) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
   wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
@@ -372,7 +376,8 @@ When a workspace removes the app, Slack sends `app_uninstalled` (and
 workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
-user, its `google_user` credential, revoked at Google best effort), and
+user, its `google_user` credential, revoked at Google best effort) and the
+stored Slack names (`slack_directory`), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -605,8 +610,8 @@ directly as `grants.drive.sheets` with the file's ID, a label and the tab name
 creator names no columns: when the version is submitted, the platform reads the
 tab's header row once (row 1 only) and stores it as the grant's `columns`, so
 the admin approves the columns the agent will write and the version page shows
-them; a header with a duplicate column name is refused, and an edit made while
-the header is read survives the submit. The card previews the row as a
+them; a header with a duplicate column name is refused, and so is the submit when
+the draft was edited while the header was read (the edit is kept). The card previews the row as a
 two-column table (column, value) with the Sheet's name, link and tab; Edit shows
 one input per column (empty for a cell the row left out), may clear a cell, and
 needs a fresh approval. Cells land exactly as approved: text stays text — a
@@ -1101,8 +1106,10 @@ Exactly-once writes need `scripts/migrations/018_external_writes.sql` (the `exte
 the script applies it with the rest.
 
 The worker, the gateway and the console check `schema_migrations` at start-up and
-exit, naming the missing migrations, when the database is behind the code. Run the script
-before restarting them after you pull a change that adds a migration.
+exit, naming the missing migrations, when the database is behind the code. The worker
+exits at once; the gateway and the console first wait up to 210 seconds for the
+migrations to arrive. Run the script before restarting them after you pull a change that
+adds a migration.
 
 A database built before `scripts/migrate.py` existed has the migrations but no record of
 them. Record the ones it has, then run the script for the rest. The earlier migrations
@@ -1186,9 +1193,24 @@ ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
-refusal (`owner_pings`) is purged after two days. Audit and usage rows are kept (append-only by
+refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
+days in which no complete listing returned it. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
+
+## Slack directory
+
+A daily Temporal schedule (between 06:00 and 07:00 UTC) lists each tenant's people, channels and
+user groups from Slack and stores their IDs and names in `slack_directory`, so the console finds
+them by name (D-59). Migration `048_slack_directory.sql` adds the table: apply it as the owner role
+before starting the new worker, gateway and console. There is no command to run: the worker
+creates the schedule, and starts the first run at once for a tenant with no names stored. The
+runs have their own task queue (`agentos-slack-directory`), polled by the same worker process,
+four listings at a time.
+
+It uses scopes the app already has (`users:read`, `channels:read`, `groups:read`,
+`usergroups:read`). The worker logs each kind's counts, or `slack directory not refreshed` with
+Slack's error code and the missing scope when Slack names one; that kind keeps the rows it had.
 
 ## Creator access
 
@@ -1503,8 +1525,11 @@ creates the app role with `AGENTOS_APP_DB_PASSWORD` and applies what the
 database lacks. The first deploy needs nothing else: on an empty database the
 script builds the whole schema from `scripts/init_db.sql` and records every
 migration as applied, so one command brings a fresh Railway Postgres current.
-The gateway and console refuse a behind schema at start-up, so deploy the
-worker first when a change adds a migration.
+A release can start all services at once. The gateway and console wait up to 210
+seconds, checking every 2 seconds, for the migration to be applied (a database that does
+not answer yet counts as not ready), and do not answer `/healthz` while they wait, so a
+change that adds a migration needs no deploy order and no manual redeploy. If the schema
+is still behind after the wait they exit, naming the missing migrations.
 
 Volumes are declared in `.railway/railway.ts`: `postgres-data`,
 `temporal-data` and `ollama-models`. Railway mounts a volume root-owned. The
@@ -1535,7 +1560,8 @@ merging work into `main` deploys nothing. Each release is a pull request from
 every service then builds and deploys that commit. The local pre-push hook
 allows only feature branches, so the branch is never pushed from a checkout.
 
-Deploy the worker first when the release adds a migration (see step 5).
+A release that adds a migration needs no deploy order: the gateway and console wait
+for the worker's pre-deploy command to apply it (see step 5).
 
 ### Logs
 
@@ -1695,6 +1721,14 @@ Migration `046_knowledge_reads.sql` adds when each agent version last changed an
 `knowledge_reads` table (content is read when chosen, D-56). Apply it as the owner role before
 starting the new worker and console; it starts no reading of content already stored.
 
+Migration `047_draft_changed_by.sql` adds who last changed each agent version (D-58). Apply it
+as the owner role before starting the new console; it changes no existing row, and the previous
+release keeps working beside it.
+
+Migration `049_earlier_pickers.sql` keeps everyone who chose a Notion page or list for an agent,
+not only the last (D-60). Apply it as the owner role before starting the new worker and console;
+the previous release keeps working beside it.
+
 Set up the Notion webhook (above) to refresh a page within about 30 seconds of an edit. The
 nightly run (its schedule is ensured automatically, D-42) remains the backstop for anything
 the webhook misses.
@@ -1813,9 +1847,11 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `GET /tenants/{t}/me` | your user ID and role |
 | `GET`, `POST /tenants/{t}/agents` | list agents; create one as a draft (`{agent_id, definition}`) |
 | `GET /tenants/{t}/agents/{a}/versions[/{v}]` | versions, newest first; one version |
-| `POST /tenants/{t}/agents/{a}/drafts` | new draft (`{from_version?}`) |
-| `PUT /tenants/{t}/agents/{a}/versions/{v}` | replace a draft (`{definition}`) |
-| `POST .../versions/{v}/submit`, `withdraw`, `reject`, `publish` | lifecycle |
+| `POST /tenants/{t}/agents/{a}/drafts` | new draft (`{from_version?, replaces?}`): 201, or 200 with the version already open. `replaces` (`{version, base_sha256}` of that open version) makes a new draft in its place; 409 if it changed since |
+| `PUT /tenants/{t}/agents/{a}/versions/{v}` | replace a draft (`{definition, base_sha256}`, the hash from the version you read); 409 with `changed_by` and `changed_at` if it changed since |
+| `POST .../versions/{v}/submit` | submit a draft (`{base_sha256}`, the hash from the version you read); 409 as above if it changed since |
+| `POST .../versions/{v}/withdraw`, `reject`, `publish` | lifecycle |
+| `GET .../versions/{v}/review` | what the version changes about access, for its editor or an admin: `changes`, `widens`, `reach`, `access_sha256`, `published`, and for an admin the live grants |
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
 | `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own) |
@@ -1827,7 +1863,17 @@ version, adding an existing member), 422 for an invalid definition or request.
 `publish` takes the hash of the version you read (`{"definition_sha256": "..."}`, the
 `definition_sha256` of the version record) and is refused with 409 when the version carries
 another, which a withdraw, an edit and a resubmit under the same number produces; a
-publish without it is refused with 422. It runs the grant check next (with the tenant's
+publish without it is refused with 422. Read `GET .../versions/{v}/review` first and send
+two more fields from it: `reviewed_published` (its `published`, required) and
+`reviewed_access` (its `access_sha256`, which names what you were shown: what the version
+widens, and `reach`, where it will answer). When `widens` is true, `acknowledge_widening: true`
+is needed as well. If either is no longer what that review said, the answer is 409, also for a
+version that widens nothing: read the review again. A caller that leaves `reviewed_access` out
+is still accepted when both follow from the version and the published one alone. It is refused
+with 409 when they also depend on other agents or the workspace's channels: when the version or
+the published one has no `audience` of its own, or hands over to an agent that will then answer
+in more places. A version withdrawn and submitted again while the publish runs is refused with
+409, even unchanged. The publish runs the grant check next (with the tenant's
 Notion token) and is refused with 409 and the problems while any database or page grant has one (a
 page must be readable and not in the trash). If Notion cannot be read right now
 (a network error, a rate limit, a server error) the answer is 502 and nothing is
@@ -2117,12 +2163,15 @@ a message naming the variable, until Notion is connected. The console also serve
 public "Add to Slack" page when the install is configured — see
 [Slack OAuth install](#slack-oauth-install-pilot).
 
-**Choose from Notion (optional).** A creator may grant only what their own Notion account
-can see. With the picker on, "Choose from Notion" on a draft signs the creator in to
-Notion, lists what their token can search, and records their picks (migration `020`; a new
-install gets the table from `scripts/init_db.sql`). Submit then refuses a grant that is new
-since the published version and was not picked. The creator's Notion token is used once to
-list and is never stored.
+**Choose from Notion (optional).** A creator may grant only what their own Notion
+account can see. With the picker on, "Choose from Notion" on a draft signs the creator
+in to Notion, lists what their token can search, records their picks (migrations `020` and
+`049`; a new install gets the table from `scripts/init_db.sql`) and adds them to the draft. A
+page is granted at once; a database is set up as a request list, with questions only
+where its columns are unclear (D-60). Adding a missing column or creating a list uses
+the workspace's connection, which needs the **Insert content** and **Update content**
+capabilities. Submit then refuses a grant that is new since the published version and
+was not picked. The creator's Notion token is used once to list and is never stored.
 
 1. In Notion (notion.so/profile/integrations), create a **public** integration. Under
    OAuth Domain & URIs add the redirect URI `<AGENTOS_CONSOLE_URL>/auth/notion/callback`.
@@ -2202,8 +2251,8 @@ A question's text is shown only while retention keeps the stored message, and on
 a row whose turn stored one; otherwise the row keeps its count, date and agent version.
 Each stored question row carries the question's reference (conversation and message)
 beside the version, and a **Make a test case** button: one click adds the question to
-the agent's next draft — its newest draft, or one made from the published version when
-none exists — with the expected behaviour left for the creator to choose on the version
+the agent's next draft — its open draft, or one made from the published version when
+none exists (refused while a change waits for approval) — with the expected behaviour left for the creator to choose on the version
 page. Only this agent's own stored user question qualifies: a question retention has
 purged, another agent's conversation, or an assistant message cannot become a case.
 The reads are one indexed

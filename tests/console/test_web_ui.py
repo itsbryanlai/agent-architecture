@@ -36,7 +36,7 @@ from tests.conftest import (
     default_schema,
     knowledge_agents_dict,
 )
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
@@ -45,6 +45,7 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_in,
     csrf_token,
     fake_slack_for,
@@ -62,6 +63,17 @@ async def h():
     harness = ConsoleHarness()
     await harness.seed_members()
     return harness
+
+
+async def base_now(h) -> str:
+    """The base a page opened just now carries for version 1."""
+    return (await h.agents.get_version(TENANT, "it-helper", 1)).base_sha256
+
+
+def form_field(page: str, action: str, name: str) -> str:
+    """The value a form of the page would post for a hidden field."""
+    form = re.search(rf'<form[^>]*action="{re.escape(action)}".*?</form>', page, re.DOTALL)
+    return re.search(rf'name="{name}" value="([^"]*)"', form[0])[1]
 
 
 def kinds(h) -> list[str]:
@@ -83,6 +95,7 @@ async def shown(h, action: str) -> dict[str, str]:
         "definition_sha256": record.definition_sha256,
         "widening": "yes",
         "reviewed_published": "none" if now is None else str(now.version),
+        "reviewed_access": await access_shown(h.plane),
     }
 
 
@@ -331,7 +344,11 @@ async def test_saving_the_edit_form_replaces_the_draft_definition(h):
     edited["max_steps"] = 4
     async with using(owner):
         saved = await post(
-            owner, f"{VERSION}/edit", await csrf_token(owner), definition=definition_text(edited)
+            owner,
+            f"{VERSION}/edit",
+            await csrf_token(owner),
+            definition=definition_text(edited),
+            base_sha256=await base_now(h),
         )
     assert saved.status_code == 303
     assert (await h.agents.get_version(TENANT, "it-helper", 1)).definition["max_steps"] == 4
@@ -343,7 +360,9 @@ async def test_submitting_the_form_makes_the_version_pending(h):
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
     owner = await h.signed_in(OWNER)
     async with using(owner):
-        submitted = await post(owner, f"{VERSION}/submit", await csrf_token(owner))
+        submitted = await post(
+            owner, f"{VERSION}/submit", await csrf_token(owner), base_sha256=await base_now(h)
+        )
     assert submitted.status_code == 303
     assert await status_of_version(h) == "pending"
     assert [(e.kind, e.identity) for e in h.audit.events][-1] == ("agent_submit", f"user:{OWNER}")
@@ -376,7 +395,9 @@ async def test_withdraw_and_reject_send_a_pending_version_back_to_draft(h):
             await post(owner, f"{VERSION}/withdraw", await csrf_token(owner))
         ).status_code == 303
         assert await status_of_version(h) == "draft"
-        await post(owner, f"{VERSION}/submit", await csrf_token(owner))
+        await post(
+            owner, f"{VERSION}/submit", await csrf_token(owner), base_sha256=await base_now(h)
+        )
         assert (await post(admin, f"{VERSION}/reject", await csrf_token(admin))).status_code == 303
         assert await status_of_version(h) == "draft"
     assert kinds(h) == [
@@ -388,18 +409,74 @@ async def test_withdraw_and_reject_send_a_pending_version_back_to_draft(h):
     ]
 
 
-async def test_a_new_draft_can_be_copied_from_a_version(h):
+async def test_a_new_draft_can_be_copied_from_a_version_and_a_second_goes_to_it(h):
+    """Fails if a version cannot be copied into a new draft, or a second request makes
+    another instead of opening the first and naming who started it."""
+    slack = FakeSlack(users={OWNER: SlackUser(OWNER, TEAM, display_name="Sam")})
+    h = ConsoleHarness(slack_for=fake_slack_for(slack))
+    await h.seed_members()
     await make_pending(h)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
+    owner, admin = await h.signed_in(OWNER), await h.signed_in(ADMIN2)
+    async with using(owner), using(admin):
+        assert 'name="from_version" value="1"' in (await owner.get(VERSION)).text
+        pages = []
+        for c, fields in ((owner, {"from_version": "1"}), (admin, {})):
+            made = await post(c, f"{UI}/agents/it-helper/drafts", await csrf_token(c), **fields)
+            assert made.status_code == 303
+            pages.append((await c.get(made.headers["location"])).text)
+
+    assert "New draft created." in pages[0]
+    assert "There is already an open change, started by Sam." in pages[1]
+    assert [v.version for v in await h.agents.versions(TENANT, "it-helper")] == [2, 1]
+
+
+@pytest.mark.parametrize(
+    "form, typed, kept",
+    [
+        (
+            "edit",
+            {
+                "definition": definition_text(
+                    helper_block() | {"actions": [], "system_prompt": "What I typed"}
+                )
+            },
+            "system_prompt: What I typed\n",
+        ),
+        ("actions", {"action": ["add_comment"]}, 'value="add_comment" checked'),
+    ],
+    ids=["definition", "actions"],
+)
+async def test_a_save_over_someone_elses_change_is_refused_and_keeps_what_was_typed(
+    form, typed, kept
+):
+    """Fails if a save made from an older page overwrites a newer change, now or when it is
+    sent again, or the page does not say who changed it and when or loses what was typed."""
+    slack = FakeSlack(users={ADMIN2: SlackUser(ADMIN2, TEAM, display_name="Sam")})
+    h = ConsoleHarness(slack_for=fake_slack_for(slack))
+    await h.seed_members()
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
     c = await h.signed_in(OWNER)
     async with using(c):
-        token = await csrf_token(c)
-        page = await c.get(VERSION)
-        assert 'name="from_version" value="1"' in page.text
-        for fields in ({"from_version": "1"}, {}):
-            made = await post(c, f"{UI}/agents/it-helper/drafts", token, **fields)
-            assert made.status_code == 303
-        assert [v.version for v in await h.agents.versions(TENANT, "it-helper")] == [3, 2, 1]
+        seen = form_field((await c.get(VERSION)).text, f"{VERSION}/{form}", "base_sha256")
+        theirs = await edit_now(h.plane, ADMIN2, 1, helper_block() | {"actions": ["my_items"]})
+        h.clock.now = theirs.changed_at + timedelta(minutes=2, seconds=5)
+        c = await h.signed_in(OWNER)
+        events = len(h.audit.events)
+        for _ in range(2):
+            page = await post(
+                c, f"{VERSION}/{form}", await csrf_token(c), **typed, base_sha256=seen
+            )
+            assert page.status_code == 409
+            text = html.unescape(page.text)
+            assert "Sam changed this agent 2 minutes ago. Your changes were not saved." in text
+            assert f'<a href="{VERSION}">Show the latest</a>' in text
+            assert kept in text
+            assert f'action="{VERSION}/submit"' not in text  # it would submit Sam's version
+            seen = form_field(page.text, f"{VERSION}/{form}", "base_sha256")
+
+    assert await h.agents.get_version(TENANT, "it-helper", 1) == theirs
+    assert len(h.audit.events) == events
 
 
 async def test_an_invalid_definition_comes_back_inline_with_the_text_kept(h):
@@ -420,13 +497,191 @@ async def test_an_invalid_definition_comes_back_inline_with_the_text_kept(h):
     assert kinds(h) == []
 
 
+@pytest.mark.parametrize(
+    "state, reason, links",
+    [
+        ("no hash", "This page is out of date. Copy your text and open the latest.", True),
+        ("pending", "This change is waiting for approval. Withdraw it to edit it.", False),
+    ],
+    ids=["no hash", "pending"],
+)
+@pytest.mark.parametrize(
+    "form, typed, kept",
+    [
+        ("edit", {"definition": "system_prompt: What I typed\nactions: []\n"}, "What I typed"),
+        ("actions", {"action": ["add_comment"]}, "What you ticked, not saved: "),
+    ],
+    ids=["definition", "actions"],
+)
+async def test_a_save_that_cannot_be_made_says_what_to_do_and_gives_back_the_work(
+    h, form, typed, kept, state, reason, links
+):
+    """Fails if a save from a form without a hash, or of a version waiting for approval,
+    blames a person, does not say what to do, or loses what was typed or ticked."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    fields = dict(typed)
+    if state == "pending":
+        fields["base_sha256"] = await base_now(h)
+        await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
+    elif form == "actions":
+        kept = 'value="add_comment" checked'  # still a draft: the ticks are in the form
+    before = await h.agents.get_version(TENANT, "it-helper", 1)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = await post(c, f"{VERSION}/{form}", await csrf_token(c), **fields)
+
+    text = html.unescape(page.text)
+    assert page.status_code == 409
+    assert reason in text and kept in text
+    assert "changed this agent" not in text
+    assert ("Show the latest" in text) is links
+    assert await h.agents.get_version(TENANT, "it-helper", 1) == before
+
+
+async def test_a_save_sent_twice_records_one_event(h):
+    """Fails if the repeat of a save that already landed writes another audit event."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    base = await base_now(h)
+    typed = definition_text(helper_block() | {"actions": [], "name": "Second name"})
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = await csrf_token(c)
+        for form, fields in (
+            ("edit", {"definition": typed}),
+            ("actions", {"action": ["my_items"]}),
+        ):
+            for _ in range(2):
+                sent = await post(c, f"{VERSION}/{form}", token, base_sha256=base, **fields)
+                assert sent.status_code == 303
+            base = await base_now(h)
+
+    assert kinds(h) == ["agent_create", "agent_edit", "agent_edit"]
+
+
+async def test_submitting_a_draft_someone_changed_since_is_refused(h):
+    """Fails if a person submits a definition they never saw."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        seen = form_field((await c.get(VERSION)).text, f"{VERSION}/submit", "base_sha256")
+        await edit_now(h.plane, ADMIN2, 1, helper_block() | {"actions": ["my_items"]})
+        sent = await post(c, f"{VERSION}/submit", await csrf_token(c), base_sha256=seen)
+
+    assert sent.status_code == 409
+    assert "Nothing was submitted." in sent.text and "Show the latest" in sent.text
+    assert await status_of_version(h) == "draft"
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["as shown", "changed since"])
+async def test_starting_again_from_an_old_version_replaces_the_open_change(moved):
+    """Fails if copying a named version while a change is open does not ask first, touches
+    the open change, does not record which it replaced, or replaces one that moved on."""
+    slack = FakeSlack(users={ADMIN2: SlackUser(ADMIN2, TEAM, display_name="Sam")})
+    h = ConsoleHarness(slack_for=fake_slack_for(slack))
+    await h.seed_members()
+    await make_pending(h)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
+    await h.plane.new_draft(TENANT, ADMIN2, "it-helper")
+    drafts = f"{UI}/agents/it-helper/drafts"
+    live = (await h.agents.get_version(TENANT, "it-helper", 1)).published_at
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = await csrf_token(c)
+        asked = await post(c, drafts, token, from_version="1")
+        if moved:
+            await edit_now(h.plane, ADMIN2, 2, helper_block() | {"actions": ["my_items"]})
+        theirs = await h.agents.get_version(TENANT, "it-helper", 2)
+        fields = {
+            name: form_field(asked.text, drafts, name)
+            for name in ("from_version", "replaces_version", "replaces_sha256", "request_id")
+        }
+        sent = await post(c, drafts, token, **fields)
+
+    assert asked.status_code == 200
+    assert (
+        "Sam has a change that isn't on yet. Start again from the version of "
+        f"{live.day} {live:%B %Y}? Their change stays readable, but this one replaces it as "
+        "the open change."
+    ) in html.unescape(asked.text)
+    assert "Start again from this version" in asked.text
+    assert await h.agents.get_version(TENANT, "it-helper", 2) == theirs
+    versions = [v.version for v in await h.agents.versions(TENANT, "it-helper")]
+    if moved:
+        assert sent.status_code == 409 and "Nothing new was started." in sent.text
+        assert versions == [2, 1]
+        return
+    assert sent.headers["location"] == f"{UI}/agents/it-helper/versions/3?done=draft"
+    assert versions == [3, 2, 1]
+    event = h.audit.events[-1]
+    assert (event.kind, event.agent_version, event.target) == ("agent_draft", 3, "replaces=2")
+
+
+@pytest.mark.parametrize(
+    "newest_live, says, link, submit",
+    [
+        (
+            False,
+            "Sam started a newer change. This one can't go live once that one does.",
+            "Open the newer change",
+            True,
+        ),
+        (
+            True,
+            "A newer version is already live, so this one can't go live.",
+            "Open the live version",
+            False,
+        ),
+    ],
+    ids=["newer change open", "newer version live"],
+)
+async def test_the_page_of_a_replaced_draft_says_so_and_offers_a_copy(
+    newest_live, says, link, submit
+):
+    """Fails if the owner of a replaced draft is not told, cannot reach the current one or
+    copy their work, or is offered Submit first, or at all when it can never go live."""
+    slack = FakeSlack(users={ADMIN2: SlackUser(ADMIN2, TEAM, display_name="Sam")})
+    h = ConsoleHarness(slack_for=fake_slack_for(slack))
+    await h.seed_members()
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    await h.agents.create_draft(TENANT, "it-helper", ADMIN2, from_version=1)
+    if newest_live:
+        await h.plane.submit_version(TENANT, ADMIN2, "it-helper", 2)
+        await h.plane.publish_version(TENANT, ROOT, "it-helper", 2)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        old = html.unescape((await c.get(VERSION)).text)
+        current = html.unescape((await c.get(f"{UI}/agents/it-helper/versions/2")).text)
+
+    assert says in old and says not in current
+    assert f'<a href="{UI}/agents/it-helper/versions/2">{link}</a>' in old
+    offered = re.findall(r'action="[^"]*/(drafts|submit)"', old)
+    assert offered == (["drafts", "submit"] if submit else ["drafts"])
+
+
+async def test_submitting_a_version_already_submitted_says_so_plainly(h):
+    """Fails if a second submit answers with version numbers and status names."""
+    await make_pending(h)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        again = await post(
+            c, f"{VERSION}/submit", await csrf_token(c), base_sha256=await base_now(h)
+        )
+
+    assert again.status_code == 409
+    assert "This change is already waiting for approval." in again.text
+
+
 async def test_a_bad_edit_keeps_the_draft_and_shows_the_text(h):
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
     c = await h.signed_in(OWNER)
     async with using(c):
         token = await csrf_token(c)
         response = await post(
-            c, f"{VERSION}/edit", token, definition="name: only a name\nactions: []\n"
+            c,
+            f"{VERSION}/edit",
+            token,
+            definition="name: only a name\nactions: []\n",
+            base_sha256=await base_now(h),
         )
         assert response.status_code == 422
         assert "only a name" in response.text and "system_prompt" in response.text
@@ -444,9 +699,10 @@ async def test_a_wrong_state_and_a_duplicate_are_409_pages(h):
             f"{VERSION}/edit",
             token,
             definition=definition_text(helper_block() | {"actions": []}),
+            base_sha256=await base_now(h),
         )
-        assert edit.status_code == 409 and "needs" in edit.text
-        again = await post(c, f"{VERSION}/submit", token)
+        assert edit.status_code == 409
+        again = await post(c, f"{VERSION}/submit", token, base_sha256=await base_now(h))
         assert again.status_code == 409
         duplicate = await post(
             c,
@@ -630,6 +886,7 @@ async def test_a_console_page_is_never_a_502_or_a_504():
 @pytest.mark.parametrize("path", ["publish", "check-grants"])
 async def test_an_unexpected_error_is_a_plain_500_page(h, path):
     await make_pending(h)
+    fields = await shown(h, path)
 
     class Buggy:
         async def retrieve_schema(self, database_id):
@@ -638,7 +895,7 @@ async def test_an_unexpected_error_is_a_plain_500_page(h, path):
     h.notion = Buggy()
     c = await h.signed_in(ROOT)
     async with using(c):
-        response = await post(c, f"{VERSION}/{path}", await csrf_token(c), **await shown(h, path))
+        response = await post(c, f"{VERSION}/{path}", await csrf_token(c), **fields)
     assert response.status_code == 500
     assert "Internal error." in response.text
     assert "secret" not in response.text and "RuntimeError" not in response.text
@@ -709,7 +966,7 @@ async def test_another_creator_cannot_submit_or_edit_an_agent_they_do_not_own(h)
     async with using(c):
         token = await csrf_token(c)
         edit = await post(c, f"{VERSION}/edit", token, definition=definition_text(helper_block()))
-        submit = await post(c, f"{VERSION}/submit", token)
+        submit = await post(c, f"{VERSION}/submit", token, base_sha256=await base_now(h))
         case = await post(c, f"{VERSION}/test-cases", token, question="q", expect="refuse")
         run = await post(c, f"{VERSION}/test-run", token)
         from_feedback = await post(
@@ -779,7 +1036,12 @@ async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_che
     async with using(c):
         token = await csrf_token(c)
         saved = await post(
-            c, f"{VERSION}/actions", token, action=["create_item", "append_row"], request_id="r1"
+            c,
+            f"{VERSION}/actions",
+            token,
+            action=["create_item", "append_row"],
+            request_id="r1",
+            base_sha256=await base_now(h),
         )
         page = (await c.get(VERSION)).text
 

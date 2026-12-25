@@ -49,6 +49,12 @@ records one event. The store's own state check refuses a retried change, except 
 draft, which has no state to refuse it: a retried ``new_draft`` finds the event its first
 attempt recorded and returns that draft instead of creating a second one.
 
+An agent has one open version at a time: ``new_draft`` returns the one already open, whoever
+started it, unless they choose to start again from another version (``Replaces``). An edit
+or a submit names the definition it was made from (``base_sha256``) and is refused
+with ``DraftChanged`` when the draft has moved on, so nobody overwrites anybody. Adding or
+removing one Drive grant is applied to the draft as it is now instead.
+
 Approving is approving a content. A version carries the SHA-256 of the definition it was
 submitted with (``definition_sha256``). ``publish_version`` takes the hash the approver was
 shown (``reviewed_sha256``) and refuses with ``VersionChanged`` when the version carries
@@ -106,6 +112,13 @@ that does not create deletes it in the same unit of work as the member change.
 ``creator_access_view`` reads the nightly verdicts the worker's check wrote
 (``creator_access``).
 
+Choosing is granting (D-60). ``choose_notion`` records the picks and adds the read grant of
+each chosen page in one unit of work, on the draft as it is now; ``remove_notion_grant`` takes
+a grant out and keeps the pick. A chosen database is a request list (``request_lists``):
+``use_request_list`` grants it once its columns are clear, ``add_list_columns`` adds the ones
+it lacks and ``create_request_list`` makes a new one. All three need the actor's own pick of
+the list or the page, because they show or change it with the workspace's connection.
+
 A refused action is not audited yet.
 
 Every change and its audit event are one unit of work (``unit_of_work.py``): one tenant
@@ -120,7 +133,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -130,7 +143,13 @@ from cryptography.exceptions import InvalidTag
 from psycopg.errors import UniqueViolation
 
 from agentos import ids
-from agentos.access_diff import AccessDiff, WideningNotAcknowledged, diff_access
+from agentos.access_diff import (
+    AccessChanged,
+    AccessDiff,
+    WideningNotAcknowledged,
+    diff_access,
+    handover_reach,
+)
 from agentos.agent_feedback import (
     FEEDBACK_DAYS,
     AgentFeedbackStore,
@@ -147,6 +166,10 @@ from agentos.agent_store import (
     AgentStore,
     AgentStoreError,
     AgentVersionRecord,
+    Replaces,
+    WaitingForApproval,
+    check_pending,
+    draft_changed,
     version_changed,
 )
 from agentos.approval_policy import (
@@ -184,6 +207,8 @@ from agentos.config import (
     AgentsConfig,
     AgentVersion,
     ConfigError,
+    NotionDatabaseGrant,
+    NotionPageGrant,
     TenantsConfig,
     agent_definition,
     channel_audience_problems,
@@ -221,7 +246,7 @@ from agentos.connectors.google_iam import (
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import TOOLS, low_risk_actions
+from agentos.connectors.manifest import TOOLS, low_risk_actions, request_list_actions
 from agentos.connectors.notion import normalize_id
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, GOOGLE_USER, NOTION, TenantCredentials
@@ -269,7 +294,21 @@ from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
+from agentos.request_lists import (
+    Answers,
+    ListPlan,
+    RequestListRefused,
+    RequestLists,
+    clean_title,
+)
+from agentos.review_notices import ReviewNotices
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
+from agentos.slack_directory import (
+    InMemorySlackDirectoryStore,
+    SlackDirectoryStore,
+    SlackFinder,
+    SlackMatches,
+)
 from agentos.slack_names import LOOKUP_SECONDS, PageNames, SlackNames
 from agentos.switches import (
     CONNECTORS,
@@ -481,6 +520,28 @@ def _slack_problem(err: Exception) -> str:
     return str(err)
 
 
+def _check_access(diff: AccessDiff, acknowledged: bool, reviewed: str | None) -> None:
+    """Refuse a publish whose widening the approver did not acknowledge, or whose widening or
+    reach is not what they were shown."""
+    if reviewed and reviewed != diff.access_sha256:
+        raise AccessChanged(
+            "what this agent can reach changed since the review this publish names. "
+            "Read the review again and send its access_sha256 as reviewed_access."
+        )
+    if diff.widens and not acknowledged:
+        lines = "; ".join(c.text() for c in diff.changes if c.widens)
+        raise WideningNotAcknowledged(
+            f"this version widens access: {lines}. "
+            "Review it and publish again with acknowledge_widening."
+        )
+    if reviewed == "" and diff.depends_on_others:
+        raise WideningNotAcknowledged(
+            "where this version will answer depends on other agents or the workspace's "
+            "channels, which may have changed since it was reviewed. Read the review and "
+            "send its access_sha256 as reviewed_access."
+        )
+
+
 def _no_config(agent: AgentVersion) -> EffectiveAudience:
     """A tenant with no file section has no routing, so only an explicit audience is known."""
     a = agent.audience
@@ -533,6 +594,31 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     return ids_
 
 
+def _require_list_actions(actions: Sequence[str]) -> None:
+    if not set(actions) <= set(request_list_actions()):
+        raise RequestListRefused("Choose only actions that work on a list.")
+
+
+def _with_actions(agent: AgentVersion, actions: Sequence[str]) -> dict[str, Any]:
+    """The agent's definition with ``actions`` added to those it has. A version with no list
+    of its own (None) has the legacy actions, the ones for a request list included."""
+    if agent.actions is not None:
+        agent.actions = agent.actions | set(actions)
+    return agent_definition(agent)
+
+
+def _list_columns(grant: NotionDatabaseGrant) -> tuple:
+    """What a list grant points at, whatever its columns are called today."""
+    return (
+        grant.title_prop_id,
+        grant.status_prop_id,
+        grant.requested_by_prop_id,
+        grant.request_id_prop_id,
+        grant.assignee_prop_id,
+        sorted(grant.done_values),
+    )
+
+
 @dataclass(frozen=True)
 class DriveLocation:
     """Where the Drive picker is: a file or folder, or a shared drive's root (a drive is
@@ -581,6 +667,9 @@ class ControlPlane:
         name_lookup_seconds: float = LOOKUP_SECONDS,
         knowledge: KnowledgeStore | None = None,
         knowledge_reads: KnowledgeReadStore | None = None,
+        slack_directory: SlackDirectoryStore | None = None,
+        request_lists: RequestLists | None = None,
+        console_url: str | None = None,
     ):
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
@@ -604,13 +693,19 @@ class ControlPlane:
         self._audit = audit
         self._tenants = as_source(tenants)
         self._grant_checker = grant_checker
+        # Request lists in Notion (D-60). None leaves them not set up on this console.
+        self._lists = request_lists
         # Tenant settings: None leaves the settings page's writes unconfigured.
         self._credentials = credentials
         self._tenant_store = tenant_store
         self._webhook_tokens = webhook_tokens
         self._slack_for = slack_for
         # Names for the console's pages; without a Slack client they show IDs.
-        self._names = SlackNames(slack_for, clock, name_lookup_seconds)
+        directory = InMemorySlackDirectoryStore() if slack_directory is None else slack_directory
+        self._names = SlackNames(slack_for, clock, name_lookup_seconds, directory)
+        self._finder = SlackFinder(directory, slack_for, name_lookup_seconds, clock)
+        # Tells admins a version waits for them, and its submitter what was decided.
+        self.review_notices = ReviewNotices(slack_for, self._admin_ids, self.role_of, console_url)
         # Google Drive (D-45): either one None leaves Drive not set up on this console.
         self._drive = drive
         self._google = google
@@ -649,11 +744,24 @@ class ControlPlane:
         the caller shows them only beside what the reader's role already let it read."""
         return self._names.page(tenant_id)
 
+    async def find_in_slack(
+        self, tenant_id: str, actor: Actor, kind: str, query: str = "", cursor: str | None = None
+    ) -> SlackMatches:
+        """People, channels or user groups whose name holds ``query``, ten at a time. Anyone
+        with a role. A private channel is named only to someone Slack says is in it."""
+        who = await self._require(tenant_id, actor, *ROLES)
+        return await self._finder.find(tenant_id, who.user_id, kind, query, cursor)
+
     # --- roles ---------------------------------------------------------------
 
     async def _config_admins(self, tenant_id: str) -> tuple[str, ...]:
         config = await self._tenants.get(tenant_id)
         return () if config is None else config.admins
+
+    async def _admin_ids(self, tenant_id: str) -> list[str]:
+        members = await self._members.list_members(tenant_id)
+        stored = [m.user_id for m in members if m.role == ADMIN]
+        return [*await self._config_admins(tenant_id), *stored]
 
     async def role_of(self, tenant_id: str, user_id: str) -> str | None:
         """The user's role: a configured admin is an admin, else the members row, else None."""
@@ -919,17 +1027,41 @@ class ControlPlane:
                 review.live_problem = "Notion could not be read just now"
         return review
 
-    async def _access_diff(self, tenant_id: str, agent_id: str, new: AgentVersion) -> AccessDiff:
-        published = await self._agents.published(tenant_id, agent_id)
-        old_audience = None if published is None else await self._effective(tenant_id, published)
-        diff = diff_access(published, new, old_audience, await self._effective(tenant_id, new))
+    async def _access_diff(
+        self, tenant_id: str, agent_id: str, new: AgentVersion, conn: Any = None
+    ) -> AccessDiff:
+        """Read from the stores, not the tenant cache: what the approver is shown and what a
+        publish compares it with (on the unit of work's ``conn``) must be the same facts."""
+        config = await self._fresh_config(tenant_id, conn=conn)
+        agents = await self._agents.published_all(tenant_id, conn=conn)
+
+        def reach(agent: AgentVersion) -> EffectiveAudience:
+            return effective_audience(agent, config, agents) if config else _no_config(agent)
+
+        published = agents.get(agent_id)
+        diff = diff_access(
+            published, new, None if published is None else reach(published), reach(new)
+        )
+        diff.reach = reach(new)
         diff.published = "none" if published is None else str(published.version)
+        handed_over = handover_reach(new, config, agents) if config else []
+        diff.changes += handed_over
+        diff.depends_on_others = bool(handed_over) or any(
+            agent is not None and agent.audience is None for agent in (published, new)
+        )
         return diff
 
     async def audience_view(
-        self, tenant_id: str, actor: Actor, agent_id: str, version: int, count: bool = True
+        self,
+        tenant_id: str,
+        actor: Actor,
+        agent_id: str,
+        version: int,
+        count: bool = True,
+        reach: EffectiveAudience | None = None,
     ) -> AudienceView:
         """The audience in force for a version and, when ``count``, the people it reaches.
+        ``reach`` is the one its review found, so a page shows what its publish form names.
 
         Any role that reads versions. Slack is read live; a failure is reported in ``problem`` and
         does not fail the page.
@@ -942,7 +1074,7 @@ class ControlPlane:
         )
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
-        effective = await self._effective(tenant_id, record.agent())
+        effective = reach or await self._effective(tenant_id, record.agent())
         if not count or self._audience is None:
             return AudienceView(effective)
         try:
@@ -1066,7 +1198,7 @@ class ControlPlane:
         return summary
 
     async def _effective(self, tenant_id: str, agent: AgentVersion) -> EffectiveAudience:
-        config = await self._tenants.get(tenant_id)
+        config = await self._fresh_config(tenant_id)
         if config is None or agent.audience is not None:
             published: dict[str, AgentVersion] = {}
         else:
@@ -1074,7 +1206,7 @@ class ControlPlane:
         return effective_audience(agent, config, published) if config else _no_config(agent)
 
     async def _check_mapped_channels(self, tenant_id: str, agent: AgentVersion) -> None:
-        config = await self._tenants.get(tenant_id)
+        config = await self._fresh_config(tenant_id)
         if config is None:
             return
         if problems := channel_audience_problems(config.channels, {agent.agent_id: agent}):
@@ -1153,7 +1285,28 @@ class ControlPlane:
         from_version: int | None = None,
         request_id: str | None = None,
     ) -> AgentVersionRecord:
-        """A new draft copied from ``from_version``, or from the published version.
+        """The agent's open version, or a new draft (see ``open_draft``)."""
+        record, _ = await self.open_draft(tenant_id, actor, agent_id, from_version, request_id)
+        return record
+
+    async def open_draft(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        from_version: int | None = None,
+        request_id: str | None = None,
+        replaces: Replaces | None = None,
+    ) -> tuple[AgentVersionRecord, bool]:
+        """The version to work on, and whether this request made it.
+
+        When the agent has an open version (draft or pending) that one is returned, nothing
+        is made and nothing is audited. Otherwise it is a new draft copied from
+        ``from_version``, or from the published version.
+
+        ``replaces`` names the open version the person was shown and chose to start again
+        without: a new draft is made and takes its place as the open one, and the event
+        records which it replaced. ``DraftChanged`` when that version moved on.
 
         With a ``request_id`` the call is idempotent: a retry finds the event the first
         attempt recorded and returns that draft, so it never makes a second one.
@@ -1173,15 +1326,17 @@ class ControlPlane:
                     )
                     if first is None:
                         raise AgentStoreError("this request ID was used for another change")
-                    return first
-            record = await self._agents.create_draft(
-                tenant_id, agent_id, actor, from_version, conn=conn
+                    return first, True
+            record, created = await self._agents.open_draft(
+                tenant_id, agent_id, actor, from_version, conn=conn, replaces=replaces
             )
+            if not created:
+                return record, False
             # The new draft carries the source version's test cases, as it carries its
-            # definition. create_draft found a source, so there is one to copy from.
+            # definition. open_draft found a source, so there is one to copy from.
             source = from_version
             if source is None:
-                published = await self._agents.published(tenant_id, agent_id)
+                published = await self._agents.published(tenant_id, agent_id, conn=conn)
                 source = None if published is None else published.version
             if source is not None:
                 await self._test_sets.copy_cases(
@@ -1199,11 +1354,18 @@ class ControlPlane:
                         "actions": sorted(effective_actions(record.agent())),
                     },
                     conn=conn,
+                    changed_by=actor,
                 )
             await self._record(
-                "agent_draft", tenant_id, actor, version=record, request_id=request_id, conn=conn
+                "agent_draft",
+                tenant_id,
+                actor,
+                version=record,
+                target=None if replaces is None else f"replaces={replaces.version}",
+                request_id=request_id,
+                conn=conn,
             )
-        return record
+        return record, True
 
     async def edit_draft(
         self,
@@ -1213,7 +1375,11 @@ class ControlPlane:
         version: int,
         definition: dict[str, Any],
         request_id: str | None = None,
+        *,
+        base_sha256: str,
     ) -> AgentVersionRecord:
+        """Replace a draft's definition. ``base_sha256`` is the hash of the definition the
+        actor was looking at; ``DraftChanged`` when the draft holds another."""
         await self._require_editor(tenant_id, actor, agent_id)
         if definition.get("actions") is None:
             # Only the YAML tenant file and stored versions may leave it out (D-52): an edit
@@ -1221,14 +1387,9 @@ class ControlPlane:
             raise ConfigError(
                 "Keep the actions line: list what this agent may do, or [] for nothing."
             )
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+        return await self._change_draft(
+            tenant_id, actor, agent_id, version, lambda _: definition, request_id, base_sha256
+        )
 
     async def set_draft_actions(
         self,
@@ -1238,20 +1399,76 @@ class ControlPlane:
         version: int,
         actions: list[str],
         request_id: str | None = None,
+        *,
+        base_sha256: str,
     ) -> AgentVersionRecord:
-        """Set which actions a draft may use, leaving the rest of its definition as it is."""
+        """Set which actions a draft may use, leaving the rest of its definition as it is.
+
+        The list replaces the whole list, so it is refused with ``DraftChanged`` when the
+        draft is not the one the actor ticked from (``base_sha256``)."""
         await self._require_editor(tenant_id, actor, agent_id)
+        return await self._change_draft(
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            lambda current: {**current.definition, "actions": sorted(set(actions))},
+            request_id,
+            base_sha256,
+        )
+
+    async def _change_draft(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
+        request_id: str | None,
+        base_sha256: str | None = None,
+    ) -> AgentVersionRecord:
+        """``_change_draft_in`` as a unit of work of its own."""
         async with self._uow.begin(tenant_id) as conn:
-            # Read and replaced under the store's lock, so an edit made meanwhile is kept.
-            record = await self._agents.update_draft(
-                tenant_id,
-                agent_id,
-                version,
-                lambda current: {**current, "actions": sorted(set(actions))},
-                conn=conn,
+            return await self._change_draft_in(
+                conn, tenant_id, actor, agent_id, version, change, request_id, base_sha256
             )
+
+    async def _change_draft_in(
+        self,
+        conn: Any,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        change: Callable[[AgentVersionRecord], dict[str, Any]],
+        request_id: str | None,
+        base_sha256: str | None = None,
+    ) -> AgentVersionRecord:
+        """One change to the draft as it is under the store's lock, with its event. A repeat
+        of a save that already landed writes nothing, so it records nothing."""
+        before: list[AgentVersionRecord] = []
+
+        def changed(current: AgentVersionRecord) -> dict[str, Any]:
+            before.append(current)
+            return change(current)
+
+        record = await self._agents.update_draft(
+            tenant_id,
+            agent_id,
+            version,
+            changed,
+            conn=conn,
+            changed_by=actor,
+            base_sha256=base_sha256,
+        )
+        if record not in before:
             await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
+                "agent_edit",
+                tenant_id,
+                actor,
+                version=record,
+                request_id=request_id,
+                conn=conn,
             )
         return record
 
@@ -1262,45 +1479,68 @@ class ControlPlane:
         agent_id: str,
         version: int,
         request_id: str | None = None,
+        *,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
+        """Submit a draft for approval. ``base_sha256`` is the hash of the definition the
+        actor was looking at; ``DraftChanged`` when the draft holds another. Without it the
+        draft is submitted as it is now (a caller that showed nobody a page)."""
         await self._require_editor(tenant_id, actor, agent_id)
+        read = await self._agents.get_version(tenant_id, agent_id, version)
+        if read is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if read.status == DRAFT and base_sha256 not in (None, read.base_sha256):
+            raise draft_changed(read)
         await self._require_picked(tenant_id, agent_id, version)
         # A sheet grant's header row and a template grant's blanks and destination drive are
         # read once here, as the definition is frozen for the admin's review, and stored as
         # its columns / blanks / drive_id (D-48, D-49): the creator names none of them, and
         # the admin approves what the agent will write. The Google reads run outside the unit
-        # of work; inside it the draft is re-read and only those fields merged, so an edit
-        # made during the reads survives, and the merged definition and the submit commit
-        # together — the hash the admin reviews covers them.
-        columns = await self._sheet_columns(tenant_id, agent_id, version)
-        template_reads = await self._template_reads(tenant_id, agent_id, version)
-        markers = await self._section_reads(tenant_id, agent_id, version)
+        # of work, so inside it the draft must still be the one they were made for: columns
+        # read from one tab are never submitted for another. The merged definition and the
+        # submit commit together, so the hash the admin reviews covers them.
+        columns = await self._sheet_columns(tenant_id, read)
+        template_reads = await self._template_reads(tenant_id, read)
+        markers = await self._section_reads(tenant_id, read)
+        looked_up = columns is not None or template_reads is not None or markers is not None
+
+        def with_reads(current: AgentVersionRecord) -> dict[str, Any]:
+            if current.base_sha256 != read.base_sha256:
+                raise draft_changed(current)
+            definition = agent_definition(current.agent())
+            drive_block = definition.get("grants", {}).get("drive", {})
+            for entry in drive_block.get("sheets", []):
+                if columns is not None and entry["id"] in columns:
+                    entry.update(columns[entry["id"]])
+            for entry in drive_block.get("templates", []):
+                if template_reads is not None and entry["id"] in template_reads:
+                    entry.update(template_reads[entry["id"]])
+            for entry in drive_block.get("sections", []):
+                if markers is not None and entry["id"] in markers:
+                    entry["marker"] = markers[entry["id"]]
+            return definition
+
         async with self._uow.begin(tenant_id) as conn:
-            if columns is not None or template_reads is not None or markers is not None:
-                fresh = await self._agents.get_version(tenant_id, agent_id, version, conn=conn)
-                if fresh is not None and fresh.status == "draft":
-                    definition = agent_definition(fresh.agent())
-                    drive_block = definition.get("grants", {}).get("drive", {})
-                    for entry in drive_block.get("sheets", []):
-                        if columns is not None and entry["id"] in columns:
-                            entry.update(columns[entry["id"]])
-                    for entry in drive_block.get("templates", []):
-                        if template_reads is not None and entry["id"] in template_reads:
-                            entry.update(template_reads[entry["id"]])
-                    for entry in drive_block.get("sections", []):
-                        if markers is not None and entry["id"] in markers:
-                            entry["marker"] = markers[entry["id"]]
-                    await self._agents.replace_draft(
-                        tenant_id, agent_id, version, definition, conn=conn
-                    )
-            record = await self._agents.submit(tenant_id, agent_id, version, actor, conn=conn)
+            if looked_up:
+                await self._agents.update_draft(
+                    tenant_id, agent_id, version, with_reads, conn=conn, changed_by=actor
+                )
+            record = await self._agents.submit(
+                tenant_id,
+                agent_id,
+                version,
+                actor,
+                conn=conn,
+                base_sha256=None if looked_up else read.base_sha256,
+            )
             await self._record(
                 "agent_submit", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
+        self.review_notices.submitted(record, actor)
         return record
 
     async def _sheet_columns(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
         """Each granted sheet's live header by sheet ID — its columns and where they start
         (``header_row``, ``first_column``) — or None when there is nothing to read (no sheet
@@ -1312,8 +1552,7 @@ class ControlPlane:
         reads the header again just before appending, so a column changed after this still
         refuses the append.
         """
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         sheets = [g for g in record.agent().grants.drive if g.kind == "sheet"]
         if not sheets:
@@ -1363,7 +1602,7 @@ class ControlPlane:
         return columns
 
     async def _template_reads(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
         """Each granted template's ``{{field name}}`` blanks and destination folder's shared
         drive by template ID, or None when there is nothing to read (no template grant, or
@@ -1376,8 +1615,7 @@ class ControlPlane:
         the blanks the definition froze here and refuses a folder whose live shared drive is
         not the one recorded here.
         """
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         templates = [g for g in record.agent().grants.drive if g.kind == "template"]
         if not templates:
@@ -1420,7 +1658,7 @@ class ControlPlane:
         return reads
 
     async def _section_reads(
-        self, tenant_id: str, agent_id: str, version: int
+        self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, str] | None:
         """Check each granted section's heading exists exactly once in its Doc and the section
         holds only text, horizontal lines and tables (D-50), reading the Doc's metadata
@@ -1432,8 +1670,7 @@ class ControlPlane:
         Doc is not an untrashed Google Doc, the heading is missing or appears more than once, or
         the section holds an image. The heading is the creator's, frozen as typed (stripped of
         surrounding whitespace at parse). None when there is nothing to read."""
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None or record.status != "draft":
+        if record.status != DRAFT:
             return None
         sections = [g for g in record.agent().grants.drive if g.kind == "section"]
         if not sections:
@@ -1539,7 +1776,8 @@ class ControlPlane:
         objects: list[PickedObject],
         request_id: str | None = None,
     ) -> None:
-        """Remember that the actor chose these objects from their own Notion for this agent.
+        """Remember that the actor chose these objects from their own Notion for this agent,
+        and grant nothing: ``choose_notion`` grants.
 
         ``objects`` must come from a listing made with the actor's own Notion token
         (``notion_picker``); the plane trusts its caller for that, as for the actor.
@@ -1551,20 +1789,285 @@ class ControlPlane:
         if not objects:
             return
         async with self._uow.begin(tenant_id) as conn:
-            await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
-            # A version that had gone stale is read again once one of its pages is chosen.
-            await self._agents.touch_open_versions(
-                tenant_id, agent_id, {normalize_id(o.id) for o in objects}, conn=conn
+            await self._pick_in(conn, tenant_id, actor, record, objects, request_id)
+
+    async def _pick_in(
+        self,
+        conn: Any,
+        tenant_id: str,
+        actor: str,
+        record: AgentVersionRecord,
+        objects: list[PickedObject],
+        request_id: str | None,
+    ) -> None:
+        agent_id = record.agent_id
+        await self._picks.record(tenant_id, agent_id, objects, actor, self._clock(), conn=conn)
+        # A version that had gone stale is read again once one of its pages is chosen.
+        await self._agents.touch_open_versions(
+            tenant_id,
+            agent_id,
+            {normalize_id(o.id) for o in objects},
+            conn=conn,
+            changed_by=actor,
+        )
+        await self._record(
+            "grant_pick",
+            tenant_id,
+            actor,
+            version=record,
+            target=",".join(normalize_id(o.id) for o in objects)[:300],
+            request_id=request_id,
+            conn=conn,
+        )
+
+    async def _draft_to_change(
+        self, tenant_id: str, actor: Actor, agent_id: str, version: int
+    ) -> AgentVersionRecord:
+        """The draft, for an editor; refused before anything outside is read or written when
+        the version can no longer be changed."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if record.status == PENDING:
+            raise WaitingForApproval()
+        if record.status != DRAFT:
+            raise AgentStoreError("This version can't be changed. Start a new draft.")
+        return record
+
+    async def choose_notion(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        objects: list[PickedObject],
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Record the actor's picks and let the draft read each chosen page, together or not
+        at all. The grants are added to the draft as it is now, so two people choosing
+        different pages both succeed. A database is only picked here: ``use_request_list``
+        grants it. ``objects`` must come from the actor's own listing, as for
+        ``record_grant_picks``."""
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        if not objects:
+            return record
+
+        def with_pages(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            granted = _all_grant_ids(agent)
+            for obj in objects:
+                if obj.kind == "page" and normalize_id(obj.id) not in granted:
+                    name = obj.title.strip() or "Untitled page"
+                    agent.grants.notion_pages.append(NotionPageGrant(obj.id, name))
+                    granted[normalize_id(obj.id)] = name
+            return agent_definition(agent)
+
+        async with self._uow.begin(tenant_id) as conn:
+            await self._pick_in(conn, tenant_id, actor, record, objects, request_id)
+            if not any(obj.kind == "page" for obj in objects):
+                return record
+            return await self._change_draft_in(
+                conn, tenant_id, actor, agent_id, version, with_pages, request_id
             )
+
+    async def remove_notion_grant(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        notion_id: str,
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Take one Notion page or list out of the draft as it is now. The pick stays, so
+        it is known who chose it. Removing what is not granted changes nothing."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        gone = normalize_id(notion_id)
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            grants = agent.grants
+            grants.notion_pages = [g for g in grants.notion_pages if normalize_id(g.id) != gone]
+            grants.notion_databases = [
+                g for g in grants.notion_databases if normalize_id(g.id) != gone
+            ]
+            return agent_definition(agent)
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
+
+    # --- request lists -------------------------------------------------------
+
+    def _request_lists(self) -> RequestLists:
+        if self._lists is None:
+            raise ConfigError("Notion lists cannot be set up on this console")
+        return self._lists
+
+    async def _require_own_pick(
+        self, tenant_id: str, actor: Actor, agent_id: str, notion_id: str, kind: str
+    ) -> None:
+        """The actor chose this object from their own Notion for this agent. The workspace's
+        connection may see more than they do, so nothing is shown or changed without it."""
+        who = await self._principal(tenant_id, actor)
+        pick = (await self._picks.for_agent(tenant_id, agent_id)).get(normalize_id(notion_id))
+        if pick is None or not pick.chosen_by(who.user_id) or pick.kind != kind:
+            noun = "list" if kind == "database" else "page"
+            raise GrantNotPicked(
+                f"Choose this {noun} from your own Notion first: use 'Choose from Notion' on "
+                "the version page."
+            )
+
+    async def plan_request_list(
+        self,
+        tenant_id: str,
+        actor: Actor,
+        agent_id: str,
+        version: int,
+        database: str,
+        answers: Answers | None = None,
+    ) -> ListPlan:
+        """What each column of a chosen list would be used for, what is missing and what has
+        to be asked. Reads only."""
+        lists = self._request_lists()
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        plan, _ = await lists.plan(tenant_id, database, answers)
+        return replace(plan, in_use=normalize_id(database) in _all_grant_ids(record.agent()))
+
+    async def use_request_list(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        database: str,
+        answers: Answers | None = None,
+        request_id: str | None = None,
+        actions: Sequence[str] = (),
+        made: bool = False,
+    ) -> ListPlan:
+        """Let the draft use a chosen list, when its columns are clear, and add ``actions``
+        (only ones that work on a list) to those it has, in the same change. Otherwise nothing
+        is written and the plan says what is missing or has to be asked.
+
+        A list the draft already uses keeps its columns: someone set it so. Without
+        ``answers`` it only gets the actions; answers that say otherwise are refused."""
+        lists = self._request_lists()
+        _require_list_actions(actions)
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        # One form can choose several things: each list is an edit, and an event, of its own.
+        nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
+        in_use = _all_grant_ids(record.agent()).get(normalize_id(database))
+        if in_use is not None and not answers and not made:
+
+            def with_actions(current: AgentVersionRecord) -> dict[str, Any]:
+                agent = current.agent()
+                if normalize_id(database) not in _all_grant_ids(agent):
+                    raise RequestListRefused(
+                        "This list was just removed from the draft. Choose it again."
+                    )
+                return _with_actions(agent, actions)
+
+            await self._change_draft(tenant_id, actor, agent_id, version, with_actions, nonce)
+            return ListPlan(database, in_use, in_use=True)
+        plan, grant = await lists.plan(tenant_id, database, answers, made)
+        if grant is None:
+            return plan
+
+        def with_list(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            for held in agent.grants.notion_databases:
+                if normalize_id(held.id) == normalize_id(grant.id):
+                    if _list_columns(held) != _list_columns(grant):
+                        raise RequestListRefused(
+                            "This agent already uses this list with other columns. Remove it "
+                            "from the draft first, then choose it again."
+                        )
+                    break
+            else:
+                agent.grants.notion_databases.append(grant)
+            return _with_actions(agent, actions)
+
+        await self._change_draft(tenant_id, actor, agent_id, version, with_list, nonce)
+        return replace(plan, in_use=True)
+
+    async def add_list_columns(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        database: str,
+        columns: list[str],
+        answers: Answers | None = None,
+    ) -> Answers:
+        """Add the columns a chosen list lacks. ``columns`` are the names the person said yes
+        to; without them it is refused and nothing is added. Safe to repeat. Returns the
+        answers to go on with: a new column answers what it was added for."""
+        lists = self._request_lists()
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
+        settled, added = await lists.add_columns(tenant_id, database, columns, answers)
+        if not added:
+            return settled
+        async with self._uow.begin(tenant_id) as conn:
             await self._record(
-                "grant_pick",
+                "connector",
                 tenant_id,
                 actor,
                 version=record,
-                target=",".join(normalize_id(o.id) for o in objects)[:300],
-                request_id=request_id,
+                tool="add_list_columns",
+                target=normalize_id(database),
+                request_id=ids.list_columns_nonce(normalize_id(database), list(added)),
                 conn=conn,
             )
+        return settled
+
+    async def create_request_list(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        page: str,
+        title: str,
+        request_id: str | None = None,
+        actions: Sequence[str] = (),
+    ) -> ListPlan:
+        """Make a request list under a page the actor chose, and let the draft use it. A
+        repeat, or a retry after a crash, finds the list already made and finishes with it."""
+        lists = self._request_lists()
+        title = clean_title(title)
+        _require_list_actions(actions)
+        record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        await self._require_own_pick(tenant_id, actor, agent_id, page, "page")
+        database = await lists.create(tenant_id, agent_id, normalize_id(page), title)
+        async with self._uow.begin(tenant_id) as conn:
+            # The new list sits under a page the actor chose, so it is their pick too.
+            nonce = ids.request_list_nonce(normalize_id(database))
+            picked = [PickedObject(database, "database", title)]
+            await self._pick_in(conn, tenant_id, actor, record, picked, nonce)
+            await self._record(
+                "connector",
+                tenant_id,
+                actor,
+                version=record,
+                tool="create_request_list",
+                target=normalize_id(database),
+                request_id=nonce,
+                conn=conn,
+            )
+        return await self.use_request_list(
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            database,
+            request_id=request_id,
+            actions=actions,
+            made=True,
+        )
 
     async def withdraw_version(
         self,
@@ -1576,7 +2079,9 @@ class ControlPlane:
     ) -> AgentVersionRecord:
         await self._require_editor(tenant_id, actor, agent_id)
         async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.withdraw(tenant_id, agent_id, version, conn=conn)
+            record = await self._agents.withdraw(
+                tenant_id, agent_id, version, conn=conn, changed_by=actor
+            )
             await self._record(
                 "agent_withdraw",
                 tenant_id,
@@ -1598,10 +2103,13 @@ class ControlPlane:
         """Send a pending version back to draft. Only an admin."""
         await self._require_role(tenant_id, actor, ADMIN)
         async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.withdraw(tenant_id, agent_id, version, conn=conn)
+            record = await self._agents.withdraw(
+                tenant_id, agent_id, version, conn=conn, changed_by=actor
+            )
             await self._record(
                 "agent_reject", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
+        self.review_notices.decided(record, actor, approved=False)
         return record
 
     async def publish_version(
@@ -1615,6 +2123,7 @@ class ControlPlane:
         reviewed_sha256: str | None = None,
         acknowledge_widening: bool = False,
         reviewed_published: str | None = None,
+        reviewed_access: str | None = None,
     ) -> AgentVersionRecord:
         """Publish a pending version. Only an admin, who may be its submitter.
 
@@ -1622,45 +2131,50 @@ class ControlPlane:
         version's ``definition_sha256`` on the page or in the API record). It is refused
         with ``VersionChanged`` when the version carries another. The console and the API
         always pass it; without one, the version pending when the checks begin is the one
-        published, and it must still be that one when the change is made.
+        published. Either way it must still be that submission when the change is made: one
+        withdrawn and submitted again meanwhile, even unchanged, is refused as changed.
 
         A version that widens access compared with the published one (see ``access_diff``)
         is refused with ``WideningNotAcknowledged`` unless ``acknowledge_widening`` is true.
         ``reviewed_published`` is the published version number (or ``"none"``) the approver's
         diff was computed against; another one is refused with ``VersionChanged``. The console
         and the API always pass it; without one the current published version is used.
+
+        ``reviewed_access`` is the ``access_sha256`` of the diff the approver was shown;
+        it covers the widening lines and where the version will answer, and another one is
+        refused with ``AccessChanged``, widening or not. The diff is computed under the tenant
+        lock the publish commits under, so no other publish or channel change comes between.
+        An empty one is a caller who names none: it is refused when either also depends on
+        other agents or the tenant's channels. None (in-process callers) skips the check.
         """
         await self._require_role(tenant_id, actor, ADMIN)
-        pending = await self._agents.get_version(tenant_id, agent_id, version)
+        pending = check_pending(
+            await self._agents.get_version(tenant_id, agent_id, version), agent_id, version
+        )
+        if reviewed_sha256 is None:
+            reviewed_sha256 = pending.definition_sha256
+        elif pending.definition_sha256 != reviewed_sha256:
+            raise version_changed(agent_id, version)
+        await self._check_mapped_channels(tenant_id, pending.agent())
+        reports = await self._grant_checker.check(tenant_id, pending.agent())
+        if not all(report.ok for report in reports):
+            raise GrantProblems(reports)
+        await self._check_template_folders(tenant_id, pending.agent())
         confirmed: AudienceSummary | None = None
-        widening: AccessDiff | None = None
-        if pending is not None and pending.status == PENDING:
-            if reviewed_sha256 is None:
-                reviewed_sha256 = pending.definition_sha256
-            elif pending.definition_sha256 != reviewed_sha256:
+        if self._audience is not None:
+            confirmed = await self._confirmed_audience(tenant_id, pending.agent(), confirm_audience)
+        async with self._uow.begin(tenant_id) as conn:
+            now = check_pending(
+                await self._agents.get_version(tenant_id, agent_id, version, conn=conn),
+                agent_id,
+                version,
+            )
+            if (now.submitted_at, now.submitted_by) != (pending.submitted_at, pending.submitted_by):
                 raise version_changed(agent_id, version)
-            # Any other status is refused by the store below, with its own reason.
-            await self._check_mapped_channels(tenant_id, pending.agent())
-            reports = await self._grant_checker.check(tenant_id, pending.agent())
-            if not all(report.ok for report in reports):
-                raise GrantProblems(reports)
-            await self._check_template_folders(tenant_id, pending.agent())
-            if self._audience is not None:
-                confirmed = await self._confirmed_audience(
-                    tenant_id, pending.agent(), confirm_audience
-                )
-            diff = await self._access_diff(tenant_id, agent_id, pending.agent())
+            diff = await self._access_diff(tenant_id, agent_id, now.agent(), conn=conn)
             if reviewed_published is not None and reviewed_published != diff.published:
                 raise version_changed(agent_id, version)
-            if diff.widens:
-                if not acknowledge_widening:
-                    raise WideningNotAcknowledged(
-                        "this version widens access: "
-                        + "; ".join(c.text() for c in diff.changes if c.widens)
-                        + ". Review it and publish again with acknowledge_widening."
-                    )
-                widening = diff
-        async with self._uow.begin(tenant_id) as conn:
+            _check_access(diff, acknowledge_widening, reviewed_access)
             record = await self._agents.publish(
                 tenant_id, agent_id, version, actor, reviewed_sha256=reviewed_sha256, conn=conn
             )
@@ -1674,7 +2188,7 @@ class ControlPlane:
                 request_id=request_id,
                 conn=conn,
             )
-            if widening is not None:
+            if diff.widens:
                 await self._record(
                     "widening_confirm",
                     tenant_id,
@@ -1682,7 +2196,7 @@ class ControlPlane:
                     version=record,
                     requester=record.submitted_by,
                     approver=actor,
-                    target=f"{sum(c.widens for c in widening.changes)} widening change(s)",
+                    target=f"{sum(c.widens for c in diff.changes)} widening change(s)",
                     request_id=request_id,
                     conn=conn,
                 )
@@ -1700,6 +2214,7 @@ class ControlPlane:
                     request_id=request_id,
                     conn=conn,
                 )
+        self.review_notices.decided(record, actor, approved=True)
         return record
 
     # --- test sets -------------------------------------------------------------
@@ -1957,8 +2472,9 @@ class ControlPlane:
     ) -> AgentVersionRecord:
         """Add a stored feedback question to the agent's next draft, expectation unset.
 
-        The next draft is the agent's newest one; with none, a draft is made from the
-        published version, carrying its cases forward. The question is read from stored
+        The next draft is the agent's open one; with none open, a draft is made from the
+        published version, carrying its cases forward. A change waiting for approval is the
+        agent's one open version and cannot be edited, so it is refused. The question is read from stored
         history: a user message of a conversation an audit row ties to this agent. One
         retention has purged, another agent's conversation, or a message that is not the
         asker's is refused. Returns the draft the case landed on.
@@ -1973,10 +2489,12 @@ class ControlPlane:
         )
         if not question:
             raise TestSetError("that question is no longer stored, so it cannot become a test case")
-        versions = await self._agents.versions(tenant_id, agent_id)
-        draft = next((v for v in versions if v.status == DRAFT), None)
-        if draft is None:
-            draft = await self.new_draft(tenant_id, actor, agent_id, request_id=request_id)
+        draft = await self.new_draft(tenant_id, actor, agent_id, request_id=request_id)
+        if draft.status == PENDING:
+            raise TestSetError(
+                "This agent has a change waiting for approval. Withdraw it, then make the "
+                "test case."
+            )
         await self.add_test_case(
             tenant_id, actor, agent_id, draft.version, question, request_id=request_id
         )
@@ -2269,7 +2787,7 @@ class ControlPlane:
             connections=connections,
         )
 
-    async def _fresh_config(self, tenant_id: str) -> AgentsConfig | None:
+    async def _fresh_config(self, tenant_id: str, conn: Any = None) -> AgentsConfig | None:
         """The tenant's stored settings as they are now, or None when unknown or disabled.
 
         With a store, the row is read directly, bypassing the directory's cache; a plane
@@ -2277,7 +2795,7 @@ class ControlPlane:
         """
         if self._tenant_store is None:
             return await self._tenants.get(tenant_id)
-        row = await self._tenant_store.load(tenant_id)
+        row = await self._tenant_store.load(tenant_id, conn=conn)
         return row.config if row is not None and row.enabled else None
 
     async def set_tenant_routing(
@@ -2757,21 +3275,24 @@ class ControlPlane:
         version: int,
         items: list[DriveItem],
         request_id: str | None = None,
+        base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         """Add the picked folders/files/shared drives/sheets/templates to the draft's Drive
         grants. ``items`` come from a listing of the workspace's account (the picker matches
         them), so only what is shared with the address is granted. A sheet carries the tab its
         picker step chose; a template carries the destination folder its picker step chose;
-        their columns / blanks are read at submit. An item already granted is not added twice."""
+        their columns / blanks are read at submit. An item already granted is not added twice.
+
+        The grants are added to the draft as it is now, so two people adding different items
+        both succeed. ``base_sha256`` is the hash of the draft when the picking began: if it
+        changed since, and an item is now granted another way (another tab, folder or
+        heading), the pick is refused with ``DraftChanged`` rather than dropped."""
         await self._require_editor(tenant_id, actor, agent_id)
         record = await self._agents.get_version(tenant_id, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         if not items:
             return record
-        definition = agent_definition(record.agent())
-        drive_block = definition["grants"].setdefault("drive", {})
-        existing = {g.id for g in record.agent().grants.drive}
         keys = {
             "folder": "folders",
             "file": "files",
@@ -2780,27 +3301,32 @@ class ControlPlane:
             "template": "templates",
             "section": "sections",
         }
-        for item in items:
-            if item.id in existing:
-                continue
-            entry = {"id": item.id, "name": item.name}
-            if item.kind == "sheet":
-                entry["tab"] = item.tab
-            if item.kind == "template":
-                entry["folder_id"] = item.folder_id
-            if item.kind == "section":
-                entry["doc_id"] = item.id
-                entry["heading"] = item.heading
-            drive_block.setdefault(keys[item.kind], []).append(entry)
-            existing.add(item.id)
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+
+        def added(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            definition = agent_definition(agent)
+            drive_block = definition["grants"].setdefault("drive", {})
+            existing = {g.id: (g.kind, g.tab, g.folder_id, g.heading) for g in agent.grants.drive}
+            moved_on = base_sha256 is not None and current.base_sha256 != base_sha256
+            for item in items:
+                wanted = (item.kind, item.tab, item.folder_id, item.heading)
+                if item.id in existing:
+                    if moved_on and existing[item.id] != wanted:
+                        raise draft_changed(current)
+                    continue
+                entry = {"id": item.id, "name": item.name}
+                if item.kind == "sheet":
+                    entry["tab"] = item.tab
+                if item.kind == "template":
+                    entry["folder_id"] = item.folder_id
+                if item.kind == "section":
+                    entry["doc_id"] = item.id
+                    entry["heading"] = item.heading
+                drive_block.setdefault(keys[item.kind], []).append(entry)
+                existing[item.id] = wanted
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)
 
     async def remove_drive_grant(
         self,
@@ -2811,26 +3337,21 @@ class ControlPlane:
         grant_id: str,
         request_id: str | None = None,
     ) -> AgentVersionRecord:
-        """Remove one Drive grant from the draft. Removing what is not granted changes nothing."""
+        """Remove one Drive grant from the draft as it is now, keeping every other change.
+        Removing what is not granted changes nothing."""
         await self._require_editor(tenant_id, actor, agent_id)
-        record = await self._agents.get_version(tenant_id, agent_id, version)
-        if record is None:
-            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
-        definition = agent_definition(record.agent())
-        drive_block = definition.get("grants", {}).get("drive")
-        if drive_block is not None:
-            for key in ("folders", "files", "shared_drives", "sheets", "templates", "sections"):
-                drive_block[key] = [g for g in drive_block.get(key, []) if g["id"] != grant_id]
-            if not any(drive_block.values()):
-                del definition["grants"]["drive"]
-        async with self._uow.begin(tenant_id) as conn:
-            record = await self._agents.replace_draft(
-                tenant_id, agent_id, version, definition, conn=conn
-            )
-            await self._record(
-                "agent_edit", tenant_id, actor, version=record, request_id=request_id, conn=conn
-            )
-        return record
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            definition = agent_definition(current.agent())
+            drive_block = definition.get("grants", {}).get("drive")
+            if drive_block is not None:
+                for key in ("folders", "files", "shared_drives", "sheets", "templates", "sections"):
+                    drive_block[key] = [g for g in drive_block.get(key, []) if g["id"] != grant_id]
+                if not any(drive_block.values()):
+                    del definition["grants"]["drive"]
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
 
     async def creator_consent(self, tenant_id: str, actor: Actor) -> bool:
         """Whether the actor's Notion sign-in is kept for the nightly check. Reads no token."""

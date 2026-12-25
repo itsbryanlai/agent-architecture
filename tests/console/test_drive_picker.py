@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import html
+import re
+from urllib.parse import parse_qs
+
 import pytest
 
 from agentos import ids
@@ -356,12 +360,12 @@ def add_shared_tree(google: FakeGoogleAccounts) -> None:
 @pytest.mark.parametrize(
     ("folder", "listed", "granted", "up"),
     [
-        (DRIVE_SHARED, ["Policies", "Handbook"], DRIVE_SHARED_DOC, ""),
+        (DRIVE_SHARED, ["Policies", "Handbook"], DRIVE_SHARED_DOC, None),
         (
             DRIVE_SHARED_SUB,
             ["Leave policy", "Nested roster"],
             DRIVE_SHARED_NESTED,
-            f"?folder={DRIVE_SHARED}",
+            [DRIVE_SHARED],
         ),
     ],
     ids=["shared-drive-root", "folder"],
@@ -381,7 +385,8 @@ async def test_the_picker_opens_a_shared_drive_and_a_folder_and_grants_what_is_i
         page = (await c.get(VERSION + f"/drive/pick?folder={folder}")).text
         assert all(name in page for name in listed)
         assert "Top" in page and "open in Drive" in page
-        assert f'href="{VERSION}/drive/pick{up}">Up</a>' in page
+        up_link = re.search(rf'href="{VERSION}/drive/pick\?([^"]*)">Up</a>', page)
+        assert parse_qs(html.unescape(up_link[1])).get("folder") == up
         assert "Team folder" not in page
         resp = await post(
             c,
@@ -512,3 +517,130 @@ async def test_a_crafted_drive_id_is_refused_before_google_is_asked(method, path
     assert google.get_calls == [] and google.list_calls == []
     record = await h.agents.get_version(TENANT, "it-helper", 1)
     assert record.agent().grants.drive == []
+
+
+MANY_SHEETS = [f"drive-many-sheet-{i:04d}" for i in range(21)]
+
+
+@pytest.mark.parametrize(
+    ("step", "sheets", "why", "calls"),
+    [
+        ("save", [DRIVE_SHEET] * 2, "listed twice", []),
+        ("save", [DRIVE_SHEET] * 2000, "at most 20", []),
+        ("save", MANY_SHEETS, "at most 20", []),
+        ("tab page", MANY_SHEETS, "at most 20", []),
+        ("list", MANY_SHEETS, "at most 20", [("list_shared", "")]),
+    ],
+    ids=[
+        "twice",
+        "repeated-2000-times",
+        "too-many-saved",
+        "too-many-in-the-url",
+        "too-many-ticked",
+    ],
+)
+async def test_a_sheet_pick_that_is_repeated_or_too_large_reads_no_tabs(step, sheets, why, calls):
+    """Fails if a repeated or oversized Sheet pick reaches Google's tab reads, adds a grant,
+    or is refused without saying why."""
+    h, google = await picker_harness()
+    google.shared[tenant_email()] = [
+        DriveItem(sheet, sheet, f"https://drive.google.com/file/d/{sheet}", "sheet")
+        for sheet in MANY_SHEETS
+    ]
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        token = csrf_in((await c.get(VERSION + "/drive/pick")).text)
+        google.picker_calls.clear()
+        if step == "tab page":
+            query = "&".join(f"sheet={sheet}" for sheet in sheets)
+            resp = await c.get(f"{VERSION}/drive/pick/tabs?{query}")
+        elif step == "list":
+            resp = await post(c, VERSION + "/drive/pick/choose", token, pick=sheets)
+        else:
+            fields = {f"sheet_id_{i}": sheet for i, sheet in enumerate(sheets)}
+            resp = await post(c, VERSION + "/drive/pick/tabs", token, **fields)
+
+    assert resp.status_code == 409
+    assert why in resp.text
+    assert google.picker_calls == calls
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert record.agent().grants.drive == []
+
+
+async def test_two_people_adding_different_items_both_succeed():
+    """Fails if a grant picked from an older page drops the one another person added since,
+    or is refused because of it."""
+    h, _ = await picker_harness()
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        pages = [(await c.get(VERSION + "/drive/pick")).text for _ in range(2)]
+        for page, item in zip(pages, (DRIVE_FOLDER, DRIVE_DOC)):
+            base = re.search(r'name="base_sha256" value="([^"]+)"', page)[1]
+            sent = await post(
+                c, VERSION + "/drive/pick/choose", csrf_in(page), pick=item, base_sha256=base
+            )
+            assert sent.headers["location"].endswith("?done=drive-picked")
+
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert {g.id for g in record.agent().grants.drive} == {DRIVE_FOLDER, DRIVE_DOC}
+
+
+async def test_a_tab_picked_after_someone_granted_another_tab_is_refused():
+    """Fails if a pick that lost to another person's pick of the same Sheet is dropped while
+    the page says it was added."""
+    h, _ = await picker_harness()
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(VERSION + f"/drive/pick/tabs?sheet={DRIVE_SHEET}")).text
+        base = re.search(r'name="base_sha256" value="([^"]+)"', page)[1]
+        sent = [
+            await post(
+                c,
+                VERSION + "/drive/pick/tabs",
+                csrf_in(page),
+                sheet_id_0=DRIVE_SHEET,
+                tab_0=tab,
+                base_sha256=base,
+            )
+            for tab in ("0", "1")
+        ]
+
+    assert [r.status_code for r in sent] == [303, 409]
+    assert "Your changes were not saved." in sent[1].text and "Show the latest" in sent[1].text
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert [g.tab for g in record.agent().grants.drive] == ["Q1"]
+
+
+async def test_a_folder_then_a_tab_is_still_compared_with_the_page_picking_began_on():
+    """Fails if choosing a folder and a Sheet together forgets what the person saw, so a tab
+    someone else granted meanwhile is silently kept while the page says theirs was added."""
+    h, _ = await picker_harness()
+    c = await h.signed_in(ROOT)
+
+    def base_in(page: str) -> str:
+        return re.search(r'name="base_sha256" value="([^"]+)"', page)[1]
+
+    tabs = VERSION + "/drive/pick/tabs"
+    async with using(c):
+        mine = (await c.get(VERSION + "/drive/pick")).text
+        theirs = (await c.get(f"{tabs}?sheet={DRIVE_SHEET}")).text
+        fields = {"sheet_id_0": DRIVE_SHEET, "base_sha256": base_in(theirs)}
+        await post(c, tabs, csrf_in(theirs), tab_0="0", **fields)
+
+        chosen = await post(
+            c,
+            VERSION + "/drive/pick/choose",
+            csrf_in(mine),
+            pick=[DRIVE_FOLDER, DRIVE_SHEET],
+            base_sha256=base_in(mine),
+        )
+        step = (await c.get(chosen.headers["location"])).text
+        fields = {"sheet_id_0": DRIVE_SHEET, "base_sha256": base_in(step)}
+        sent = await post(c, tabs, csrf_in(step), tab_0="1", **fields)
+
+    assert sent.status_code == 409 and "Your changes were not saved." in sent.text
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert {(g.id, g.tab) for g in record.agent().grants.drive} == {
+        (DRIVE_FOLDER, ""),
+        (DRIVE_SHEET, "Q1"),
+    }

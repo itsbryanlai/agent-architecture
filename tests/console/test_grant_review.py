@@ -6,6 +6,7 @@ and search endpoints.
 
 import copy
 import json
+import re
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
@@ -14,7 +15,7 @@ import pytest
 
 from agentos.access_diff import WideningNotAcknowledged, diff_access
 from agentos.audience import EffectiveAudience
-from agentos.config import LEGACY_ACTIONS, DriveGrant, NotionPageGrant
+from agentos.config import LEGACY_ACTIONS, ApprovalPolicy, DriveGrant, NotionPageGrant
 from agentos.connectors.notion import normalize_id
 from agentos.control_api import create_app
 from agentos.creator_access import (
@@ -26,13 +27,15 @@ from agentos.creator_access import (
 )
 from agentos.grant_picks import GrantNotPicked
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
+from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import DB_ID, TENANT, agents_dict, parse_agents_config
-from tests.helpers.agents import helper_block
+from tests.helpers.agents import edit_now, helper_block
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
     ROOT,
     ConsoleHarness,
+    access_shown,
     csrf_token,
     forwarded_to,
     post,
@@ -90,11 +93,14 @@ async def publish_first(h):
 
 
 async def second_version(h, change):
-    """Version 2 of it-helper with ``change`` applied to the definition, submitted."""
-    draft = await h.plane.new_draft(TENANT, OWNER, "it-helper")
+    """The next version of it-helper with ``change`` applied to the definition, submitted.
+
+    Made in the store: a test may need two open at once, as data from before one open
+    version per agent holds."""
+    draft = await h.agents.create_draft(TENANT, "it-helper", OWNER)
     definition = copy.deepcopy(draft.definition)
     change(definition)
-    await h.plane.edit_draft(TENANT, OWNER, "it-helper", draft.version, definition)
+    await edit_now(h.plane, OWNER, draft.version, definition)
     await h.plane.submit_version(TENANT, OWNER, "it-helper", draft.version)
     return draft.version
 
@@ -156,6 +162,7 @@ BASE = EffectiveAudience(True, ("C111",), False, (), False)
     ("grant_change", "audience", "widens"),
     [
         ("add_page", BASE, True),
+        ("add_page_with_the_id_of_the_database", BASE, True),
         ("add_drive_folder", BASE, True),
         ("add_drive_sheet", BASE, True),
         ("sheet_changed_tab", BASE, True),
@@ -175,6 +182,7 @@ BASE = EffectiveAudience(True, ("C111",), False, (), False)
         ("remove_database", BASE, False),
         ("relabel", BASE, False),
         ("none", replace(BASE, channels=()), False),
+        ("specialist_named", BASE, False),
         ("none", BASE, False),
     ],
 )
@@ -188,6 +196,8 @@ def test_which_changes_widen_access(grant_change, audience, widens):
     new = copy.deepcopy(old)
     if grant_change == "add_page":
         new.grants.notion_pages.append(NotionPageGrant(PAGE, "Handbook"))
+    elif grant_change == "add_page_with_the_id_of_the_database":
+        new.grants.notion_pages.append(NotionPageGrant(DB_ID, "IT requests"))
     elif grant_change == "add_drive_folder":
         new.grants.drive.append(DriveGrant(DRIVE_FOLDER, "Team folder", "folder"))
     elif grant_change == "add_drive_sheet":
@@ -247,6 +257,8 @@ def test_which_changes_widen_access(grant_change, audience, widens):
                 DRIVE_SECTION, "VPN guide", "section", doc_id=DRIVE_SECTION, heading="Overview"
             )
         )
+    elif grant_change == "specialist_named":
+        new.specialists = ["hr"]  # where the specialist answers is judged on its own
     elif grant_change == "add_action":
         old.actions, new.actions = frozenset(), frozenset({"create_item"})
     elif grant_change == "remove_action":
@@ -260,6 +272,257 @@ def test_which_changes_widen_access(grant_change, audience, widens):
     elif grant_change == "relabel":
         new.grants.notion_databases[0].name = "Tickets"
     assert diff_access(old, new, BASE, audience).widens is widens
+
+
+def _set_database(**changes):
+    def change(agent):
+        agent.grants.notion_databases[0] = replace(agent.grants.notion_databases[0], **changes)
+
+    return change
+
+
+def _with_drive(kind, **changes):
+    """The version with one Drive grant, its settings ``changes``."""
+    ids = {"sheet": DRIVE_SHEET, "section": DRIVE_SECTION}
+    base = {"sheet": {"tab": "Q1"}, "section": {"doc_id": DRIVE_SECTION, "heading": "Status"}}
+
+    def change(agent):
+        agent.grants.drive = [DriveGrant(ids[kind], "Roster", kind, **base[kind] | changes)]
+
+    return change
+
+
+def _set(name, value):
+    return lambda agent: setattr(agent, name, value)
+
+
+GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "old_audience", "audience", "line"),
+    [
+        (None, _set("specialists", ["hr"]), BASE, BASE, "agents it may hand over to: now hr"),
+        (None, _set("description", "Pays"), BASE, BASE, "what it is for: now Pays (was none)"),
+        (
+            None,
+            _set("approval", ApprovalPolicy(expires_after_hours=5)),
+            BASE,
+            BASE,
+            "an unanswered approval expires: now 5 (was 72)",
+        ),
+        (
+            None,
+            _set_database(done_values=["Done", "Won't do"]),
+            BASE,
+            BASE,
+            "count as done in 'IT requests': now Done, Won't do (was Done)",
+        ),
+        (
+            _with_drive("sheet"),
+            _with_drive("sheet", header_row=3, first_column="B"),
+            BASE,
+            BASE,
+            "where the header of sheet 'Roster' starts: now B3 (was A1)",
+        ),
+        (
+            _with_drive("section", marker="HEADING_1"),
+            _with_drive("section", marker="HEADING_2"),
+            BASE,
+            BASE,
+            "heading of section 'Roster': now HEADING_2 (was HEADING_1)",
+        ),
+        (
+            None,
+            _set_database(status_prop_id="p-new", status_prop="State"),
+            BASE,
+            BASE,
+            "status column is 'State' (was 'Status')",
+        ),
+        (
+            _set_database(status_prop_id="p-old"),
+            _set_database(status_prop_id="p-new"),
+            BASE,
+            BASE,
+            "status column is another 'Status' (ID p-new, was p-old)",
+        ),
+        (
+            None,
+            _set("name", "IT helper"),
+            GROUPS,
+            replace(BASE, dm_user_groups=("S1",)),
+            "removed: direct messages for user group S2",
+        ),
+        (
+            None,
+            _set("name", "IT helper"),
+            replace(BASE, any_unmapped_channel=True),
+            BASE,
+            "removed: every channel the tenant file does not map",
+        ),
+    ],
+)
+def test_a_changed_setting_is_listed(before, after, old_audience, audience, line):
+    """Fails if a setting that changes what the agent does, or a place it no longer answers,
+    is missing from what the approver is shown, or does not say what it was."""
+    old = parse_agents_config(agents_dict()).agents["it-helper"]
+    if before is not None:
+        before(old)
+    new = copy.deepcopy(old)
+    after(new)
+
+    [change] = diff_access(old, new, old_audience, audience).changes
+
+    assert line in change.text()
+
+
+@pytest.mark.parametrize(
+    ("hr_audience", "front_specialists", "mapped", "where"),
+    [
+        (None, ["hr"], {}, "every channel the tenant file does not map"),
+        (None, ["hr"], {"C0FRONT": "it-helper", "C0OTHER": "hr"}, "channel C0FRONT"),
+        ({"dm": "everyone"}, ["hr"], {}, None),
+        (None, [], {}, None),
+    ],
+)
+async def test_naming_a_specialist_that_then_answers_in_more_places_needs_the_tick(
+    h, hr_audience, front_specialists, mapped, where
+):
+    """Fails if listing an agent with no audience of its own under the default agent, which
+    lets it answer wherever that one does, publishes without the acknowledgement or does not
+    say where; or if a specialist whose reach stays the same asks for it."""
+    h.tenants.get(TENANT).channels.update(mapped)
+    await publish_first(h)
+    hr = helper_block() | {"description": "HR questions", "actions": []}
+    if hr_audience is not None:
+        hr["audience"] = hr_audience
+    await h.plane.add_agent(TENANT, OWNER, "hr", hr)
+    await h.plane.submit_version(TENANT, OWNER, "hr", 1)
+    await h.plane.publish_version(TENANT, ROOT, "hr", 1, acknowledge_widening=True)
+    version = await second_version(h, lambda d: d.update(specialists=front_specialists))
+
+    if where:
+        words = f"agent 'hr', which this one may hand over to, will also answer in {where}(;|\\.)"
+        with pytest.raises(WideningNotAcknowledged, match=words):
+            await h.plane.publish_version(TENANT, ROOT, "it-helper", version)
+    await h.plane.publish_version(
+        TENANT, ROOT, "it-helper", version, acknowledge_widening=where is not None
+    )
+
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
+
+
+@pytest.mark.parametrize("surface", ["console", "api", "api without the digest"])
+async def test_an_acknowledgement_covers_only_the_reach_that_was_shown(h, surface):
+    """Fails if a tick given before a specialist was published also approves where that
+    specialist will now answer, if the refusal does not say to look again and show it, or if
+    the approver who then looked cannot publish."""
+    own = {"audience": {"channels": ["C0FRONT"], "dm": "everyone"}, "actions": []}
+    h.tenants.get(TENANT).channels.update({"C0FRONT": "it-helper"})
+    await pending(h, helper_block() | own)
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    version = await second_version(
+        h, lambda d: d.update(specialists=["hr"], actions=["create_item"])
+    )
+    path = f"/agents/it-helper/versions/{version}"
+    api = api_client(h, ROOT)
+    browser = await h.signed_in(ROOT)
+    async with api, using(browser):
+        csrf = await csrf_token(browser)
+
+        async def look() -> dict:
+            read = (await api.get(f"{API}{path}/review")).json()
+            page = (await browser.get(f"/ui/{TENANT}{path}")).text
+            assert f'name="reviewed_access" value="{read["access_sha256"]}"' in page
+            return {
+                "definition_sha256": await hash_of(h, version),
+                "reviewed_published": read["published"],
+                "reviewed_access": read["access_sha256"],
+            }
+
+        async def publish(seen: dict):
+            if surface == "console":
+                return await post(
+                    browser, f"/ui/{TENANT}{path}/publish", csrf, widening="yes", **seen
+                )
+            if surface == "api without the digest":
+                seen = {k: v for k, v in seen.items() if k != "reviewed_access"}
+            return await api.post(
+                f"{API}{path}/publish", json={**seen, "acknowledge_widening": True}
+            )
+
+        seen = await look()
+        await pending(h, helper_block() | {"description": "HR", "actions": []}, "hr")
+        await h.plane.publish_version(TENANT, ROOT, "hr", 1, acknowledge_widening=True)
+
+        refused = await publish(seen)
+
+        assert refused.status_code == 409
+        assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "pending"
+        if surface == "console":
+            again = "What this agent can reach changed since you opened this page. Look again."
+            assert again in refused.text
+            assert "will also answer in channel" in refused.text
+        else:
+            assert "send its access_sha256 as reviewed_access" in refused.json()["error"]
+        surface = "console" if surface == "console" else "api"
+        assert (await publish(await look())).status_code in (200, 303)
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
+
+
+@pytest.mark.parametrize("surface", ["console", "api", "api without the digest"])
+@pytest.mark.parametrize("change", [{"actions": ["create_item"]}, {"max_steps": 3}])
+async def test_a_channel_routed_after_the_review_asks_to_look_again(change, surface):
+    """Fails if a version is published into a channel routed to its agent after the approver
+    looked, whether or not it widens anything, or if looking again shows the old channels or
+    leaves the approver refused, because the page reads settings the publish does not."""
+    raw = agents_dict() | {"admins": [ROOT]}
+    # An hour's cache: a page that read it would show the channels of the first look.
+    h = ConsoleHarness(
+        tenant_store=InMemoryTenantStore(parse_agents_config(raw)), directory_ttl=3600
+    )
+    await h.seed_members()
+    await pending(h, helper_block() | {"actions": []})
+    await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
+    version = await second_version(h, lambda d: d.update(change))
+    path = f"/agents/it-helper/versions/{version}"
+    app = create_app(h.plane, h.plane._tenants, Admin(ROOT))
+    api = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8100", headers=JSON
+    )
+    browser = await h.signed_in(ROOT)
+
+    async with api, using(browser):
+        csrf = await csrf_token(browser)
+
+        async def look() -> tuple[str, dict]:
+            read = (await api.get(f"{API}{path}/review")).json()
+            page = (await browser.get(f"/ui/{TENANT}{path}")).text
+            shown = re.search(r'name="reviewed_access" value="(\w+)"', page).group(1)
+            assert shown == read["access_sha256"]
+            seen = {"definition_sha256": await hash_of(h, version), "reviewed_published": "1"}
+            return page, seen | {"reviewed_access": shown}
+
+        async def publish(seen: dict):
+            if surface == "console":
+                url = f"/ui/{TENANT}{path}/publish"
+                return await post(browser, url, csrf, widening="yes", **seen)
+            return await api.post(
+                f"{API}{path}/publish", json={**seen, "acknowledge_widening": True}
+            )
+
+        before, seen = await look()
+        if surface == "api without the digest":
+            del seen["reviewed_access"]
+        await h.plane.set_tenant_routing(TENANT, ROOT, "it-helper", {"C0ROUTED": "it-helper"})
+        refused = await publish(seen)
+        assert refused.status_code == 409
+        assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "pending"
+
+        after, seen = await look()
+        assert "C0ROUTED" not in before and "C0ROUTED" in after
+        assert (await publish(seen)).status_code in (200, 303)
+    assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
 
 
 async def test_a_first_publish_needs_the_acknowledgement(h):
@@ -304,6 +567,7 @@ async def test_a_widening_publish_needs_the_acknowledgement(h):
         assert 'name="reviewed_published" value="1"' in page
         csrf = await csrf_token(c)
         assert (await post(c, f"{path}/publish", csrf, **bound)).status_code == 409
+        bound["reviewed_access"] = await access_shown(h.plane, version)
         allowed = await post(c, f"{path}/publish", csrf, widening="yes", **bound)
         assert allowed.status_code == 303
     assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"

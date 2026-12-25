@@ -27,7 +27,9 @@ from agentos.grant_checker import NotionGrantChecker
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
+from agentos.request_lists import RequestLists
 from agentos.sessions import InMemorySessionStore
+from agentos.slack_directory import InMemorySlackDirectoryStore
 from agentos.slack_signin import (
     ISSUER,
     TEAM_CLAIM,
@@ -37,7 +39,7 @@ from agentos.slack_signin import (
     SlackSession,
     SlackSignInError,
 )
-from agentos.stores import InMemoryHistoryStore
+from agentos.stores import InMemoryExternalWriteStore, InMemoryHistoryStore
 from agentos.switches import InMemorySwitchStore
 from agentos.tenant_store import TenantDirectory
 from agentos.test_sets import InMemoryTestSetStore
@@ -172,6 +174,7 @@ class ConsoleHarness:
         )
         self.knowledge = InMemoryKnowledgeStore()
         self.knowledge_reads = InMemoryKnowledgeReadStore()
+        self.slack_directory = InMemorySlackDirectoryStore()
         self.plane = ControlPlane(
             self.agents,
             self.members,
@@ -201,6 +204,13 @@ class ConsoleHarness:
             name_lookup_seconds=name_lookup_seconds,
             knowledge=self.knowledge,
             knowledge_reads=self.knowledge_reads,
+            slack_directory=self.slack_directory,
+            request_lists=RequestLists(
+                lambda tenant_id: self.notion,
+                InMemoryExternalWriteStore(self.clock),
+                look_interval=0,
+            ),
+            console_url=console_url,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)
@@ -245,6 +255,13 @@ class ConsoleHarness:
         response = await self.sign_in_as(client, user, team)
         assert response.status_code == 303, response.text
         return client
+
+
+async def access_shown(plane, version: int = 1, agent: str = "it-helper") -> str:
+    """The digest an admin's version page carries now, or "none" for a missing version."""
+    if await plane.get_version(TENANT, ROOT, agent, version) is None:
+        return "none"
+    return (await plane.version_review(TENANT, ROOT, agent, version)).diff.access_sha256
 
 
 @asynccontextmanager

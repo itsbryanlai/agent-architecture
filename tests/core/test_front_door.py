@@ -711,9 +711,13 @@ async def test_an_asker_with_no_usable_agent_gets_a_fixed_reply_and_no_model_cal
         if guest:
             h.slack.users[ALICE] = SlackUser(ALICE, TEAM, is_restricted=True)
         await ask(h, "Ev1")
-        await eventually(lambda: shown(h) or h.slack.posts())
 
-        [said] = shown(h) or [p["text"] for p in h.slack.posts()]
+        def replies() -> list[str]:
+            return shown(h) or [p["text"] for p in h.slack.posts() if p["text"] != "Thinking…"]
+
+        await eventually(replies)
+
+        [said] = replies()
         assert said.startswith(reply) and "IT helper" not in said
         assert h.llm.calls == []
 

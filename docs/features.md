@@ -70,8 +70,9 @@ A creator is someone an admin has given the creator role. They work in the web c
 
 | Feature | What it does |
 |---|---|
-| Drafts and versions | Changes are made on a draft. The published version stays live, and never changes, until an admin publishes the next one. An older version can be copied into a new draft. |
-| Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. |
+| Drafts and versions | Changes are made on a draft. The published version stays live, and never changes, until an admin publishes the next one. An older version can be copied into a new draft. An agent has one open change at a time; copying an older version while one is open asks whether to replace it. And nobody's save overwrites someone else's: the later one is told who changed it and keeps what they typed. |
+| Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. What they tick is in the draft at once, with no ID to copy. |
+| Request lists | Choose a Notion list and the console works out which column is the status and who asked, asks when it can't tell, and offers to add a column that is missing. The actions a list needs are ticked on the same page. Or it creates a new list from a page and a title. |
 | Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
 | Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
 | Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |
@@ -87,8 +88,10 @@ Creators see only their own agents.
 |---|---|
 | Install | **Add to Slack** creates the organisation. The person who installs it becomes the first admin. |
 | Connections | Connect Notion or Google Drive with one click each, see whether they work, and reconnect. |
+| Find by name | Search the workspace's people, channels and user groups by name. A private channel is shown only to people who are in it. Available through the API; no page uses it yet. |
 | Roles | Add admins and creators, change roles, remove people. |
-| Approve and publish | See exactly what a new version adds, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
+| Approval requests | When a creator submits a version, each other admin gets one direct message with a link to it. The creator is told when it is published or rejected. |
+| Approve and publish | See the agent's full instructions with what was added and removed, exactly what a new version changes, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
 | Routing | Questions are passed to the right agent automatically. Optionally choose a default agent instead, or send a channel to a particular agent. |
 | Approval policy | Turn approval off for the two low-risk actions above. |
 | Usage and cost | Tokens and dollars per month by agent, team and model, with a CSV download. Never by person. |

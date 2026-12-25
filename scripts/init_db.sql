@@ -1,7 +1,7 @@
 -- Every table that holds a tenant's rows starts its primary key with tenant_id: the
 -- skeleton runs one tenant by configuration, but the data is already shaped for many.
 -- The two tables with no tenant (schema_migrations, audit_kinds) are shared lookups.
--- This file equals migrations 000 to 046 applied in order; a test in tests/pg checks it.
+-- This file equals migrations 000 to 049 applied in order; a test in tests/pg checks it.
 
 CREATE TABLE conversation_messages (
   tenant_id       text        NOT NULL,
@@ -1341,6 +1341,36 @@ CREATE POLICY tenant_isolation ON knowledge_reads
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Who changed a version last, beside changed_at. Same as migration 047.
+ALTER TABLE agent_versions ADD COLUMN IF NOT EXISTS changed_by text;
+
+-- People, channels and user groups by name. Same as migration 048.
+CREATE TABLE IF NOT EXISTS slack_directory (
+  tenant_id    text             NOT NULL,
+  kind         text             NOT NULL CHECK (kind IN ('person', 'channel', 'group')),
+  slack_id     text COLLATE "C" NOT NULL,
+  name         text             NOT NULL,
+  search_name  text COLLATE "C" NOT NULL,
+  is_guest     boolean          NOT NULL DEFAULT false,
+  is_private   boolean          NOT NULL DEFAULT false,
+  seen_at      timestamptz      NOT NULL,
+  PRIMARY KEY (tenant_id, kind, slack_id)
+);
+
+GRANT USAGE ON SCHEMA public TO agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON slack_directory TO agentos_app;
+
+ALTER TABLE slack_directory ENABLE ROW LEVEL SECURITY;
+ALTER TABLE slack_directory FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON slack_directory;
+CREATE POLICY tenant_isolation ON slack_directory
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+-- Who chose a Notion page or list before its last chooser. Same as migration 049.
+ALTER TABLE grant_picks
+  ADD COLUMN IF NOT EXISTS earlier_pickers text[] NOT NULL DEFAULT '{}';
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1352,5 +1382,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049')
 ON CONFLICT DO NOTHING;

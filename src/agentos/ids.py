@@ -85,6 +85,14 @@ def creator_access_schedule_id(tenant: str) -> str:
     return f"{tenant}:creator-access-schedule"
 
 
+def slack_directory_workflow_id(tenant: str) -> str:
+    return f"{tenant}:slack-directory"
+
+
+def slack_directory_schedule_id(tenant: str) -> str:
+    return f"{tenant}:slack-directory-schedule"
+
+
 def notion_creator_kind(user_id: str) -> str:
     """The credential kind of one creator's kept Notion sign-in; the row carries the tenant."""
     return f"notion_creator:{user_id}"
@@ -300,3 +308,40 @@ def slack_final_post_key(placeholder_ts: str) -> str:
     edit may still land on the placeholder. One placeholder is finalized once per turn, so its
     ts names that one post; the tenant scopes it in the idempotency store."""
     return f"{placeholder_ts}:final"
+
+
+# Request lists. Notion has no idempotency key either, so a list the app creates carries an
+# opaque marker in its description, and a retry looks under the page before creating again.
+
+
+def request_list_key(tenant: str, agent_id: str, page_id: str, title: str) -> str:
+    """The ``external_writes`` key that makes one request list happen once: the same title
+    under the same page for the same agent is the same list, whichever click asks."""
+    name = hashlib.sha256(" ".join(title.split()).casefold().encode()).hexdigest()[:16]
+    return f"{tenant}:request-list:{agent_id}:{page_id}:{name}"
+
+
+def request_list_marker(tenant: str, write_key: str) -> str:
+    """The opaque marker in the description of the list ``write_key`` creates."""
+    return hashlib.sha256(f"{tenant}:{write_key}".encode()).hexdigest()[:32]
+
+
+def list_columns_key(tenant: str, database_id: str) -> str:
+    """The ``external_writes`` key that lets one request at a time add columns to a list."""
+    return f"{tenant}:list-columns:{database_id}"
+
+
+def request_list_nonce(database_id: str) -> str:
+    """Names the creation of one list, so its audit event is kept once."""
+    return f"request-list:{database_id}"
+
+
+def list_use_nonce(request_id: str, database_id: str) -> str:
+    """Names one list among the things a single request added to a draft."""
+    return f"{request_id}:{database_id}"
+
+
+def list_columns_nonce(database_id: str, columns: list[str]) -> str:
+    """Names the adding of these columns to a list, so its audit event is kept once."""
+    digest = hashlib.sha256("\n".join(sorted(columns)).encode()).hexdigest()[:16]
+    return f"list-columns:{database_id}:{digest}"

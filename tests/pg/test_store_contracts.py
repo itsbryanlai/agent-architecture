@@ -4,6 +4,7 @@ constraints, grants, policies) stay in the other modules of this folder."""
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import secrets
@@ -83,7 +84,13 @@ from agentos.models import AuditEvent
 from agentos.notion_webhook import InMemoryWebhookTokenStore, PostgresWebhookTokenStore
 from agentos.sessions import InMemorySessionStore, PostgresSessionStore
 from agentos.slack_client import FakeSlack
-from agentos.stores import InMemoryTaskLinkStore
+from agentos.slack_directory import (
+    DirectoryEntry,
+    InMemorySlackDirectoryStore,
+    PostgresSlackDirectoryStore,
+    search_key,
+)
+from agentos.stores import InMemoryTaskLinkStore, tenant_transaction
 from agentos.switches import InMemorySwitchStore, PostgresSwitchStore
 from agentos.tasks import InMemoryTaskStore, PostgresTaskStore, TaskRecord
 from agentos.test_sets import (
@@ -406,7 +413,7 @@ def picks(store_pool):
 async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refreshes_it(
     picks, tenant: str, other_tenant: str
 ):
-    """Fails if a repeated pick adds a second row, keeps the first chooser, or shows another agent's or tenant's pick."""
+    """Fails if a repeated pick adds a second row, forgets who chose it first, or shows another agent's or tenant's pick."""
     dashed = "11111111-2222-3333-4444-555555555555"
     plain = dashed.replace("-", "")
     await picks.record(tenant, "aa", [PickedObject(dashed, "database")], "U1", NOW)
@@ -419,6 +426,7 @@ async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refr
     assert list(mine) == [plain]
     assert (mine[plain].kind, mine[plain].picked_by) == ("database", "U2")
     assert mine[plain].picked_at == NOW + timedelta(days=1)
+    assert [mine[plain].chosen_by(user) for user in ("U1", "U2", "U3")] == [True, True, False]
     assert await picks.for_agent(tenant, "bb") == {}
     assert await picks.for_agent(other_tenant, "aa") == {}
     assert await picks.for_tenant(tenant) == {"aa": {plain}}
@@ -1080,3 +1088,112 @@ async def test_open_versions_are_the_drafts_and_pending_versions_changed_since(
 
     assert created < edited < submitted < withdrawn
     assert await agents.open_versions(tenant, withdrawn + timedelta(seconds=1)) == []
+
+
+# --- the Slack directory -------------------------------------------------------------
+
+
+async def seed_enabled_tenant(pool, tenant: str) -> None:
+    """The real store writes for an enabled tenant only."""
+    async with tenant_transaction(pool, tenant) as conn:
+        await conn.execute(
+            "INSERT INTO tenants (tenant_id, slack_team_id, default_agent) VALUES (%s, %s, 'aa')",
+            (tenant, f"T-{tenant}"),
+        )
+
+
+@pytest.fixture
+async def slack_directory(store_pool, tenant: str, other_tenant: str):
+    if store_pool is not None:
+        for name in (tenant, other_tenant):
+            await seed_enabled_tenant(store_pool, name)
+    return twin(store_pool, InMemorySlackDirectoryStore, PostgresSlackDirectoryStore)
+
+
+async def test_a_directory_search_ranks_pages_and_folds_names_within_one_tenant(
+    slack_directory, tenant: str, other_tenant: str
+):
+    """Fails if the exact name is not first, then names starting with the query, then the
+    rest; if case or accents matter; if paging skips or repeats a row of equal names; or if a
+    search, a read by ID or a delete reaches another kind or tenant."""
+    people = {
+        "U1": "Adanna",
+        "U2": "ANN",
+        "U3": "Änne",
+        "U4": "Ann  Zoë",
+        "U5": "Ann Zoe",
+        "U6": "Bob",
+        "U7": "Ånn Ørsted",
+    }
+    entries = [DirectoryEntry(i, name, is_guest=i == "U6") for i, name in people.items()]
+    await slack_directory.replace(tenant, "person", entries, NOW)
+    await slack_directory.replace(tenant, "channel", [DirectoryEntry("C1", "ann")], NOW)
+    await slack_directory.replace(other_tenant, "person", [DirectoryEntry("U1", "Ann")], NOW)
+
+    async def pages(query: str, size: int) -> list[str]:
+        found, after = [], None
+        while batch := await slack_directory.search(tenant, "person", query, after, size):
+            found += [e.slack_id for e in batch]
+            after = (batch[-1].search_name, batch[-1].slack_id)
+        return found
+
+    assert await pages(search_key("Ann"), 2) == ["U2", "U7", "U4", "U5", "U3", "U1"]
+    assert await pages(search_key("ORSTED"), 2) == ["U7"]
+    assert await pages("", 3) == ["U1", "U2", "U7", "U4", "U5", "U3", "U6"]
+    assert await pages("%", 2) == []
+    assert await slack_directory.named(tenant, ["U6", "C1", "U9"]) == {
+        "U6": DirectoryEntry("U6", "Bob", is_guest=True),
+        "C1": DirectoryEntry("C1", "ann"),
+    }
+    assert await slack_directory.delete_tenant(tenant) == 8
+    assert await slack_directory.is_empty(tenant)
+    assert list(await slack_directory.named(other_tenant, ["U1"])) == ["U1"]
+
+
+async def test_a_directory_listing_replaces_only_its_kind_and_never_a_newer_one(
+    slack_directory, tenant: str
+):
+    """Fails if a row the listing no longer has stays, a new name or flag is not stored, a row
+    listed twice is refused, another kind's rows go, or an older listing that ends late brings
+    back a removed row or an old name."""
+    later = NOW + timedelta(days=1)
+    await slack_directory.replace(tenant, "group", [DirectoryEntry("S1", "IT")], NOW)
+    first = [DirectoryEntry("C1", "ops"), DirectoryEntry("C2", "old")]
+    await slack_directory.replace(tenant, "channel", first, NOW)
+    renamed = DirectoryEntry("C1", "ops-new", is_private=True)
+
+    removed = await slack_directory.replace(tenant, "channel", [renamed, renamed], later)
+    late = await slack_directory.replace(tenant, "channel", first, NOW)
+
+    assert (removed, late) == (1, None)
+    assert await slack_directory.search(tenant, "channel", "", None, 9, {"C1"}) == [renamed]
+    assert await slack_directory.search(tenant, "channel", "", None, 9, {"C2"}) == []
+    assert len(await slack_directory.search(tenant, "group", "", None, 9)) == 1
+
+
+@pytest.mark.parametrize("store_kind", ["real"], indirect=True)
+async def test_a_listing_that_ends_during_an_uninstall_stores_no_names(
+    store_pool, slack_directory, tenant: str
+):
+    """Fails if a listing writes names that an uninstall, not yet committed, cannot see to
+    delete, or writes them after it."""
+    ann = [DirectoryEntry("U1", "Ann")]
+    async with tenant_transaction(store_pool, tenant) as uninstall:
+        await uninstall.execute(
+            "UPDATE tenants SET enabled = false WHERE tenant_id = %s", (tenant,)
+        )
+        await slack_directory.delete_tenant(tenant, conn=uninstall)
+        listing = asyncio.create_task(slack_directory.replace(tenant, "person", ann, NOW))
+        # The settle: the listing waits for the uninstall's row lock, or has already written.
+        async with asyncio.timeout(10):
+            while not listing.done():
+                async with store_pool.connection() as conn:
+                    cur = await conn.execute(
+                        "SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                        "WHERE NOT l.granted AND a.datname = current_database()"
+                    )
+                    if await cur.fetchone() is not None:
+                        break
+
+    assert await listing is None
+    assert await slack_directory.is_empty(tenant)

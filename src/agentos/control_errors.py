@@ -5,7 +5,7 @@ status and show its message, so the mapping lives here once.
 """
 
 from agentos.access_diff import WideningNotAcknowledged
-from agentos.agent_store import AgentNotFound, AgentStoreError
+from agentos.agent_store import AgentNotFound, AgentStoreError, DraftChanged, WaitingForApproval
 from agentos.audience import AudienceCheckUnavailable, AudienceError
 from agentos.audience_pauses import NotPaused
 from agentos.budgets import BudgetError, BudgetNotFound, InvalidBudget
@@ -16,6 +16,8 @@ from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
 from agentos.members import InvalidMember, MemberError, MemberNotFound
 from agentos.notion_webhook import WebhookTokenError
+from agentos.request_lists import RequestListRefused
+from agentos.slack_directory import InvalidSlackSearch
 from agentos.switches import InvalidSwitch, SwitchError
 from agentos.test_sets import TestSetError
 
@@ -25,11 +27,14 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
     MemberNotFound: 404,
     InvalidMember: 422,
     InvalidBudget: 422,
+    InvalidSlackSearch: 422,
     BudgetNotFound: 404,
     BudgetError: 409,
     InvalidSwitch: 422,
     SwitchError: 409,
     AgentStoreError: 409,
+    DraftChanged: 409,
+    WaitingForApproval: 409,
     MemberError: 409,
     ConfigError: 422,
     GrantProblems: 409,
@@ -41,6 +46,7 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
     WebhookTokenError: 409,
     WideningNotAcknowledged: 409,
     GrantNotPicked: 409,
+    RequestListRefused: 409,
     TestSetError: 409,
 }
 

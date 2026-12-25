@@ -1,8 +1,9 @@
 """Slack people and channels by name, for showing on the console's pages.
 
-Display only: nothing here decides what anyone may do. A lookup never raises, and
-whatever Slack has not answered within the page's time limit stays an ID. A name is
-personal data: it is cached in this process, never stored and never logged.
+Display only: nothing here decides what anyone may do. A name is read from the tenant's
+stored directory (``slack_directory``); Slack is asked only for what is missing there. A
+lookup never raises, and what has no answer within the page's time limit stays an ID. A
+name is personal data: it is cached in this process and never logged.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 
 from agentos.slack_client import SlackPoster
+from agentos.slack_directory import InMemorySlackDirectoryStore, SlackDirectoryStore
 
 log = logging.getLogger("agentos.slack_names")
 
@@ -34,8 +36,10 @@ class SlackNames:
         slack_for: Callable[[str], Awaitable[SlackPoster]] | None,
         clock: Callable[[], datetime],
         seconds: float = LOOKUP_SECONDS,
+        directory: SlackDirectoryStore | None = None,
     ):
         self.slack_for = slack_for
+        self.directory = InMemorySlackDirectoryStore() if directory is None else directory
         self.seconds = seconds
         self._clock = clock
         # (tenant ID, user ID) to (name, when it stops being good), oldest first.
@@ -82,16 +86,39 @@ class PageNames:
         self.recall(users)
         users -= self.users.keys()
         channels = {c for c in channels if c and CHANNEL_ID.fullmatch(c)} - self.channels.keys()
-        if self._names.slack_for is None or not (users or channels):
+        if not (users or channels):
             return
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
-            await asyncio.wait_for(self._ask(users, channels), self._seconds_left)
+            await asyncio.wait_for(self._look_up(users, channels), self._seconds_left)
         except Exception as err:  # noqa: BLE001 - a page shows IDs rather than fail
             self._failed(err)
         finally:
             self._seconds_left = max(0.0, self._seconds_left - (loop.time() - started))
+
+    async def _look_up(self, users: set[str], channels: set[str]) -> None:
+        try:
+            await self._read(users | channels)
+        except Exception as err:  # noqa: BLE001 - Slack is asked instead
+            self._failed(err)
+        users = users - self.users.keys()
+        channels = channels - self.channels.keys()
+        if self._names.slack_for is not None and (users or channels):
+            await self._ask(users, channels)
+
+    async def _read(self, slack_ids: set[str]) -> None:
+        """Take the names the stored directory has. A private channel is not named from it:
+        the directory may be a day old, and Slack's own list stops naming the channel as soon
+        as the app is no longer in it."""
+        for slack_id, entry in (
+            await self._names.directory.named(self._tenant_id, slack_ids)
+        ).items():
+            if USER_ID.fullmatch(slack_id):
+                self.users[slack_id] = entry.name
+                self._names.remember(self._tenant_id, slack_id, entry.name)
+            elif not entry.is_private:
+                self.channels[slack_id] = entry.name
 
     async def _ask(self, users: set[str], channels: set[str]) -> None:
         slack = await self._names.slack_for(self._tenant_id)

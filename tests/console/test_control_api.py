@@ -32,6 +32,7 @@ from tests.conftest import (
     two_tenant_dicts,
 )
 from tests.helpers.agents import helper_block
+from tests.helpers.console_harness import access_shown
 from tests.helpers.control_api import BASE, JSON, StandIn
 
 ROOT = "U_ROOT"  # an admin from the tenant file
@@ -92,6 +93,16 @@ def t(path: str, tenant: str = TENANT) -> str:
     return f"/tenants/{tenant}{path}"
 
 
+async def submit(c, agent: str = "it-helper", version: int = 1, **options):
+    """Submit as a person who read the version just now; a missing one has no hash to name."""
+    read = (await c.get(t(f"/agents/{agent}/versions/{version}"))).json()
+    return await c.post(
+        t(f"/agents/{agent}/versions/{version}/submit"),
+        json={"base_sha256": read.get("base_sha256", "none")},
+        **options,
+    )
+
+
 async def published_number(h: Harness, agent: str) -> str:
     now = await h.agents.published(TENANT, agent)
     return "none" if now is None else str(now.version)
@@ -104,6 +115,7 @@ async def seen(h: Harness, agent: str = "it-helper", version: int = 1) -> dict:
         "definition_sha256": (record and record.definition_sha256) or "none",
         "acknowledge_widening": True,
         "reviewed_published": await published_number(h, agent),
+        "reviewed_access": await access_shown(h.plane, version, agent),
     }
 
 
@@ -118,7 +130,7 @@ async def create_pending(h: Harness, user=OWNER):
             t("/agents"), json={"agent_id": "it-helper", "definition": helper_block()}
         )
         assert made.status_code == 201
-        sub = await c.post(t("/agents/it-helper/versions/1/submit"))
+        sub = await submit(c, "it-helper", 1)
         assert sub.status_code == 200
     return sub.json()
 
@@ -170,10 +182,6 @@ async def api(h):
         yield c
 
 
-async def submit(c, version: int = 1):
-    return await c.post(t(f"/agents/it-helper/versions/{version}/submit"))
-
-
 @pytest.fixture
 async def draft(h, api):
     """Version 1 of ``it-helper``, created by the creator and still a draft."""
@@ -203,12 +211,56 @@ async def test_editing_a_draft_replaces_its_definition(h, api, draft):
     """Fails if an edit to a draft is not stored, or is not audited."""
     edited = helper_block() | {"actions": []}
     edited["name"] = "IT helper v2"
+    read = (await api.get(t("/agents/it-helper/versions/1"))).json()
 
-    put = await api.put(t("/agents/it-helper/versions/1"), json={"definition": edited})
+    put = await api.put(
+        t("/agents/it-helper/versions/1"),
+        json={"definition": edited, "base_sha256": read["base_sha256"]},
+    )
 
     assert put.status_code == 200
     assert put.json()["definition"]["name"] == "IT helper v2"
     assert kinds(h)[-1] == "agent_edit"
+
+
+@pytest.mark.parametrize(
+    "base, status, reason",
+    [({}, 422, "base_sha256"), ({"base_sha256": "0" * 64}, 409, OWNER)],
+    ids=["no base", "stale base"],
+)
+async def test_an_edit_that_does_not_name_the_current_definition_is_refused(
+    h, api, draft, base, status, reason
+):
+    """Fails if an edit is stored or audited without the hash of the definition it was made
+    from, or with an old one, or the refusal does not say who changed the draft."""
+    before = await h.agents.get_version(TENANT, "it-helper", 1)
+
+    put = await api.put(
+        t("/agents/it-helper/versions/1"),
+        json={"definition": helper_block() | {"actions": [], "name": "Mine"}, **base},
+    )
+
+    assert put.status_code == status
+    assert reason in str(put.json().get("problems") or put.json()["changed_by"])
+    assert await h.agents.get_version(TENANT, "it-helper", 1) == before
+    assert kinds(h) == ["agent_create"]
+
+
+@pytest.mark.parametrize(
+    "body, status",
+    [({}, 422), ({"base_sha256": "0" * 64}, 409)],
+    ids=["no base", "stale base"],
+)
+async def test_a_submit_that_does_not_name_the_current_definition_is_refused(
+    h, api, draft, body, status
+):
+    """Fails if a draft can be submitted without the hash of the definition the submitter
+    read, or with an old one."""
+    sent = await api.post(t("/agents/it-helper/versions/1/submit"), json=body)
+
+    assert sent.status_code == status
+    assert (await h.agents.get_version(TENANT, "it-helper", 1)).status == "draft"
+    assert kinds(h) == ["agent_create"]
 
 
 async def test_a_submitted_version_can_be_withdrawn_back_to_a_draft(h, api, draft):
@@ -244,8 +296,9 @@ async def test_an_admin_publishing_a_pending_version_records_who_approved_it(h, 
     assert kinds(h)[-2:] == ["agent_publish", "widening_confirm"]
 
 
-async def test_new_drafts_of_a_published_agent_take_the_next_numbers_newest_first(h, api, pending):
-    """Fails if a new draft reuses a number, or the version list is not newest first."""
+async def test_a_new_draft_takes_the_next_number_and_a_second_request_gets_it_back(h, api, pending):
+    """Fails if a new draft reuses a number, a second request makes another or says it did,
+    or the version list is not newest first."""
     h.as_user(ADMIN2)
     await api.post(t("/agents/it-helper/versions/1/publish"), json=await seen(h, "it-helper", 1))
     h.as_user(OWNER)
@@ -254,10 +307,26 @@ async def test_new_drafts_of_a_published_agent_take_the_next_numbers_newest_firs
     latest = await api.post(t("/agents/it-helper/drafts"))
 
     assert (from_one.status_code, from_one.json()["version"]) == (201, 2)
-    assert (latest.status_code, latest.json()["version"]) == (201, 3)
+    assert (latest.status_code, latest.json()["version"]) == (200, 2)
     versions = await api.get(t("/agents/it-helper/versions"))
-    assert [v["version"] for v in versions.json()] == [3, 2, 1]
+    assert [v["version"] for v in versions.json()] == [2, 1]
     assert (await api.get(t("/agents/it-helper/versions/1"))).json()["status"] == "published"
+
+
+async def test_a_new_draft_can_replace_the_open_one_it_names(h, api, pending):
+    """Fails if naming the open version does not make a new draft, or naming a version that
+    is no longer the open one does."""
+    h.as_user(ADMIN2)
+    await api.post(t("/agents/it-helper/versions/1/publish"), json=await seen(h, "it-helper", 1))
+    open_one = (await api.post(t("/agents/it-helper/drafts"))).json()
+    replaces = {"version": open_one["version"], "base_sha256": open_one["base_sha256"]}
+    body = {"from_version": 1, "replaces": replaces}
+
+    sent = [await api.post(t("/agents/it-helper/drafts"), json=body) for _ in range(2)]
+
+    assert [r.status_code for r in sent] == [201, 409]
+    assert (sent[0].json()["version"], sent[1].json()["changed_by"]) == (3, ADMIN2)
+    assert len(await h.agents.versions(TENANT, "it-helper")) == 3
 
 
 # --- members ------------------------------------------------------------------------
@@ -313,7 +382,7 @@ async def test_a_missing_thing_is_404(h):
         h.as_user(ROOT)
         assert (await c.get(t("/agents/ghost/versions"))).status_code == 404
         assert (await c.get(t("/agents/ghost/versions/1"))).status_code == 404
-        assert (await c.post(t("/agents/ghost/versions/1/submit"))).status_code == 404
+        assert (await submit(c, "ghost", 1)).status_code == 404
         assert (await c.post(t("/agents/ghost/drafts"))).status_code == 404
         assert (await c.delete(t("/members/U_GHOST"))).status_code == 404
         assert (await c.patch(t("/members/U_GHOST"), json={"role": "admin"})).status_code == 404
@@ -321,7 +390,7 @@ async def test_a_missing_thing_is_404(h):
         assert (await c.post(t("/agents/ghost/drafts"))).status_code == 404
         await create_pending(h)
         assert (await c.get(t("/agents/it-helper/versions/9"))).status_code == 404
-        assert (await c.post(t("/agents/it-helper/versions/9/submit"))).status_code == 404
+        assert (await submit(c, "it-helper", 9)).status_code == 404
         # Another tenant's agent is not visible here (ROOT is an admin of both tenants).
         h.as_user(ROOT)
         assert (await c.get(t("/agents/it-helper/versions", OTHER_TENANT))).status_code == 404
@@ -340,16 +409,15 @@ async def test_a_wrong_state_is_409(h):
             )
         ).status_code == 409
         assert (await c.post(t("/agents/it-helper/versions/1/withdraw"))).status_code == 409
-        assert (await c.post(t("/agents/it-helper/drafts"))).status_code == 409  # nothing published
         h.as_user(OWNER)
-        await c.post(t("/agents/it-helper/versions/1/submit"))
-        assert (await c.post(t("/agents/it-helper/versions/1/submit"))).status_code == 409
-        assert (
-            await c.put(
-                t("/agents/it-helper/versions/1"),
-                json={"definition": helper_block() | {"actions": []}},
-            )
-        ).status_code == 409
+        await submit(c, "it-helper", 1)
+        assert (await submit(c, "it-helper", 1)).status_code == 409
+        now = (await c.get(t("/agents/it-helper/versions/1"))).json()
+        edit = {
+            "definition": helper_block() | {"actions": []},
+            "base_sha256": now["base_sha256"],
+        }
+        assert (await c.put(t("/agents/it-helper/versions/1"), json=edit)).status_code == 409
         h.as_user(ROOT)
         assert (
             await c.post(t("/members"), json={"user_id": OWNER, "role": "admin"})
@@ -361,9 +429,9 @@ async def test_a_stale_publish_is_409(h):
     await create_pending(h)
     async with h.client() as c:
         h.as_user(ROOT)
-        v1 = await c.post(t("/agents/it-helper/drafts"), json={"from_version": 1})
-        assert v1.status_code == 201  # version 2
-        await c.post(t("/agents/it-helper/versions/2/submit"))
+        # A second open version, as data from before one open draft per agent may hold.
+        await h.agents.create_draft(TENANT, "it-helper", OWNER, from_version=1)
+        await submit(c, "it-helper", 2)
         assert (
             await c.post(
                 t("/agents/it-helper/versions/2/publish"), json=await seen(h, "it-helper", 2)
@@ -678,7 +746,7 @@ async def test_an_agent_without_database_grants_publishes_with_no_notion_call(h)
     async with h.client() as c:
         h.as_user(OWNER)
         await c.post(t("/agents"), json={"agent_id": "plain", "definition": definition})
-        await c.post(t("/agents/plain/versions/1/submit"))
+        await submit(c, "plain", 1)
         h.as_user(ROOT)
         response = await c.post(
             t("/agents/plain/versions/1/publish"), json=await seen(h, "plain", 1)
@@ -699,9 +767,9 @@ async def test_a_retried_write_with_the_same_key_records_one_audit_event(h):
         assert (first.status_code, retry.status_code) == (201, 409)
         assert kinds(h) == ["agent_create"]
 
-        submit = await c.post(t("/agents/it-helper/versions/1/submit"), headers=key)
-        again = await c.post(t("/agents/it-helper/versions/1/submit"), headers=key)
-        assert (submit.status_code, again.status_code) == (200, 409)
+        sent = await submit(c, "it-helper", 1, headers=key)
+        again = await submit(c, "it-helper", 1, headers=key)
+        assert (sent.status_code, again.status_code) == (200, 409)
         assert kinds(h) == ["agent_create", "agent_submit"]
 
         h.as_user(ROOT)
@@ -934,7 +1002,7 @@ async def pending_with_page(h):
     h.as_user(OWNER)
     async with h.client() as c:
         await c.post(t("/agents"), json={"agent_id": "it-helper", "definition": with_page_grant()})
-        await c.post(t("/agents/it-helper/versions/1/submit"))
+        await submit(c, "it-helper", 1)
     h.as_user(ROOT)
 
 
@@ -1031,6 +1099,7 @@ async def test_a_transient_page_failure_is_502_and_does_not_publish(h, error):
 
 async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
     await create_pending(h)
+    body = await seen(h)
 
     class Buggy:
         async def retrieve_schema(self, database_id):
@@ -1040,8 +1109,9 @@ async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
     async with quiet_client(h.app) as c:
         h.as_user(ROOT)
         for path in ("publish", "check-grants"):
-            body = await seen(h) if path == "publish" else None
-            response = await c.post(t(f"/agents/it-helper/versions/1/{path}"), json=body)
+            response = await c.post(
+                t(f"/agents/it-helper/versions/1/{path}"), json=body if path == "publish" else None
+            )
             assert response.status_code == 500
             assert response.json() == {"error": "internal error"}
             assert "secret" not in response.text
@@ -1052,11 +1122,10 @@ async def test_an_unexpected_error_is_a_plain_500_and_nothing_is_published(h):
 
 async def test_a_bug_while_reading_a_page_is_a_500(h):
     await pending_with_page(h)
+    body = await seen(h, "it-helper", 1)
     h.notion = FailingPages(h.notion, RuntimeError("secret detail inside"))
     async with quiet_client(h.app) as c:
-        response = await c.post(
-            t("/agents/it-helper/versions/1/publish"), json=await seen(h, "it-helper", 1)
-        )
+        response = await c.post(t("/agents/it-helper/versions/1/publish"), json=body)
     assert response.status_code == 500 and "secret" not in response.text
 
 

@@ -8,6 +8,8 @@ calls for tests.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -40,6 +42,11 @@ POST_LOOKUP_PAGES = 10
 HISTORY_REFUSED = {"missing_scope", "not_in_channel"}
 # A bulk read logs its progress every this many pages.
 PROGRESS_EVERY_PAGES = 10
+# Called with the seconds Slack asked for, before a post or DM waits them out. A caller with a
+# time limit sets it in its own task, to tell Slack's wait from Slack not answering.
+on_rate_limit_wait: ContextVar[Callable[[float], None] | None] = ContextVar(
+    "on_rate_limit_wait", default=None
+)
 
 
 class SlackLookupError(Exception):
@@ -112,7 +119,16 @@ class SlackUser:
 
 @dataclass(frozen=True)
 class SlackChannel:
-    """One channel the app is in, from ``conversations.list``: enough to pick it."""
+    """One channel from ``conversations.list``: enough to pick it."""
+
+    id: str
+    name: str
+    is_private: bool = False
+
+
+@dataclass(frozen=True)
+class SlackGroup:
+    """One user group, from ``usergroups.list``."""
 
     id: str
     name: str
@@ -181,14 +197,26 @@ class SlackPoster(Protocol):
         """Every member of a channel, all pages (needs ``channels:read`` / ``groups:read``)."""
         ...
 
+    async def private_channels_of(self, user_id: str) -> set[str]:
+        """The IDs of the private channels both the app and the user are in, archived ones
+        left out, all pages (``users.conversations``, needs ``groups:read``)."""
+        ...
+
     async def list_users(self) -> list[SlackUser]:
         """Every user of the workspace, all pages (needs ``users:read``)."""
         ...
 
-    async def list_channels(self) -> list[SlackChannel]:
+    async def list_channels(self, joined_only: bool = True) -> list[SlackChannel]:
         """The non-archived channels the app is in, all pages (needs ``channels:read``
         and ``groups:read``): public and private alike, but only ones the bot joined,
-        so it can answer there. The console's routing picker offers these."""
+        so it can answer there. The console's routing picker offers these.
+
+        ``joined_only=False`` adds the public channels the app is not in. A private
+        channel is listed only when the app is in it, either way."""
+        ...
+
+    async def list_usergroups(self) -> list[SlackGroup]:
+        """Every user group in use, in one page (needs ``usergroups:read``)."""
         ...
 
 
@@ -206,13 +234,24 @@ class RealSlackPoster:
         from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
         from slack_sdk.web.async_client import AsyncWebClient
 
+        class AnnouncedWait(AsyncRateLimitErrorRetryHandler):
+            async def prepare_for_next_attempt_async(
+                self, *, state, request, response=None, error=None
+            ):
+                announce = on_rate_limit_wait.get()
+                if announce is not None and response is not None:
+                    # The handler adds up to a second to what Slack asked for, and waits one
+                    # to two when Slack named no time.
+                    announce((_retry_after(response) or 1.0) + 1.0)
+                await super().prepare_for_next_attempt_async(
+                    state=state, request=request, response=response, error=error
+                )
+
         extra = {"base_url": base_url} if base_url else {}
         self._tenant_id = tenant_id
         self._client = AsyncWebClient(
             token=token,
-            retry_handlers=[
-                AsyncRateLimitErrorRetryHandler(max_retry_count=INTERACTIVE_RATE_LIMIT_RETRIES)
-            ],
+            retry_handlers=[AnnouncedWait(max_retry_count=INTERACTIVE_RATE_LIMIT_RETRIES)],
             **extra,
         )
         self._lookup_client = AsyncWebClient(token=token, retry_handlers=[], **extra)
@@ -331,13 +370,35 @@ class RealSlackPoster:
             raise _lookup_error(err) from err
         raise SlackLookupError("too_many_pages")
 
+    async def private_channels_of(self, user_id: str) -> set[str]:
+        found: set[str] = set()
+        cursor = None
+        try:
+            for _ in range(MAX_PAGES):
+                resp = await self._lookup_client.users_conversations(
+                    user=user_id,
+                    types="private_channel",
+                    exclude_archived=True,
+                    limit=PAGE_SIZE,
+                    cursor=cursor,
+                )
+                found.update(raw["id"] for raw in _listed(resp, "channels") if raw.get("id"))
+                cursor = (resp.get("response_metadata") or {}).get("next_cursor") or None
+                if not cursor:
+                    return found
+        except SlackLookupError:
+            raise
+        except Exception as err:
+            raise _lookup_error(err) from err
+        raise SlackLookupError("too_many_pages")
+
     async def list_users(self) -> list[SlackUser]:
         users: list[SlackUser] = []
         cursor = None
         try:
             for page in range(1, MAX_PAGES + 1):
                 resp = await self._bulk_client.users_list(limit=PAGE_SIZE, cursor=cursor)
-                users.extend(_user_from(raw) for raw in resp.get("members") or [])
+                users.extend(_user_from(raw) for raw in _listed(resp, "members"))
                 cursor = (resp.get("response_metadata") or {}).get("next_cursor") or None
                 if not cursor:
                     return users
@@ -348,11 +409,13 @@ class RealSlackPoster:
                         page,
                         len(users),
                     )
+        except SlackLookupError:
+            raise
         except Exception as err:
             raise _lookup_error(err) from err
         raise SlackLookupError("too_many_pages")
 
-    async def list_channels(self) -> list[SlackChannel]:
+    async def list_channels(self, joined_only: bool = True) -> list[SlackChannel]:
         channels: list[SlackChannel] = []
         cursor = None
         try:
@@ -364,9 +427,10 @@ class RealSlackPoster:
                     cursor=cursor,
                 )
                 channels.extend(
-                    SlackChannel(id=raw.get("id", ""), name=raw.get("name", ""))
-                    for raw in resp.get("channels") or []
-                    if raw.get("is_member")
+                    channel
+                    for raw in _listed(resp, "channels")
+                    if (channel := _channel_from(raw))
+                    and (raw.get("is_member") or not (joined_only or channel.is_private))
                 )
                 cursor = (resp.get("response_metadata") or {}).get("next_cursor") or None
                 if not cursor:
@@ -378,9 +442,39 @@ class RealSlackPoster:
                         page,
                         len(channels),
                     )
+        except SlackLookupError:
+            raise
         except Exception as err:
             raise _lookup_error(err) from err
         raise SlackLookupError("too_many_pages")
+
+    async def list_usergroups(self) -> list[SlackGroup]:
+        try:
+            resp = await self._bulk_client.usergroups_list(include_disabled=False)
+        except Exception as err:
+            raise _lookup_error(err) from err
+        return [
+            SlackGroup(id=raw.get("id", ""), name=raw.get("name", ""))
+            for raw in _listed(resp, "usergroups")
+        ]
+
+
+def _listed(resp, key: str) -> list[dict]:
+    """The entries of a listing's page. An ok answer without its list says nothing about the
+    workspace, so it is a failed read and not an empty one."""
+    entries = resp.get(key)
+    if not isinstance(entries, list):
+        raise SlackLookupError("no_list", transient=True)
+    return entries
+
+
+def _channel_from(raw: dict) -> SlackChannel:
+    """A listed channel. One that does not say it is public counts as private."""
+    return SlackChannel(
+        id=raw.get("id", ""),
+        name=raw.get("name", ""),
+        is_private=raw.get("is_private") is not False,
+    )
 
 
 def _needed_scope(err: Exception) -> str | None:
@@ -502,6 +596,12 @@ class FakeSlack:
         self.groups = {g: list(m) for g, m in (groups or {}).items()}
         self.members_of = {c: list(m) for c, m in (channel_members or {}).items()}
         self.channels = dict(channels or {})
+        # Which of ``channels`` are private, the public ones the app is not in, and the
+        # user groups by name.
+        self.private_channels: set[str] = set()
+        self.unjoined_channels: dict[str, str] = {}
+        self.group_names: dict[str, str] = {}
+        self._channel_listing_error: Exception | None = None
         self.team_id = team_id
         self._lookup_error: Exception | None = None
         self._lookup_failures_left: int | None = None
@@ -524,6 +624,10 @@ class FakeSlack:
         """Make directory lookups raise ``error``: ``times`` of them, or all until set to None."""
         self._lookup_error = error
         self._lookup_failures_left = times
+
+    def fail_channel_listing(self, error: Exception | None) -> None:
+        """Make ``list_channels`` alone raise ``error``, until set to None."""
+        self._channel_listing_error = error
 
     def fail_next_update(self, error: Exception, times: int | None = 1) -> None:
         """Make update_message raise ``error``: the next ``times`` calls, or all when None."""
@@ -693,6 +797,11 @@ class FakeSlack:
         self._check_lookup()
         return list(self.members_of.get(channel_id, []))
 
+    async def private_channels_of(self, user_id: str) -> set[str]:
+        self.calls.append(("private_channels_of", {"user_id": user_id}))
+        self._check_lookup()
+        return {c for c in self.private_channels if user_id in self.members_of.get(c, [])}
+
     async def list_users(self) -> list[SlackUser]:
         self.calls.append(("list_users", {}))
         self._check_lookup()
@@ -702,10 +811,18 @@ class FakeSlack:
                 listed.setdefault(user_id, SlackUser(user_id, self.team_id))
         return list(listed.values())
 
-    async def list_channels(self) -> list[SlackChannel]:
-        self.calls.append(("list_channels", {}))
+    async def list_channels(self, joined_only: bool = True) -> list[SlackChannel]:
+        self.calls.append(("list_channels", {"joined_only": joined_only}))
         self._check_lookup()
-        return [SlackChannel(id=c, name=n) for c, n in self.channels.items()]
+        if self._channel_listing_error is not None:
+            raise self._channel_listing_error
+        listed = self.channels if joined_only else {**self.channels, **self.unjoined_channels}
+        return [SlackChannel(c, n, c in self.private_channels) for c, n in listed.items()]
+
+    async def list_usergroups(self) -> list[SlackGroup]:
+        self.calls.append(("list_usergroups", {}))
+        self._check_lookup()
+        return [SlackGroup(g, n) for g, n in self.group_names.items()]
 
     def lookups(self) -> list[tuple[str, dict]]:
         """The directory reads made so far."""
@@ -714,8 +831,10 @@ class FakeSlack:
             "user_by_email",
             "usergroup_members",
             "channel_members",
+            "private_channels_of",
             "list_users",
             "list_channels",
+            "list_usergroups",
         }
         return [(name, kw) for name, kw in self.calls if name in names]
 

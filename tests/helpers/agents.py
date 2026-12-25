@@ -30,3 +30,11 @@ async def republish(store, agent_id, change, tenant=TENANT):
     await store.replace_draft(tenant, agent_id, draft.version, definition)
     await store.submit(tenant, agent_id, draft.version, EDITOR)
     return await store.publish(tenant, agent_id, draft.version, ADMIN)
+
+
+async def edit_now(plane, actor, version, definition, agent_id="it-helper"):
+    """An edit by someone who read the draft just now, so its base is what the store holds."""
+    seen = await plane.get_version(TENANT, "U_ROOT", agent_id, version)
+    return await plane.edit_draft(
+        TENANT, actor, agent_id, version, definition, base_sha256=seen.base_sha256
+    )

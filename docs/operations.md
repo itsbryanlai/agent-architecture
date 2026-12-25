@@ -2129,8 +2129,7 @@ refusal's counts, not the API's `confirm_audience` JSON wording. The JSON API ke
 machine-readable message.
 
 An `audience` block that omits `dm` closes direct messages to nobody. The version page
-and the diff say so plainly — "Direct messages: nobody (add `dm: everyone` to keep them
-open)" — and the publish confirmation lists it under what changes.
+and the diff say so plainly — "Nobody can use it by direct message" — and the page lists it under what changes.
 
 **In the Slack app** (api.slack.com/apps, the app the gateway uses):
 
@@ -2198,8 +2197,9 @@ rest. Run `uv run python scripts/migrate.py` for migration `020` on an existing 
 the organisation's setup on one page. Every change is audited and picked up by every
 process on its next directory refresh, with no restart.
 
-- **Default agent and channel routing.** Choose the default agent among the published
-  agents, and map channels — picked from the channels the app is in — to agents. The same
+- **Default agent and channel routing** (**Who answers first**). Choose the default agent
+  among the published agents, and fix channels — picked from the channels the app is in —
+  to agents, one channel at a time; the other channels stay as they are. The same
   rules as the tenant file apply: the default and every mapped agent need a published
   version, and a mapped channel must be in its agent's audience. Audited as
   `tenant_settings`. The default may also be "Pass questions to the right agent
@@ -2214,10 +2214,10 @@ process on its next directory refresh, with no restart.
   `policy_change`; see [Approval policy](#approval-policy-low-risk-actions).
 - **Agent health.** Each published agent's status (available / unavailable), the reason
   and when the worker last checked it, read from `agent_health`; an agent no check has
-  recorded shows "never checked". Read-only: fix the grant in Notion or the agent's
+  recorded shows "Not checked yet". Read-only: fix the grant in Notion or the agent's
   definition, and the next check marks it available again (see
   [What stops start-up](#what-stops-start-up-and-what-only-disables-an-agent)). The
-  agents list badges an unavailable agent.
+  agents list says "Not working" beside an unavailable agent that is on.
 - **Connect Notion.** With the public integration configured (the same
   `NOTION_OAUTH_CLIENT_ID` / `NOTION_OAUTH_CLIENT_SECRET` as the picker), a Notion
   workspace admin signs in and authorizes the integration for the workspace. The callback

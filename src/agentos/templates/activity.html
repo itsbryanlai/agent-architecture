@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% set section, look = "activity", "narrow" %}
+{% from "macros.html" import button %}
+{% block title %}Activity{% endblock %}
+{% macro fact(name, value) %}{% if value is not none and value != "" %}<dt>{{ name }}</dt><dd>{{ value }}</dd>{% endif %}{% endmacro %}
+{# The exact identity stays in reach: the ID is shown beside the name. #}
+{% macro identified(user_id) %}{% if user_id in ctx.names.users %}{{ ctx.names.users[user_id] }} <small class="muted">{{ user_id }}</small>{% else %}{{ user_id or "" }}{% endif %}{% endmacro %}
+{% block body %}
+<div class="head"><h1>Activity</h1><p>Who asked which agent, what happened, and what was changed here. Message text isn't kept here.</p><p class="small">Times are in UTC.</p></div>
+<form method="get" action="{{ base }}/activity" class="filters">
+  <div class="field"><label for="agent">Agent</label><select id="agent" name="agent">
+    <option value="">All agents</option>
+    {% for a in agents %}<option value="{{ a }}"{% if a == agent_id %} selected{% endif %}>{{ ctx.agent(a) }}</option>{% endfor %}
+  </select></div>
+  <div class="field"><label for="day">Day</label><input type="date" id="day" name="day" value="{{ day }}"></div>
+  {{ button("Show") }}
+  {% if filters %}<a class="btn quiet" href="{{ base }}/activity">Show everything</a>{% endif %}
+</form>
+{% for words, lines in days %}
+<h2 class="sech">{{ words }}</h2>
+<ul class="list">
+  {% for entry, line in lines %}
+  {% set e = entry[-1] %}
+  <li><details class="event">
+    <summary class="line"><span class="grow"><strong>{{ line.who }}</strong> {{ line.did }}</span><span class="small result">{{ line.result }}</span><span class="small when"><span class="muted">{% if e.at %}{{ e.at.strftime("%H:%M") }}{% endif %}</span> <span class="link">Details</span></span></summary>
+    {% for e in entry %}
+    <dl class="facts" data-event="{{ e.seq }}">
+      {{ fact("Number", e.seq) }}
+      {{ fact("Recorded", e.at | stamp) }}
+      {{ fact("Kind", e.kind) }}
+      {{ fact("Outcome", e.outcome) }}
+      {{ fact("Requester", identified(e.requester_user_id)) }}
+      {{ fact("Whose access", e.identity) }}
+      {% if e.agent_id %}{{ fact("Agent", (e.agent_id | agent_label) ~ (" v" ~ e.agent_version if e.agent_version is not none else "")) }}{% endif %}
+      {{ fact("Approver", identified(e.approver_user_id)) }}
+      {{ fact("Tool", e.tool) }}
+      {{ fact("Target", e.target | agent_label if e.target else "") }}
+      {{ fact("Input hash", e.input_sha256) }}
+      {{ fact("Output hash", e.output_sha256) }}
+    </dl>
+    {% endfor %}
+  </details></li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="muted">Nothing recorded{% if filters or before %} for this choice{% else %} yet{% endif %}.</p>
+{% endfor %}
+{% if earlier or before %}
+<nav class="more" aria-label="Pages of the list">
+  {% if earlier %}<a href="{{ base }}/activity?{{ filters ~ "&" if filters }}before={{ earlier }}">Show earlier</a>{% endif %}
+  {% if before %}<a href="{{ base }}/activity{{ "?" ~ filters if filters }}">Back to the newest</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

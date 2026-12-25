@@ -1,7 +1,8 @@
 {% extends "base.html" %}
+{% set look = "narrow" %}
 {% block title %}Continue to {{ site }}{% endblock %}
 {% block head %}<meta http-equiv="refresh" content="0; url={{ url }}">{% endblock %}
 {% block body %}
-<h1>Continue to {{ site }}</h1>
-<p><a href="{{ url }}">Continue to {{ site }}</a> if this page does not move on by itself.</p>
+<div class="head"><h1>Continue to {{ site }}</h1><p>This page moves on by itself. If it doesn't, use the button.</p></div>
+<a class="btn primary" href="{{ url }}">Continue to {{ site }}</a>
 {% endblock %}

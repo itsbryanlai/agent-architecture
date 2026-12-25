@@ -65,7 +65,7 @@ def action_hints(agent: AgentVersion) -> list[ActionHint]:
     hints: list[ActionHint] = []
     for service, specs in selectable_actions().items():
         hints += [
-            ActionHint(s.name, f"{s.label} needs {s.needs_text} granted below.")
+            ActionHint(s.name, f"{s.label} needs {s.needs_text} and has none yet.")
             for s in specs
             if s.name in chosen and s.needs and s.needs not in held
         ]

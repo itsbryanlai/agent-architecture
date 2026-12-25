@@ -29,15 +29,17 @@ from agentos.grant_picks import GrantNotPicked
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import DB_ID, TENANT, agents_dict, parse_agents_config
-from tests.helpers.agents import edit_now, helper_block
+from tests.helpers.agents import edit_now, helper_block, make_published
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
     ROOT,
     ConsoleHarness,
     access_shown,
+    changes_in,
     csrf_token,
     forwarded_to,
+    part_in,
     post,
     using,
 )
@@ -49,6 +51,7 @@ from tests.helpers.drive import (
     DRIVE_TEMPLATE,
     TEMPLATE_FOLDER,
     TEMPLATE_PLAIN_FOLDER,
+    template_grant_block,
 )
 
 API = f"/tenants/{TENANT}"
@@ -296,6 +299,104 @@ def _set(name, value):
     return lambda agent: setattr(agent, name, value)
 
 
+def _template(folder_id):
+    folders = [
+        DriveGrant(DRIVE_FOLDER, "Old folder", "folder"),
+        DriveGrant(TEMPLATE_FOLDER, "Team folder", "folder"),
+    ]
+    template = DriveGrant(DRIVE_TEMPLATE, "Offer template", "template", folder_id=folder_id)
+    return lambda agent: setattr(agent.grants, "drive", [*folders, template])
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "line"),
+    [
+        (
+            _template(DRIVE_FOLDER),
+            _template(TEMPLATE_FOLDER),
+            (
+                f"New Docs from 'Offer template' (ID {DRIVE_TEMPLATE}) go in 'Team folder' (ID {TEMPLATE_FOLDER}), "
+                f"before in 'Old folder' (ID {DRIVE_FOLDER})"
+            ),
+        ),
+        (
+            _template(DRIVE_FOLDER),
+            _template(TEMPLATE_PLAIN_FOLDER),
+            (
+                f"New Docs from 'Offer template' (ID {DRIVE_TEMPLATE}) go in the folder with the ID {TEMPLATE_PLAIN_FOLDER}, "
+                f"before in 'Old folder' (ID {DRIVE_FOLDER})"
+            ),
+        ),
+        (
+            _set_database(status_prop="Status", status_prop_id="ab"),
+            _set_database(status_prop="State", status_prop_id="cd"),
+            (
+                f"In the list 'IT requests' (ID {normalize_id(DB_ID)}), the status column is 'State' (ID cd), "
+                "before 'Status' (ID ab)"
+            ),
+        ),
+        (
+            _with_drive("section"),
+            _with_drive("section", heading="Overview"),
+            f"In 'Roster' (ID {DRIVE_SECTION}) it may replace the section under 'Overview', before under 'Status'",
+        ),
+        (
+            _with_drive("sheet", columns=("Name, Email",)),
+            _with_drive("sheet", columns=("Name", "Email")),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Name, Email', "
+                "before the columns '\"Name, Email\"'"
+            ),
+        ),
+        (
+            _with_drive("sheet", columns=("Full  name",)),
+            _with_drive("sheet", columns=("Full name",)),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Full name', "
+                "before the columns '\"Full  name\"'"
+            ),
+        ),
+        (
+            _with_drive("sheet"),
+            _with_drive("sheet", columns=("Name",)),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Name', "
+                "before columns not read yet"
+            ),
+        ),
+        (
+            _set_database(done_values=["Done, Closed"]),
+            _set_database(done_values=["Done", "Closed"]),
+            "statuses that count as done in 'IT requests': now Done, Closed (was \"Done, Closed\")",
+        ),
+        (
+            _set_database(),
+            _set_database(name="Tickets"),
+            f"'IT requests' is now called 'Tickets' here (ID {normalize_id(DB_ID)})",
+        ),
+    ],
+    ids=[
+        "a granted folder",
+        "a folder it was not granted",
+        "a list column",
+        "a heading",
+        "one column that reads as two",
+        "a column with a second space",
+        "columns not read yet",
+        "one done status that reads as two",
+        "a new name",
+    ],
+)
+def test_what_a_grant_is_pointed_at_changes_in_plain_words(before, after, line):
+    """Fails if an approver is shown raw part names and bare IDs for where a grant now points,
+    or is not shown the IDs of a changed target."""
+    old = parse_agents_config(agents_dict()).agents["it-helper"]
+    before(old)
+    new = copy.deepcopy(old)
+    after(new)
+    assert [c.plain or c.what for c in diff_access(old, new, BASE, BASE).changes] == [line]
+
+
 GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))
 
 
@@ -514,7 +615,7 @@ async def test_a_channel_routed_after_the_review_asks_to_look_again(change, surf
         before, seen = await look()
         if surface == "api without the digest":
             del seen["reviewed_access"]
-        await h.plane.set_tenant_routing(TENANT, ROOT, "it-helper", {"C0ROUTED": "it-helper"})
+        await h.plane.set_channel_agent(TENANT, ROOT, "C0ROUTED", "it-helper")
         refused = await publish(seen)
         assert refused.status_code == 409
         assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "pending"
@@ -523,6 +624,187 @@ async def test_a_channel_routed_after_the_review_asks_to_look_again(change, surf
         assert "C0ROUTED" not in before and "C0ROUTED" in after
         assert (await publish(seen)).status_code in (200, 303)
     assert (await h.agents.get_version(TENANT, "it-helper", version)).status == "published"
+
+
+async def test_the_page_shows_one_reach_when_a_channel_is_routed_while_it_is_read():
+    """Fails if "Where it answers" is read apart from the reach the publish form names, so a
+    channel routed in between is shown as if the form had counted it, or the other way round."""
+    raw = agents_dict() | {"admins": [ROOT]}
+    h = ConsoleHarness(tenant_store=InMemoryTenantStore(parse_agents_config(raw)))
+    await h.seed_members()
+    await publish_first(h)
+    version = await second_version(h, lambda d: d.update(max_steps=3))
+    path = f"/ui/{TENANT}/agents/it-helper/versions/{version}"
+    # Notion is read between the two: that is when the channel is routed here.
+    read_notion = h.notion.retrieve_database
+
+    async def route_then_read(database_id):
+        await h.plane.set_channel_agent(TENANT, ROOT, "C0ROUTED", "it-helper")
+        return await read_notion(database_id)
+
+    h.notion.retrieve_database = route_then_read
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        during = (await c.get(path)).text
+        after = (await c.get(path)).text
+
+    assert "C0ROUTED" not in part_in(during, "audience")
+    assert "C0ROUTED" in part_in(after, "audience")
+
+
+def drive_folders(*folders):
+    return {"drive": {"folders": [{"id": i, "name": name} for i, name in folders]}}
+
+
+def notion_pages(*pages):
+    return {"notion": {"pages": [{"id": i, "name": name} for i, name in pages]}}
+
+
+FOLDER = "Google Drive folder and all in it"
+PAGES = "Notion page and all under it"
+FILE = "Google Drive file"
+SECTION = "section of a Google Doc"
+MARKER = "style that marks the heading of section"
+
+
+def section_block(doc_id, name):
+    return {"id": doc_id, "doc_id": doc_id, "name": name, "heading": "Setup", "marker": "HEADING_2"}
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changes", "in_view"),
+    [
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", " team  Folder")),
+            [
+                (
+                    "added",
+                    f"{FOLDER} ' team Folder', a different folder with the same name (ID folder-0002)",
+                ),
+                (
+                    "removed",
+                    f"{FOLDER} 'Team folder', a different folder with the same name (ID folder-0001)",
+                ),
+            ],
+            ["folder-0002"],
+        ),
+        (
+            notion_pages(("a1", "Handbook")),
+            notion_pages(("a1", "Handbook"), ("b2", "Handbook")),
+            [("added", f"{PAGES} 'Handbook', a different page with the same name (ID b2)")],
+            ["a1", "b2"],
+        ),
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", "Other folder")),
+            [
+                ("added", f"{FOLDER} 'Other folder' (ID folder-0002)"),
+                ("removed", f"{FOLDER} 'Team folder' (ID folder-0001)"),
+            ],
+            [],
+        ),
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", "Te\u0430m folder")),
+            [
+                ("added", f"{FOLDER} 'Te\u0430m folder' (ID folder-0002)"),
+                ("removed", f"{FOLDER} 'Team folder' (ID folder-0001)"),
+            ],
+            [],
+        ),
+        (
+            {"drive": {"files": [{"id": "file-000001", "name": "Guide"}]}},
+            {"drive": {"sections": [section_block("doc-0000002", "Guide")]}},
+            [
+                (
+                    "added",
+                    f"{SECTION} 'Guide', a different item with the same name (ID doc-0000002)",
+                ),
+                (
+                    "removed",
+                    f"{FILE} 'Guide', a different item with the same name (ID file-000001)",
+                ),
+                ("added", f"{MARKER} 'Guide' (ID doc-0000002): HEADING_2"),
+            ],
+            ["doc-0000002"],
+        ),
+        (
+            {"drive": {"files": [{"id": "doc-0000001", "name": "Guide"}]}},
+            {"drive": {"sections": [section_block("doc-0000001", "Guide")]}},
+            [
+                (
+                    "added",
+                    f"{SECTION} 'Guide', the same item, given in another way (ID doc-0000001)",
+                ),
+                (
+                    "removed",
+                    f"{FILE} 'Guide', the same item, given in another way (ID doc-0000001)",
+                ),
+                ("added", f"{MARKER} 'Guide': HEADING_2"),
+            ],
+            [],
+        ),
+        (
+            notion_pages(("a1", "Handbook")),
+            notion_pages(("a1", "Handbook"), ("b2", "Rules")),
+            [("added", f"{PAGES} 'Rules'")],
+            [],
+        ),
+    ],
+    ids=[
+        "folder swapped for its namesake",
+        "two pages of one name",
+        "swapped",
+        "look-alike name",
+        "same name, another kind",
+        "same item, another kind",
+        "only added",
+    ],
+)
+async def test_grants_that_read_the_same_are_told_apart_in_plain_sight(
+    h, before, after, changes, in_view
+):
+    """Fails if an approver can't see, without opening anything, which item was swapped for
+    which, however alike their names, or that two share a name, or if IDs are shown on a
+    version that only adds names that differ."""
+    await make_published(h.agents, definition=helper_block() | {"grants": before, "actions": []})
+    draft = await h.agents.create_draft(TENANT, "it-helper", OWNER)
+    await h.agents.replace_draft(
+        TENANT, "it-helper", draft.version, draft.definition | {"grants": after}
+    )
+    await h.agents.submit(TENANT, "it-helper", draft.version, OWNER)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/2")).text
+
+    assert [(kind, said) for kind, said, _ in changes_in(page)] == changes
+    shown = re.findall(r"The ID of this one is ([\w-]+)", part_in(page, "access"))
+    assert shown == in_view
+
+
+@pytest.mark.parametrize(
+    ("folders", "line"),
+    [
+        ([{"id": TEMPLATE_FOLDER, "name": "Offers"}], "New Docs go in “Offers”"),
+        (
+            [{"id": TEMPLATE_FOLDER, "name": "Offers"}, {"id": DRIVE_FOLDER, "name": "offers"}],
+            f"New Docs go in “Offers” (ID {TEMPLATE_FOLDER} )",
+        ),
+        ([], f"New Docs go in the folder with the ID {TEMPLATE_FOLDER}"),
+    ],
+    ids=["a granted folder", "one of two of that name", "a folder it was not granted"],
+)
+async def test_an_approver_sees_where_a_template_puts_new_docs(h, folders, line):
+    """Fails if the folder a template writes to is missing from the page or folded away."""
+    grants = {"drive": {"folders": folders, "templates": [template_grant_block()]}}
+    block = helper_block() | {"grants": grants, "actions": []}
+    await h.agents.create_agent(TENANT, "it-helper", block, OWNER)
+    await h.agents.submit(TENANT, "it-helper", 1, OWNER)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+    assert line in part_in(page, "access")
 
 
 async def test_a_first_publish_needs_the_acknowledgement(h):
@@ -537,7 +819,8 @@ async def test_a_first_publish_needs_the_acknowledgement(h):
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(VERSION)).text
-    assert "This version widens access" in page and "added: database grant" in page
+    assert 'name="widening"' in page
+    assert ("added", "Notion list 'IT requests'", True) in changes_in(page)
     await h.plane.publish_version(
         TENANT, ROOT, "it-helper", 1, reviewed_sha256=sha, acknowledge_widening=True
     )
@@ -563,7 +846,7 @@ async def test_a_widening_publish_needs_the_acknowledgement(h):
     async with using(c):
         path = f"/ui/{TENANT}/agents/it-helper/versions/{version}"
         page = (await c.get(path)).text
-        assert "This version widens access" in page
+        assert 'name="widening"' in page
         assert 'name="reviewed_published" value="1"' in page
         csrf = await csrf_token(c)
         assert (await post(c, f"{path}/publish", csrf, **bound)).status_code == 409
@@ -611,7 +894,8 @@ async def test_a_narrowing_version_shows_no_banner_and_publishes_freely(h):
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/{version}")).text
-    assert "widens access" not in page and "removed: database grant" in page
+    assert 'name="widening"' not in page
+    assert changes_in(page) == [("removed", "Notion list 'IT requests'", False)]
     await h.plane.publish_version(
         TENANT, ROOT, "it-helper", version, reviewed_sha256=await hash_of(h, version)
     )
@@ -634,10 +918,10 @@ async def test_a_draft_closing_direct_messages_warns_plainly(h, audience, warns)
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/{version}")).text
-    warning = "Direct messages: nobody (add <code>dm: everyone</code> to keep them open)"
+    warning = "Nobody can use it by direct message."
     assert (warning in page) is warns
-    diff_line = "changed: direct messages: nobody (add dm: everyone to keep them open)"
-    assert (diff_line in page) is warns
+    line = "Nobody can use it by direct message"
+    assert (("changed", line, False) in changes_in(page)) is warns
 
 
 # --- check-grants detail -------------------------------------------------------------
@@ -801,10 +1085,10 @@ async def test_a_grant_not_picked_cannot_be_submitted_when_the_picker_is_require
 @pytest.mark.parametrize(
     ("status", "cell"),
     [
-        (VERIFIED, "verified 2026-11-14 12:00 UTC"),
-        (LOST, '<span class="error">lost</span>'),
+        (VERIFIED, "yes, verified 2026-11-14 12:00 UTC"),
+        (LOST, "can no longer see it in Notion (access lost)"),
         (CANNOT_VERIFY, "cannot verify (no consent)"),
-        (None, '<span class="muted">not checked yet</span>'),
+        (None, "<dd>not checked yet</dd>"),
     ],
     ids=["verified", "lost", "cannot-verify", "not-checked"],
 )

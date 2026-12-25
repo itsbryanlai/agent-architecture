@@ -95,7 +95,7 @@ class TenantStore(Protocol):
         ...
 
     async def load(self, tenant_id: str, conn: Any = None) -> TenantRow | None:
-        """One tenant's settings, read as that tenant."""
+        """One tenant's settings, read as that tenant. ``conn`` joins a unit of work."""
         ...
 
     async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:

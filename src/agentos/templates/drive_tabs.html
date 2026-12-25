@@ -1,24 +1,19 @@
 {% extends "base.html" %}
-{% block title %}Choose the tab to append to{% endblock %}
+{% set section, look = "agents", "narrow" %}
+{% from "macros.html" import button, filter_field, hidden %}
+{% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
+{% block title %}Choose the tab to add rows to{% endblock %}
 {% block body %}
-<p><a href="{{ version_url }}">{{ agent_id }} version {{ version }}</a></p>
-<h1>Choose the tab to append to</h1>
-<p>Each Sheet below is shared with this workspace's Drive address. Pick the tab this agent may append a row to; the tab's columns are read when the version is submitted, and an admin approves them before the agent writes.</p>
-<form method="post" action="{{ version_url }}/drive/pick/tabs">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <input type="hidden" name="folder" value="{{ folder }}">
-  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
+{{ crumb(ctx, base, version_url, agent_id, version, "Choose the tab") }}
+<div class="head"><h1>Choose the tab to add rows to</h1><p>Pick the one tab of each Sheet this agent may add a row to. Its columns are read when the version is submitted, and an admin approves them before the agent writes.</p></div>
+<form method="post" action="{{ version_url }}/drive/pick/tabs" class="card">
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256}) }}
   {% for s in sheets %}
   <input type="hidden" name="sheet_id_{{ loop.index0 }}" value="{{ s.item.id }}">
-  <p><strong><a href="{{ s.item.link }}">{{ s.item.name }}</a></strong> (<code>{{ s.item.id }}</code>)</p>
-  <p>
-    <label for="tab_{{ loop.index0 }}">Tab</label>
-    <select name="tab_{{ loop.index0 }}" id="tab_{{ loop.index0 }}">
-      {% for tab in s.tabs %}<option value="{{ loop.index0 }}">{{ tab }}</option>{% endfor %}
-    </select>
-  </p>
+  <div class="field"><label for="tab_{{ loop.index0 }}">Tab in {{ s.item.name }}</label>
+    <select name="tab_{{ loop.index0 }}" id="tab_{{ loop.index0 }}">{% for tab in s.tabs %}<option value="{{ loop.index0 }}">{{ tab }}</option>{% endfor %}</select>
+    <p class="small"><a href="{{ s.item.link }}">See in Drive<span class="sr">: {{ s.item.name }}</span></a></p></div>
   {% endfor %}
-  <p><button type="submit">Add to this agent</button></p>
+  <div class="actions gap">{{ button("Add to this agent", "primary") }}</div>
 </form>
 {% endblock %}

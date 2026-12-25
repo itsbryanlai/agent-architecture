@@ -234,7 +234,8 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
     who += [f"channel {item(names.channels.get(c, 'unnamed'), id=c)}" for c in channels]
     if audience is not None and audience.dm_user_groups:
         who.append(f"user groups by direct message: {', '.join(audience.dm_user_groups)}")
-    documents = [item(g.name) for g in [*agent.grants.notion_pages, *agent.grants.drive]]
+    documents = [f"Notion page {item(g.name)}" for g in agent.grants.notion_pages]
+    documents += [f"{g.kind.replace('_', ' ')} {item(g.name)}" for g in agent.grants.drive]
     lists = [item(g.name, id=g.id) for g in agent.grants.notion_databases]
     actions = [f"{n} ({action_label(n)})" for n in sorted(effective_actions(agent))]
     is_admin = await _may_connect(ctx)

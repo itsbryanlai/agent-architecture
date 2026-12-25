@@ -121,7 +121,7 @@
   {% if not audience.dm_everyone and not audience.dm_user_groups and not audience.channels and not audience.any_unmapped_channel %}<li class="muted">Nobody yet.</li>{% endif %}
   </ul></div>
 <div class="foot">
-  <p class="small">{% if record.status == "draft" %}Nobody else can use this until {% if ctx.is_admin %}you turn it on{% else %}an admin turns it on{% endif %}.{% elif record.status == "pending" %}Waiting for an admin to turn it on. <a href="{{ version_url }}?talk=yes">See what was sent</a>{% else %}This is what is on now. A change you ask for starts as a draft.{% endif %}</p>
+  <p class="small">{% if record.status == "draft" %}Nobody else can use this until {% if ctx.is_admin %}you turn it on{% else %}an admin turns it on{% endif %}.{% elif record.status == "pending" %}Waiting for {% if ctx.is_admin %}you or another admin{% else %}an admin{% endif %} to turn it on. <a href="{{ version_url }}?talk=yes">See what was sent</a>{% else %}This is what is on now. A change you ask for starts as a draft.{% endif %}</p>
   <div class="actions"><a class="btn" href="{{ talk_url }}?try=#try">Try it</a><a class="btn quiet" href="{{ agent_url }}?talk=yes">Open its page</a></div>
   {% call confirm_step("Start this conversation again", talk_url ~ "/again", ctx.csrf, "Start again", look="quiet") %}This clears what you and the assistant wrote. Your agent stays as it is.{% endcall %}
 </div>

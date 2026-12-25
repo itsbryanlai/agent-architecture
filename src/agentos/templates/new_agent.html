@@ -4,7 +4,7 @@
 {% block title %}New agent{% endblock %}
 {% block body %}
 <p class="crumb"><a href="{{ base }}/agents">Agents</a> · New agent</p>
-<div class="head"><h1>New agent</h1><p>It starts as a draft that only you and the admins see. Nobody can use it until an admin publishes it.</p></div>
+<div class="head"><h1>New agent</h1><p>It starts as a draft that only you and the admins see. Nobody can use it until {% if ctx.is_admin %}you publish it{% else %}an admin publishes it{% endif %}.</p></div>
 {{ error_box(error) }}
 <form method="post" action="{{ base }}/agents" class="card">
   {{ hidden(ctx.csrf, {"request_id": new_token()}) }}

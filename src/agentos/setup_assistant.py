@@ -23,6 +23,8 @@ from agentos.agent_store import (
     AgentVersionRecord,
     DraftChanged,
     WaitingForApproval,
+    draft_changed,
+    live_version,
     open_version,
 )
 from agentos.config import AgentVersion, effective_actions
@@ -118,21 +120,26 @@ class ToolCallContext:
 
     async def draft(self) -> tuple[AgentVersionRecord, str]:
         """The draft to change and the hash the change is made from. An agent that is on gets
-        a new draft, as on its page."""
+        a new draft, as on its page, made from exactly the version the model was shown."""
         rows = await self.plane.versions(self.tenant_id, self.member_id, self.agent_id)
         record = open_version(rows)
         if record is None:
-            record, _ = await self.plane.open_draft(
+            live = live_version(rows)
+            if live is not None and self.base not in (None, live.base_sha256):
+                raise draft_changed(live)
+            record, made = await self.plane.open_draft(
                 self.tenant_id,
                 self.member_id,
                 self.agent_id,
+                from_version=None if live is None else live.version,
                 request_id=self.nonce,
                 within=self.fence,
             )
-            return record, record.base_sha256
+            if made:
+                return record, record.base_sha256
         if record.status == PENDING:
             raise WaitingForApproval()
-        return record, self.base or record.base_sha256
+        return record, record.base_sha256 if self.base is None else self.base
 
     async def edit(self, change: Callable[[AgentVersion, dict], dict]) -> ToolOutcome:
         """Change some of the draft's fields, made from the draft the model was shown."""
@@ -334,7 +341,7 @@ async def _set_actions(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     return await ctx.edit(lambda agent, definition: {"actions": sorted(actions)})
 
 
-def _plan_text(plan: ListPlan) -> str:
+def plan_text(plan: ListPlan) -> str:
     lines = [f"The list {item(plan.title)} is not in the draft yet."]
     if plan.missing:
         names = ", ".join(item(m) for m in plan.missing)
@@ -371,7 +378,7 @@ async def _use_request_list(ctx: ToolCallContext, args: dict) -> ToolOutcome:
         base_sha256=base,
     )
     if not plan.in_use:
-        return ToolOutcome(_plan_text(plan))
+        return ToolOutcome(plan_text(plan))
     saved = await ctx.chat.current(ctx.tenant_id, ctx.member_id, ctx.agent_id)
     return ToolOutcome("Done. The agent uses the list.", base=saved.base_sha256)
 

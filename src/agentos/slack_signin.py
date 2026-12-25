@@ -377,18 +377,20 @@ def _console_page(page: str) -> bool:
     )
 
 
-def return_cookie_value(state: str, page: str) -> str | None:
+def return_cookie_value(state: str, page: str, own_assistant: bool = False) -> str | None:
     """Remembers the page a sign-in came from, for that sign-in only; None for an address that
-    is not a page of the console."""
-    known = page == ASSISTANT_CONTINUE_PATH or _console_page(page)
+    is not a page of the console. ``own_assistant``: people's own AI assistants are let in."""
+    known = (own_assistant and page == ASSISTANT_CONTINUE_PATH) or _console_page(page)
     return f"{state}.{quote(page, safe='')}" if known else None
 
 
-def read_return_cookie(value: str | None, state: str, tenant_id: str) -> str | None:
+def read_return_cookie(
+    value: str | None, state: str, tenant_id: str, own_assistant: bool = False
+) -> str | None:
     """The page to go back to, when this sign-in came from it and it is this tenant's."""
     begun, _, page = (value or "").partition(".")
     page = unquote(page)
-    if begun == state and page == ASSISTANT_CONTINUE_PATH:
+    if own_assistant and begun == state and page == ASSISTANT_CONTINUE_PATH:
         return page  # it names no tenant, and goes on in that of the new session
     if begun != state or not _console_page(page):
         return None

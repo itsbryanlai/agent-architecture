@@ -22,6 +22,7 @@ import base64
 import binascii
 import json
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, urlencode
 
@@ -50,7 +51,6 @@ from agentos.own_assistant_auth import (
     server_metadata,
 )
 from agentos.own_assistant_store import (
-    ACCESS_LIFETIME,
     CODE,
     REFRESH,
     AssistantConnection,
@@ -96,6 +96,16 @@ async def _body(request: Request) -> bytes:
         if len(body) > MAX_BODY:
             raise _TooLarge
     return body
+
+
+def _is_text(message: Any) -> bool:
+    """Whether all text in it can be written as UTF-8. JSON may name half a character, which
+    could be neither stored nor sent back."""
+    try:
+        json.dumps(message, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _token_parts(value: str) -> tuple[str, str] | None:
@@ -239,7 +249,8 @@ class OwnAssistantRoutes:
     async def token(self, request: Request) -> Response:
         try:
             fields = parse_qs((await _body(request)).decode(), max_num_fields=MAX_FIELDS)
-            issued = await self._trade({name: values[0] for name, values in fields.items()})
+            now = self.now()
+            issued = await self._trade({name: values[0] for name, values in fields.items()}, now)
         except _TooLarge:
             return JSONResponse({"error": "invalid_request"}, status_code=413)
         except ValueError:
@@ -250,12 +261,12 @@ class OwnAssistantRoutes:
             {
                 "access_token": issued.access,
                 "token_type": "Bearer",
-                "expires_in": int(ACCESS_LIFETIME.total_seconds()),
+                "expires_in": int((issued.access_until - now).total_seconds()),
                 "refresh_token": issued.refresh,
             }
         )
 
-    async def _trade(self, form: dict[str, str]) -> IssuedTokens:
+    async def _trade(self, form: dict[str, str], now: datetime) -> IssuedTokens:
         kinds = {"authorization_code": (CODE, "code"), "refresh_token": (REFRESH, "refresh_token")}
         if form.get("grant_type") not in kinds:
             raise AuthError("unsupported_grant_type", "use authorization_code or refresh_token")
@@ -268,7 +279,7 @@ class OwnAssistantRoutes:
         if parts is None:
             raise AuthError("invalid_grant", "This sign-in is over. Connect again.")
         return await self.door.trade(
-            *(parts[0], kind, parts[1], client_id, self.now()),
+            *(parts[0], kind, parts[1], client_id, now),
             redirect_uri=form.get("redirect_uri", ""),
             verifier=form.get("code_verifier", ""),
         )
@@ -314,6 +325,8 @@ class OwnAssistantRoutes:
         try:
             await self.door.count(who, self.now())
             message = json.loads(await _body(request))
+            if not _is_text(message):
+                raise _RpcError(INVALID_REQUEST, "the message holds text that is not Unicode", 400)
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                 raise _RpcError(INVALID_REQUEST, "send one JSON-RPC 2.0 message", 400)
             method, params = message.get("method"), message.get("params", {})

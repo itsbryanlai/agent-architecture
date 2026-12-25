@@ -42,7 +42,7 @@ from agentos.own_assistant_store import AssistantStore, PostgresAssistantStore
 from agentos.request_lists import RequestLists
 from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits
 from agentos.setup_store import PostgresSetupStore, SetupStore, SetupTurnRef
-from agentos.slack_client import RealSlackPoster
+from agentos.slack_client import RealSlackPoster, SlackPoster
 from agentos.slack_directory import PostgresSlackDirectoryStore
 from agentos.stores import PostgresExternalWriteStore, PostgresIdempotencyStore
 from agentos.switches import PostgresSwitchStore
@@ -61,6 +61,7 @@ class BuiltPlane:
     setup_access: SetupAccess
     setup_limits: SetupLimits
     assistants: AssistantStore
+    slack_for: Callable[[str], Awaitable[SlackPoster]]
 
 
 async def start_setup_turn(client: Client, turn: SetupTurnRef) -> None:
@@ -208,4 +209,4 @@ def build_plane(
         settings.setup_person_limit_usd,
     )
     chat = SetupChat(access, store, limits, start_turn)
-    return BuiltPlane(plane, chat, store, access, limits, assistants)
+    return BuiltPlane(plane, chat, store, access, limits, assistants, slack_for)

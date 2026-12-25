@@ -5,8 +5,9 @@ organisation come from the stored connection of the token that came with the cal
 what the assistant sends. The tools are those of the setup assistant (``setup_assistant.py``) with
 two of their own, and go through the same ``ControlPlane`` as that person: each call reads again
 whether the organisation is served, the person's role, whether agents are turned off, and whether
-the agent is theirs. Every change also checks, inside its unit of work, that the connection was
-not ended meanwhile.
+the agent is theirs. Every change checks the last three once more inside its unit of work, and
+that the connection was not ended meanwhile. Renewing a token also asks Slack whether the person's
+account still exists.
 
 No tool turns an agent on, asks for approval, or changes members, budgets, switches or where
 messages go. What a card does on the setup page is here a link to the page where the person
@@ -19,24 +20,39 @@ apply; a plain limit of calls a minute per person does.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
 from agentos import ids
-from agentos.agent_store import DRAFT, PUBLISHED, AgentStoreError, DraftChanged, draft_changed
+from agentos.agent_store import (
+    DRAFT,
+    PENDING,
+    AgentStoreError,
+    AgentVersionRecord,
+    DraftChanged,
+    WaitingForApproval,
+)
+from agentos.audience import DEACTIVATED, person_refusal
 from agentos.audit import AuditStore
-from agentos.config import ConfigError
+from agentos.config import AgentsConfig, ConfigError
 from agentos.connectors.manifest import check_input
-from agentos.control import Forbidden
+from agentos.control import ADMIN, Forbidden
 from agentos.control_errors import REFUSALS
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.own_assistant_auth import AccessRequest, AuthError, client_sha256
-from agentos.own_assistant_store import CODE, AssistantConnection, AssistantStore, IssuedTokens
+from agentos.own_assistant_store import (
+    CODE,
+    REFRESH,
+    AssistantConnection,
+    AssistantStore,
+    IssuedTokens,
+)
 from agentos.setup_assistant import (
     MAX_HELPS_WITH,
     MAX_NAME,
@@ -45,9 +61,11 @@ from agentos.setup_assistant import (
     ToolOutcome,
     item,
     plain_refusal,
+    plan_text,
     run_tool,
 )
 from agentos.setup_chat import SetupAccess, SetupChat, first_definition, instructions
+from agentos.slack_client import SlackPoster
 from agentos.tenant_store import TenantSource
 from agentos.unit_of_work import UnitOfWork
 
@@ -55,6 +73,10 @@ log = logging.getLogger("agentos.own_assistant")
 
 CALLS_A_MINUTE = 60
 MAX_LISTED = 50
+# Agents of one name an assistant may start, and chosen lists described in one answer (each is
+# read from Notion).
+MAX_NUMBER = 50
+MAX_CHOSEN_LISTS = 5
 
 INSTRUCTIONS = """\
 You help a person prepare agents for their organisation in the agent console. An agent answers \
@@ -89,6 +111,10 @@ class OwnAssistants:
     audit: AuditStore
     tenants: TenantSource
     console_url: str
+    # The organisation's Slack client, to ask whether a person is still there.
+    slack_for: Callable[[str], Awaitable[SlackPoster]] | None = None
+    # An assistant waits up to 30 seconds for new tokens; Slack gets a small part of that.
+    slack_seconds: float = 5.0
 
     # --- letting in ---------------------------------------------------------------------
 
@@ -119,10 +145,21 @@ class OwnAssistants:
         redirect_uri: str = "",
         verifier: str = "",
     ) -> IssuedTokens:
-        """Tokens for a code or a refresh token, or ``AuthError``: never why."""
+        """Tokens for a code or a refresh token, or ``AuthError``: never why. A made-up token
+        costs one read of the tokens. Everything is asked before the token is spent, so an
+        assistant that gave up waiting can send it again."""
         refused = AuthError("invalid_grant", "This sign-in is over. Connect again.")
-        if await self.tenants.get(tenant_id) is None:
-            raise refused
+        person = await self.store.holder(tenant_id, kind, token)
+        if person is not None:
+            config = await self.tenants.get(tenant_id)
+            if config is None:
+                raise refused
+            if await self.access.plane.role_of(tenant_id, person) is None or (
+                kind == REFRESH and await self._left_slack(config, person)
+            ):
+                async with self.uow.begin(tenant_id) as conn:
+                    await self.store.end_person(tenant_id, person, conn=conn)
+                raise refused
         issued = await self.store.trade(
             tenant_id, kind, token, client_sha256(client_id), now, redirect_uri, verifier
         )
@@ -133,11 +170,27 @@ class OwnAssistants:
                 tenant_id,
             )
             raise refused
-        person = issued.connection.user_id
-        if not await self._may_act(tenant_id, person):
-            await self.store.end_person(tenant_id, person)
-            raise refused
         return issued
+
+    async def _left_slack(self, config: AgentsConfig, user_id: str) -> bool:
+        """Whether Slack says this person's account was deactivated. False when Slack cannot be
+        asked: an outage disconnects nobody, and a connection ends by itself in time."""
+        if self.slack_for is None:
+            return False
+        try:
+            async with asyncio.timeout(self.slack_seconds):
+                user = await (await self.slack_for(config.tenant_id)).user_info(user_id)
+        except Exception as err:  # noqa: BLE001 - whatever is wrong, the answer is not known
+            log.warning(
+                "cannot ask Slack about an assistant's person tenant_id=%s error=%s",
+                config.tenant_id,
+                type(err).__name__,
+            )
+            return False
+        if person_refusal(user, config.slack_team_id, guests=True) != DEACTIVATED:
+            return False
+        log.info("assistants ended, account deactivated tenant_id=%s", config.tenant_id)
+        return True
 
     async def caller(self, tenant_id: str, token: str, now: datetime) -> AssistantConnection | None:
         """Whom a call acts for, or None when its token is not good now."""
@@ -212,11 +265,15 @@ class _Call:
     def base_url(self) -> str:
         return f"{self.door.console_url}/ui/{quote(self.who.tenant_id, safe='')}"
 
-    async def fence(self, conn: Any) -> None:
-        if not await self.door.store.exists(self.who.tenant_id, self.who.connection_id, conn=conn):
-            raise Forbidden("this assistant was disconnected")
-
     def context(self, agent_id: str, base: str | None = None) -> ToolCallContext:
+        who = self.who
+
+        async def fence(conn: Any) -> None:
+            """Under the lock of the change: still connected, and still allowed to make it."""
+            if not await self.door.store.exists(who.tenant_id, who.connection_id, conn=conn):
+                raise Forbidden("this assistant was disconnected")
+            await self.door.access.require_in(conn, who.tenant_id, who.user_id, agent_id)
+
         return ToolCallContext(
             plane=self.door.access.plane.through(OWN_ASSISTANT),
             chat=self.door.chat,
@@ -225,14 +282,20 @@ class _Call:
             agent_id=agent_id,
             base=base,
             nonce=uuid.uuid4().hex,
-            fence=self.fence,
+            fence=fence,
         )
 
-    async def draft_page(self, agent_id: str, part: str) -> str:
-        """The page the person clicks on: the draft's, or the agent's while it has none."""
-        record = await self.door.chat.current(self.who.tenant_id, self.who.user_id, agent_id)
-        page = f"{self.base_url}/agents/{quote(agent_id, safe='')}"
-        return f"{page}/versions/{record.version}#{part}" if record.status == DRAFT else page
+    async def is_admin(self) -> bool:
+        who = self.who
+        return await self.door.access.plane.role_of(who.tenant_id, who.user_id) == ADMIN
+
+    async def current(self, agent_id: str) -> AgentVersionRecord:
+        return await self.door.chat.current(self.who.tenant_id, self.who.user_id, agent_id)
+
+    def page(self, record: AgentVersionRecord, version: bool = True) -> str:
+        """The page of this version, or of its agent."""
+        page = f"{self.base_url}/agents/{quote(record.agent_id, safe='')}"
+        return f"{page}/versions/{record.version}" if version else page
 
 
 Run = Callable[[_Call, dict[str, Any]], Awaitable[ToolOutcome]]
@@ -298,7 +361,10 @@ async def _start_agent(call: _Call, args: dict) -> ToolOutcome:
     if not name:
         return ToolOutcome("bad_input: 'name' must not be empty", is_error=True)
     who = call.who
-    request = ids.assistant_agent_request(who.connection_id, name)
+    number = args.get("number", 1)
+    if not 1 <= number <= MAX_NUMBER:
+        return ToolOutcome(f"bad_input: 'number' must be 1 to {MAX_NUMBER}", is_error=True)
+    request = ids.assistant_agent_request(who.connection_id, number, name)
     agent_id = ids.setup_agent_id(who.tenant_id, who.user_id, request)
     ctx = call.context(agent_id)
     definition = first_definition() | {
@@ -309,50 +375,94 @@ async def _start_agent(call: _Call, args: dict) -> ToolOutcome:
     done = "Started, as a draft only the person and the admins see."
     try:
         record = await ctx.plane.add_agent(
-            who.tenant_id, who.user_id, agent_id, definition, request, within=call.fence
+            who.tenant_id, who.user_id, agent_id, definition, request, within=ctx.fence
         )
     except ConfigError as err:
         return ToolOutcome(f"bad_input: {item(str(err))}", is_error=True)
     except AgentStoreError:
         # The same call came twice, or the person wants a second one of that name.
-        record = await ctx.chat.current(who.tenant_id, who.user_id, agent_id)
-        done = "You already started an agent with this name; this is it. Nothing was changed."
+        record = await call.current(agent_id)
+        now = item(record.agent().name)
+        done = (
+            f"You already started an agent with this same call, so nothing was changed. That "
+            f"agent is called {now} now. To start another one, choose another name, or give "
+            f"number {number + 1} with this one."
+        )
     return ToolOutcome(
         _with_base(f"{done}\nAgent: {item(record.agent().name, id=agent_id)}", record.base_sha256)
     )
 
 
-def _link_text(kind: str, card: dict[str, Any], page: str, settings: str) -> str:
-    """What stands in for a card: the page where the person does it."""
+async def _chosen_lists(ctx: ToolCallContext, record: AgentVersionRecord) -> str:
+    """The Notion lists the person chose that the draft does not use, each with its ID and what
+    is still to be answered. The setup assistant has these from its cards' results."""
+    plane = ctx.plane
+    waiting = await plane.lists_to_set_up(ctx.tenant_id, ctx.member_id, record)
+    lines = []
+    for list_id in waiting[:MAX_CHOSEN_LISTS]:
+        lines.append(f"Chosen, but not used yet: the list with the list_id {list_id}.")
+        try:
+            plan = await ctx.tools.read_request_list(record.agent_id, record.version, list_id)
+        except REFUSALS as err:
+            lines.append(plain_refusal(err)[1])
+            continue
+        lines += [plan_text(plan), "Then call use_request_list with this list_id."]
+    if len(waiting) > MAX_CHOSEN_LISTS:
+        lines.append(f"{len(waiting) - MAX_CHOSEN_LISTS} more lists after these.")
+    return "\n".join(lines)
+
+
+def _way_to_choose(call: _Call, record: AgentVersionRecord, system: str) -> tuple[str, str]:
+    """The page where the person chooses what the agent reads, and what to press there."""
+    button = f"'Choose from {system}'"
+    if record.status == DRAFT:
+        return f"{call.page(record)}#access", f"There they press {button}."
+    # Only a draft has the button, and nobody but the person starts one for this.
+    return call.page(record, version=False), (
+        "The agent is on. There they press 'Change' beside 'What it can read', which starts a "
+        f"draft and leaves what is on as it is, and then {button}."
+    )
+
+
+async def _link(call: _Call, card: dict[str, Any], record: AgentVersionRecord) -> str:
+    """What stands in for a card: the page where the person does it, and what they find there."""
     first = "Nothing has happened yet. Give the person this link"
-    match kind:
+    match card["kind"]:
         case "connect":
-            links = "\n".join(f"{settings}#{system}" for system in card["systems"])
+            links = "\n".join(f"{call.base_url}/settings#{s}" for s in card["systems"])
             return f"{first}, to connect what is missing in Settings:\n{links}"
         case "share_files":
+            page, press = _way_to_choose(call, record, "Google Drive")
             return (
                 "No Google Drive file is shared with the agents yet. The person shares files or "
-                f"folders in Google Drive with {item(card['address'])} and then chooses them "
-                f"here:\n{page}"
+                f"folders in Google Drive with {item(card['address'])} and then opens this link. "
+                f"{press}\n{page}"
             )
         case "picker":
             what = {"pages": "Notion pages", "list": "Notion list", "files": "Drive files"}
-            return f"{first}, to choose their {what[card['what']]}:\n{page}"
+            system = "Google Drive" if card["what"] == "files" else "Notion"
+            page, press = _way_to_choose(call, record, system)
+            return f"{first}, to choose their {what[card['what']]}. {press}\n{page}"
         case "create_list":
+            page, press = _way_to_choose(call, record, "Notion")
             return (
-                f"{first}. They choose a page from Notion there and make the list under it, with "
-                f"the title {item(card['title'])}:\n{page}"
+                f"{first}. {press} After signing in to Notion they find 'Create a request list "
+                f"for me': they choose the page to put it under and type the title "
+                f"{item(card['title'])}.\n{page}"
+            )
+        case _ if await call.is_admin():
+            return (
+                f"{first}. The page shows what the agent may read and do. The person checks it "
+                f"and presses 'Turn on' at the end.\n{call.page(record)}?turn_on=yes#finish"
             )
         case _:
             return (
-                f"{first}. They check the agent there and turn it on, or ask an admin to:\n{page}"
+                f"{first}. There they press 'Submit for approval'. An admin is asked then, and "
+                f"turns the agent on; the person can't.\n{call.page(record)}#next"
             )
 
 
-_PARTS = {"turn_on": "next"}
-
-
-def _run_setup(name: str, needs_agent: bool, writes: bool) -> Run:
+def _run_setup(name: str, needs_agent: bool) -> Run:
     """A tool of the setup assistant, run for a person's own one."""
 
     async def run(call: _Call, args: dict) -> ToolOutcome:
@@ -362,40 +472,29 @@ def _run_setup(name: str, needs_agent: bool, writes: bool) -> Run:
         ctx = call.context(agent_id, base)
         if needs_agent:
             await call.door.access.require(who.tenant_id, who.user_id, agent_id)
-        if writes:
-            ctx = await _draft_to_change(call, ctx)
         shown = None
         if name == "see_setup":
             # Read before the summary: a change in between makes the version old, never the text.
-            record = await ctx.chat.current(who.tenant_id, who.user_id, agent_id)
+            record = await call.current(agent_id)
             shown = record.base_sha256
+        if name == "offer_turn_on" and await call.is_admin():
+            record = await call.current(agent_id)
+            if record.status == PENDING:  # what waits for an admin, this one can turn on
+                return ToolOutcome(await _link(call, {"kind": "turn_on"}, record))
         done = await run_tool(ctx, name, given)
         if done.is_error:
             return done
         if done.card is not None:
-            kind = done.card["kind"]
-            page = await call.draft_page(agent_id, _PARTS.get(kind, "access"))
-            return ToolOutcome(_link_text(kind, done.card, page, f"{call.base_url}/settings"))
-        return ToolOutcome(_with_base(done.text, done.base or shown))
+            record = await call.current(agent_id)
+            if record.status == PENDING and done.card["kind"] != "connect":
+                raise WaitingForApproval()
+            return ToolOutcome(await _link(call, done.card, record))
+        text = done.text
+        if name == "see_setup" and (lists := await _chosen_lists(ctx, record)):
+            text = f"{text}\n{lists}"
+        return ToolOutcome(_with_base(text, done.base or shown))
 
     return run
-
-
-async def _draft_to_change(call: _Call, ctx: ToolCallContext) -> ToolCallContext:
-    """The context of a change. An agent that is on gets a new draft, made from exactly the
-    version the assistant was shown; any other draft is checked when it is written."""
-    where = (ctx.tenant_id, ctx.member_id, ctx.agent_id)
-    current = await ctx.chat.current(*where)
-    if current.status != PUBLISHED:
-        return ctx
-    if current.base_sha256 != ctx.base:
-        raise draft_changed(current)
-    record, made = await ctx.plane.open_draft(
-        *where, from_version=current.version, request_id=ctx.nonce, within=ctx.fence
-    )
-    if not made and record.base_sha256 != ctx.base:
-        raise draft_changed(record)
-    return replace(ctx, base=record.base_sha256)
 
 
 _AGENT = {"type": "string", "description": "The agent's id, from list_agents or start_agent."}
@@ -417,7 +516,7 @@ def _setup_tool(
         name=name,
         title=title,
         description=description or inner.description,
-        run=_run_setup(name, agent, writes),
+        run=_run_setup(name, agent),
         reads=not writes,
         properties=extra | given,
         required=(*extra, *inner.required),
@@ -441,7 +540,15 @@ def _tools() -> list[OutsideTool]:
             "Begin a new agent as a draft. It answers nobody until the person turns it on.",
             _start_agent,
             False,
-            {"name": text, "helps_with": {**text, "description": "One plain sentence."}},
+            {
+                "name": text,
+                "helps_with": {**text, "description": "One plain sentence."},
+                "number": {
+                    "type": "integer",
+                    "description": "Leave out. Only when the person wants one more agent of the "
+                    "same name: 2 for the second, 3 for the third.",
+                },
+            },
             ("name",),
         ),
         _setup_tool(

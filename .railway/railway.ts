@@ -120,6 +120,11 @@ export default defineRailway(() => {
       AGENTOS_LLM_PROVIDER: "qwen",
       AGENTOS_MODEL: "qwen3.7-plus",
       ANTHROPIC_API_KEY: preserve(),
+      // Optional, and the same on the worker and the console: refuse content nobody chose in
+      // Notion, and the monthly limits of setup by conversation.
+      AGENTOS_REQUIRE_GRANT_PICKER: preserve(),
+      AGENTOS_SETUP_ORG_LIMIT_USD: preserve(),
+      AGENTOS_SETUP_PERSON_LIMIT_USD: preserve(),
       QWEN_API_KEY: "${{shared.QWEN_API_KEY}}",
       QWEN_BASE_URL: "${{shared.QWEN_BASE_URL}}",
       SLACK_BOT_TOKEN: "${{shared.SLACK_BOT_TOKEN}}",
@@ -206,6 +211,14 @@ export default defineRailway(() => {
       AGENTOS_OPEN_INSTALL_CAP_USD: "${{shared.AGENTOS_OPEN_INSTALL_CAP_USD}}",
       AGENTOS_OPEN_INSTALLS_PER_DAY: "${{shared.AGENTOS_OPEN_INSTALLS_PER_DAY}}",
       AGENTOS_OPEN_INSTALL_MAX_CHUNKS: "${{shared.AGENTOS_OPEN_INSTALL_MAX_CHUNKS}}",
+      // Optional, and the same on the worker and the console: refuse content nobody chose in
+      // Notion, and the monthly limits of setup by conversation.
+      AGENTOS_REQUIRE_GRANT_PICKER: preserve(),
+      AGENTOS_SETUP_ORG_LIMIT_USD: preserve(),
+      AGENTOS_SETUP_PERSON_LIMIT_USD: preserve(),
+      // People's own AI assistants: off unless 1 (docs/operations.md, A person's own assistant).
+      AGENTOS_OWN_ASSISTANT: "${{shared.AGENTOS_OWN_ASSISTANT}}",
+      AGENTOS_OWN_ASSISTANT_CALLBACKS: "${{shared.AGENTOS_OWN_ASSISTANT_CALLBACKS}}",
       // Optional: the "Choose from Notion" grant picker.
       NOTION_OAUTH_CLIENT_ID: "${{shared.NOTION_OAUTH_CLIENT_ID}}",
       NOTION_OAUTH_CLIENT_SECRET: "${{shared.NOTION_OAUTH_CLIENT_SECRET}}",

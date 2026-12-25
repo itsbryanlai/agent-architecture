@@ -1324,7 +1324,7 @@ follow-up still needs is deleted. The record of when an agent's owner was last m
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
 days in which no complete listing returned it. A conversation about setting an agent up is purged
 30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
-access ran out, 30 days after it was last renewed. Audit and usage rows are kept (append-only by
+access ran out, 30 days after it was last renewed or 90 days after it was allowed. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
 
@@ -1374,19 +1374,28 @@ Off unless `AGENTOS_OWN_ASSISTANT=1` is set for the console; off, none of its ro
 page mentions it. On, a member may connect the AI assistant they already use (one that can call an
 MCP server over HTTP) and prepare agents from it. Migration `052_own_assistant.sql` adds its tables;
 apply it as the owner role before starting the new release. It needs Slack sign-in and
-`AGENTOS_CONSOLE_URL`.
+`AGENTOS_CONSOLE_URL`; without them the console logs that the setting does nothing.
 
-A person gives their assistant one address, `<console URL>/connect`, shown under **Settings**, **Use
-your own assistant**. The assistant registers itself, their browser opens the Slack sign-in, and one
+A person gives their assistant one address, `<console URL>/connect`. An admin finds it under
+**Settings**, **Use your own assistant**. A creator, who has no Settings, follows **use your own AI
+assistant** below the form for a new agent, or on the page where they describe one. The assistant registers itself, their browser opens the Slack sign-in, and one
 page asks them to connect it. Nobody configures anything.
 
 - **What it can do:** list, start and change drafts of the agents that person may change, and give
   them links to the pages where they connect a service, choose what an agent reads, or turn it on. It
   cannot turn an agent on, approve, or change members, budgets, switches or routing. The person's
-  role, their access to the agent and the switch for all agents are read on every call.
+  role, their access to the agent and the switch for all agents are read on every call, and once more
+  as a change is written.
 - **What ends it:** the person's **Disconnect**, removing them as a member, disabling or uninstalling
   the workspace, 30 days without use, or a code or refresh token used twice (it was copied, or an
-  answer was lost: they connect again). Turning the setting off closes the door for everybody; the
+  answer was lost: they connect again). Two more end the access of somebody who left the company:
+  - When an assistant asks for new tokens, about once an hour while it is used, Slack is asked about
+    its person. If their Slack account is deactivated, all their connections end. When Slack does not
+    answer within 5 seconds the assistant goes on, and the console logs `cannot ask Slack about an
+    assistant's person` with the tenant ID.
+  - 90 days after the person allowed it, whatever was renewed. They then connect again.
+
+  Removing somebody as a member ends it at once; do that rather than wait. Turning the setting off closes the door for everybody; the
   connections work again if it is turned on before they run out.
 - **Limits:** 60 calls a minute for a person, over all their assistants. We call no model for it, so
   the limits of setup by conversation do not count it.

@@ -140,7 +140,8 @@ def _registered(uri: str, registered: list[str]) -> bool:
 
 
 def register(config: OwnAssistantConfig, signer: Signer, said: Any) -> dict[str, Any]:
-    """The answer to a registration (RFC 7591)."""
+    """The answer to a registration (RFC 7591). It says what holds here, whatever was asked for:
+    no client has a secret."""
     if not isinstance(said, dict):
         raise AuthError("invalid_client_metadata", "the registration must be a JSON object")
     callbacks = said.get("redirect_uris")
@@ -150,8 +151,6 @@ def register(config: OwnAssistantConfig, signer: Signer, said: Any) -> dict[str,
         )
     if not all(callback_allowed(config, uri) for uri in callbacks):
         raise AuthError("invalid_redirect_uri", "this callback is not allowed here")
-    if said.get("token_endpoint_auth_method", "none") != "none":
-        raise AuthError("invalid_client_metadata", "token_endpoint_auth_method must be none")
     name = said.get("client_name")
     # Without what cannot be seen or stored, such as a character that turns the text around.
     shown = "".join(c if c.isprintable() else " " for c in name) if isinstance(name, str) else ""

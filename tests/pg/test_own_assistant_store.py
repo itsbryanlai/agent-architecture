@@ -36,6 +36,9 @@ async def test_a_token_opens_its_own_connection_and_no_other_tenants(store, tena
     are listed or ended by another's, or an uninstall leaves something."""
     mine, theirs = await connected(store, tenant), await connected(store, other_tenant)
 
+    assert await store.holder(tenant, REFRESH, mine.refresh) == "U1"
+    assert await store.holder(tenant, CODE, mine.refresh) is None
+    assert await store.holder(other_tenant, REFRESH, mine.refresh) is None
     assert (await store.find(tenant, mine.access, NOW)).user_id == "U1"
     assert await store.find(other_tenant, mine.access, NOW) is None
     assert await store.find(tenant, mine.refresh, NOW) is None
@@ -64,6 +67,21 @@ async def test_one_refresh_token_sent_twice_at_once_leaves_nothing_alive(store, 
     [issued] = [g for g in got if g is not None]
     assert await store.find(tenant, issued.access, NOW) is None
     assert not await store.exists(tenant, first.connection.connection_id)
+
+
+async def test_a_connection_ends_90_days_after_it_was_allowed(store, tenant):
+    """Fails if renewing its tokens keeps a connection alive for ever, or a token says it works
+    longer than it does."""
+    held = await connected(store, tenant)
+    for day in (29, 58, 87):
+        held = await store.trade(tenant, REFRESH, held.refresh, CLIENT, NOW + timedelta(days=day))
+    end = NOW + timedelta(days=90)
+    last = await store.trade(tenant, REFRESH, held.refresh, CLIENT, end - timedelta(minutes=10))
+
+    assert last.access_until == end
+    assert await store.find(tenant, last.access, end - timedelta(minutes=1)) is not None
+    assert await store.find(tenant, last.access, end) is None
+    assert await store.trade(tenant, REFRESH, last.refresh, CLIENT, end) is None
 
 
 async def test_a_removed_persons_connections_end_and_expired_ones_are_dropped(store, tenant):

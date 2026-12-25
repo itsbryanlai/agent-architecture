@@ -34,6 +34,9 @@ CODE_LIFETIME = timedelta(minutes=2)
 ACCESS_LIFETIME = timedelta(hours=1)
 # From the last refresh: an assistant nobody uses for this long asks to be allowed again.
 REFRESH_LIFETIME = timedelta(days=30)
+# From when the person allowed it, however often it was renewed. Slack is asked at each renewal
+# whether they are still there, but may not answer.
+CONNECTION_LIFETIME = timedelta(days=90)
 
 CODE, ACCESS, REFRESH = "code", "access", "refresh"
 
@@ -63,6 +66,7 @@ class IssuedTokens:
     connection: AssistantConnection
     access: str
     refresh: str
+    access_until: datetime
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,11 @@ class AssistantStore(Protocol):
         conn: Any = None,
     ) -> tuple[AssistantConnection, str]:
         """A new connection of this person and its code. Drops the tenant's expired ones."""
+        ...
+
+    async def holder(self, tenant_id: str, kind: str, token: str) -> str | None:
+        """Whose code or refresh token (``kind``) this is, spent and expired ones too, or None.
+        Changes nothing."""
         ...
 
     async def trade(
@@ -232,6 +241,19 @@ class PostgresAssistantStore:
             ),
         )
 
+    async def holder(self, tenant_id, kind, token):
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                """
+                SELECT c.user_id FROM assistant_tokens t
+                JOIN assistant_connections c USING (tenant_id, connection_id)
+                WHERE t.tenant_id = %s AND t.token_hash = %s AND t.kind = %s
+                """,
+                (tenant_id, token_hash(token), kind),
+            )
+            row = await cur.fetchone()
+        return None if row is None else row[0]
+
     async def trade(self, tenant_id, kind, token, client_sha256, now, redirect_uri="", verifier=""):
         key = (tenant_id, token_hash(token), kind)
         async with tenant_transaction(self._pool, tenant_id) as db:
@@ -279,7 +301,7 @@ class PostgresAssistantStore:
                 (tenant_id, connection.connection_id, now),
             )
             issued = _issue(connection, now)
-            for raw, made in _pair(issued, client_sha256, now):
+            for raw, made in _pair(issued, client_sha256):
                 await self._put(db, tenant_id, raw, made)
             await db.execute(
                 "UPDATE assistant_connections SET last_used_at = %s, expires_at = %s "
@@ -367,16 +389,18 @@ def _minute(now: datetime) -> datetime:
 
 
 def _issue(connection: AssistantConnection, now: datetime) -> IssuedTokens:
-    taken_up = replace(connection, last_used_at=now, expires_at=now + REFRESH_LIFETIME)
+    ends = connection.created_at + CONNECTION_LIFETIME
+    taken_up = replace(connection, last_used_at=now, expires_at=min(now + REFRESH_LIFETIME, ends))
     tenant_id = connection.tenant_id
-    return IssuedTokens(taken_up, _new_token(tenant_id), _new_token(tenant_id))
+    access_until = min(now + ACCESS_LIFETIME, ends)
+    return IssuedTokens(taken_up, _new_token(tenant_id), _new_token(tenant_id), access_until)
 
 
-def _pair(issued: IssuedTokens, client_sha256: str, now: datetime) -> list[tuple[str, _Token]]:
-    one = issued.connection.connection_id
+def _pair(issued: IssuedTokens, client_sha256: str) -> list[tuple[str, _Token]]:
+    one, until = issued.connection.connection_id, issued.connection.expires_at
     return [
-        (issued.access, _Token(one, ACCESS, client_sha256, now + ACCESS_LIFETIME)),
-        (issued.refresh, _Token(one, REFRESH, client_sha256, now + REFRESH_LIFETIME)),
+        (issued.access, _Token(one, ACCESS, client_sha256, issued.access_until)),
+        (issued.refresh, _Token(one, REFRESH, client_sha256, until)),
     ]
 
 
@@ -414,6 +438,12 @@ class InMemoryAssistantStore:
         )
         return made, code
 
+    async def holder(self, tenant_id, kind, token):
+        held = self._tokens.get((tenant_id, token_hash(token)))
+        if held is None or held.kind != kind:
+            return None
+        return self._connections[(tenant_id, held.connection_id)].user_id
+
     async def trade(self, tenant_id, kind, token, client_sha256, now, redirect_uri="", verifier=""):
         key = (tenant_id, token_hash(token))
         held = self._tokens.get(key)
@@ -430,7 +460,7 @@ class InMemoryAssistantStore:
             for k, t in self._tokens.items()
             if t.connection_id != held.connection_id or t.expires_at > now
         }
-        for raw, made in _pair(issued, client_sha256, now):
+        for raw, made in _pair(issued, client_sha256):
             self._tokens[(tenant_id, token_hash(raw))] = made
         return issued
 

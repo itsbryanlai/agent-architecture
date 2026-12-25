@@ -15,11 +15,13 @@ from agentos.own_assistant import OwnAssistants
 from agentos.own_assistant_auth import OwnAssistantConfig
 from agentos.own_assistant_store import challenge_of
 from agentos.setup_chat import SetupAccess
+from agentos.slack_client import FakeSlack
 from agentos.unit_of_work import InMemoryUnitOfWork
 from tests.helpers.console_harness import (
     CONSOLE_URL,
     ConsoleHarness,
     csrf_in,
+    fake_slack_for,
     forwarded_to,
     post,
 )
@@ -31,8 +33,11 @@ ENDPOINT = f"{CONSOLE_URL}/connect"
 MODERN = "2026-07-28"
 
 
-async def let_assistants_in(h: ConsoleHarness, keys: KeyStore) -> OwnAssistants:
-    """Fill what the process builds at its start, for a harness made with ``own_assistant``."""
+async def let_assistants_in(
+    h: ConsoleHarness, keys: KeyStore, slack: FakeSlack | None = None
+) -> OwnAssistants:
+    """Fill what the process builds at its start, for a harness made with ``own_assistant``.
+    ``slack`` is the workspace's own, which knows who still has an account."""
     chat = (await talk_harness(keys, h)).chat
     h.app.state.deps.assistants = OwnAssistants(
         access=SetupAccess(h.plane, h.switches),
@@ -42,6 +47,7 @@ async def let_assistants_in(h: ConsoleHarness, keys: KeyStore) -> OwnAssistants:
         audit=h.audit,
         tenants=h.app.state.deps.tenants,
         console_url=h.base_url,
+        slack_for=fake_slack_for(slack or FakeSlack()),
     )
     return h.app.state.deps.assistants
 
@@ -59,9 +65,9 @@ class Assistant:
         self.client_id = ""
         self.access = self.refresh = ""
 
-    async def register(self, *callbacks: str, name: str | None = None) -> httpx.Response:
-        said = {"client_name": name or self.name, "redirect_uris": list(callbacks or [CALLBACK])}
-        answer = await self.http.post("/connect/register", json=said)
+    async def register(self, *callbacks: str, **more: str) -> httpx.Response:
+        said = {"client_name": self.name, "redirect_uris": list(callbacks or [CALLBACK])}
+        answer = await self.http.post("/connect/register", json=said | more)
         self.client_id = answer.json().get("client_id", "")
         return answer
 

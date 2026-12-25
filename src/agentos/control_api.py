@@ -66,6 +66,7 @@ from agentos.notion_picker import (
 from agentos.own_assistant import OwnAssistants
 from agentos.own_assistant_auth import (
     AUTHORIZE_PATH,
+    ENDPOINT_PATH,
     TOKEN_PATH,
     OwnAssistantConfig,
     own_assistant_from_settings,
@@ -386,6 +387,12 @@ def create_app(
             is_token_request = (
                 own_assistant is not None and is_form_type and request.url.path == TOKEN_PATH
             )
+            # An assistant ending a session has no body. There is none: the route answers 405.
+            ends_session = (
+                own_assistant is not None
+                and request.method == "DELETE"
+                and request.url.path == ENDPOINT_PATH
+            )
             is_form = (
                 console is not None
                 and is_form_type
@@ -394,7 +401,7 @@ def create_app(
             if is_form:
                 if not form_origin_ok(headers):
                     return _error(403, "origin not allowed")
-            elif media_type != "application/json" and not is_token_request:
+            elif media_type != "application/json" and not is_token_request and not ends_session:
                 return _error(415, "writes must be sent as application/json")
         return await call_next(request)
 
@@ -872,6 +879,7 @@ async def _real_lifespan(app: FastAPI):
                 audit=PostgresAuditStore(pool),
                 tenants=directory,
                 console_url=app.state.deps.console.sign_in.console_url,
+                slack_for=built.slack_for,
             )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:
@@ -930,6 +938,8 @@ def build_process_app(
     check_bind_host(host, sign_in_configured=sign_in is not None)
     check_database_for_bind(host, settings.database_url)
     if sign_in is None:
+        if own_assistant is not None:
+            log.warning("AGENTOS_OWN_ASSISTANT is on but does nothing: Slack sign-in is not set up")
         operator = operator_from_environment(environ)
         return create_app(None, None, operator, lifespan=_real_lifespan, port=port)
     slack = HttpSlackOidc(sign_in.client_id, sign_in.client_secret)

@@ -1030,7 +1030,7 @@ class WebUI:
             path=LOGIN_COOKIE_PATH,
             **_cookie_options(sign_in.secure_cookies),
         )
-        page = return_cookie_value(state, request.query_params.get("next", ""))
+        page = return_cookie_value(state, request.query_params.get("next", ""), self.own_assistant)
         if page is not None:
             response.set_cookie(
                 RETURN_COOKIE,
@@ -1073,7 +1073,9 @@ class WebUI:
         if await self.deps.plane.role_of(tenant_id, identity.user_id) is None:
             return done(self.no_access())
         issued = await self.deps.sessions.create(tenant_id, identity.user_id, console.clock())
-        page = read_return_cookie(request.cookies.get(RETURN_COOKIE), state, tenant_id)
+        page = read_return_cookie(
+            request.cookies.get(RETURN_COOKIE), state, tenant_id, self.own_assistant
+        )
         if page is None:
             first = await self.first_page(tenant_id, identity.user_id)
             page = f"/ui/{quote(tenant_id, safe='')}/{first}"
@@ -1305,7 +1307,16 @@ class WebUI:
 
     def version_url(self, ctx: Ctx, agent_id: str, version: int, done: str | None = None) -> str:
         url = f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}/versions/{version}"
-        return url if done is None else f"{url}?{urlencode({'done': done, **self.carried(ctx)})}"
+        if done is None:
+            return url
+        return f"{url}?{urlencode({'done': done, **self.carried(ctx), **self.one_step(ctx)})}"
+
+    @staticmethod
+    def one_step(ctx: Ctx, request: Request | None = None) -> dict[str, str]:
+        """What the page of a version hands on when a person's own assistant led there: an
+        admin turns on in one step, as from a conversation, but there is none to go back to."""
+        query = {} if request is None else request.query_params
+        return {"turn_on": "yes"} if "yes" in (ctx.get("turn_on"), query.get("turn_on")) else {}
 
     def talk_url(self, ctx: Ctx, agent_id: str) -> str:
         """The person's conversation about this agent, or "" where this deployment has none."""
@@ -1707,6 +1718,7 @@ class WebUI:
             case_form=case_form or {},
             base=self.base(ctx),
             carried=self.carried(ctx, request),
+            one_step=self.one_step(ctx, request),
             talk_url=self.talk_url(ctx, agent_id),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
             version_url=self.version_url(ctx, agent_id, version),
@@ -2295,10 +2307,13 @@ class WebUI:
 
     async def _picked_from(self, request: Request, ctx: Ctx, agent_id: str, version: int) -> str:
         """The hash of the draft when this picking began. Each step carries it: the query on
-        a page, a hidden field on a form. The first page takes the draft as it is now."""
-        carried = ctx.get("base_sha256") or request.query_params.get("base_sha256", "")
-        if _SHA256.fullmatch(carried):
-            return carried
+        a page, a hidden field on a form. The first page takes the draft as it is now. One
+        that is there but empty or not a hash is refused: it must not mean the draft now."""
+        carried = ctx.getlist("base_sha256") or request.query_params.getlist("base_sha256")
+        if carried:
+            if not _SHA256.fullmatch(carried[0]):
+                raise PageOutOfDate()
+            return carried[0]
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         return "" if record is None else record.base_sha256
 

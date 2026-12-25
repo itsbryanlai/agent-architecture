@@ -863,17 +863,33 @@ class ControlPlane:
     async def _require_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> str:
         """An admin, or the creator of this agent. Returns the actor's role."""
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
-        agent = await self._agents.get_agent(tenant_id, agent_id)
+        assert who.role is not None
+        await self._require_theirs(tenant_id, who.user_id, who.role, agent_id)
+        return who.role
+
+    async def _require_theirs(
+        self, tenant_id: str, user_id: str, role: str, agent_id: str, conn: Any = None
+    ) -> None:
+        agent = await self._agents.get_agent(tenant_id, agent_id, conn=conn)
         if agent is None:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        if who.role != ADMIN and agent.created_by != who.user_id:
-            raise Forbidden(f"'{who.user_id}' did not create agent '{agent_id}'")
-        assert who.role is not None
-        return who.role
+        if role != ADMIN and agent.created_by != user_id:
+            raise Forbidden(f"'{user_id}' did not create agent '{agent_id}'")
 
     async def require_agent_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> None:
         """Raise ``Forbidden`` unless the actor is an admin or created this agent."""
         await self._require_editor(tenant_id, actor, agent_id)
+
+    async def require_agent_editor_in(
+        self, conn: Any, tenant_id: str, user_id: str, agent_id: str
+    ) -> None:
+        """``require_agent_editor`` inside a unit of work: read again on its connection, under
+        the lock a change of role takes too."""
+        config = await self._fresh_config(tenant_id, conn=conn)
+        role = None if config is None else await self._role(tenant_id, user_id, config.admins, conn)
+        if role not in (ADMIN, CREATOR):
+            raise RoleForbidden(f"'{user_id}' may not do this in tenant '{tenant_id}'")
+        await self._require_theirs(tenant_id, user_id, role, agent_id, conn)
 
     async def _admin_count(
         self, tenant_id: str, config_admins: tuple[str, ...], conn: Any = None

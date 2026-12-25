@@ -67,7 +67,6 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: docker compose up -d postgres
-      # The pg tier skips itself without a server, so a missing one has to fail here.
       - name: Wait for Postgres
         run: |
           for _ in $(seq 60); do
@@ -76,7 +75,10 @@ jobs:
           done
           docker compose logs postgres
           exit 1
+      # Without a server the pg tier skips itself and passes, unless it is required.
       - run: uv run pytest tests/pg -m pg -q
+        env:
+          AGENTOS_PG_TESTS_REQUIRED: "1"
 
   replay:
     runs-on: ubuntu-latest

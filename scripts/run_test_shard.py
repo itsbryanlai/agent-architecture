@@ -1,34 +1,47 @@
 """Run one share of the test suite, so several machines can split it.
 
-    uv run python scripts/run_test_shard.py 2/6
+    uv run python scripts/run_test_shard.py 2/6 [pytest options]
 
 Every test outside the ``pg`` tier is dealt out in turn, so the shares cover the suite exactly
 once and the slow tests of one file are spread. The ``pg`` tier needs Postgres and runs whole.
 """
 
-import subprocess
+import re
 import sys
-import tempfile
 from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def stable_name(item: pytest.Item) -> str:
+    """The test's ID without memory addresses, which differ in every process."""
+    return re.sub(r"0x[0-9a-f]+", "0x", item.nodeid)
+
+
+class Share:
+    """Keeps the tests of one share. Dealt from a sorted list, because some tests are collected
+    in another order in each run and the shares are picked on different machines."""
+
+    def __init__(self, share: int, of: int):
+        self.share, self.of = share, of
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]):
+        mine = {id(item) for item in sorted(items, key=stable_name)[self.share - 1 :: self.of]}
+        print(f"\nshare {self.share} of {self.of}: {len(mine)} of {len(items)} tests")
+        config.hook.pytest_deselected(items=[i for i in items if id(i) not in mine])
+        items[:] = [i for i in items if id(i) in mine]
 
 
 def main() -> int:
     share, of = (int(n) for n in sys.argv[1].split("/"))
     if not 1 <= share <= of:
         sys.exit("usage: run_test_shard.py <share>/<of>, for example 2/6")
-    pytest = [sys.executable, "-m", "pytest", "-m", "not pg"]
-    collect = [*pytest, "--collect-only", "-q"]
-    listing = subprocess.run(collect, capture_output=True, text=True, check=False)
-    if listing.returncode != 0:
-        sys.exit(listing.stdout + listing.stderr)
-    tests = [line for line in listing.stdout.splitlines() if "::" in line]
-    mine = tests[share - 1 :: of]
-    print(f"share {share} of {of}: {len(mine)} of {len(tests)} tests", flush=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        names = Path(tmp) / "tests.txt"
-        names.write_text("\n".join(mine))
-        run = [*pytest, "-q", "--durations=5", f"@{names}"]
-        return subprocess.run(run, check=False).returncode
+    sys.path.insert(0, str(ROOT))
+    options = ["-m", "not pg", "-q", "--durations=5", *sys.argv[2:]]
+    return pytest.main(options, plugins=[Share(share, of)])
 
 
 if __name__ == "__main__":

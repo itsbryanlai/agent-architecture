@@ -2,8 +2,9 @@
 
 Needs the pgvector Postgres that Compose publishes on 127.0.0.1:55432 and a role that
 can create databases. The tier skips, with the reason in the report, when the server is
-not there. It touches no database it did not create (names ``agentos_test_<pid>_<n>``),
-never changes a role's password, and uses no key.
+not there; with ``AGENTOS_PG_TESTS_REQUIRED`` set, as in CI, it fails instead. It touches no
+database it did not create (names ``agentos_test_<pid>_<n>``), never changes a role's
+password, and uses no key.
 
 Isolation: one database per session holds every store and policy test. Each test uses
 tenant IDs of its own, so rows never meet, and nothing is truncated (``audit_events``
@@ -38,6 +39,7 @@ MIGRATIONS = SCRIPTS / "migrations"
 INIT_DB = SCRIPTS / "init_db.sql"
 BASE_SCHEMA = Path(__file__).parent / "fixtures" / "base_schema.sql"
 OWNER_URL_VAR = "AGENTOS_PG_TEST_OWNER_URL"
+REQUIRED_VAR = "AGENTOS_PG_TESTS_REQUIRED"
 DEFAULT_OWNER_URL = "postgresql://agentos:agentos@127.0.0.1:55432/postgres"
 SKIP_REASON = (
     "no Postgres for the pg tier: start it with 'docker compose up -d postgres' "
@@ -169,6 +171,8 @@ def databases() -> Iterator[Databases]:
     try:
         psycopg.connect(owner_url, connect_timeout=3).close()
     except psycopg.OperationalError:
+        if os.environ.get(REQUIRED_VAR):
+            pytest.fail(SKIP_REASON)
         pytest.skip(SKIP_REASON)
     made = Databases(owner_url)
     try:

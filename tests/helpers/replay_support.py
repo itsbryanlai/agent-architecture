@@ -2462,7 +2462,6 @@ SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
 SCENARIOS["test_run"] = test_run
 SCENARIOS["test_run_tenant_disabled"] = test_run_tenant_disabled
-# The run that keeps its progress and tells its starter, and the one that reached its own limit.
 SCENARIOS["test_run_told"] = test_run_told
 SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 # The Drive walk carries references only: one shape, no message or task payload rides in it.

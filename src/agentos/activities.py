@@ -2867,7 +2867,6 @@ class AgentActivities:
     async def save_test_progress(
         self, tenant_id: str, run_id: str, results: list[CaseResult]
     ) -> None:
-        """Store the results so far, for the page to show while the run goes on."""
         self._log("save_test_progress", tenant_id, "-")
         await self.test_sets.save_progress(tenant_id, run_id, results)
 
@@ -4835,7 +4834,6 @@ class AgentActivities:
 
 
 def _test_run_text(run: TestRun, agent_name: str, page_url: str) -> str:
-    """What the person who started a test run is told when it ended."""
     name = name_as_code(agent_name)
     if run.status == DONE:
         more = [(run.count(ERROR), "did not finish"), (run.count(NOT_RUN), "not run")]

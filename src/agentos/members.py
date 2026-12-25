@@ -50,7 +50,6 @@ class MemberRecord:
 def role_in(
     user_id: str, config_admins: Collection[str], member: MemberRecord | None
 ) -> str | None:
-    """A person's role: a configured admin is an admin, else what their row says, else None."""
     if user_id in config_admins:
         return ADMIN
     return None if member is None else member.role

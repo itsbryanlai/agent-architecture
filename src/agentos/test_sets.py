@@ -10,9 +10,9 @@ case's reference and its expectation (kind and target ID), never the text.
 A run executes each case as a turn against the draft definition on its own task
 queue (``workflows/test_run.py``). Its row is the one record of it: results are added
 while it runs, and it moves once, from running to done or failed. Writes never run: a
-drafted write is recorded (tool and target database) and stops the case. The run's spend counts in the
-tenant's usage and is capped at ``RUN_CAP_USD``; a run that reaches the cap stops
-and reports the cases it did not run. Results are pass/fail per case with a fixed
+drafted write is recorded (its tool and its target) and stops the case. The run's spend
+counts in the tenant's usage and is capped at ``RUN_CAP_USD``; a run that reaches the cap
+stops and reports the cases it did not run. Results are pass/fail per case with a fixed
 reason code, references only — the version page words them with ``REASON_TEXT``.
 
 The judge (``judge_case``) is a pure function over what a turn observably did:
@@ -202,7 +202,6 @@ class TestRun:
 
     @property
     def checked(self) -> int:
-        """How many questions the run got to."""
         return len(self.results) - self.count(NOT_RUN)
 
 

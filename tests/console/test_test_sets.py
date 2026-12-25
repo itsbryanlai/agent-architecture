@@ -79,7 +79,6 @@ UI = f"/ui/{TENANT}"
 VERSION = f"{UI}/agents/it-helper/versions/1"
 FEEDBACK = f"{UI}/agents/it-helper/feedback"
 OUTSIDER = "U_OUTSIDER"
-# A question that should have been answered, where the agent drafted a write instead.
 DRAFTED_INSTEAD = CaseResult(
     "k2", FAIL, SOURCE_NOT_CITED, tool="create_doc_from_template", target="not-in-this-draft"
 )
@@ -650,7 +649,6 @@ SCRIPT = {"X-Fragment": "yes"}
 
 @pytest.fixture
 async def going():
-    """A console where a run of 25 questions is going, and that run."""
     h = ConsoleHarness(start_test_run=Starter())
     await h.seed_members()
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())

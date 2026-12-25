@@ -619,8 +619,6 @@ async def test_a_retried_judgement_reads_the_stored_answer(rh):
     assert len(rh.llm.calls) == 1
 
 
-# --- results as they come, and the message at the end ---------------------------------
-
 PAGE_URL = "https://console.example.com/ui/acme/agents/it-helper/versions/2#tests"
 
 
@@ -729,7 +727,6 @@ async def test_trouble_in_slack_neither_doubles_the_message_nor_changes_the_run(
 
 
 async def closed_run(rh, starter: str, agent: str = "it-helper", version: int = 1) -> str:
-    """The ID of a run of this person that is done."""
     run_id = ids.test_run_id(TENANT, "closed")
     run = TestRun(TENANT, run_id, agent, version, RUNNING, starter, "", "")
     await rh.sets.start_run(TENANT, run)

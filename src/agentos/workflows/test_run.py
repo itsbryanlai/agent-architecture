@@ -140,8 +140,6 @@ class TestRunWorkflow:
         return run_id
 
     async def _tell(self, tenant_id: str, run_id: str, page_url: str) -> None:
-        """Tell the starter that the run ended. A message that cannot be sent changes nothing
-        about the run."""
         if not self._keeps_progress:
             return
         try:
@@ -196,7 +194,6 @@ class TestRunWorkflow:
             )
 
     async def _cases(self, tenant_id: str, run_id: str) -> tuple[list[CaseResult], RunSpend]:
-        """Every case's result, and what the run spent."""
         ref: TestRunRef = await workflow.execute_activity_method(
             AgentActivities.load_test_run,
             args=[tenant_id, run_id],

@@ -529,6 +529,8 @@ INSTALL_AUDIT_KINDS = ("install", "uninstall")
 HEALTH_AUDIT_KINDS = ("agent_health",)
 # A tenant's Notion workspace connected or disconnected in the console; never the token.
 CONNECTOR_AUDIT_KINDS = ("connector", "connector_health")
+# The ``tool`` of a change to a draft that a person's own AI assistant made for them.
+OWN_ASSISTANT = "own_assistant"
 # A tenant's default agent and channel routing, set by an admin in the console.
 TENANT_SETTINGS_AUDIT_KINDS = ("tenant_settings",)
 # A tenant's approval policy for a low-risk action, changed by an admin in the console.

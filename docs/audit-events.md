@@ -94,7 +94,8 @@ A write that is never approved (declined, expired) records one `approval_closed`
 Written by the control plane in the same transaction as the change, so a failed insert leaves no
 change behind. Requester and identity: the person acting, as `user:<Slack ID>` (requester is the bare ID).
 Each row names the agent and the version it concerns, and holds the hash of that version's definition
-as `input_sha256`. Target, tool and out are empty. Event key: `<tenant>:audit:control:<kind>:<request ID>`,
+as `input_sha256`. Target and out are empty, and so is tool, except `own_assistant` for a change the
+person made through their own AI assistant. Event key: `<tenant>:audit:control:<kind>:<request ID>`,
 where the request ID is the caller's idempotency value (the API's `Idempotency-Key`); without one it is
 random and a retry records again. A refused action (wrong role, bad state) writes nothing.
 
@@ -282,6 +283,7 @@ connector event.
 | `connector` | A creator consents to keep their Notion sign-in (a consented pick replaces it), or the consent is revoked: by the creator, by an unticked re-pick, or by an admin's member change | the creator / `user:<creator>`, or the admin / `user:<admin>` for a member change | none | `creator_consent` or `creator_consent_revoked` | the creator's Slack ID on consent; the member's Slack ID when a member change deletes it; empty on a self-revoke | `ok` | Control key |
 | `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45, D-53) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email, or the agent's Google user's address | `ok` | Control key |
 | `connector` | An editor creates a request list in Notion, or adds missing columns to one (D-60). Once per list made, and once per set of columns added; nothing when no column was missing | the editor / `user:<editor>` | the agent and the version being edited | `create_request_list` or `add_list_columns` | the Notion database ID | `ok` | Control key |
+| `connector` | A person connects their own AI assistant, or disconnects it. Nothing when it ends another way (the member is removed, the workspace is disabled or uninstalled, a copied token) | the person / `user:<person>` | none | `assistant_connect` or `assistant_disconnect` | the connection's ID, never the name the assistant gave itself | `ok` | Control key |
 
 ## Tenant settings
 

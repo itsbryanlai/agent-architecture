@@ -147,6 +147,13 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
                 "VALUES (%s, %s, 'u', 'c', %s)",
                 (tenant, session, ago(expired_days_ago)),
             )
+        for connection, expired_days_ago in [("ran-out", 1), ("in-use", -2)]:
+            c.execute(
+                "INSERT INTO assistant_connections "
+                "(tenant_id, connection_id, user_id, client_name, created_at, expires_at) "
+                "VALUES (%s, %s, 'u', 'n', %s, %s)",
+                (tenant, connection, ago(40), ago(expired_days_ago)),
+            )
         c.execute(
             "INSERT INTO external_writes (tenant_id, idem_key, state, result_ref, lease_until, "
             "lease_token, created_at) VALUES (%s, 'w', 'done', 'r', %s, 't', %s)",
@@ -183,6 +190,7 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "setup_conversations": "SELECT member_id FROM setup_conversations",
         "setup_messages": "SELECT member_id FROM setup_messages",
         "setup_spend": "SELECT usage_key FROM setup_spend",
+        "assistant_connections": "SELECT connection_id FROM assistant_connections",
         "idempotency": "SELECT idem_key FROM idempotency_records",
         "sessions": "SELECT session_hash FROM sessions",
         "external_writes": "SELECT idem_key FROM external_writes",
@@ -218,6 +226,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["slack_directory"] == {"U_HERE"}  # the other was not listed for 31 days
     assert after["setup_conversations"] == after["setup_messages"] == {"U_WRITES"}
     assert after["setup_spend"] == {"this-month"}  # the month's limit still reads it
+    assert after["assistant_connections"] == {"in-use"}
     assert after["idempotency"] == {"middle", "young"}  # younger than the longest task life
     assert after["sessions"] == {"just-expired", "valid"}
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
@@ -368,7 +377,8 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
     assert capsys.readouterr().out.strip() == (
         f"tenant_id={tenant} messages=2 tool_outputs=1 idempotency=1 sessions=1 tool_inputs=1 "
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
-        "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1"
+        "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
+        "assistant_connections=1"
     )
 
 

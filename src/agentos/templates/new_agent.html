@@ -16,4 +16,5 @@
   <p class="small muted">Start with the name, the description and the system_prompt. You choose its pages and what it may do on the next page.</p></div>
   <div class="actions gap">{{ button("Create draft", "primary") }}</div>
 </form>
+{% if ctx.own_assistant %}<p class="small muted gap">Or <a href="{{ base }}/assistant">use your own AI assistant</a> to prepare it.</p>{% endif %}
 {% endblock %}

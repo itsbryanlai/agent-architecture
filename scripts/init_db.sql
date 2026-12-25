@@ -1498,6 +1498,76 @@ ALTER FUNCTION open_installs_today() OWNER TO agentos_directory;
 REVOKE ALL ON FUNCTION open_installs_today() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION open_installs_today() TO agentos_app;
 
+-- A person's own AI assistant: the connections they allowed, what was handed out (hashes only)
+-- and the calls of the current minute. Same as migration 052.
+CREATE TABLE IF NOT EXISTS assistant_connections (
+  tenant_id      text        NOT NULL,
+  connection_id  text        NOT NULL,
+  user_id        text        NOT NULL,   -- the Slack user it acts as
+  client_name    text        NOT NULL,   -- what the assistant calls itself; anybody may write it
+  created_at     timestamptz NOT NULL,
+  last_used_at   timestamptz,            -- null until the assistant came for its first token
+  expires_at     timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, connection_id)
+);
+
+CREATE INDEX IF NOT EXISTS assistant_connections_by_person
+  ON assistant_connections (tenant_id, user_id);
+
+CREATE TABLE IF NOT EXISTS assistant_tokens (
+  tenant_id      text        NOT NULL,
+  token_hash     text        NOT NULL,
+  connection_id  text        NOT NULL,
+  kind           text        NOT NULL CONSTRAINT assistant_tokens_kind_check
+    CHECK (kind IN ('code', 'access', 'refresh')),
+  client_sha256  text        NOT NULL,   -- the client it was given to
+  redirect_uri   text,                   -- codes only: where it was sent
+  challenge      text,                   -- codes only: S256 of the client's verifier
+  expires_at     timestamptz NOT NULL,
+  spent_at       timestamptz,
+  PRIMARY KEY (tenant_id, token_hash),
+  CONSTRAINT assistant_tokens_connection_fkey FOREIGN KEY (tenant_id, connection_id)
+    REFERENCES assistant_connections (tenant_id, connection_id) ON DELETE CASCADE,
+  CONSTRAINT assistant_tokens_code_check
+    CHECK (kind <> 'code' OR (redirect_uri IS NOT NULL AND challenge IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS assistant_tokens_by_connection
+  ON assistant_tokens (tenant_id, connection_id);
+
+CREATE TABLE IF NOT EXISTS assistant_calls (
+  tenant_id  text        NOT NULL,
+  user_id    text        NOT NULL,
+  minute     timestamptz NOT NULL,
+  calls      integer     NOT NULL,
+  PRIMARY KEY (tenant_id, user_id)
+);
+
+REVOKE ALL ON assistant_connections, assistant_tokens, assistant_calls FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON assistant_connections, assistant_tokens, assistant_calls TO agentos_app;
+
+ALTER TABLE assistant_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE assistant_connections FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON assistant_connections;
+CREATE POLICY tenant_isolation ON assistant_connections
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE assistant_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE assistant_tokens FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON assistant_tokens;
+CREATE POLICY tenant_isolation ON assistant_tokens
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE assistant_calls ENABLE ROW LEVEL SECURITY;
+ALTER TABLE assistant_calls FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON assistant_calls;
+CREATE POLICY tenant_isolation ON assistant_calls
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1509,5 +1579,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052')
 ON CONFLICT DO NOTHING;

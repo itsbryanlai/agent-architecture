@@ -131,6 +131,7 @@ decide a change (the count of admins before a demotion) are made inside the unit
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import uuid
@@ -301,6 +302,7 @@ from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
+from agentos.own_assistant_store import AssistantStore, InMemoryAssistantStore
 from agentos.request_lists import (
     Answers,
     ListPlan,
@@ -700,7 +702,12 @@ class ControlPlane:
         slack_directory: SlackDirectoryStore | None = None,
         request_lists: RequestLists | None = None,
         console_url: str | None = None,
+        assistants: AssistantStore | None = None,
     ):
+        # How a change came in, when not from this process's own pages (see ``through``).
+        self._way_in: str | None = None
+        # The connections of people's own AI assistants, which end with their role.
+        self._assistants = InMemoryAssistantStore() if assistants is None else assistants
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
@@ -765,11 +772,18 @@ class ControlPlane:
                 self._picks,
                 self._policies,
                 self._test_sets,
+                self._assistants,
                 *settings_stores,
             )
             if unit_of_work is None
             else unit_of_work
         )
+
+    def through(self, way_in: str) -> ControlPlane:
+        """The same plane, whose events name ``way_in`` as the tool where they name none."""
+        plane = copy.copy(self)
+        plane._way_in = way_in
+        return plane
 
     def page_names(self, tenant_id: str) -> PageNames:
         """Slack names for one page of the console. Display only: it grants nothing, and
@@ -905,7 +919,7 @@ class ControlPlane:
                 agent_version=None if version is None else version.version,
                 requester_user_id=requester or actor,
                 identity=f"user:{actor}",
-                tool=tool,
+                tool=tool or self._way_in,
                 target=target,
                 input_sha256=digest,
                 approver_user_id=approver,
@@ -3988,6 +4002,7 @@ class ControlPlane:
             )
             if not stays:
                 await self._revoke_creator_signin(tenant_id, actor, user_id, conn, request_id)
+                await self._assistants.end_person(tenant_id, user_id, conn=conn)
 
     async def _protected_member(
         self, tenant_id: str, user_id: str, configured: tuple[str, ...], conn: Any = None

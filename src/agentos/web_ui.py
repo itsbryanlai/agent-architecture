@@ -124,6 +124,7 @@ from agentos.notion_picker import (
 from agentos.notion_picker import (
     authorize_url as notion_authorize_url,
 )
+from agentos.own_assistant_auth import OwnAssistantConfig
 from agentos.request_lists import (
     NO_COLUMN,
     TITLE_MAX,
@@ -249,6 +250,7 @@ NOTICES = {
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
     "actions-saved": "Actions saved.",
+    "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
     "webhook-cleared": "Webhook token cleared. A new handshake is accepted.",
     "case-added": "Test case added to the draft. Choose its expected behaviour.",
@@ -493,6 +495,8 @@ class Ctx:
     form: dict[str, str] = field(default_factory=dict)
     # The name of each agent this page may show by name, by agent ID.
     agent_names: dict[str, str] = field(default_factory=dict)
+    # Whether the page may lead to connecting the person's own AI assistant.
+    own_assistant: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -732,11 +736,13 @@ class PageOutOfDate(AgentStoreError):
 
 
 class WebUI:
-    def __init__(self, app: FastAPI):
+    def __init__(self, app: FastAPI, own_assistant: bool = False):
         # The conversation's pages build on this module.
         from agentos.web_talk import TalkPages, card_ref
 
         self.app = app
+        # Whether the pages lead to connecting a person's own AI assistant.
+        self.own_assistant = own_assistant
         self._card_ref = card_ref
         app.add_route("/", self.index, methods=["GET"])
         app.add_route("/login", self.login, methods=["GET"])
@@ -881,6 +887,7 @@ class WebUI:
             config_admins=config.admins,
             now=deps.console.clock(),
             names=deps.plane.page_names(tenant_id),
+            own_assistant=self.own_assistant,
         )
         # The header names the signed-in user. A form post asks Slack nothing for it.
         if post:
@@ -3612,5 +3619,9 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def install_web_ui(app: FastAPI) -> None:
-    WebUI(app)
+def install_web_ui(app: FastAPI, own_assistant: OwnAssistantConfig | None = None) -> None:
+    ui = WebUI(app, own_assistant is not None)
+    if own_assistant is not None:
+        from agentos.own_assistant_web import install_own_assistant
+
+        install_own_assistant(ui, own_assistant)

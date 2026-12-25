@@ -474,7 +474,8 @@ work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
 user, its `google_user` credential, revoked at Google best effort) and the
 stored Slack names (`slack_directory`) and conversations about setting agents up
-(`setup_conversations`, `setup_messages`, `setup_spend`), and
+(`setup_conversations`, `setup_messages`, `setup_spend`) and the connections of people's own AI
+assistants (`assistant_connections`, with their tokens), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1294,7 +1295,8 @@ a lower value, and the nightly job raises a lower stored one to it, so nothing a
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
 days in which no complete listing returned it. A conversation about setting an agent up is purged
-30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. Audit and usage rows are kept (append-only by
+30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
+access ran out, 30 days after it was last renewed. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
 
@@ -1337,6 +1339,35 @@ The logs name the tenant, the agent, the turn's workflow and the tool, never wha
 reached; the page offers to try again), `setup paused` (which limit), `turn on failed` (an admin's
 **Turn on** met an unexpected error; the person is told that the agent is not on) and `not a draft
 again` (after that, the version still waits for approval; its page still turns it on).
+
+## A person's own assistant
+
+Off unless `AGENTOS_OWN_ASSISTANT=1` is set for the console; off, none of its routes exists and no
+page mentions it. On, a member may connect the AI assistant they already use (one that can call an
+MCP server over HTTP) and prepare agents from it. Migration `052_own_assistant.sql` adds its tables;
+apply it as the owner role before starting the new release. It needs Slack sign-in and
+`AGENTOS_CONSOLE_URL`.
+
+A person gives their assistant one address, `<console URL>/connect`, shown under **Settings**, **Use
+your own assistant**. The assistant registers itself, their browser opens the Slack sign-in, and one
+page asks them to connect it. Nobody configures anything.
+
+- **What it can do:** list, start and change drafts of the agents that person may change, and give
+  them links to the pages where they connect a service, choose what an agent reads, or turn it on. It
+  cannot turn an agent on, approve, or change members, budgets, switches or routing. The person's
+  role, their access to the agent and the switch for all agents are read on every call.
+- **What ends it:** the person's **Disconnect**, removing them as a member, disabling or uninstalling
+  the workspace, 30 days without use, or a code or refresh token used twice (it was copied, or an
+  answer was lost: they connect again). Turning the setting off closes the door for everybody; the
+  connections work again if it is turned on before they run out.
+- **Limits:** 60 calls a minute for a person, over all their assistants. We call no model for it, so
+  the limits of setup by conversation do not count it.
+- **Where a sign-in may return to:** a program on the person's own computer (`localhost`,
+  `127.0.0.1`, `[::1]`, any port) and Claude's own address. Allow others, exact `https` addresses
+  separated by commas, with `AGENTOS_OWN_ASSISTANT_CALLBACKS`. Allow only an address whose owner you
+  trust with a sign-in.
+- **Changing the Slack client secret** ends all registrations, which are signed with a key derived
+  from it: every person connects their assistant again.
 
 ## Slack directory
 
@@ -1639,6 +1670,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
+| `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |

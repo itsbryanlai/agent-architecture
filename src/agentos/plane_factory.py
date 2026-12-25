@@ -38,6 +38,7 @@ from agentos.knowledge.reads import PostgresKnowledgeReadStore
 from agentos.knowledge.store import PostgresKnowledgeStore
 from agentos.members import PostgresMemberStore
 from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
+from agentos.own_assistant_store import AssistantStore, PostgresAssistantStore
 from agentos.request_lists import RequestLists
 from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits
 from agentos.setup_store import PostgresSetupStore, SetupStore, SetupTurnRef
@@ -59,6 +60,7 @@ class BuiltPlane:
     setup_store: SetupStore
     setup_access: SetupAccess
     setup_limits: SetupLimits
+    assistants: AssistantStore
 
 
 async def start_setup_turn(client: Client, turn: SetupTurnRef) -> None:
@@ -157,6 +159,7 @@ def build_plane(
     async def start_turn(turn: SetupTurnRef) -> None:
         await start_setup_turn(await temporal_client(), turn)
 
+    assistants = PostgresAssistantStore(pool)
     usage = PostgresUsageStore(pool)
     budgets = PostgresBudgetStore(pool)
     switches = PostgresSwitchStore(pool)
@@ -193,6 +196,7 @@ def build_plane(
         slack_directory=PostgresSlackDirectoryStore(pool),
         request_lists=RequestLists(notion_for, PostgresExternalWriteStore(pool)),
         console_url=console_url,
+        assistants=assistants,
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)
@@ -203,4 +207,5 @@ def build_plane(
         settings.setup_org_limit_usd,
         settings.setup_person_limit_usd,
     )
-    return BuiltPlane(plane, SetupChat(access, store, limits, start_turn), store, access, limits)
+    chat = SetupChat(access, store, limits, start_turn)
+    return BuiltPlane(plane, chat, store, access, limits, assistants)

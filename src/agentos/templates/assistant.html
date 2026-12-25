@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% set section, look = "settings" if ctx.is_admin else "agents", "narrow" %}
+{% from "macros.html" import post_button %}
+{% block title %}Use your own assistant{% endblock %}
+{% block body %}
+<p class="crumb">{% if ctx.is_admin %}<a href="{{ base }}/settings">Settings</a>{% else %}<a href="{{ base }}/agents">Agents</a>{% endif %} · Use your own assistant</p>
+<div class="head"><h1>Use your own assistant</h1><p>If your AI assistant can connect to outside services, give it this address and sign in with Slack.</p></div>
+<div class="card">
+  <div class="copy"><code id="assistant-address">{{ address }}</code><button type="button" class="btn" data-copy="assistant-address">Copy address</button></div>
+  <p class="gap">It can prepare changes. Only an admin can turn them on, here in the console.</p>
+  <p class="small muted">It acts as you, so it can't do anything you couldn't do here.</p>
+</div>
+<h2 class="part">Your connected assistants</h2>
+<ul class="list">
+  {% for c in connections %}
+  <li class="line"><span class="grow">{{ c.client_name | reveal }}<span class="d small muted"> Connected {{ c.created_at | day }}, last used {{ c.last_used_at | day }}</span></span>
+    {{ post_button(base ~ "/assistant/disconnect", ctx.csrf, "Disconnect", {"connection": c.connection_id}, about=c.client_name) }}</li>
+  {% else %}<li class="muted">None yet.</li>{% endfor %}
+</ul>
+{% endblock %}

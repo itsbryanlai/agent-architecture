@@ -107,6 +107,7 @@ from agentos.models import (
     row_limits,
 )
 from agentos.notion_webhook import WebhookTokens
+from agentos.own_assistant_store import AssistantStore
 from agentos.setup_store import SetupStore
 from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_format import from_slack_text
@@ -200,6 +201,8 @@ class GatewayDeps:
     # The workspace's names, deleted with the disable. None leaves them to the worker's run.
     slack_directory: SlackDirectoryStore | None = None
     setup: SetupStore | None = None
+    # People's own AI assistants, disconnected with the disable.
+    assistants: AssistantStore | None = None
 
 
 def create_app(
@@ -225,6 +228,7 @@ def create_app(
     google: GoogleAccounts | None = None,
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
+    assistants: AssistantStore | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
     hide_query_strings()
@@ -256,6 +260,7 @@ def create_app(
             google=google,
             slack_directory=slack_directory,
             setup=setup,
+            assistants=assistants,
         )
 
     def deps(request: Request) -> GatewayDeps:
@@ -582,6 +587,8 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
             await d.slack_directory.delete_tenant(tenant, conn=conn)
         if d.setup is not None:
             await d.setup.delete_tenant(tenant, conn=conn)
+        if d.assistants is not None:
+            await d.assistants.delete_tenant(tenant, conn=conn)
         drive_row = None if d.drive is None else await d.drive.get(tenant, conn=conn)
         user_token = None
         if drive_row is not None:
@@ -1355,6 +1362,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.feedback import PostgresFeedbackStore
     from agentos.gateway.relay import InboundRelay
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
+    from agentos.own_assistant_store import PostgresAssistantStore
     from agentos.schema_version import wait_for_current_schema
     from agentos.setup_store import PostgresSetupStore
     from agentos.slack_client import RealSlackPoster
@@ -1444,6 +1452,7 @@ async def _real_lifespan(app: FastAPI):
             google=google,
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
+            assistants=PostgresAssistantStore(pool),
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.
         relay_task = asyncio.create_task(relay.run(), name="inbound-relay")

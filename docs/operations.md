@@ -1861,6 +1861,10 @@ password, and skips itself when the server is down. The owner connection is
 uv run pytest tests/pg -v -m pg
 ```
 
+Every pull request runs the same checks on GitHub (`.github/workflows/ci.yml`): lint, the
+suite in six shares (`scripts/run_test_shard.py`), the `pg` tier and the replay fixtures. No job
+uses a secret. **CI passed** is the one result to require on `main`.
+
 ## Knowledge: indexing and search
 
 An agent with a Notion page grant (`grants.notion.pages`) can answer from every

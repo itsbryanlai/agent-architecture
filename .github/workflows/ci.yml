@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+# The tests use fakes only: no job here has, or needs, a secret.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: for f in scripts/*.sh; do bash -n "$f"; done
+      - run: docker compose config --quiet
+        env:
+          AGENTOS_OWNER_DB_PASSWORD: check-only
+          AGENTOS_APP_DB_PASSWORD: check-only
+
+  test:
+    name: test ${{ matrix.share }}/6
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run python scripts/run_test_shard.py ${{ matrix.share }}/6
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # A throwaway database on this runner; the owner's is the one the pg tier expects.
+      AGENTOS_OWNER_DB_PASSWORD: agentos
+      AGENTOS_APP_DB_PASSWORD: check-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: docker compose up -d postgres
+      # The pg tier skips itself without a server, so a missing one has to fail here.
+      - name: Wait for Postgres
+        run: |
+          for _ in $(seq 60); do
+            if docker compose exec -T postgres pg_isready -q -h 127.0.0.1 -U agentos; then exit 0; fi
+            sleep 1
+          done
+          docker compose logs postgres
+          exit 1
+      - run: uv run pytest tests/pg -m pg -q
+
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run python scripts/record_replay_fixtures.py --check
+
+  # The one check a branch rule has to require, however the jobs above are split.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test, postgres, replay]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "$RESULTS" = "success success success success"
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}

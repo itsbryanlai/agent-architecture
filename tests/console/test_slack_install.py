@@ -26,6 +26,7 @@ from agentos.credentials import SLACK_BOT, InMemoryCredentialStore, TenantCreden
 from agentos.grant_checker import NotionGrantChecker
 from agentos.members import InMemoryMemberStore
 from agentos.sessions import InMemorySessionStore
+from agentos.slack_client import FakeSlack
 from agentos.slack_install import (
     AUTHORIZE_URL,
     INSTALL_CALLBACK_PATH,
@@ -97,16 +98,31 @@ class InstallHarness:
             self.key_calls.append(tenant_id)
             return 1, self.key
 
+        self.slack = FakeSlack()
+        self.posting_with: list[tuple[str, str]] = []
+
+        def poster_for(tenant_id, bot_token):
+            self.posting_with.append((tenant_id, bot_token))
+            return self.slack
+
         self.installer = Installer(
-            self.config, self.oauth, self.tenants, self.credentials, self.audit, uow, ensure_key
+            self.config,
+            self.oauth,
+            self.tenants,
+            self.credentials,
+            self.audit,
+            uow,
+            ensure_key,
+            poster_for,
         )
         directory = TenantDirectory(self.tenants)
-        plane = ControlPlane(
+        self.plane = plane = ControlPlane(
             InMemoryAgentStore(),
             InMemoryMemberStore(),
             self.audit,
             directory,
             NotionGrantChecker(lambda t: FakeNotionAPI()),
+            console_url=CONSOLE_URL,
         )
         sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", CONSOLE_URL)
         self.app = create_app(
@@ -190,6 +206,25 @@ def test_the_scopes_come_from_the_manifest(tmp_path, valid):
 
 
 # --- the callback -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["sent", "Slack refuses it"])
+async def test_the_installer_is_told_once_where_to_begin(h, lost):
+    """Fails if the installer gets no link to the welcome page, gets it again after a
+    reinstall, or a message that cannot be sent fails the install."""
+    if lost:
+        h.slack.fail_next_post(RuntimeError("cannot_dm_bot"))
+    async with h.client() as c:
+        for _ in range(2):
+            response = await callback(c, await start_install(c))
+            assert response.status_code == 200
+            await h.plane.review_notices.drain()
+
+    assert h.posting_with == [(h.tenant_id, BOT_TOKEN)]
+    posts = [(p["channel"], p["text"]) for p in h.slack.posts()]
+    link = f"<{CONSOLE_URL}/ui/{h.tenant_id}/welcome|Set up your first agent>"
+    dm = await h.slack.open_dm(INSTALLER)
+    assert posts == ([] if lost else [(dm, f"Slack is connected. {link}")])
 
 
 def stored_tenant(tenant_id: str, team_id: str) -> AgentsConfig:

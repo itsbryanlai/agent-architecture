@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from temporalio.client import Client
+from temporalio.testing import ActivityEnvironment
 from temporalio.worker import Worker
 
 from agentos import ids
@@ -24,10 +25,12 @@ from agentos.knowledge.indexing import IndexActivities
 from agentos.llm import ScriptedLLMClient
 from agentos.models import LLMResponse, ToolCall, Usage
 from agentos.plane_factory import start_setup_turn
-from agentos.setup_activities import SetupActivities
+from agentos.setup_activities import MAX_STEPS, SetupActivities
 from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits, SetupView
 from agentos.setup_store import (
+    FAILED,
     TALK,
+    WAITING,
     InMemorySetupStore,
     SetupMessage,
     SetupThread,
@@ -124,18 +127,59 @@ class SetupHarness:
         return await self.store.messages(SetupThread(TENANT, agent_id, member, thread))
 
 
-@asynccontextmanager
-async def setup_harness(
-    client: Client,
-    task_queue: str,
-    keys: KeyStore,
-    console: ConsoleHarness | None = None,
-    person_limit: Decimal = PERSON_LIMIT,
-) -> AsyncIterator[SetupHarness]:
-    h = console or ConsoleHarness()
-    h.clock.advance(seconds=next(_seconds))
-    await h.seed_members()
-    h.notion.add_page_tree(ROOT_A, a_tree())
+@dataclass
+class TalkHarness:
+    """The console's pages with setup by conversation on them, and no Temporal: ``answer``
+    runs the activities of the newest turn here, in the order its workflow does."""
+
+    console: ConsoleHarness
+    llm: ScriptedLLMClient
+    chat: SetupChat
+    turns: SetupActivities
+    started: list[SetupTurnRef]
+
+    async def answer(self, *replies: LLMResponse) -> None:
+        """Answer the newest turn with these replies of the model."""
+        self.llm.queue(*replies)
+        turn, env = self.started[-1], ActivityEnvironment()
+        for step in range(MAX_STEPS):
+            asked = await env.run(self.turns.setup_step, turn, step)
+            if not asked.calls:
+                break
+            for call in asked.calls:
+                await env.run(self.turns.setup_tool, turn, step, call.id)
+        await env.run(self.turns.finish_setup_turn, turn, WAITING)
+
+    async def fail(self) -> None:
+        """End the newest turn as when its workflow gave up."""
+        await ActivityEnvironment().run(self.turns.finish_setup_turn, self.started[-1], FAILED)
+
+
+async def talk_harness(keys: KeyStore, h: ConsoleHarness) -> TalkHarness:
+    started: list[SetupTurnRef] = []
+
+    async def start(turn: SetupTurnRef) -> None:
+        started.append(turn)
+
+    parts = _setup_parts(h, keys, start, PERSON_LIMIT)
+    h.app.state.deps.setup = parts.chat
+    return TalkHarness(h, parts.llm, parts.chat, parts.turns, started)
+
+
+@dataclass
+class _Parts:
+    registry: TenantRegistry
+    guard: BudgetGuard
+    embedder: FakeEmbedder
+    slack: FakeSlack
+    llm: ScriptedLLMClient
+    acts: AgentActivities
+    store: InMemorySetupStore
+    chat: SetupChat
+    turns: SetupActivities
+
+
+def _setup_parts(h: ConsoleHarness, keys: KeyStore, start, person_limit: Decimal) -> _Parts:
     cfg = parse_agents_config(knowledge_agents_dict())
     slack, llm = FakeSlack(), ScriptedLLMClient()
     registry = TenantRegistry({TENANT: runtime_for(cfg, slack, h.notion)})
@@ -161,23 +205,39 @@ async def setup_harness(
     store = InMemorySetupStore(keys)
     access = SetupAccess(h.plane, h.switches)
     limits = SetupLimits(h.usage, store, guard, ORG_LIMIT, person_limit, h.clock)
+    chat = SetupChat(access, store, limits, start, h.clock)
+    turns = SetupActivities(
+        store, access, chat, limits, llm, usage, acts, PRICE_MODEL, clock=h.clock
+    )
+    return _Parts(registry, guard, embedder, slack, llm, acts, store, chat, turns)
+
+
+@asynccontextmanager
+async def setup_harness(
+    client: Client,
+    task_queue: str,
+    keys: KeyStore,
+    console: ConsoleHarness | None = None,
+    person_limit: Decimal = PERSON_LIMIT,
+) -> AsyncIterator[SetupHarness]:
+    h = console or ConsoleHarness()
+    h.clock.advance(seconds=next(_seconds))
+    await h.seed_members()
+    h.notion.add_page_tree(ROOT_A, a_tree())
 
     async def start(turn: SetupTurnRef) -> None:
         await harness.start(turn)
 
-    chat = SetupChat(access, store, limits, start, h.clock)
-    setup = SetupActivities(
-        store, access, chat, limits, llm, usage, acts, PRICE_MODEL, clock=h.clock
-    )
-    harness = SetupHarness(h, client, llm, slack, acts, store, chat, setup, [])
+    p = _setup_parts(h, keys, start, person_limit)
+    harness = SetupHarness(h, client, p.llm, p.slack, p.acts, p.store, p.chat, p.turns, [])
     index = IndexActivities(
-        registry, h.knowledge, embedder, h.agents, switches=h.switches, budgets=guard
+        p.registry, h.knowledge, p.embedder, h.agents, switches=h.switches, budgets=p.guard
     )
     async with Worker(
         client,
         task_queue=task_queue,
         workflows=[SetupTurnWorkflow, IndexingWorkflow],
-        activities=setup.all() + index.all(),
+        activities=p.turns.all() + index.all(),
     ):
         yield harness
 

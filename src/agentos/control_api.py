@@ -65,6 +65,7 @@ from agentos.notion_picker import (
 )
 from agentos.sessions import SessionStore
 from agentos.setup_chat import SetupChat
+from agentos.slack_client import RealSlackPoster
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_PATH,
@@ -858,6 +859,9 @@ async def _real_lifespan(app: FastAPI):
                         PostgresUnitOfWork(pool),
                         ensure_key=lambda tenant_id, conn: tenant_key_material(
                             pool, masters, tenant_id, conn=conn
+                        ),
+                        poster_for=lambda tenant_id, token: RealSlackPoster(
+                            token, tenant_id=tenant_id
                         ),
                     )
         yield

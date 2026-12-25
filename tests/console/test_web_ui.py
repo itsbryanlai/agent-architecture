@@ -18,7 +18,7 @@ from agentos.agent_feedback import FEEDBACK_DAYS
 from agentos.agent_health import AVAILABLE, UNAVAILABLE, AgentHealth
 from agentos.audience_pauses import CHANNEL_SHARED
 from agentos.audit import canonical_sha256
-from agentos.config import ASSISTANT_ID, parse_agent
+from agentos.config import ASSISTANT_ID, SETUP_ID, parse_agent
 from agentos.control import Forbidden
 from agentos.feedback import AnswerFeedback
 from agentos.grant_picks import PickedObject
@@ -56,6 +56,8 @@ from tests.helpers.console_harness import (
     using,
     without_folds,
 )
+from tests.helpers.keys import RefreshableKeyStore
+from tests.helpers.setup_chat import talk_harness
 
 UI = f"/ui/{TENANT}"
 VERSION = f"{UI}/agents/it-helper/versions/1"
@@ -857,12 +859,13 @@ async def test_a_notice_comes_only_from_a_fixed_key_never_from_the_url(h):
 async def test_pages_load_nothing_from_outside_and_run_no_inline_script(h):
     """Fails if a page loads anything but the console's own stylesheet and script file, or
     runs a script written into the page."""
+    await talk_harness(RefreshableKeyStore({(TENANT, 1): b"k" * 32}), h)
     await make_pending(h)
     c = await h.signed_in(ROOT)
     async with using(c):
-        pages = [
-            await c.get(UI + p) for p in ("/agents", "/members", "/audit", "/agents/it-helper")
-        ]
+        paths = ["/agents", "/members", "/audit", "/agents/it-helper"]
+        paths += ["/welcome", "/agents/new", "/agents/it-helper/talk"]
+        pages = [await c.get(UI + p) for p in paths]
         pages.append(await c.get(VERSION))
     for page in pages:
         assert page.status_code == 200
@@ -1272,16 +1275,23 @@ async def test_the_audit_view_shows_actors_agents_approvers_and_hashes_only(h):
     assert helper_block()["system_prompt"] not in page
 
 
-@pytest.mark.parametrize("page", ["usage", "audit"])
-async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, page):
-    """Fails if the usage or audit page shows the built-in assistant's reserved ID."""
-    await h.usage.record(usage_row("chose", agent=ASSISTANT_ID, at=h.clock()))
+@pytest.mark.parametrize(
+    ("built_in", "name", "page"),
+    [
+        (ASSISTANT_ID, "Assistant", "usage"),
+        (ASSISTANT_ID, "Assistant", "audit"),
+        (SETUP_ID, "Setup assistant", "usage"),
+    ],
+)
+async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, built_in, name, page):
+    """Fails if the usage or audit page shows a built-in assistant's reserved ID."""
+    await h.usage.record(usage_row("chose", agent=built_in, at=h.clock()))
     await h.audit.record(
         AuditEvent(
             tenant_id=TENANT,
             event_key="k1",
             kind="notice",
-            agent_id=ASSISTANT_ID,
+            agent_id=built_in,
             agent_version=1,
             requester_user_id=OWNER,
             identity=f"user:{OWNER}",
@@ -1290,7 +1300,7 @@ async def test_the_built_in_assistants_rows_are_shown_by_its_name(h, page):
     c = await h.signed_in(ROOT)
     async with using(c):
         shown = strip((await c.get(f"{UI}/{page}")).text)
-    assert re.search("<t?dd?>Assistant", shown) and f">{ASSISTANT_ID}" not in shown
+    assert re.search(f"<t?dd?>{name}", shown) and f">{built_in}" not in shown
 
 
 async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_checked(h):
@@ -1370,6 +1380,12 @@ FORM_ROUTES = [
     ("settings/webhook/reveal", {}),
     ("settings/webhook/confirm", {}),
     ("settings/webhook/clear", {}),
+    ("agents/new", {"text": "hello"}),
+    ("agents/it-helper/talk", {"text": "hello"}),
+    ("agents/it-helper/talk/try", {"text": "hello"}),
+    ("agents/it-helper/talk/resend", {"thread": "talk"}),
+    ("agents/it-helper/talk/again", {}),
+    ("agents/it-helper/talk/card", {"card": "c1", "do": "declined"}),
     ("agents/it-helper/versions/1/test-cases", {"question": "q"}),
     ("agents/it-helper/versions/1/test-run", {}),
     ("agents/it-helper/versions/1/actions", {"action": "create_item"}),
@@ -1484,8 +1500,9 @@ async def test_security_headers_are_on_pages_redirects_json_and_refusals(h):
             await c.get("/healthz"),
             await c.get(f"{UI}/agents", headers={"Host": "evil.example"}),
             await post(c, f"{UI}/members", None),
+            await c.get(f"{UI}/agents/it-helper/talk/messages"),
         ]
-    assert [r.status_code for r in responses] == [200, 303, 200, 200, 421, 403]
+    assert [r.status_code for r in responses] == [200, 303, 200, 200, 421, 403, 404]
     for response in responses:
         assert response.headers["content-security-policy"] == (
             "default-src 'self'; form-action 'self'; frame-ancestors 'none'"

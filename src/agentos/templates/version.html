@@ -21,7 +21,7 @@
     "definition_sha256": record.definition_sha256 or "",
     "reviewed_published": diff.published if diff else "unknown",
     "reviewed_access": diff.access_sha256 if diff else "unknown",
-  } | merge({"total": seen.total, "guests": seen.guests, "external": seen.external} if seen else {})) }}
+  } | merge({"card": card} if card else {}) | merge({"total": seen.total, "guests": seen.guests, "external": seen.external} if seen else {})) }}
   {% if widens %}
   {% set count = diff.changes | selectattr("widens") | list | length %}
   <label class="opt"><input type="checkbox" name="widening" value="yes"><span>I have seen what this version adds and approve it<span class="d">It lets the agent reach or do more than before: {{ "the change" if count == 1 else "the " ~ count ~ " changes" }} marked “more access” above.</span></span></label>
@@ -34,7 +34,7 @@
 </form>
 {% endmacro %}
 
-<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ agent.name | reveal }}</a> · Version {{ record.version }}</p>
+<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ agent.name | reveal }}</a> · Version {{ record.version }}{% if card and talk_url %} · <a href="{{ talk_url }}#end">Back to the conversation</a>{% endif %}</p>
 <div class="head"><h1>{% if approving %}Publish {{ "this change to " if diff and diff.baseline }}{{ agent.name | reveal }}?{% elif is_draft or is_pending %}{{ "A change to " if diff and diff.baseline }}{{ agent.name | reveal }}{% else %}{{ agent.name | reveal }}, version {{ record.version }}{% endif %}</h1>
   <p>{{ state(*(record.status | state_words)) }} <span class="small muted">· {{ record.agent_id }}, version {{ record.version }}</span></p>
   <p>{% if approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. Check what you are agreeing to. {% if diff and diff.baseline %}The version published now stays until you publish this one.{% else %}Nobody can use it until you publish it.{% endif %} <a href="#finish">Go to Publish or send back</a>

@@ -11,6 +11,7 @@
 <div class="head line"><div class="grow"><h1>{{ agent.name | reveal }}</h1>
   <p>{% if live %}{{ state(state_now.words, state_now.tone) }}{% else %}{{ state(*(shown.status | state_words)) }}{% endif %} <span class="small muted">· {{ agent_id }}</span></p></div>
   <div class="end">{% if can_edit and not waiting %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Open the change" if change else "Make a change", {"request_id": new_token()}, "" if change else "primary") }}{% endif %}
+  {% if talk_url and not waiting %}<a class="btn quiet" href="{{ talk_url }}">{{ "Ask for a change" if live else "Go on in the conversation" }}</a>{% endif %}
   {% if ctx.is_admin %}<a class="btn quiet" href="{{ base }}/switches?{{ {"q": agent_id} | urlencode }}">Turn off or on</a>{% endif %}</div></div>
 {{ error_box(error) }}
 {% if stopped_by == "agent" %}<p class="error">This agent is turned off by an admin and is not answering.</p>

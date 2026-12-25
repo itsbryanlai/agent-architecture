@@ -49,6 +49,7 @@ from agentos.config import (
 )
 from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.models import AuditEvent
+from agentos.slack_client import SlackPoster
 from agentos.slack_signin import parse_console_url
 from agentos.tenant_store import TenantStore
 from agentos.unit_of_work import UnitOfWork
@@ -282,6 +283,9 @@ class Installer:
     it has none; production passes ``crypto_keys.tenant_key_material`` over the database
     pool and master keys, reading on the unit of work's connection so the key created
     inside the transaction can encrypt the token before it commits.
+
+    ``poster_for`` makes a Slack client for a tenant ID and the token its install brought, with
+    which the console greets the installer; without it nobody is greeted.
     """
 
     def __init__(
@@ -293,8 +297,10 @@ class Installer:
         audit: AuditStore,
         uow: UnitOfWork,
         ensure_key: Callable[[str, Any], Awaitable[tuple[int, bytes]]],
+        poster_for: Callable[[str, str], SlackPoster] | None = None,
     ):
         self.config = config
+        self.poster_for = poster_for
         self.oauth = oauth
         self._tenants = tenants
         self._credentials = credentials

@@ -65,6 +65,17 @@
 {% if line and line.level == "stopped" %}{% if line.agent_id is none %}<p class="error">{{ name }} has reached its monthly budget. No agent is answering and indexing is paused. An admin can raise it.</p>{% else %}<p class="error">{{ name }} has reached its monthly budget and is not answering. An admin can raise it.</p>{% endif %}{% endif %}
 {% if line and line.amount is not none %}{% for k in line.kinds if k.unpriced_calls %}<p class="error">{{ k.unpriced_calls }} {{ k.label | lower }} call{{ "" if k.unpriced_calls == 1 else "s" }} {{ "has" if k.unpriced_calls == 1 else "have" }} no price this month, so the budget for {{ name }} cannot count {{ "it" if k.unpriced_calls == 1 else "them" }}. {% if line.agent_id is none %}No agent is answering and indexing is paused{% else %}{{ name }} is paused{% endif %} until the price is added to <code>config/prices.yaml</code> and the month is repriced (see the README).</p>{% endfor %}{% endif %}
 {%- endmacro %}
+{% macro why_all_stopped(reason) -%}
+{% if reason == "platform_limit" %}This workspace has reached its limit for this month. It starts again on the first of next month (UTC); contact us if you need more before then.
+{%- elif reason == "platform_unknown" %}Some of what this workspace cost this month isn't known, so its limit can't be checked. Contact us to sort it out.
+{%- elif reason == "budget_reached" %}The organisation has used up its budget for this month.
+{%- else %}Some of the organisation's cost this month is not known, so its budget can't be checked.{% endif %}
+{%- endmacro %}
+{% macro platform_alerts(line) -%}
+{% if line and line.level == "stopped" %}<p class="error">This workspace has reached its limit for this month, {{ line.amount | usd2 }}. No agent is answering and indexing is paused. It starts again on the first of next month (UTC). Contact us if you need more before then.</p>
+{% elif line and line.stop_reason %}<p class="error">Some of this month's cost is not known, so this workspace's limit can't be checked. No agent is answering and indexing is paused. Contact us to sort it out.</p>
+{% elif line and line.level == "warning" %}<p class="warn">This workspace has used {{ line.percent }}% of its limit for this month ({{ line.spend | usd }} of {{ line.amount | usd2 }}).</p>{% endif %}
+{%- endmacro %}
 
 {% macro paused_channels(paused, resume_base, csrf, names) -%}
 {% if paused %}

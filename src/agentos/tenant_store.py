@@ -32,7 +32,8 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Protocol
 
 from psycopg.errors import UniqueViolation
@@ -83,6 +84,8 @@ class TenantRow:
     config: AgentsConfig
     enabled: bool
     updated_at: datetime
+    platform_cap: Decimal | None = None  # the platform's monthly dollars; None is no such limit
+    max_chunks: int | None = None  # the platform's limit on stored pieces of content
 
 
 class TenantStore(Protocol):
@@ -98,13 +101,27 @@ class TenantStore(Protocol):
         """One tenant's settings, read as that tenant. ``conn`` joins a unit of work."""
         ...
 
-    async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:
+    async def insert(
+        self,
+        config: AgentsConfig,
+        conn: Any = None,
+        platform_cap: Decimal | None = None,
+        max_chunks: int | None = None,
+    ) -> bool:
         """Store a tenant that is not stored yet. False, and nothing changes, if it is.
+
+        ``platform_cap`` and ``max_chunks`` are the platform's limits on the new tenant: its
+        spending in a month and its stored pieces of content.
 
         ``conn`` is the connection of a unit of work (``unit_of_work.py``): the insert
         then joins that transaction instead of opening its own, so the tenant row
         commits with the unit's other writes or not at all.
         """
+        ...
+
+    async def open_installs_today(self, conn: Any) -> int:
+        """How many tenants with a platform cap were created since 00:00 UTC, over all tenants,
+        the unit's own included. It holds off other callers until the unit of work ends."""
         ...
 
     async def set_enabled(self, tenant_id: str, enabled: bool, conn: Any = None) -> None:
@@ -200,7 +217,8 @@ class PostgresTenantStore:
             cur = await db.execute(
                 """
                 SELECT tenant_id, slack_team_id, default_agent, notion_workspace_id,
-                       notion_workspace_name, channels, admins, secret_env, enabled, updated_at
+                       notion_workspace_name, channels, admins, secret_env, enabled, updated_at,
+                       platform_cap_usd, platform_max_chunks
                 FROM tenants WHERE tenant_id = %s
                 """,
                 (tenant_id,),
@@ -208,17 +226,24 @@ class PostgresTenantStore:
             row = await cur.fetchone()
         if row is None:
             return None
-        return TenantRow(_config_from_row(*row[:8]), row[8], row[9])
+        return TenantRow(_config_from_row(*row[:8]), *row[8:])
 
-    async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:
+    async def insert(
+        self,
+        config: AgentsConfig,
+        conn: Any = None,
+        platform_cap: Decimal | None = None,
+        max_chunks: int | None = None,
+    ) -> bool:
         try:
             async with joined_transaction(self._pool, config.tenant_id, conn) as db:
                 cur = await db.execute(
                     """
                     INSERT INTO tenants (tenant_id, slack_team_id, default_agent,
                                          notion_workspace_id, notion_workspace_name,
-                                         channels, admins, secret_env)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                         channels, admins, secret_env, platform_cap_usd,
+                                         platform_max_chunks)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id) DO NOTHING
                     RETURNING tenant_id
                     """,
@@ -231,6 +256,8 @@ class PostgresTenantStore:
                         Jsonb(config.channels),
                         Jsonb(list(config.admins)),
                         Jsonb(_secret_env(config)),
+                        platform_cap,
+                        max_chunks,
                     ),
                 )
                 return await cur.fetchone() is not None
@@ -239,6 +266,33 @@ class PostgresTenantStore:
                 f"tenant '{config.tenant_id}': another tenant already uses its Slack workspace "
                 "or Notion workspace"
             ) from err
+
+    async def open_installs_today(self, conn: Any) -> int:
+        cur = await conn.execute("SELECT open_installs_today()")
+        return (await cur.fetchone())[0]
+
+    async def set_platform_limits(
+        self, tenant_id: str, cap: Decimal | None, max_chunks: int | None, conn: Any = None
+    ) -> None:
+        """Change the platform's limits, for the operator's command (``tenant_ops``). The
+        database refuses it to the app role."""
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            await db.execute(
+                "UPDATE tenants SET platform_cap_usd = %s, platform_max_chunks = %s"
+                " WHERE tenant_id = %s",
+                (cap, max_chunks, tenant_id),
+            )
+
+    async def is_owner(self, tenant_id: str, conn: Any = None) -> bool:
+        """Whether this store's role is the tenants table's owner (the operator's), by the
+        test the limits' guard makes."""
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
+                "SELECT pg_has_role(current_user, relowner, 'MEMBER') FROM pg_class"
+                " WHERE oid = 'tenants'::regclass"
+            )
+            (owner,) = await cur.fetchone()
+            return owner
 
     async def set_enabled(self, tenant_id: str, enabled: bool, conn: Any = None) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
@@ -290,6 +344,8 @@ class InMemoryTenantStore:
     def __init__(self, *configs: AgentsConfig):
         self._rows: dict[str, TenantRow] = {}
         self._tick = datetime(2026, 1, 1, tzinfo=UTC)
+        self.today = self._tick.date()  # the day a new tenant is created on; tests move it
+        self._created: dict[str, date] = {}
         for config in configs:
             self._put(config, True)
 
@@ -303,7 +359,14 @@ class InMemoryTenantStore:
 
     def _put(self, config: AgentsConfig, enabled: bool) -> None:
         self._tick += timedelta(microseconds=1)
-        self._rows[config.tenant_id] = TenantRow(replace(config, agents={}), enabled, self._tick)
+        held = self._rows.get(config.tenant_id)
+        self._rows[config.tenant_id] = TenantRow(
+            replace(config, agents={}),
+            enabled,
+            self._tick,
+            None if held is None else held.platform_cap,
+            None if held is None else held.max_chunks,
+        )
 
     async def ref_for_slack_team(self, team_id: str) -> TenantRef | None:
         for row in self._rows.values():
@@ -320,7 +383,13 @@ class InMemoryTenantStore:
     async def load(self, tenant_id: str, conn: Any = None) -> TenantRow | None:
         return self._rows.get(tenant_id)
 
-    async def insert(self, config: AgentsConfig, conn: Any = None) -> bool:
+    async def insert(
+        self,
+        config: AgentsConfig,
+        conn: Any = None,
+        platform_cap: Decimal | None = None,
+        max_chunks: int | None = None,
+    ) -> bool:
         if config.tenant_id in self._rows:
             return False
         for row in self._rows.values():
@@ -333,7 +402,17 @@ class InMemoryTenantStore:
                     "workspace or Notion workspace"
                 )
         self._put(config, True)
+        self._rows[config.tenant_id] = replace(
+            self._rows[config.tenant_id], platform_cap=platform_cap, max_chunks=max_chunks
+        )
+        self._created[config.tenant_id] = self.today
         return True
+
+    async def open_installs_today(self, conn: Any) -> int:
+        return sum(
+            row.platform_cap is not None and self._created.get(tenant_id) == self.today
+            for tenant_id, row in self._rows.items()
+        )
 
     async def set_enabled(self, tenant_id: str, enabled: bool, conn: Any = None) -> None:
         self._put(self._rows[tenant_id].config, enabled)

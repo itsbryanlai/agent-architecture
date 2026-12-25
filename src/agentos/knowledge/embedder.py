@@ -12,8 +12,10 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from dataclasses import dataclass
 from typing import Protocol
 
+from agentos.usage import UsageRecorder
 from agentos.workflows import INDEX_TIMEOUT
 
 # One embeddings request gives up long before the indexing activity's timeout (which covers
@@ -35,12 +37,29 @@ class Embeddings(list):
     billed: int | None = None
 
 
+@dataclass(frozen=True)
+class Paid:
+    """The batches the endpoint answered before an ``embed`` call failed. ``billed`` is as in
+    ``Embeddings``."""
+
+    billed: int | None
+
+
+_PAID = "agentos_paid"  # the attribute of the error that carries it
+
+
+def paid_before(err: BaseException) -> Paid | None:
+    """What a failed ``embed`` call was billed for all the same; None when nothing."""
+    return getattr(err, _PAID, None)
+
+
 class Embedder(Protocol):
     model: str
     dimensions: int
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        """Return one vector of ``dimensions`` floats per text, in order."""
+        """Return one vector of ``dimensions`` floats per text, in order. An error after some
+        batches were answered says what they cost (``paid_before``)."""
         ...
 
 
@@ -76,30 +95,61 @@ class OpenAICompatibleEmbedder:
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         vectors = Embeddings()
-        billed: int | None = 0
-        for start in range(0, len(texts), BATCH_SIZE):
-            batch = texts[start : start + BATCH_SIZE]
-            resp = await self._client.embeddings.create(
-                model=self.model,
-                input=batch,
-                dimensions=self.dimensions,
-                encoding_format="float",
-            )
-            reported = getattr(getattr(resp, "usage", None), "prompt_tokens", None)
-            if isinstance(reported, int) and not isinstance(reported, bool) and billed is not None:
-                billed += reported
-            else:
-                billed = None
-            data = sorted(resp.data, key=lambda d: d.index)
-            if len(data) != len(batch):
-                raise ValueError(f"expected {len(batch)} embeddings, got {len(data)}")
-            for item in data:
-                vector = list(item.embedding)
-                if len(vector) != self.dimensions:
-                    raise ValueError(f"expected {self.dimensions} dimensions, got {len(vector)}")
-                vectors.append(vector)
-        vectors.billed = billed
+        vectors.billed = 0
+        answered = False
+        try:
+            for start in range(0, len(texts), BATCH_SIZE):
+                batch = texts[start : start + BATCH_SIZE]
+                resp = await self._client.embeddings.create(
+                    model=self.model,
+                    input=batch,
+                    dimensions=self.dimensions,
+                    encoding_format="float",
+                )
+                answered = True
+                self._add(vectors, resp, len(batch))
+        except BaseException as err:  # a cancelled call was billed too
+            if answered:
+                setattr(err, _PAID, Paid(vectors.billed))
+            raise
         return vectors
+
+    def _add(self, vectors: Embeddings, resp, expected: int) -> None:
+        """One batch's billed count and vectors."""
+        reported = getattr(getattr(resp, "usage", None), "prompt_tokens", None)
+        known = isinstance(reported, int) and not isinstance(reported, bool)
+        vectors.billed = vectors.billed + reported if known and vectors.billed is not None else None
+        data = sorted(resp.data, key=lambda d: d.index)
+        if len(data) != expected:
+            raise ValueError(f"expected {expected} embeddings, got {len(data)}")
+        for item in data:
+            vector = list(item.embedding)
+            if len(vector) != self.dimensions:
+                raise ValueError(f"expected {self.dimensions} dimensions, got {len(vector)}")
+            vectors.append(vector)
+
+
+async def embed_page(
+    embedder: Embedder, usage: UsageRecorder | None, tenant_id: str, key: str, chunks: list[str]
+) -> list[list[float]]:
+    """The chunks' vectors, with one usage row under ``key`` for what they cost: all of them,
+    or, when the call fails, those answered before it did."""
+    if not chunks:
+        return []
+
+    async def record(billed: int | None) -> None:
+        if usage is not None:
+            await usage.embedding(tenant_id=tenant_id, key=key, model=embedder.model, billed=billed)
+
+    try:
+        vectors = await embedder.embed(chunks)
+    except BaseException as err:
+        paid = paid_before(err)
+        if paid is not None:
+            await record(paid.billed)
+        raise
+    await record(getattr(vectors, "billed", None))
+    return vectors
 
 
 class FakeEmbedder:

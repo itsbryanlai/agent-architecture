@@ -9,6 +9,13 @@ exchanges the code at ``oauth.v2.access`` with the app's client ID and secret, a
 allowlist (``AGENTOS_INSTALL_ALLOWED_TEAMS``) decides whether the workspace may install;
 unset refuses every install.
 
+Open installs (``AGENTOS_OPEN_INSTALLS=1``, off by default) let any other new workspace install
+too. Each gets the platform's limits on its row, what it may spend in a month and how many
+pieces of content it may store, which the customer cannot change, and only so many are created
+a day; the console does not start without all three numbers. A workspace already stored keeps
+the limits it has and never counts; one stored with no spending limit is let back only by the
+allowlist. A blocked workspace (``AGENTOS_INSTALL_BLOCKED_TEAMS``) is refused whatever else says.
+
 Then, in one unit of work: the tenant row (its ID built from the team ID in ``ids.py``,
 stable so a reinstall finds it), the tenant's payload key, the bot token encrypted under
 that key, the installer as the first admin (the tenant row's ``admins`` list, like a YAML
@@ -29,6 +36,7 @@ import secrets
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
@@ -37,6 +45,7 @@ import yaml
 
 from agentos import ids
 from agentos.audit import AuditStore
+from agentos.budgets import InvalidBudget, parse_amount
 from agentos.config import (
     DEFAULT_NOTION_TOKEN_ENV,
     DEFAULT_NOTION_WEBHOOK_TOKEN_ENV,
@@ -62,6 +71,9 @@ INSTALL_COOKIE_SECONDS = 600
 DEFAULT_MANIFEST_PATH = "slack/app-manifest.yaml"
 
 _STATE = re.compile(r"[A-Za-z0-9_-]{16,128}")
+_TEAM = re.compile(r"[A-Z0-9]+")
+_PER_DAY = re.compile(r"0*[1-9][0-9]{0,5}")
+_CHUNKS = re.compile(r"0*[1-9][0-9]{0,8}")
 
 
 class SlackInstallError(Exception):
@@ -73,12 +85,23 @@ class SlackInstallError(Exception):
 
 
 @dataclass(frozen=True)
+class OpenInstalls:
+    """Any workspace may install, within these limits."""
+
+    cap_usd: Decimal  # what each new workspace may spend in a month
+    per_day: int  # how many new workspaces a UTC day, all together
+    max_chunks: int  # pieces (pages plus chunks) each new workspace may have stored
+
+
+@dataclass(frozen=True)
 class InstallConfig:
     client_id: str
     client_secret: str = field(repr=False)
     console_url: str  # the public base URL, with no trailing slash
     allowed_teams: frozenset[str] = frozenset()
     scopes: tuple[str, ...] = ()
+    blocked_teams: frozenset[str] = frozenset()  # upper case
+    open: OpenInstalls | None = None  # None: the allowlist alone decides
 
     @property
     def redirect_uri(self) -> str:
@@ -126,6 +149,49 @@ def app_name_from_manifest(path: str = DEFAULT_MANIFEST_PATH) -> str:
     return name if isinstance(name, str) and name.strip() else "This app"
 
 
+def open_installs_from_settings(settings: Settings) -> OpenInstalls | None:
+    """The open installs' limits, None when they are off. ``ConfigError`` when switched on
+    without its limits: there is no default, so no install is ever open without them."""
+    switch = (settings.open_installs or "").strip()
+    if switch in ("", "0"):
+        return None
+    if switch != "1":
+        raise ConfigError(f"AGENTOS_OPEN_INSTALLS must be 1 or unset; got {switch!r}")
+    try:
+        cap = parse_amount(settings.open_install_cap_usd or "")
+    except InvalidBudget as err:
+        raise ConfigError(
+            "AGENTOS_OPEN_INSTALLS=1 needs AGENTOS_OPEN_INSTALL_CAP_USD: the dollars each new "
+            f"workspace may spend in a month, above 0; got {settings.open_install_cap_usd!r}"
+        ) from err
+    per_day = (settings.open_installs_per_day or "").strip()
+    if not _PER_DAY.fullmatch(per_day):
+        raise ConfigError(
+            "AGENTOS_OPEN_INSTALLS=1 needs AGENTOS_OPEN_INSTALLS_PER_DAY: how many new "
+            f"workspaces a day, all together, at least 1; got {settings.open_installs_per_day!r}"
+        )
+    chunks = (settings.open_install_max_chunks or "").strip()
+    if not _CHUNKS.fullmatch(chunks):
+        raise ConfigError(
+            "AGENTOS_OPEN_INSTALLS=1 needs AGENTOS_OPEN_INSTALL_MAX_CHUNKS: how many pieces of "
+            "content each new workspace may have stored, at least 1; "
+            f"got {settings.open_install_max_chunks!r}"
+        )
+    return OpenInstalls(cap, int(per_day), int(chunks))
+
+
+def blocked_teams_from_settings(settings: Settings) -> frozenset[str]:
+    """The blocked team IDs. A value that is no team ID is refused: it would block nobody."""
+    teams = frozenset(team.upper() for team in settings.install_blocked_teams)
+    wrong = sorted(team for team in teams if not _TEAM.fullmatch(team))
+    if wrong:
+        raise ConfigError(
+            "AGENTOS_INSTALL_BLOCKED_TEAMS is comma-separated Slack team IDs; "
+            f"not one: {', '.join(wrong)}"
+        )
+    return teams
+
+
 def install_from_settings(
     settings: Settings, manifest_path: str = DEFAULT_MANIFEST_PATH
 ) -> InstallConfig | None:
@@ -135,6 +201,7 @@ def install_from_settings(
     console's public URL); setting only some of them is a ``ConfigError``, as for sign-in.
     The allowlist may be empty: every install is then refused with a clear page.
     """
+    opening, blocked = open_installs_from_settings(settings), blocked_teams_from_settings(settings)
     values = {
         "SLACK_CLIENT_ID": settings.slack_client_id,
         "SLACK_CLIENT_SECRET": settings.slack_client_secret,
@@ -151,6 +218,8 @@ def install_from_settings(
         console_url=parse_console_url(settings.console_url or ""),
         allowed_teams=frozenset(settings.install_allowed_teams),
         scopes=bot_scopes_from_manifest(manifest_path),
+        blocked_teams=blocked,
+        open=opening,
     )
 
 
@@ -274,6 +343,10 @@ class InstallResult:
 class Installer:
     """Creates the tenant of an allowed workspace, or replaces its bot token.
 
+    With open installs on, a workspace off the allowlist is allowed too, unless it is already
+    stored with no spending limit: its new tenant row carries the platform's limits, and the
+    day's number is checked in the same transaction, so a refusal leaves nothing behind.
+
     A tenant ID that already serves another workspace, and a workspace that already
     belongs to another tenant ID, are both refused with 409: an install never takes
     over another tenant's row.
@@ -302,11 +375,19 @@ class Installer:
         self._uow = uow
         self._ensure_key = ensure_key
 
-    async def install(self, team_id: str, bot_token: str, installer: str) -> InstallResult:
+    def _not_listed(self, team_id: str) -> SlackInstallError:
         if not self.config.allowed_teams:
-            raise SlackInstallError("installing is not enabled on this console yet", 403)
+            return SlackInstallError("installing is not enabled on this console yet", 403)
+        return SlackInstallError(f"workspace '{team_id}' is not on the pilot allowlist", 403)
+
+    async def install(self, team_id: str, bot_token: str, installer: str) -> InstallResult:
+        opening = None  # the limits this install is under; none for an allowlisted workspace
+        if team_id.upper() in self.config.blocked_teams:
+            raise SlackInstallError(f"workspace '{team_id}' may not install this app", 403)
         if team_id not in self.config.allowed_teams:
-            raise SlackInstallError(f"workspace '{team_id}' is not on the pilot allowlist", 403)
+            opening = self.config.open
+            if opening is None:
+                raise self._not_listed(team_id)
         tenant_id = ids.tenant_for_slack_team(team_id)
         if not TENANT_ID_PATTERN.fullmatch(tenant_id):
             raise SlackInstallError(f"Slack workspace '{team_id}' cannot become a tenant ID")
@@ -323,10 +404,25 @@ class Installer:
         invocation = uuid.uuid4().hex
         async with self._uow.begin(tenant_id) as conn:
             try:
-                created = await self._tenants.insert(config, conn=conn)
+                created = await self._tenants.insert(
+                    config,
+                    conn=conn,
+                    platform_cap=None if opening is None else opening.cap_usd,
+                    max_chunks=None if opening is None else opening.max_chunks,
+                )
             except ConfigError as err:
                 # The workspace already belongs to another tenant ID.
                 raise SlackInstallError(str(err), 409) from err
+            if (
+                created
+                and opening is not None
+                and await self._tenants.open_installs_today(conn) > opening.per_day
+            ):
+                raise SlackInstallError(
+                    "Too many new workspaces were added today, so nothing was set up. "
+                    "Try again tomorrow.",
+                    429,
+                )
             if not created:
                 existing = await self._tenants.load(tenant_id)
                 if existing is None or existing.config.slack_team_id != team_id:
@@ -335,6 +431,8 @@ class Installer:
                         "the install was refused",
                         409,
                     )
+                if opening is not None and existing.platform_cap is None:
+                    raise self._not_listed(team_id)
                 if not existing.enabled:
                     # A reinstall after an uninstall resumes the tenant: its data,
                     # agents, settings and key stayed; only the enable flag and the

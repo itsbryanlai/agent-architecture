@@ -214,9 +214,11 @@ def chunk(title: str, blocks: list[TextBlock]) -> list[str]:
     """Group blocks under their latest heading into chunks of at most ``CHUNK_CHARS``.
 
     Each chunk starts with ``"<title> › <heading>\\n"``, or ``"<title>\\n"``
-    when no heading came before it. The limit applies to the body, not the
-    prefix. A page with no body text gives no chunks.
+    when no heading came before it. The limit applies to the body, and to the title and the
+    heading in the prefix each: a longer title is cut, and the rest of a longer heading
+    becomes body text under it. A page with no body text gives no chunks.
     """
+    title = title[:CHUNK_CHARS]
     chunks: list[str] = []
     heading: str | None = None
     body: list[str] = []
@@ -232,9 +234,10 @@ def chunk(title: str, blocks: list[TextBlock]) -> list[str]:
     for block in blocks:
         if block.kind == "heading":
             flush()
-            heading = block.text
-            continue
-        for piece in _split_long(block.text, CHUNK_CHARS):
+            heading, *pieces = _split_long(block.text, CHUNK_CHARS)
+        else:
+            pieces = _split_long(block.text, CHUNK_CHARS)
+        for piece in pieces:
             added = len(piece) + (1 if body else 0)
             if body and size + added > CHUNK_CHARS:
                 flush()

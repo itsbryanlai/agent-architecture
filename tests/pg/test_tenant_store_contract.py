@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+from decimal import Decimal
 
 import pytest
 
@@ -120,3 +121,24 @@ async def test_disabling_a_tenant_is_seen_by_the_lookups_by_slack_team_and_by_li
     assert (ref.tenant_id, ref.enabled) == (tenant, False)
     assert await store.ref_for_slack_team("T-unknown") is None
     assert tenant in {r.tenant_id for r in await store.list_refs()}
+
+
+async def test_a_new_tenants_platform_limits_load_back_and_only_it_counts_for_the_day(
+    store, store_pool, tenant: str, other_tenant: str
+):
+    """Fails if the platform's limits are not stored with a new tenant, a tenant without them
+    gets any, or the day's count takes in a tenant that has none."""
+    work = InMemoryUnitOfWork() if store_pool is None else PostgresUnitOfWork(store_pool)
+
+    async def counted() -> int:
+        async with work.begin(tenant) as conn:
+            return await store.open_installs_today(conn=conn)
+
+    before = await counted()
+    await store.insert(tenant_config(tenant), platform_cap=Decimal("20.00"), max_chunks=700)
+    await store.insert(tenant_config(other_tenant))
+
+    limited, free = await store.load(tenant), await store.load(other_tenant)
+    assert (limited.platform_cap, limited.max_chunks) == (Decimal("20.00"), 700)
+    assert (free.platform_cap, free.max_chunks) == (None, None)
+    assert await counted() == before + 1

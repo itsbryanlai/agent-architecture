@@ -84,7 +84,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `actions_view.py` | What a creator sees about an agent's actions: the checkbox list by service from the manifests, and plain-words hints where a ticked action lacks its grant or a granted service has none ticked. Reads each connector's grant kinds through the registry, the same function its offering rule uses | `console/test_web_ui.py`, `core/test_agent_actions.py` |
 | `slack_signin.py` | Sign in with Slack (OpenID Connect) for the console and the session identity | `console/test_slack_sign_in.py` |
 | `google_signin.py` | Sign in as the agent's Google account (D-53): the authorize URL (offline access, consent forced), the code exchange, the ID token's issuer, audience, expiry, verified email and hosted domain checks (a personal account is refused), and the revoke of a sign-in the console will not keep | `console/test_drive_user.py`, `connectors/test_google_transport.py` |
-| `slack_install.py` | The Slack OAuth install: the manifest's bot scopes, the code exchange, the pilot allowlist, and the unit of work that creates the tenant, key, encrypted token and first admin (a reinstall replaces the token and re-enables a disabled tenant) | `console/test_slack_install.py`, `pg/test_slack_install.py` |
+| `slack_install.py` | The Slack OAuth install: the manifest's bot scopes, the code exchange, the pilot allowlist, the blocked list, open installs (off by default, never without a spending limit and a daily number), and the unit of work that creates the tenant, key, encrypted token and first admin (a reinstall replaces the token and re-enables a disabled tenant) | `console/test_slack_install.py`, `pg/test_slack_install.py` |
 
 ## Audience, budgets and cost
 
@@ -93,7 +93,8 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `audience.py` | Who may use an agent where: identity, place and agent come from the runtime, never the model; a lookup that fails refuses | `console/test_audience.py` |
 | `audience_pauses.py` | Paused channels: one row per agent and channel, resumed rows stay as history | `console/test_audience_watch.py` |
 | `audience_watch.py` | Decides from a Slack event which agents to pause and tells the people accountable | `console/test_audience_watch.py` |
-| `budgets.py` | Monthly dollar budgets and the stop before a model call; unknown spend is not zero; a read failure fails the call | `console/test_budgets.py` |
+| `budgets.py` | Monthly dollar budgets and the stop before a model call; unknown spend is not zero; a read failure fails the call; the platform's cap on a workspace stops it whatever its admin's budget is | `console/test_budgets.py` |
+| `tenant_ops.py` | The operator command for one workspace, as the database owner, audited: reads or changes the platform's limits on it (the app role cannot: a trigger, migration `051`), and stops or resumes serving it | `pg/test_slack_install.py`, `pg/test_policies.py` |
 | `usage.py` | One usage row per model call or embedding, priced when recorded, never holding text or the requester | `console/test_usage.py` |
 
 ## Connectors, knowledge and models
@@ -109,7 +110,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `connectors/notion_errors.py` | The one table that says whether a Notion error is worth retrying | `connectors/test_notion_transport.py` |
 | `connectors/drive_errors.py` | The one table that says whether a Drive read error is worth retrying (404 and sharing-loss 403 gone; quota 403 and 429/5xx retry with Retry-After; disabled-API 403 failed and kept) | `connectors/test_google_transport.py`, `knowledge/test_drive_indexing.py` |
 | `connectors/notion_limiter.py` | Per-tenant request-rate bucket for Notion, interactive ahead of bulk | `knowledge/test_notion_reads.py`, `connectors/test_notion_transport.py` |
-| `knowledge/store.py` | Indexed pages and chunks; the tenant and scope filter is part of the SQL, never applied to results | `knowledge/test_knowledge_store.py`, `pg/test_stores.py` |
+| `knowledge/store.py` | Indexed pages and chunks; the tenant and scope filter is part of the SQL, never applied to results; no page is stored past the platform's content limit on a workspace | `knowledge/test_knowledge_store.py`, `pg/test_stores.py` |
 | `knowledge/indexing.py` | Activities that index a page tree; one tenant per activity; page text never enters workflow history | `knowledge/test_indexing.py`, `knowledge/test_knowledge_sync.py`, `knowledge/test_revoked_grants.py` |
 | `knowledge/drive_indexing.py` | Activities that index a Drive folder/file/shared drive (D-46); one tenant per activity, reading with its own account; file text never enters workflow history; one bad file's whole pipeline is classified, never failing the run; only a complete walk prunes; the walk's outcome is recorded on the connection | `knowledge/test_drive_indexing.py` |
 | `knowledge/search.py` | The re-check against Notion, the model-facing output and citations; retrieved text is untrusted data | `knowledge/test_knowledge_search.py` |

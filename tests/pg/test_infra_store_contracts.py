@@ -3,6 +3,7 @@ run against the in-memory twin and the Postgres store."""
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from datetime import UTC, date, datetime, timedelta
 
@@ -10,7 +11,13 @@ import pytest
 
 from agentos import ids
 from agentos.content_store import InMemoryContentStore, PostgresContentStore, StoredStep
-from agentos.knowledge.store import InMemoryKnowledgeStore, PageSync, PostgresKnowledgeStore
+from agentos.knowledge.notion_text import CHUNK_CHARS
+from agentos.knowledge.store import (
+    InMemoryKnowledgeStore,
+    PageSync,
+    PostgresKnowledgeStore,
+    StorageFull,
+)
 from agentos.stores import (
     InMemoryExternalWriteStore,
     InMemoryHistoryStore,
@@ -22,6 +29,7 @@ from agentos.stores import (
     PostgresIdempotencyStore,
     PostgresTaskLinkStore,
     PostgresToolOutputStore,
+    tenant_transaction,
 )
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -231,6 +239,74 @@ async def test_reindexing_a_page_replaces_its_chunks_and_details(
     assert await knowledge.page_meta(tenant, ["s1"], ["p1", "p2"]) == {
         "p1": ("Fruit v2", "https://n/p1")
     }
+
+
+@pytest.mark.parametrize(
+    ("limit", "stored"),
+    [(5, 1), (None, 0)],
+    ids=["room for one more", "a spending cap and no content limit"],
+)
+async def test_content_past_a_workspaces_limit_is_refused_whole(
+    knowledge, store_pool, tenant: str, other_tenant: str, limit, stored
+):
+    """Fails if two pages stored at once pass the limit together, a capped workspace with no
+    limit stores more than it has, a refusal changes the page, or a page can no longer be
+    replaced by one of its size."""
+    chunks = [("one", unit_vector(0)), ("two", unit_vector(1)), ("three", unit_vector(2))]
+
+    async def store(page: str, count: int, of: str = tenant):
+        await knowledge.replace_page(of, "s", page, "T", "u", f"h{count}", chunks[:count])
+
+    await store("held", 2)
+    if store_pool is None:
+        knowledge.limits[tenant] = limit
+    else:
+        async with tenant_transaction(store_pool, tenant) as conn:
+            await conn.execute(
+                "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd,"
+                " platform_max_chunks) VALUES (%s, %s, 20, %s)",
+                (tenant, f"T-{tenant}", limit),
+            )
+    await store("theirs", 3, of=other_tenant)
+
+    both = await asyncio.gather(store("a", 1), store("b", 1), return_exceptions=True)
+    assert sum(r is None for r in both) == stored
+    assert sum(isinstance(r, StorageFull) for r in both) == 2 - stored
+    for refused in (store("held", 3), knowledge.check_room(tenant, "s", "held", 3)):
+        with pytest.raises(StorageFull):
+            await refused
+    assert (await knowledge.page_hashes(tenant, "s"))["held"] == "h2"
+    await store("held", 2)
+    await store("held", 1)
+    assert (await knowledge.page_hashes(tenant, "s"))["held"] == "h1"
+
+
+async def test_a_page_with_no_chunks_counts_toward_a_workspaces_limit(
+    knowledge, store_pool, tenant: str
+):
+    """Fails if pages with no text are stored past the content limit, one already stored can
+    no longer be replaced, or a title of any length is kept."""
+    if store_pool is None:
+        knowledge.limits[tenant] = 1
+    else:
+        async with tenant_transaction(store_pool, tenant) as conn:
+            await conn.execute(
+                "INSERT INTO tenants (tenant_id, slack_team_id, platform_max_chunks)"
+                " VALUES (%s, %s, 1)",
+                (tenant, f"T-{tenant}"),
+            )
+
+    async def store(page: str):
+        await knowledge.replace_page(tenant, "s", page, "T" * 100_000, "u", "h", [])
+
+    await store("first")
+    with pytest.raises(StorageFull):
+        await store("second")
+    await store("first")
+
+    assert await knowledge.page_hashes(tenant, "s") == {"first": "h"}
+    title, _ = (await knowledge.page_meta(tenant, ["s"], ["first"]))["first"]
+    assert title == "T" * CHUNK_CHARS
 
 
 async def test_deleting_pages_and_scopes_leaves_the_other_tenants_alone(

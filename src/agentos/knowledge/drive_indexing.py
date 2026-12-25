@@ -21,6 +21,8 @@ Rules kept here (the Drive shape of ``agentos.knowledge.indexing``):
   prune step of a full run fails for good, so the run ends without pruning anything.
 * While the tenant's monthly spend is at or over its budget no embedding call is made; the
   file is counted ``deferred`` and kept, and a later run indexes it once the budget allows.
+  A file that would take the workspace past its content limit is left out the same way (see
+  ``agentos.knowledge.indexing``).
 * Only a complete walk prunes: a failed folder, a truncated listing or the discovery cap
   leaves the stored rows of everything the walk could not see untouched.
 * A scope whose root is gone or unreadable (any failure, not only a gone one) is not pruned
@@ -58,7 +60,7 @@ from agentos.connectors.google_iam import (
 )
 from agentos.drive_connections import CONNECTED, ERROR, DriveConnectionStore
 from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
-from agentos.knowledge.embedder import Embedder
+from agentos.knowledge.embedder import Embedder, embed_page
 from agentos.knowledge.indexing import (
     FAILED,
     GONE,
@@ -66,11 +68,12 @@ from agentos.knowledge.indexing import (
     OK,
     ScopeNotGranted,
     content_hash,
+    note_storage_full,
     parse_run_start,
 )
 from agentos.knowledge.notion_text import TextBlock, chunk
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
-from agentos.knowledge.store import KnowledgeStore, PageSync
+from agentos.knowledge.store import KnowledgeStore, PageSync, StorageFull
 from agentos.knowledge.wanted import wanted_scopes
 from agentos.slack_format import escape_slack
 from agentos.stores import IdempotencyStore, InMemoryIdempotencyStore
@@ -342,21 +345,20 @@ class DriveIndexActivities:
         if state is not None and state.content_hash == digest:
             await self.store.touch_page(tenant_id, scope, file.id, digest, self._sync(model, file))
             return DriveSyncResult(is_file=True, chunks=len(chunks))
+        try:
+            await self.store.check_room(tenant_id, scope, file.id, len(chunks))
+        except StorageFull:
+            await note_storage_full(self.reads, tenant_id, scope, DRIVE, file.id)
+            return DriveSyncResult(is_file=True, budget_stopped=True, chunks=len(chunks))
         if chunks and self.budgets is not None and await self.budgets.tenant_stopped(tenant_id):
             log.info(
                 "drive indexing stopped tenant_id=%s scope=%s budget=%s", tenant_id, scope, TENANT
             )
             return DriveSyncResult(is_file=True, budget_stopped=True, chunks=len(chunks))
-        vectors = await self.embedder.embed(chunks) if chunks else []
-        if chunks and self.usage is not None:
-            await self.usage.embedding(
-                tenant_id=tenant_id,
-                key=ids.usage_embedding_key(
-                    tenant_id, *_activity_ref(f"{tenant_id}:drive-index"), scope, file.id
-                ),
-                model=model,
-                billed=getattr(vectors, "billed", None),
-            )
+        key = ids.usage_embedding_key(
+            tenant_id, *_activity_ref(f"{tenant_id}:drive-index"), scope, file.id
+        )
+        vectors = await embed_page(self.embedder, self.usage, tenant_id, key, chunks)
         await self.store.replace_page(
             tenant_id,
             scope,
@@ -431,6 +433,9 @@ class DriveIndexActivities:
             else:
                 await self._record_check(tenant_id, CONNECTED, None)
             if not walk_complete:
+                # A limit mark this run set is newer than its start, so it stays.
+                if before is not None:
+                    await self.reads.clear_full(tenant_id, scope, before)
                 log.warning(
                     "drive walk incomplete tenant_id=%s scope=%s pruned=0", tenant_id, scope
                 )
@@ -440,6 +445,8 @@ class DriveIndexActivities:
         deleted = await self.store.delete_pages(tenant_id, scope, gone, indexed_before=before)
         if root_gone:
             await self.store.clear_scope_health(tenant_id, scope)
+        elif before is not None:
+            await self.reads.clear_full(tenant_id, scope, before)
         log.info("drive scope pruned tenant_id=%s scope=%s files=%d", tenant_id, scope, deleted)
         if not root_gone and (stored or error_code is None):
             # A scope whose first read failed or missed files has now been read, by a later run.

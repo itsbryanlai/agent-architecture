@@ -45,7 +45,7 @@
   <p>{% if turning_on %}{% if approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. {% endif %}Check what you are agreeing to. {% if diff and diff.baseline %}What is on now stays until you turn this on.{% else %}Nobody can use it until you turn it on.{% endif %} <a href="#finish">Go to Turn on</a>
   {% elif approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. Check what you are agreeing to. {% if diff and diff.baseline %}The version published now stays until you publish this one.{% else %}Nobody can use it until you publish it.{% endif %} <a href="#finish">Go to Publish or send back</a>
   {% elif is_pending %}Sent for approval {{ record.submitted_at | day }}. An admin checks it and {{ "turns it on" if carried else "publishes it" }}.{% if editor %} <a href="#next">Take it back</a> to change it.{% endif %}
-  {% elif is_draft %}Nothing changes for people until an admin {{ "turns it on" if carried else "publishes it" }}.{% if editor %} <a href="#next">When it's ready</a>, {{ "ask an admin" if carried else "submit it" }}.{% endif %}
+  {% elif is_draft %}Nothing changes for people until {% if ctx.is_admin and editor %}you {{ "turn it on" if carried else "publish it" }}{% else %}an admin {{ "turns it on" if carried else "publishes it" }}{% endif %}.{% if editor %} <a href="#next">When it's ready</a>, {{ ("turn it on" if ctx.is_admin else "ask an admin") if carried else "submit it" }}.{% endif %}
   {% elif record.status == "published" %}Published by {{ person(record.approved_by, ctx.names) }}, {{ record.published_at | day }}.
   {% else %}It was published {{ record.published_at | day }} and has been replaced since.{% endif %}</p></div>
 

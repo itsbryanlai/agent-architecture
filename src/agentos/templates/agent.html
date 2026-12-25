@@ -25,7 +25,7 @@
 {% if change %}
 {% set mine = change.status != "pending" or not ctx.is_admin %}
 <section class="card pending"><h2>{% if waiting %}A change is waiting for approval{% elif live %}A change that isn't on yet{% else %}It isn't on yet{% endif %}</h2>
-  <p class="muted">{% if change.status == "pending" %}{{ person(change.submitted_by, ctx.names) }} sent it for approval, {{ change.submitted_at | day }}.{% else %}{{ person(change.created_by, ctx.names) }} started it, {{ change.created_at | day }}.{% endif %}{% if live %}{% if state_now.answering %} People still get what is shown under “On now”.{% endif %}{% else %} Nobody can use it until an admin publishes it.{% endif %}{% if waiting and can_edit %} It can't be changed while it waits; withdraw it to change it.{% endif %}</p>
+  <p class="muted">{% if change.status == "pending" %}{{ person(change.submitted_by, ctx.names) }} sent it for approval, {{ change.submitted_at | day }}.{% else %}{{ person(change.created_by, ctx.names) }} started it, {{ change.created_at | day }}.{% endif %}{% if live %}{% if state_now.answering %} People still get what is shown under “On now”.{% endif %}{% else %} Nobody can use it until {% if ctx.is_admin and can_edit %}you publish it{% else %}an admin publishes it{% endif %}.{% endif %}{% if waiting and can_edit %} It can't be changed while it waits; withdraw it to change it.{% endif %}</p>
   <div class="actions gap"><a class="btn primary" href="{{ change_url }}">{% if mine %}{{ "See it" if change.status == "pending" else "Continue" }}{% else %}Review{% endif %}</a>{% if waiting and can_edit %}{{ post_button(change_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}, "quiet", "the change") }}{% endif %}</div></section>
 {% endif %}
 

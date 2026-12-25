@@ -16,8 +16,9 @@ from temporalio.worker import Worker
 from agentos import ids
 from agentos.activities import AgentActivities
 from agentos.budgets import BudgetGuard
-from agentos.config import DEFAULT_MODEL, Settings, parse_agents_config
+from agentos.config import Settings, parse_agents_config
 from agentos.crypto_keys import KeyStore
+from agentos.grant_picks import PickedObject
 from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.indexing import IndexActivities
 from agentos.llm import ScriptedLLMClient
@@ -43,7 +44,7 @@ from agentos.tenants import TenantRegistry, runtime_for
 from agentos.usage import UsageRecorder
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
-from tests.conftest import ROOT_A, TENANT, a_tree, knowledge_agents_dict
+from tests.conftest import DB_ID, ROOT_A, TENANT, a_tree, knowledge_agents_dict
 from tests.helpers.agents import make_published
 from tests.helpers.console_harness import OWNER, ConsoleHarness
 from tests.helpers.test_runs import PRICE_MODEL, run_prices
@@ -83,6 +84,7 @@ class SetupHarness:
     acts: AgentActivities
     store: InMemorySetupStore
     chat: SetupChat
+    turns: SetupActivities
     started: list[SetupTurnRef]
     # Turned off, the turn's workflow is never started, as when Temporal lost the request.
     starting: bool = True
@@ -108,8 +110,15 @@ class SetupHarness:
         await self.finished()
 
     async def draft(self, agent_id: str = "it-helper", member: str = OWNER) -> str:
+        """A draft that reads the IT wiki and a list, both chosen by ``member``."""
         await self.console.plane.add_agent(TENANT, member, agent_id, reader_block())
+        await self.pick(agent_id, member)
         return agent_id
+
+    async def pick(self, agent_id: str, member: str) -> None:
+        """``member`` chooses what ``reader_block`` reads from their own Notion."""
+        chosen = [PickedObject(ROOT_A, "page"), PickedObject(DB_ID, "database")]
+        await self.console.plane.record_grant_picks(TENANT, member, agent_id, 1, chosen)
 
     async def kept(self, agent_id: str, member: str = OWNER, thread=TALK) -> list[SetupMessage]:
         return await self.store.messages(SetupThread(TENANT, agent_id, member, thread))
@@ -117,7 +126,11 @@ class SetupHarness:
 
 @asynccontextmanager
 async def setup_harness(
-    client: Client, task_queue: str, keys: KeyStore, console: ConsoleHarness | None = None
+    client: Client,
+    task_queue: str,
+    keys: KeyStore,
+    console: ConsoleHarness | None = None,
+    person_limit: Decimal = PERSON_LIMIT,
 ) -> AsyncIterator[SetupHarness]:
     h = console or ConsoleHarness()
     h.clock.advance(seconds=next(_seconds))
@@ -126,7 +139,7 @@ async def setup_harness(
     cfg = parse_agents_config(knowledge_agents_dict())
     slack, llm = FakeSlack(), ScriptedLLMClient()
     registry = TenantRegistry({TENANT: runtime_for(cfg, slack, h.notion)})
-    guard = BudgetGuard(h.budgets, h.usage, ttl_seconds=0)
+    guard = BudgetGuard(h.budgets, h.usage, ttl_seconds=0, clock=h.clock)
     usage = UsageRecorder(h.usage, run_prices(), clock=h.clock)
     embedder = FakeEmbedder()
     acts = AgentActivities(
@@ -147,16 +160,16 @@ async def setup_harness(
     )
     store = InMemorySetupStore(keys)
     access = SetupAccess(h.plane, h.switches)
-    limits = SetupLimits(h.usage, store, guard, ORG_LIMIT, PERSON_LIMIT, h.clock)
+    limits = SetupLimits(h.usage, store, guard, ORG_LIMIT, person_limit, h.clock)
 
     async def start(turn: SetupTurnRef) -> None:
         await harness.start(turn)
 
     chat = SetupChat(access, store, limits, start, h.clock)
-    harness = SetupHarness(h, client, llm, slack, acts, store, chat, [])
     setup = SetupActivities(
-        store, access, chat, limits, llm, usage, acts, DEFAULT_MODEL, clock=h.clock
+        store, access, chat, limits, llm, usage, acts, PRICE_MODEL, clock=h.clock
     )
+    harness = SetupHarness(h, client, llm, slack, acts, store, chat, setup, [])
     index = IndexActivities(
         registry, h.knowledge, embedder, h.agents, switches=h.switches, budgets=guard
     )

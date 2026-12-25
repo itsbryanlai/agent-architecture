@@ -12,6 +12,8 @@ count of every matching row in the window:
   whose hash is the fixed ``NO_ANSWER`` text. Both are detected from the hashes the
   audit row already holds, so they work even after retention purged the text.
 - failed_turns: ``notice`` rows with tool ``failure`` or ``step_limit``.
+  A ``tool_call`` row without a conversation is a question put to the agent from the console
+  (Try), not a person's in Slack, so no section counts it.
 - refused: ``tool_call`` rows with outcome ``error`` (a tool that failed or was
   refused by a switch or the agent's health), and ``audience_refused`` rows with
   tool ``health`` (the agent's grant check failed).
@@ -144,13 +146,13 @@ def _stores_question(kind: str, tool: str | None, agent_version: int | None) -> 
 # One predicate per audit section, in SQL and in Python, over the same rows.
 _SECTION_PREDICATES = {
     "unanswered": (
-        "(e.kind = 'tool_call' AND e.tool = 'search_knowledge'"
+        "(e.kind = 'tool_call' AND e.conversation_id IS NOT NULL AND e.tool = 'search_knowledge'"
         " AND e.output_sha256 = %(no_match)s)"
         " OR (e.kind = 'answer' AND e.output_sha256 = %(no_answer)s)"
     ),
     "failed_turns": "e.kind = 'notice' AND e.tool IN ('failure', 'step_limit')",
     "refused": (
-        "(e.kind = 'tool_call' AND e.outcome = 'error')"
+        "(e.kind = 'tool_call' AND e.conversation_id IS NOT NULL AND e.outcome = 'error')"
         " OR (e.kind = 'audience_refused' AND e.tool = 'health')"
     ),
     "approvals_closed": "e.kind = 'approval_closed'",
@@ -397,6 +399,7 @@ _SECTION_MATCHERS = {
     "unanswered": lambda e: (
         (
             e.kind == "tool_call"
+            and e.conversation_id is not None
             and e.tool == "search_knowledge"
             and e.output_sha256 == NO_MATCH_SHA256
         )
@@ -404,7 +407,7 @@ _SECTION_MATCHERS = {
     ),
     "failed_turns": lambda e: e.kind == "notice" and e.tool in ("failure", "step_limit"),
     "refused": lambda e: (
-        (e.kind == "tool_call" and e.outcome == "error")
+        (e.kind == "tool_call" and e.conversation_id is not None and e.outcome == "error")
         or (e.kind == "audience_refused" and e.tool == "health")
     ),
     "approvals_closed": lambda e: e.kind == "approval_closed",

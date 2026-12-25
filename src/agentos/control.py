@@ -148,6 +148,7 @@ from agentos.access_diff import (
     AccessDiff,
     WideningNotAcknowledged,
     diff_access,
+    grants_beyond,
     handover_reach,
 )
 from agentos.agent_feedback import (
@@ -302,6 +303,7 @@ from agentos.request_lists import (
     clean_title,
 )
 from agentos.review_notices import ReviewNotices
+from agentos.setup_errors import SetupRefused
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.slack_directory import (
     InMemorySlackDirectoryStore,
@@ -634,6 +636,11 @@ class DriveLocation:
         return "" if self.shared_drive or not self.file.parents else self.file.parents[0]
 
 
+# The longest instructions a question may be put to: about 10,000 tokens, paid at every step.
+MAX_TRY_INSTRUCTIONS = 40_000
+# The most admins a creator is told to ask.
+MAX_ADMINS_NAMED = 5
+
 # More work for one unit of work: it is given the unit's connection.
 Within = Callable[[Any], Awaitable[None]]
 
@@ -766,6 +773,15 @@ class ControlPlane:
         members = await self._members.list_members(tenant_id)
         stored = [m.user_id for m in members if m.role == ADMIN]
         return [*await self._config_admins(tenant_id), *stored]
+
+    async def admin_names(self, tenant_id: str, actor: Actor) -> list[str]:
+        """The names of the admins somebody who builds an agent can ask; one without a known
+        name is left out."""
+        await self._require(tenant_id, actor, ADMIN, CREATOR)
+        admins = list(dict.fromkeys(await self._admin_ids(tenant_id)))
+        names = self.page_names(tenant_id)
+        await names.resolve(users=admins[: 2 * MAX_ADMINS_NAMED])
+        return [names.users[a] for a in admins if a in names.users][:MAX_ADMINS_NAMED]
 
     async def role_of(self, tenant_id: str, user_id: str) -> str | None:
         """The user's role: a configured admin is an admin, else the members row, else None."""
@@ -1306,8 +1322,11 @@ class ControlPlane:
         from_version: int | None = None,
         request_id: str | None = None,
         replaces: Replaces | None = None,
+        *,
+        within: Within | None = None,
     ) -> tuple[AgentVersionRecord, bool]:
-        """The version to work on, and whether this request made it.
+        """The version to work on, and whether this request made it. ``within`` is
+        ``edit_draft``'s.
 
         When the agent has an open version (draft or pending) that one is returned, nothing
         is made and nothing is audited. Otherwise it is a new draft copied from
@@ -1322,6 +1341,8 @@ class ControlPlane:
         """
         await self._require_editor(tenant_id, actor, agent_id)
         async with self._uow.begin(tenant_id) as conn:
+            if within is not None:
+                await within(conn)
             if request_id is not None:
                 key = self._event_key(tenant_id, "agent_draft", request_id)
                 seen = await self._audit.get(tenant_id, key, conn=conn)
@@ -2532,14 +2553,46 @@ class ControlPlane:
     async def version_to_try(
         self, tenant_id: str, actor: str, agent_id: str, version: int
     ) -> AgentVersionRecord:
-        """The version a person puts a question to from the console. The agent's creator or an
-        admin, and every grant new since the published version must have been picked, as for a
-        test run: the question reads with this version's grants."""
-        await self._require_editor(tenant_id, actor, agent_id)
+        """The version a person puts a question to from the console: the agent's creator or an
+        admin. The question reads with this version's grants, so what no admin has approved,
+        a grant the version published now does not have or has pointed elsewhere, must be the
+        actor's to read: a Notion page or list they chose from their own Notion, and Drive
+        files only for an admin. ``AGENTOS_REQUIRE_GRANT_PICKER`` does not change this. The
+        caller reads with the returned record, which is the one that was checked."""
+        role = await self._require_editor(tenant_id, actor, agent_id)
         record = await self._agents.get_version(tenant_id, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
-        await self._require_picked(tenant_id, agent_id, version, "ask again")
+        agent = record.agent()
+        published = await self._agents.published(tenant_id, agent_id)
+        picks = await self._picks.for_agent(tenant_id, agent_id)
+        notion, drive = [], []
+        for (kind, object_id), label in grants_beyond(published, agent).items():
+            if kind not in ("database", "page"):
+                drive.append(f"'{label}'")
+                continue
+            pick = picks.get(object_id)
+            if pick is None or pick.kind != kind or not pick.chosen_by(actor):
+                notion.append(f"'{label}'")
+        if notion:
+            raise GrantNotPicked(
+                "You can't try this agent yet, because it reads something in Notion that you "
+                f"have not chosen from your own Notion: {', '.join(notion)}. Choose it with "
+                "'Choose from Notion' on the agent's page, or wait until an admin has approved "
+                "it, then ask again."
+            )
+        if drive and role != ADMIN:
+            raise GrantNotPicked(
+                "Only an admin can try this agent now, because it uses something in Google "
+                f"Drive that no admin has approved: {', '.join(drive)}. Ask an admin to try it, "
+                "or ask again when an admin has approved it."
+            )
+        if len(agent.system_prompt) > MAX_TRY_INSTRUCTIONS:
+            raise SetupRefused(
+                f"The agent's instructions are too long to try: {len(agent.system_prompt):,} "
+                f"characters, and at most {MAX_TRY_INSTRUCTIONS:,} can be tried. Shorten them "
+                "on the agent's page, then ask again."
+            )
         return record
 
     async def _draft_for_cases(
@@ -3256,6 +3309,13 @@ class ControlPlane:
         if folder:
             return await self._google.list_folder(email, folder)
         return await self._google.list_shared(email)
+
+    async def drive_share_address(self, tenant_id: str, actor: Actor) -> str | None:
+        """The address to share Drive files with, while Drive is connected and nothing is
+        shared with it yet; None once something is."""
+        email = await self._drive_account(tenant_id, actor)
+        assert self._google is not None
+        return None if (await self._google.list_shared(email)).items else email
 
     async def drive_picker_location(
         self, tenant_id: str, actor: Actor, folder: str

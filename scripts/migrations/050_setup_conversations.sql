@@ -15,8 +15,13 @@ CREATE TABLE IF NOT EXISTS setup_conversations (
   created_at  timestamptz NOT NULL,
   turn_at     timestamptz NOT NULL,   -- when the current turn began
   last_at     timestamptz NOT NULL,   -- retention counts from here
+  -- A card was used while a turn of this person ran: the next turn is for it.
+  card_waiting boolean    NOT NULL DEFAULT false,
   PRIMARY KEY (tenant_id, agent_id, member_id, thread)
 );
+-- One running turn a person, whatever the agent and the thread.
+CREATE UNIQUE INDEX IF NOT EXISTS setup_one_turn_a_person
+  ON setup_conversations (tenant_id, member_id) WHERE state = 'working';
 
 CREATE TABLE IF NOT EXISTS setup_messages (
   tenant_id       text        NOT NULL,
@@ -25,7 +30,7 @@ CREATE TABLE IF NOT EXISTS setup_messages (
   thread          text        NOT NULL CHECK (thread IN ('talk', 'try')),
   seq             integer     NOT NULL,
   turn_no         integer     NOT NULL,
-  role            text        NOT NULL CHECK (role IN ('person', 'assistant', 'tool')),
+  role            text        NOT NULL CHECK (role IN ('person', 'card', 'assistant', 'tool')),
   step_key        text        NOT NULL,   -- names the request, the model step or the tool call
   body_encrypted  bytea       NOT NULL,   -- nonce || AES-GCM ciphertext under the tenant's key
   key_version     integer     NOT NULL,

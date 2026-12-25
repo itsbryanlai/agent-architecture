@@ -370,6 +370,16 @@ def setup_request_key(request_id: str) -> str:
     return f"request:{request_id}"
 
 
+def setup_card_key(turn_no: int) -> str:
+    """What began a turn that answers a card, not a message."""
+    return f"turn:{turn_no}:card"
+
+
+def setup_member_lock(tenant: str, member: str) -> str:
+    """The lock what begins a turn of this person holds, so two never run at once."""
+    return f"{tenant}:setup-member:{member}"
+
+
 def setup_step_key(turn_no: int, step: int) -> str:
     """The reply of one model step of one turn."""
     return f"turn:{turn_no}:step:{step}"

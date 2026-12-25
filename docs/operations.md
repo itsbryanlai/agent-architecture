@@ -1216,12 +1216,20 @@ whether or not the organisation has a budget, and `0` turns setup by conversatio
 | `AGENTOS_SETUP_ORG_LIMIT_USD` | 5 | One organisation, everybody together |
 | `AGENTOS_SETUP_PERSON_LIMIT_USD` | 2 | One person in an organisation |
 
-**Give the worker and the console the same values** of these two and of
-`AGENTOS_REQUIRE_GRANT_PICKER`: both processes check them. At a limit the person reads until when
-setup is paused, and the agent's page keeps working. A model call without a known price pauses
+**Give the worker and the console the same values** of these two: both processes check them. At a
+limit the person reads which limit it is and when or how setup comes back, and the agent's page
+keeps working. A model call that timed out, or whose reply was lost, may have been billed: it is
+recorded at the most it can have cost, so these rows can be higher than the provider's bill. A
+person has one running turn at a time in an organisation; one that never ended stops counting
+after five minutes. A model call without a known price pauses
 setup for the organisation, because what was spent is then not known: add the price and
 [price the month again](#usage-and-cost). Setup's rows on the usage records carry the agent ID
 `builtin-setup`.
+
+`AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Trying always needs the person's own
+pick of each Notion page or list that the published version does not have, and an admin for such a
+Google Drive file. The flag still decides, on the console, whether a version can be submitted, or
+its test cases run, with Notion pages or lists nobody picked.
 
 The logs name the tenant, the agent, the turn's workflow and the tool, never what was written:
 `setup turn failed` (the workflow's error type), `setup turn did not start` (Temporal was not

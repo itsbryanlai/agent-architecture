@@ -163,6 +163,17 @@ def _grants(agent: AgentVersion) -> dict[tuple[str, str], tuple[str, _Mapping]]:
     return found
 
 
+def grants_beyond(old: AgentVersion | None, new: AgentVersion) -> dict[tuple[str, str], str]:
+    """(kind, normalised ID) -> label of every grant ``new`` has and ``old`` has not, or has
+    pointed elsewhere. A Notion kind is ``database`` or ``page``; the others are Drive's."""
+    before = {} if old is None else _grants(old)
+    return {
+        key: label
+        for key, (label, mapping) in _grants(new).items()
+        if key not in before or _mapping_changes(before[key][1], mapping)
+    }
+
+
 def _mapping_changes(old: _Mapping, new: _Mapping) -> str:
     """The parts that are pointed elsewhere, in words; empty when there are none."""
     changes = []

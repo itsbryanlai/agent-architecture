@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from datetime import UTC, datetime
 
 import pytest
 
+from agentos.agent_store import PostgresAgentStore
 from agentos.config import Settings, TenantsConfig, parse_agents_config
 from agentos.credentials import PostgresCredentialStore, TenantCredentials
 from agentos.plane_factory import build_plane
@@ -15,6 +17,7 @@ from agentos.setup_assistant import ToolCallContext, run_tool
 from agentos.setup_errors import TurnMoved
 from agentos.setup_store import SetupThread
 from tests.conftest import agents_dict
+from tests.helpers.agents import make_published
 from tests.helpers.keys import RefreshableKeyStore
 
 ROOT = "U_ROOT"
@@ -76,3 +79,29 @@ async def test_a_tool_of_a_turn_that_ended_does_not_change_the_draft(built, tena
 
     draft = await built.setup.current(tenant, ROOT, view.agent_id)
     assert (done.is_error, draft.definition["name"]) == (False, "Desk")
+
+
+async def test_a_turn_that_ends_as_its_tool_opens_a_draft_leaves_none(
+    built, pool, tenant, monkeypatch
+):
+    """Fails if starting again just as a tool opens a new draft of a live agent leaves that
+    draft behind."""
+    await make_published(PostgresAgentStore(pool), "live-one", tenant=tenant)
+    thread = SetupThread(tenant, "live-one", ROOT)
+    row, _ = await built.setup_store.begin(thread, "r1", {"text": "go"}, datetime.now(UTC))
+    open_draft = built.plane.open_draft
+
+    async def ends_first(*args, **kwargs):
+        await built.setup_store.clear(thread, datetime.now(UTC))
+        return await open_draft(*args, **kwargs)
+
+    monkeypatch.setattr(built.plane, "open_draft", ends_first)
+
+    async def fence(conn):
+        await built.setup_store.require_turn(thread, row.turn_no, conn=conn)
+
+    ctx = ToolCallContext(built.plane, built.setup, tenant, ROOT, "live-one", None, "n1", fence)
+    with pytest.raises(TurnMoved):
+        await run_tool(ctx, "set_basics", {"name": "Too late"})
+
+    assert [v.version for v in await built.plane.versions(tenant, ROOT, "live-one")] == [1]

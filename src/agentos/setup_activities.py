@@ -14,12 +14,14 @@ would write, or hand the question to another agent, is answered with a fixed tex
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+import httpx
 from temporalio import activity
 
 from agentos import ids
@@ -32,19 +34,20 @@ from agentos.activities import (
     _stored_step,
 )
 from agentos.agent_health import AgentUnavailable, agent_unavailable_text
-from agentos.config import SETUP_ID
+from agentos.config import SETUP_ID, AgentVersion
 from agentos.connectors.manifest import TOOLS, screen
 from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
-from agentos.llm import LLMClient
-from agentos.models import READ_KIND, Citation, ToolCall, TurnContext
+from agentos.llm import MAX_TOKENS, LLMClient
+from agentos.models import READ_KIND, Citation, ToolCall, TurnContext, Usage
 from agentos.setup_assistant import (
     LAST_STEP,
     SETUP_TOOLS,
     SYSTEM,
     ToolCallContext,
     draft_summary,
+    person_refusal,
     plain_refusal,
     run_tool,
     tool_result,
@@ -53,6 +56,7 @@ from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits
 from agentos.setup_errors import SetupRefused, TurnMoved
 from agentos.setup_store import (
     ASSISTANT,
+    CARD,
     PERSON,
     TOOL,
     TRY,
@@ -72,6 +76,10 @@ MODEL_SECONDS = 50
 # About 10,000 tokens: a long conversation does not grow in cost.
 HISTORY_CHARS = 40_000
 NO_VERSION = 0
+# A guess at the high side of what a lost call read: three bytes of text a token.
+BYTES_A_TOKEN = 3
+
+CARD_USED = "The person used a card you showed. What they did is in that card's result above."
 
 TRY_LAST_STEP = "Answer now with what you have read, and use no tool."
 TRY_NOT_WRITTEN = (
@@ -111,6 +119,21 @@ def _step_of(message: SetupMessage) -> SetupStep:
     )
 
 
+def _may_be_billed(err: BaseException) -> bool:
+    """Whether a failed call may have been answered, and billed, without us seeing the reply. A
+    provider's own error is not billed; a gateway's says the reply was lost, and so may
+    everything without a status, except a request that never left."""
+    if isinstance(err.__cause__, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+        return False
+    status = getattr(err, "status_code", None)
+    return status is None or status in (408, 502, 504)
+
+
+def _most_it_used(system: str, messages: list[dict], tools: list[dict]) -> Usage:
+    sent = json.dumps([system, messages, tools], ensure_ascii=False).encode()
+    return Usage(input_tokens=len(sent) // BYTES_A_TOKEN + 1, output_tokens=MAX_TOKENS)
+
+
 def for_model(messages: list[SetupMessage]) -> list[dict[str, Any]]:
     """The stored messages in the model's shape, the oldest left out when they are too long."""
     out: list[dict[str, Any]] = []
@@ -118,6 +141,8 @@ def for_model(messages: list[SetupMessage]) -> list[dict[str, Any]]:
     for m in messages:
         if m.role == PERSON:
             out.append({"role": "user", "content": [{"type": "text", "text": m.body["text"]}]})
+        elif m.role == CARD:
+            out.append({"role": "user", "content": [{"type": "text", "text": CARD_USED}]})
         elif m.role == ASSISTANT:
             out.append({"role": "assistant", "content": m.body["content"]})
         else:
@@ -185,11 +210,10 @@ class SetupActivities:
         if stored is not None:
             return _step_of(stored)
         try:
-            await self._store.require_turn(turn.of, turn.turn_no)
-            said = await self._store.messages(turn.of)
+            said = await self._store.begin_step(turn.of, turn.turn_no)
             if said and said[-1].role == ASSISTANT and not _calls(said[-1]):
                 return SetupStep()  # the turn before this one failed after it had answered
-            body = await self._answer(turn, step)
+            body = await self._answer(turn, step, said)
             message = await self._store.add(
                 turn.of, turn.turn_no, ASSISTANT, key, body, self._clock()
             )
@@ -198,12 +222,14 @@ class SetupActivities:
             return SetupStep()
         return _step_of(message)
 
-    async def _answer(self, turn: SetupTurnRef, step: int) -> dict[str, Any]:
+    async def _answer(
+        self, turn: SetupTurnRef, step: int, said: list[SetupMessage]
+    ) -> dict[str, Any]:
         try:
             await self._access.require(turn.tenant_id, turn.member_id, turn.agent_id)
             await self._limits.check(turn.tenant_id, turn.member_id)
             ask = self._ask_draft if turn.thread == TRY else self._ask_assistant
-            return await ask(turn, step)
+            return await ask(turn, step, said)
         except SetupRefused as err:
             text = str(err)
         except AgentOff:
@@ -211,10 +237,12 @@ class SetupActivities:
         except AgentUnavailable:
             text = agent_unavailable_text("This agent")
         except REFUSALS as err:
-            text = plain_refusal(err)[1]
+            text = person_refusal(err)
         return {"content": [{"type": "text", "text": text}]}
 
-    async def _ask_assistant(self, turn: SetupTurnRef, step: int) -> dict[str, Any]:
+    async def _ask_assistant(
+        self, turn: SetupTurnRef, step: int, said: list[SetupMessage]
+    ) -> dict[str, Any]:
         record = await self._chat.current(turn.tenant_id, turn.member_id, turn.agent_id)
         summary = await draft_summary(self._tool_context(turn, None, ""), record)
         system = f"{SYSTEM}\n\nThe draft now:\n{summary}"
@@ -224,16 +252,18 @@ class SetupActivities:
         content = await self._ask(
             turn,
             system,
-            for_model(await self._store.messages(turn.of)),
+            for_model(said),
             [tool.definition() for tool in SETUP_TOOLS.values()],
             last,
         )
         return {"content": content, "base": record.base_sha256}
 
-    async def _ask_draft(self, turn: SetupTurnRef, step: int) -> dict[str, Any]:
-        mine = await self._this_turn(turn)
-        ctx = await self._try_context(turn, mine)
-        agent, system, tools = await self._agents.draft_offer(ctx)
+    async def _ask_draft(
+        self, turn: SetupTurnRef, step: int, said: list[SetupMessage]
+    ) -> dict[str, Any]:
+        mine = self._this_turn(said)
+        ctx, agent = await self._try_context(turn, mine)
+        system, tools = await self._agents.draft_offer(ctx, agent)
         last = step >= min(MAX_STEPS, agent.max_steps) - 1
         if last:
             system = f"{system}\n\n{TRY_LAST_STEP}"
@@ -260,14 +290,25 @@ class SetupActivities:
     async def _ask(
         self, turn: SetupTurnRef, system: str, messages: list[dict], tools: list[dict], last: bool
     ) -> list[dict[str, Any]]:
-        """One model call, its cost recorded before its reply is used."""
+        """One model call, its cost recorded before its reply is used. A call that may have been
+        billed without a reply counts as the most it can have cost."""
         try:
             async with asyncio.timeout(MODEL_SECONDS):
                 resp = await self._llm.complete(system, messages, tools)
-        except Exception as err:
+        except (Exception, asyncio.CancelledError) as err:
+            if _may_be_billed(err):
+                await self._count(turn, _most_it_used(system, messages, tools))
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             raise
+        await self._count(turn, resp.usage)
+        if last:
+            resp.tool_calls = []
+            resp.content = [b for b in resp.content if b.get("type") != "tool_use"]
+        return _stored_step(resp).content
+
+    async def _count(self, turn: SetupTurnRef, usage: Usage) -> None:
+        """Record what this attempt's one model call used, once."""
         # The usage tables name nobody, and the turn's workflow ID names the person.
         _, *attempt = _activity_ref(turn.workflow_id)
         key = ids.usage_call_key(turn.tenant_id, SETUP_ID, *attempt)
@@ -277,16 +318,12 @@ class SetupActivities:
             agent_version=NO_VERSION,
             conversation_id=None,
             key=key,
-            usage=resp.usage,
+            usage=usage,
             fallback_model=self._model,
         )
         await self._store.record_spend(
             turn.tenant_id, turn.member_id, key, recorded.cost, self._clock()
         )
-        if last:
-            resp.tool_calls = []
-            resp.content = [b for b in resp.content if b.get("type") != "tool_use"]
-        return _stored_step(resp).content
 
     # --- one tool call ---------------------------------------------------------------------
 
@@ -353,7 +390,7 @@ class SetupActivities:
         # The draft as the model last knew it: what the step was shown, or what an earlier
         # call of the same step made of it.
         base = None
-        for message in await self._this_turn(turn):
+        for message in self._this_turn(await self._store.messages(turn.of)):
             base = message.body.get("base") or base
         ctx = self._tool_context(turn, base, call["id"])
         done = await run_tool(ctx, call.get("name", ""), call.get("input"))
@@ -369,10 +406,14 @@ class SetupActivities:
             return {"content": problem or "There is no such tool.", "is_error": True}
         if kind != READ_KIND:
             return {"content": TRY_NOT_WRITTEN, "is_error": False}
-        mine = await self._this_turn(turn)
-        ctx = await self._try_context(turn, mine)
+        mine = self._this_turn(await self._store.messages(turn.of))
+        ctx, agent = await self._try_context(turn, mine)
         text, is_error, citations = await self._agents.draft_read(
-            ctx, ToolCall(call["id"], name, given), len(self._citations(mine)) + 1
+            ctx,
+            agent,
+            ToolCall(call["id"], name, given),
+            len(self._citations(mine)) + 1,
+            ids.audit_tool_call_key(turn.workflow_id, call["id"]),
         )
         return {
             "content": text,
@@ -382,22 +423,25 @@ class SetupActivities:
 
     # --- trying the draft --------------------------------------------------------------------
 
-    async def _this_turn(self, turn: SetupTurnRef) -> list[SetupMessage]:
+    @staticmethod
+    def _this_turn(messages: list[SetupMessage]) -> list[SetupMessage]:
         """This turn's messages. A turn begun again answers the message of the failed one, so
-        they start at the last thing the person wrote."""
-        messages = await self._store.messages(turn.of)
-        starts = [i for i, m in enumerate(messages) if m.role == PERSON]
+        they start at the last thing the person wrote or the last card they used."""
+        starts = [i for i, m in enumerate(messages) if m.role in (PERSON, CARD)]
         return messages[starts[-1] :] if starts else []
 
-    async def _try_context(self, turn: SetupTurnRef, mine: list[SetupMessage]) -> TurnContext:
-        """The version the question was put to, checked again for this person."""
+    async def _try_context(
+        self, turn: SetupTurnRef, mine: list[SetupMessage]
+    ) -> tuple[TurnContext, AgentVersion]:
+        """The version the question was put to, checked again for this person, as it was when it
+        was checked."""
         if not mine:
             raise TurnMoved()
         version = mine[0].body["version"]
-        await self._access.plane.version_to_try(
+        record = await self._access.plane.version_to_try(
             turn.tenant_id, turn.member_id, turn.agent_id, version
         )
-        return TurnContext(
+        ctx = TurnContext(
             tenant_id=turn.tenant_id,
             agent_id=turn.agent_id,
             agent_version=version,
@@ -406,6 +450,7 @@ class SetupActivities:
             thread_ts=str(turn.turn_no),
             channel_kind="im",
         )
+        return ctx, record.agent()
 
     @staticmethod
     def _citations(messages: list[SetupMessage]) -> list[Citation]:
@@ -415,6 +460,8 @@ class SetupActivities:
 
     @activity.defn(name="finish_setup_turn")
     async def finish_setup_turn(self, turn: SetupTurnRef, state: str) -> None:
-        """Let the person write again. A turn that already ended is left as it is."""
+        """Let the person write again, or go on with a card they used meanwhile. A turn that
+        already ended is left as it is."""
         self._log("finish_setup_turn", turn, state=state)
         await self._store.finish(turn.of, turn.turn_no, state, self._clock())
+        await self._chat.answer_waiting_card(turn.tenant_id, turn.member_id)

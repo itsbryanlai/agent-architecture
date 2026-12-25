@@ -2072,23 +2072,40 @@ class AgentActivities:
             text, is_error = await self._read_tool_output(ctx, call, pinned)
         return text, is_error, citations
 
-    async def draft_offer(self, ctx: TurnContext) -> tuple[AgentVersion, str, list[dict]]:
-        """The version a person tries from the console, its prompt and its tools. Refused when
-        a switch or a failed grant check stops the agent (``AgentOff``, ``AgentUnavailable``)."""
+    async def draft_offer(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, list[dict]]:
+        """The prompt and the tools of ``agent``, the version a person tries from the console.
+        Refused when a switch or a failed grant check stops the agent (``AgentOff``,
+        ``AgentUnavailable``)."""
         refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
         if refusal is not None:
             raise refusal
-        agent = await self._pinned(ctx)
-        return agent, *await self._offer(ctx, agent)
+        return await self._offer(ctx, agent)
 
     async def draft_read(
-        self, ctx: TurnContext, call: ToolCall, first_marker: int
+        self,
+        ctx: TurnContext,
+        agent: AgentVersion,
+        call: ToolCall,
+        first_marker: int,
+        audit_key: str,
     ) -> tuple[str, bool, list[Citation]]:
-        """One read with the grants of the version being tried. The caller keeps the text."""
+        """One read with the grants of ``agent``, the version being tried: the definition the
+        caller checked, not one read again. The caller keeps the text. The audit event names no
+        conversation, which keeps it off the agent's feedback page."""
         refusal = await self._gate_refusal(
             ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
         )
-        return await self._read(ctx, call, first_marker, refusal, await self._pinned(ctx))
+        text, is_error, citations = await self._read(ctx, call, first_marker, refusal, agent)
+        await self._record(
+            ctx,
+            "tool_call",
+            audit_key,
+            outcome="error" if is_error else "ok",
+            tool=call.name,
+            input_sha256=canonical_sha256(call.input),
+            output_sha256=canonical_sha256(text),
+        )
+        return text, is_error, citations
 
     async def _search_knowledge(
         self,

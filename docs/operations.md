@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -368,6 +368,63 @@ another tenant's row. The bot token is
 stored only as ciphertext in `tenant_credentials` (migration `032`), under
 the tenant's payload key with the tenant ID as associated data; the audit row
 holds IDs only.
+
+## Open installs
+
+Off unless `AGENTOS_OPEN_INSTALLS=1` in the console's environment; off, the allowlist above
+alone decides. On, a workspace that is not on the allowlist can install too, with no step
+more for the person who installs. The console refuses to start with it on unless both limits
+are set (there is no default), and refuses any value but `1`, `0` or unset:
+
+```bash
+export AGENTOS_OPEN_INSTALLS=1
+export AGENTOS_OPEN_INSTALL_CAP_USD=<dollars>      # what each new workspace may spend in a month
+export AGENTOS_OPEN_INSTALLS_PER_DAY=<number>      # new workspaces a day (UTC), all together
+```
+
+- **The most it can cost** in a month is about the number a day x the days so far x the
+  limit, plus the overspend bound of a budget for each workspace. Anyone can make a Slack
+  workspace for free, so choose the two numbers by that product.
+- **The spending limit** is stored on the tenant (`tenants.platform_cap_usd`, migration `051`)
+  when the workspace first installs. Agents, test runs and indexing stop at it, whatever
+  budget the workspace's own admin sets or removes; the lower of the two stops first, and
+  a call with no known price stops it too. The app's database role cannot change it. The
+  worker and the gateway need no setting. Allowlisted and existing workspaces have none.
+- **The day's number** counts new workspaces that got a limit, not allowlisted ones. Over it
+  the page says to try again tomorrow and nothing is stored.
+- **A reinstall** never counts towards the day, and keeps the limit (or the lack of one) and
+  the month's spend. So with open installs on, a disabled workspace that has no limit comes
+  back without one unless it is blocked.
+
+**Give one workspace more** (or less, or a first limit), as the database owner. It is audited
+as `budget_set` and works within a minute, with no restart:
+
+```bash
+export AGENTOS_OWNER_DATABASE_URL=postgresql://<owner>:<password>@localhost:55432/agentos
+uv run python -m agentos.platform_cap --tenant t-t0123abcdef show
+uv run python -m agentos.platform_cap --tenant t-t0123abcdef set 50
+```
+
+**Stop a workspace that is misusing the app.** Block it first, or its admin can undo the
+second step by installing again. `python -m agentos.switches ... off --everything` is not
+enough: the workspace's own admin can turn the switches back on.
+
+1. Add its Slack team ID to the console's blocked list and restart the console. A blocked
+   workspace can neither install nor reinstall, on the allowlist or not, open or not:
+
+   ```bash
+   export AGENTOS_INSTALL_BLOCKED_TEAMS=T0123ABCDEF,T0456GHIJKL
+   ```
+
+2. Disable its tenant as the database owner. Every process stops serving it within about 15
+   seconds, its pending work ends, and its data stays. This is not audited:
+
+   ```bash
+   psql "$AGENTOS_OWNER_DATABASE_URL" -v ON_ERROR_STOP=1 -c \
+     "SELECT set_config('app.tenant_id', 't-t0123abcdef', false); UPDATE tenants SET enabled = false WHERE tenant_id = 't-t0123abcdef'"
+   ```
+
+To let it back in, take it off the list, restart the console, and have it install again.
 
 ## Uninstall and reinstall
 
@@ -1005,6 +1062,8 @@ for the UTC calendar month, on the console's **Usage** page or through the API
 budget means no limit. What a budget stops, the warning levels, the overspend bound and the
 stop for spend that cannot be measured are in [architecture.md §8](architecture.md#8-safety).
 
+- A workspace may also have a limit from the platform that its admin cannot change (see
+  [Open installs](#open-installs)); a budget above it has no effect, and the page says so.
 - Each change is an audit event (`budget_set`). Creators see the budgets of the agents they
   created, read-only.
 - A stopped scope with unpriced rows needs the price added to `config/prices.yaml`, the worker
@@ -1497,6 +1556,8 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_LLM_PROVIDER`, `AGENTOS_MODEL` | worker | `qwen`, `qwen3.7-plus`: the hosted chat model. The worker refuses to start when the model has no entry in `config/prices.yaml` (shipped prices: `qwen3.7-plus`, `bge-m3`) |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | console | secrets; sign-in needs both, plus `AGENTOS_CONSOLE_URL` |
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
+| `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
+| `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY` | console | optional, off unless the first is `1`; then all three (see [Open installs](#open-installs)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |
@@ -1854,7 +1915,7 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `GET .../versions/{v}/review` | what the version changes about access, for its editor or an admin: `changes`, `widens`, `reach`, `access_sha256`, `published`, and for an admin the live grants |
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
-| `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own) |
+| `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own); `platform` (admins) only when the workspace has a platform limit |
 | `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/notion, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
 | `PUT`, `DELETE /tenants/{t}/budget`; `PUT`, `DELETE /tenants/{t}/agents/{a}/budget` | set or raise (`{amount}` in dollars, at most two decimals) or remove the organisation or an agent budget; admins only |
 | `GET /tenants/{t}/usage?month=YYYY-MM` | usage and cost by agent, team and model for a UTC month (default the current one); a creator sees only their agents |

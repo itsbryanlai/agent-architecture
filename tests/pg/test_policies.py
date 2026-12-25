@@ -398,9 +398,29 @@ def test_directory_functions_are_not_open_to_every_role(db: TestDatabase):
         assert member.fetchone()[0] is False
         public = conn.execute(
             "SELECT p.proname FROM pg_proc p, aclexplode(p.proacl) a "
-            "WHERE p.proname IN ('tenant_for_slack_team', 'list_tenants') AND a.grantee = 0"
+            "WHERE p.proname IN ('tenant_for_slack_team', 'list_tenants', 'open_installs_today') "
+            "AND a.grantee = 0"
         ).fetchall()
     assert public == []
+
+
+@pytest.mark.parametrize("change", ["500", "NULL", "1"], ids=["raise", "remove", "lower"])
+async def test_the_app_role_cannot_change_a_platform_cap(pool, tenant: str, change: str):
+    """Fails if a tenant's own session could raise, remove or change the platform's cap on it,
+    or the guard also stops the changes the app does make to the row."""
+    async with tenant_transaction(pool, tenant) as conn:
+        await conn.execute(
+            "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd) VALUES (%s, %s, 20)",
+            (tenant, f"T-{tenant}"),
+        )
+
+    with pytest.raises(errors.InsufficientPrivilege):
+        async with tenant_transaction(pool, tenant) as conn:
+            await conn.execute(f"UPDATE tenants SET platform_cap_usd = {change}")
+
+    async with tenant_transaction(pool, tenant) as conn:
+        cur = await conn.execute("UPDATE tenants SET enabled = false RETURNING platform_cap_usd")
+        assert (await cur.fetchone())[0] == 20
 
 
 @pytest.mark.parametrize("change", ["enabled = false", "updated_at = '2020-01-01'"])

@@ -201,6 +201,7 @@ from agentos.budgets import (
     InMemoryBudgetStore,
     month_spend,
     parse_amount,
+    platform_line,
 )
 from agentos.config import (
     CHANNEL_ID,
@@ -1010,21 +1011,25 @@ class ControlPlane:
             for a in sorted(agents, key=lambda a: a.agent_id)
         ]
         tenant = BudgetLine.of(None, rows.get(None), spend.tenant) if who.role == ADMIN else None
-        return BudgetsView(label, tenant, lines)
+        cap = await self._budgets.platform_cap(tenant_id) if who.role == ADMIN else None
+        return BudgetsView(label, tenant, lines, platform_line(tenant_id, cap, spend.tenant))
 
     async def budget_stops(self, tenant_id: str, actor: Actor) -> BudgetStops:
         """The budgets that stop agents now, for saying why one is not answering.
 
-        A creator gets their own agents, and whether the tenant's budget stops all of them,
-        never its amount. It reads the month's rollup, so a list of agents may ask for it.
+        A creator gets their own agents, and whether the tenant's budget or the platform's cap
+        stops all of them, never its amount. It reads the month's rollup, so a list of agents may ask for it.
         """
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         rows = await self._budgets.list(tenant_id)
-        if not rows:
+        cap = await self._budgets.platform_cap(tenant_id)
+        if not rows and cap is None:
             return BudgetStops()
         start, _, _ = month_bounds(None, self._clock())
         spend = month_spend(await self._usage.month_totals(tenant_id, start))
         stops = BudgetStops()
+        if (platform := platform_line(tenant_id, cap, spend.tenant)) is not None:
+            stops.platform = platform.stop_reason
         for row in rows:
             if row.agent_id is None:
                 stops.tenant = BudgetLine.of(None, row, spend.tenant).stop_reason

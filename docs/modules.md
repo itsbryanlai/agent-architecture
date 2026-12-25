@@ -84,7 +84,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `actions_view.py` | What a creator sees about an agent's actions: the checkbox list by service from the manifests, and plain-words hints where a ticked action lacks its grant or a granted service has none ticked. Reads each connector's grant kinds through the registry, the same function its offering rule uses | `console/test_web_ui.py`, `core/test_agent_actions.py` |
 | `slack_signin.py` | Sign in with Slack (OpenID Connect) for the console and the session identity | `console/test_slack_sign_in.py` |
 | `google_signin.py` | Sign in as the agent's Google account (D-53): the authorize URL (offline access, consent forced), the code exchange, the ID token's issuer, audience, expiry, verified email and hosted domain checks (a personal account is refused), and the revoke of a sign-in the console will not keep | `console/test_drive_user.py`, `connectors/test_google_transport.py` |
-| `slack_install.py` | The Slack OAuth install: the manifest's bot scopes, the code exchange, the pilot allowlist, and the unit of work that creates the tenant, key, encrypted token and first admin (a reinstall replaces the token and re-enables a disabled tenant) | `console/test_slack_install.py`, `pg/test_slack_install.py` |
+| `slack_install.py` | The Slack OAuth install: the manifest's bot scopes, the code exchange, the pilot allowlist, the blocked list, open installs (off by default, never without a spending limit and a daily number), and the unit of work that creates the tenant, key, encrypted token and first admin (a reinstall replaces the token and re-enables a disabled tenant) | `console/test_slack_install.py`, `pg/test_slack_install.py` |
 
 ## Audience, budgets and cost
 
@@ -93,7 +93,8 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `audience.py` | Who may use an agent where: identity, place and agent come from the runtime, never the model; a lookup that fails refuses | `console/test_audience.py` |
 | `audience_pauses.py` | Paused channels: one row per agent and channel, resumed rows stay as history | `console/test_audience_watch.py` |
 | `audience_watch.py` | Decides from a Slack event which agents to pause and tells the people accountable | `console/test_audience_watch.py` |
-| `budgets.py` | Monthly dollar budgets and the stop before a model call; unknown spend is not zero; a read failure fails the call | `console/test_budgets.py` |
+| `budgets.py` | Monthly dollar budgets and the stop before a model call; unknown spend is not zero; a read failure fails the call; the platform's cap on a workspace stops it whatever its admin's budget is | `console/test_budgets.py` |
+| `platform_cap.py` | The operator command that reads or changes one workspace's platform cap, as the database owner, audited; the app role cannot (a trigger, migration `051`) | `pg/test_slack_install.py`, `pg/test_policies.py` |
 | `usage.py` | One usage row per model call or embedding, priced when recorded, never holding text or the requester | `console/test_usage.py` |
 
 ## Connectors, knowledge and models

@@ -148,6 +148,7 @@ member's Slack user ID. Key as for the agent lifecycle.
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
 | `budget_set` | An admin sets or lifts a monthly budget. | admin / `user:<admin>` | The agent, or empty for the tenant-wide budget; never a version | `set` or `remove` | The amount (`0` for `remove`) | `ok` | Control key. Records only on a real change: a remove with no budget and a set of an unchanged amount record nothing |
+| `budget_set` | The operator changes the platform's monthly limit on the workspace with `python -m agentos.platform_cap`. | `operator:<OS login>` for both | none | `platform_cap` | The amount | `ok` | Control key, by the printed request ID. An unchanged amount records nothing |
 | `usage_repriced` | An owner runs `python -m agentos.usage reprice --yes` and at least one row was priced. A dry run, or a run with nothing to price, writes nothing. | `operator:<OS login>` for both | none | `reprice` | `<YYYY-MM> rows=<count>` | `ok` | `<tenant>:audit:control:usage_repriced:<month>:<random>`: a repeat run records again |
 
 ## Switches
@@ -224,7 +225,7 @@ as `operator:<OS login>` (which names the requester too). The key material is ne
 Written by the console's Slack OAuth install (`agentos.slack_install`), in the same
 transaction as the tenant row, the payload key and the encrypted bot token. The installer
 is the tenant's first admin. A refused install (state mismatch, a workspace off the pilot
-allowlist, a failed code exchange) writes nothing. The bot token is never in the row.
+allowlist, a blocked one, one over the day's number, a failed code exchange) writes nothing. The bot token is never in the row.
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|

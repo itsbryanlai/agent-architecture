@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import uuid
+from decimal import Decimal
 
 import httpx
 import pytest
+from psycopg_pool import AsyncConnectionPool
 from slack_sdk.signature import SignatureVerifier
 
-from agentos import ids
+from agentos import ids, platform_cap
 from agentos.audit import PostgresAuditStore, event_json
+from agentos.budgets import PostgresBudgetStore
 from agentos.config import Settings
 from agentos.credentials import NOTION, SLACK_BOT, PostgresCredentialStore, TenantCredentials
 from agentos.crypto_keys import DatabaseKeyStore, MasterKeys, tenant_key_material
 from agentos.gateway.app import create_app
-from agentos.slack_install import InstallConfig, Installer
+from agentos.slack_install import InstallConfig, Installer, OpenInstalls, SlackInstallError
 from agentos.stores import InMemoryTaskLinkStore, tenant_transaction
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory
 from agentos.unit_of_work import PostgresUnitOfWork
 from tests.helpers.gateway import FakeTemporalClient, signed_headers
+from tests.pg.conftest import TestDatabase
 
 BOT_TOKEN = "xoxb-made-up-pg-install"
 INSTALLER = "U_INSTALLER"
@@ -34,14 +39,21 @@ class RecordThenFail(PostgresAuditStore):
         raise RuntimeError("audit failed after the insert")
 
 
-def installer_for(pool, team: str, masters: MasterKeys, audit: PostgresAuditStore) -> Installer:
+def installer_for(
+    pool,
+    team: str | None,
+    masters: MasterKeys,
+    audit: PostgresAuditStore,
+    opening: OpenInstalls | None = None,
+) -> Installer:
     return Installer(
         InstallConfig(
             client_id="1111.2222",
             client_secret="made-up-client-secret",
             console_url="https://console.example.com",
-            allowed_teams=frozenset({team}),
+            allowed_teams=frozenset({team} - {None}),
             scopes=("chat:write",),
+            open=opening,
         ),
         object(),  # install() is driven directly; the exchange is the callback's job
         PostgresTenantStore(pool),
@@ -158,3 +170,66 @@ async def test_the_uninstall_event_disables_and_deletes_as_the_app_role(pool):
     ]
     assert BOT_TOKEN not in event_json(uninstalls[0])
     assert {e.kind for e in events} == {"install", "uninstall"}
+
+
+async def test_two_open_installs_at_once_take_one_place_of_the_day(db: TestDatabase, pool):
+    """Fails if two workspaces installing together both take the day's last place, the refused
+    one leaves a row behind, or it is still refused the next day."""
+    with db.owner() as owner:
+        # Other tests' tenants do not count towards this day.
+        owner.execute("UPDATE tenants SET created_at = created_at - interval '1 day'")
+    teams = [f"T{uuid.uuid4().hex[:8].upper()}" for _ in range(2)]
+    installer = installer_for(
+        pool,
+        None,
+        MasterKeys({1: secrets.token_bytes(32)}),
+        PostgresAuditStore(pool),
+        OpenInstalls(cap_usd=Decimal("20.00"), per_day=1),
+    )
+
+    results = await asyncio.gather(
+        *(installer.install(team, BOT_TOKEN, INSTALLER) for team in teams), return_exceptions=True
+    )
+
+    [refused] = [t for t, r in zip(teams, results, strict=True) if isinstance(r, SlackInstallError)]
+    [taken] = [t for t in teams if t != refused]
+    store = PostgresTenantStore(pool)
+    assert (await store.load(ids.tenant_for_slack_team(taken))).platform_cap == Decimal("20.00")
+    assert await store.load(ids.tenant_for_slack_team(refused)) is None
+    with db.owner() as owner:
+        owner.execute("UPDATE tenants SET created_at = created_at - interval '1 day'")
+    assert (await installer.install(refused, BOT_TOKEN, INSTALLER)).created is True
+
+
+@pytest.mark.parametrize("role", ["owner", "app"])
+async def test_the_command_changes_one_workspaces_platform_cap_as_the_owner_only(
+    db: TestDatabase, pool, tenant: str, other_tenant: str, role: str
+):
+    """Fails if the owner's command does not reach the cap the budget check reads, records no
+    audit event or touches another workspace, or the app role can run it."""
+    async with AsyncConnectionPool(
+        db.owner_url if role == "owner" else db.app_url, open=False
+    ) as used:
+        for t in (tenant, other_tenant):
+            async with tenant_transaction(pool, t) as conn:
+                await conn.execute(
+                    "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd) "
+                    "VALUES (%s, %s, 20)",
+                    (t, f"T-{t}"),
+                )
+        args = platform_cap.build_parser().parse_args(["--tenant", tenant, "set", "50"])
+        code = await platform_cap.execute(
+            args, PostgresTenantStore(used), PostgresAuditStore(used), PostgresUnitOfWork(used)
+        )
+
+    budgets = PostgresBudgetStore(pool)
+    events = [(e.kind, e.tool, e.target) for e in await PostgresAuditStore(pool).list(tenant)]
+    if role == "owner":
+        assert code == 0
+        assert await budgets.platform_cap(tenant) == Decimal(50)
+        assert events == [("budget_set", "platform_cap", "50.00")]
+    else:
+        assert code == 1
+        assert await budgets.platform_cap(tenant) == Decimal(20)
+        assert events == []
+    assert await budgets.platform_cap(other_tenant) == Decimal(20)

@@ -32,6 +32,12 @@ cached read as the turn check, so a page can be embedded up to one window per wo
 after the budget was reached, plus the pages already in flight. Embedding costs are small
 next to that overspend. The tenant scope's unpriced stop stops indexing the same way.
 
+A tenant may also have a platform cap: the platform's own monthly limit on the workspace,
+stored on its ``tenants`` row and never changed by the customer. It counts what the tenant
+budget counts and stops the same things, with a reply that does not send the asker to an
+admin, who could not lift it. Whichever of the two is lower stops first; a budget above the
+cap has no effect. Unknown spend stops a capped tenant as it stops a budgeted one.
+
 If the budgets or the spend cannot be read, the check raises. The activity fails and
 Temporal retries it, so a read failure never lets a call through unchecked.
 """
@@ -60,6 +66,8 @@ STOP_REASON = "budget_reached"
 SPEND_UNKNOWN = "spend_unknown"  # the stop reason when spend cannot be measured
 AGENT = "agent"
 TENANT = "tenant"
+PLATFORM = "platform"  # the platform's cap on the workspace, which no admin of it can change
+PLATFORM_LIMIT = "platform_limit"  # what a page is told when that cap is what stops everyone
 UNPRICED = "unpriced"  # what ``stopped_by`` returns when a budgeted scope's spend is unknown
 WARN_PERCENT = 80
 CENTS = Decimal("0.01")
@@ -76,6 +84,12 @@ _BAD_AMOUNT = (
 
 def stop_text(agent_name: str) -> str:
     return f"{agent_name} has reached its monthly budget. An admin can raise it in the console."
+
+
+PLATFORM_STOP_TEXT = (
+    "This workspace has reached its limit for this month, so I can't answer. It starts again "
+    "on the first of next month (UTC). Contact us if you need more before then."
+)
 
 
 def unpriced_stop_text(agent_name: str) -> str:
@@ -153,10 +167,15 @@ class BudgetStore(Protocol):
         """Remove a budget, which lifts the limit. ``BudgetNotFound`` when none is set."""
         ...
 
+    async def platform_cap(self, tenant_id: str) -> Decimal | None:
+        """The platform's monthly limit on the workspace. Read only: no route changes it."""
+        ...
+
 
 class InMemoryBudgetStore:
     def __init__(self) -> None:
         self._rows: dict[tuple[str, str | None], Budget] = {}
+        self.caps: dict[str, Decimal] = {}  # tenant -> its platform cap; tests set it
 
     def snapshot(self) -> dict[tuple[str, str | None], Budget]:
         """The rows as they are now, for ``InMemoryUnitOfWork``."""
@@ -186,6 +205,9 @@ class InMemoryBudgetStore:
     async def remove_budget(self, tenant_id: str, agent_id: str | None, conn: Any = None) -> None:
         if self._rows.pop((tenant_id, agent_id), None) is None:
             raise _not_found(agent_id)
+
+    async def platform_cap(self, tenant_id: str) -> Decimal | None:
+        return self.caps.get(tenant_id)
 
 
 def _not_found(agent_id: str | None) -> BudgetNotFound:
@@ -243,6 +265,14 @@ class PostgresBudgetStore:
             )
             if await cur.fetchone() is None:
                 raise _not_found(agent_id)
+
+    async def platform_cap(self, tenant_id: str) -> Decimal | None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                "SELECT platform_cap_usd FROM tenants WHERE tenant_id = %s", (tenant_id,)
+            )
+            row = await cur.fetchone()
+        return None if row is None else row[0]
 
 
 # --- spend and levels -----------------------------------------------------------------
@@ -315,6 +345,13 @@ class MonthSpend:
         self.tenant.add(group)
         if group.kind in AGENT_KINDS and group.agent_id is not None:
             self.agents.setdefault(group.agent_id, Spend()).add(group)
+
+
+def platform_line(tenant_id: str, cap: Decimal | None, spend: Spend) -> BudgetLine | None:
+    """The platform's cap against the workspace's spend; None when it has no cap."""
+    if cap is None:
+        return None
+    return BudgetLine.of(None, Budget(tenant_id, None, cap, PLATFORM), spend)
 
 
 def month_spend(groups: list[UsageGroup]) -> MonthSpend:
@@ -408,6 +445,13 @@ class BudgetsView:
     month: str
     tenant: BudgetLine | None  # admins only
     agents: list[BudgetLine]
+    platform: BudgetLine | None = None  # the platform's cap, admins only; None when there is none
+
+    @property
+    def limit(self) -> Decimal | None:
+        """What stops the whole workspace first: the lower of its budget and the platform cap."""
+        amounts = [x.amount for x in (self.tenant, self.platform) if x is not None]
+        return min((a for a in amounts if a is not None), default=None)
 
     def line_of(self, agent_id: str) -> BudgetLine | None:
         return next((x for x in self.agents if x.agent_id == agent_id), None)
@@ -417,7 +461,7 @@ class BudgetsView:
             "month": self.month,
             "tenant": None if self.tenant is None else self.tenant.as_dict(),
             "agents": [x.as_dict() for x in self.agents],
-        }
+        } | ({} if self.platform is None else {"platform": self.platform.as_dict()})
 
 
 @dataclass
@@ -427,11 +471,23 @@ class BudgetStops:
 
     tenant: str | None = None
     agents: dict[str, str] = field(default_factory=dict)
+    platform: str | None = None
+
+    @property
+    def everyone(self) -> str | None:
+        """Why no agent of the workspace answers: ``PLATFORM_LIMIT``, or a budget's reason."""
+        if self.platform == STOP_REASON:
+            return PLATFORM_LIMIT
+        return self.tenant or self.platform
 
     def of(self, agent_id: str) -> tuple[str, str] | None:
-        """The budget that stops this agent, ``AGENT`` or ``TENANT``, and why. The order is
-        that of ``BudgetGuard.stopped_by``."""
-        found = [(AGENT, self.agents.get(agent_id)), (TENANT, self.tenant)]
+        """The budget that stops this agent, ``PLATFORM``, ``AGENT`` or ``TENANT``, and why.
+        The order is that of ``BudgetGuard.stopped_by``."""
+        found = [
+            (PLATFORM, self.platform),
+            (AGENT, self.agents.get(agent_id)),
+            (TENANT, self.tenant),
+        ]
         stops = [(scope, reason) for scope, reason in found if reason is not None]
         return min(stops, key=lambda stop: stop[1] != STOP_REASON, default=None)
 
@@ -445,6 +501,13 @@ class _Cached:
     month_start: datetime
     budgets: dict[str | None, Decimal]
     spend: MonthSpend
+    cap: Decimal | None = None  # the platform's
+
+    @property
+    def tenant_limit(self) -> Decimal | None:
+        """The lower of the tenant's own budget and the platform cap."""
+        limits = [x for x in (self.budgets.get(None), self.cap) if x is not None]
+        return min(limits, default=None)
 
 
 class BudgetGuard:
@@ -505,13 +568,15 @@ class BudgetGuard:
         return spend.unpriced_calls > 0 or (until is not None and self.clock() < until)
 
     async def stopped_by(self, tenant_id: str, agent_id: str) -> str | None:
-        """``"agent"`` or ``"tenant"`` when that budget is reached, ``"unpriced"`` when a
-        budgeted scope's spend cannot be measured, else None.
+        """``"platform"``, ``"agent"`` or ``"tenant"`` when that limit is reached,
+        ``"unpriced"`` when a limited scope's spend cannot be measured, else None.
 
-        The agent's budget is named first when both are reached; a reached budget before an
-        unknown spend.
+        The platform's cap is named first, since raising a budget would not lift it, then the
+        agent's budget; a reached budget before an unknown spend.
         """
         cached = await self._read(tenant_id)
+        if cached.cap is not None and cached.spend.tenant.cost >= cached.cap:
+            return PLATFORM
         agent_limit = cached.budgets.get(agent_id)
         tenant_limit = cached.budgets.get(None)
         if agent_limit is not None and cached.spend.of(agent_id).cost >= agent_limit:
@@ -520,17 +585,18 @@ class BudgetGuard:
             return TENANT
         if agent_limit is not None and self._unknown(tenant_id, agent_id, cached):
             return UNPRICED
-        if tenant_limit is not None and self._unknown(tenant_id, None, cached):
+        if cached.tenant_limit is not None and self._unknown(tenant_id, None, cached):
             return UNPRICED
         return None
 
     async def tenant_stopped(self, tenant_id: str) -> bool:
-        """True when the tenant-wide budget is reached or its spend is unknown.
+        """True when the tenant-wide budget or the platform cap is reached, or, with either
+        set, the spend is unknown.
 
         Agent budgets never count here.
         """
         cached = await self._read(tenant_id)
-        limit = cached.budgets.get(None)
+        limit = cached.tenant_limit
         return limit is not None and (
             cached.spend.tenant.cost >= limit or self._unknown(tenant_id, None, cached)
         )
@@ -548,6 +614,8 @@ class BudgetGuard:
             agent_id,
             reached,
         )
+        if reached == PLATFORM:
+            return LLMResponse(text=PLATFORM_STOP_TEXT, tool_calls=[], stop_reason=STOP_REASON)
         if reached == UNPRICED:
             return LLMResponse(
                 text=unpriced_stop_text(agent_name), tool_calls=[], stop_reason=SPEND_UNKNOWN
@@ -579,8 +647,9 @@ class BudgetGuard:
             if cached is not None:
                 return cached
             limits = {b.agent_id: b.amount for b in await self.budgets.list(tenant_id)}
+            cap = await self.budgets.platform_cap(tenant_id)
             spend = MonthSpend()
-            if limits:
+            if limits or cap is not None:
                 spend = month_spend(await self.usage.month_totals(tenant_id, start))
-            cached = self._cache[tenant_id] = _Cached(now, start, limits, spend)
+            cached = self._cache[tenant_id] = _Cached(now, start, limits, spend, cap)
             return cached

@@ -137,7 +137,7 @@
 <h2 class="part">Everything else</h2>
 <ul class="list">
   <li class="line"><span class="grow"><a class="go" href="{{ base }}/usage">Usage and budgets</a></span>
-    <span class="small muted">{% if budget %}{{ budget.spend | usd2 }}{% if budget.amount is not none %} of {{ budget.amount | usd2 }}{% endif %} this month{% endif %}</span></li>
+    <span class="small muted">{% if budget %}{{ budget.spend | usd2 }}{% if limit is not none %} of {{ limit | usd2 }}{% endif %} this month{% endif %}</span></li>
 
   <li id="approvals"><details class="fold"{% if open_section == "approval" %} open{% endif %}><summary class="line"><b class="grow">Approvals</b><span class="small muted">{% set unchecked = view.approvals.values() | selectattr("policy", "equalto", "none") | list | length %}{% if unchecked %}{{ unchecked }} kind{{ "" if unchecked == 1 else "s" }} of change without a check{% else %}People check every change{% endif %}</span></summary><div>
     <p class="small muted">The person who asked checks each change before it happens. {% if view.approvals %}These can happen without a check. Without one, a comment still needs a check when the item is someone else's, and a suggested edit still waits for the document's owner.{% else %}No kind of change can skip that.{% endif %}</p>

@@ -78,6 +78,7 @@ from agentos.agent_store import (
 from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
+from agentos.budgets import PLATFORM as PLATFORM_CAP
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
 from agentos.budgets import TENANT as TENANT_BUDGET
 from agentos.budgets import BudgetNotFound, InvalidBudget
@@ -571,8 +572,8 @@ def live_state(
     *, off: bool, broken: bool, budget: tuple[str, str] | None, paused: int
 ) -> LiveState:
     """The state of a published agent, the same on the list and on its page. ``budget`` is
-    ``BudgetStops.of``. The organisation's budget stops every agent, so it is no need of one
-    agent: the pages say it once."""
+    ``BudgetStops.of``. The organisation's budget and the platform's limit stop every agent, so
+    they are no need of one agent: the pages say it once."""
     if off:
         return LiveState("Turned off")
     if broken:
@@ -586,7 +587,7 @@ def live_state(
             if reason == BUDGET_REACHED
             else "Some of its cost this month is not known, so it isn't answering."
         )
-        return LiveState(words, "bad", "" if scope == TENANT_BUDGET else need)
+        return LiveState(words, "bad", "" if scope in (TENANT_BUDGET, PLATFORM_CAP) else need)
     if paused:
         where = "one channel" if paused == 1 else f"{paused} channels"
         need = f"It stopped answering in {where} until someone confirms who can see it there."
@@ -1075,7 +1076,7 @@ class WebUI:
         if install is None:
             return _message("Not available", "Installing is not enabled on this console.", 404)
         config = install.config
-        if not config.allowed_teams:
+        if not config.allowed_teams and config.open is None:
             return _message(
                 "Install not enabled",
                 "Installing is not enabled on this console yet. "
@@ -1208,7 +1209,7 @@ class WebUI:
             need_total=sum(r.needs_you for r in listing.matches),
             total=len(rows),
             stopped=switches.all_agents.off,
-            budget_stop=budgets.tenant,
+            budget_stop=budgets.everyone,
             writes_off=switches.writes.off,
             notice=notice,
             base=self.base(ctx),
@@ -1303,7 +1304,7 @@ class WebUI:
             budget=budgets.line_of(agent_id),
             stopped_by=switches.stopped_by.get(agent_id),
             writes_off=switches.writes.off,
-            budget_stop=budget_stops.tenant,
+            budget_stop=budget_stops.everyone,
             broken=broken,
             state_now=live_state(
                 off=agent_id in switches.stopped_by,
@@ -2970,6 +2971,7 @@ class WebUI:
             view=view,
             switches=switches,
             budget=budgets.tenant,
+            limit=budgets.limit,
             health_agents=failing + others[:LIST_PAGE],
             failing=len(failing),
             never_checked=len(unchecked),

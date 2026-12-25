@@ -195,6 +195,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"paused {agent} in {where}", "Shared with another organisation"
         case "audience_resume":
             return f"resumed {agent} in {where}", ""
+        case "budget_set" if tool == "platform_cap":
+            return "changed what this workspace can spend in a month", f"${target}"
         case "budget_set" if tool == "remove":
             return f"removed the monthly budget for {agent}", ""
         case "budget_set":

@@ -106,7 +106,13 @@ from agentos.audience import (
 )
 from agentos.audience_pauses import InMemoryPauseStore, PauseStore
 from agentos.audit import AuditStore, agent_identity, canonical_sha256
-from agentos.budgets import SPEND_UNKNOWN, BudgetGuard, stop_text, unpriced_stop_text
+from agentos.budgets import (
+    PLATFORM_STOP_TEXT,
+    SPEND_UNKNOWN,
+    BudgetGuard,
+    stop_text,
+    unpriced_stop_text,
+)
 from agentos.budgets import STOP_REASON as BUDGET_STOP_REASON
 from agentos.config import (
     AGENT_ID_PATTERN,
@@ -2458,7 +2464,11 @@ class AgentActivities:
             text = step.reply_text or ""
             agent = await self._pinned(ctx)
             refused = step.stop_reason == "refusal"
-            if text in (stop_text(agent.name), unpriced_stop_text(agent.name)):
+            if text in (
+                stop_text(agent.name),
+                unpriced_stop_text(agent.name),
+                PLATFORM_STOP_TEXT,
+            ):
                 stopped = STOPPED_BY_BUDGET
             elif text == agent_off_text(agent.name):
                 stopped = AGENT_OFF

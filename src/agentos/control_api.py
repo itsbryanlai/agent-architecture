@@ -69,7 +69,9 @@ from agentos.slack_install import (
     INSTALL_PATH,
     HttpSlackOAuth,
     Installer,
+    blocked_teams_from_settings,
     install_from_settings,
+    open_installs_from_settings,
 )
 from agentos.slack_signin import (
     CALLBACK_PATH,
@@ -987,6 +989,8 @@ def build_process_app(
     as the operator named in the environment.
     """
     try:
+        blocked_teams_from_settings(settings)
+        open_installs_from_settings(settings)  # on without its limits: no console
         sign_in = sign_in_from_settings(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err

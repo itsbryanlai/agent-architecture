@@ -207,10 +207,13 @@ _Mapping = dict[str, tuple[Any, str]]
 _Moved = list[tuple[str, tuple[Any, str], tuple[Any, str]]]
 
 
-def _listed(values: tuple[str, ...]) -> str:
-    """``values`` as text. One that could read as two, or as none, is quoted."""
+def listed(values: tuple[str, ...]) -> str:
+    """``values`` as text. One that could read as two, as none, or as
+    another once a page folds its spaces, is quoted."""
     return ", ".join(
-        json.dumps(v, ensure_ascii=False) if v != v.strip() or not v or set(v) & set(',"') else v
+        json.dumps(v, ensure_ascii=False)
+        if v != " ".join(v.split()) or not v or set(v) & set(',"')
+        else v
         for v in values
     )
 
@@ -246,7 +249,7 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
         elif grant.kind == "section":
             parts = {"heading": grant.heading}
         mapping = {
-            part: (value, _listed(value) if isinstance(value, tuple) else value)
+            part: (value, listed(value) if isinstance(value, tuple) else value)
             for part, value in parts.items()
         }
         found[drive_key(grant)] = (grant.name, mapping)
@@ -460,7 +463,7 @@ def _setting_changes(
 
 def _or_none(value: Any) -> Any:
     if isinstance(value, tuple):
-        value = _listed(value)
+        value = listed(value)
     return "none" if value == "" else value
 
 

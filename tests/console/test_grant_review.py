@@ -349,6 +349,14 @@ def _template(folder_id):
             ),
         ),
         (
+            _with_drive("sheet", columns=("Full  name",)),
+            _with_drive("sheet", columns=("Full name",)),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Full name', "
+                "before the columns '\"Full  name\"'"
+            ),
+        ),
+        (
             _with_drive("sheet"),
             _with_drive("sheet", columns=("Name",)),
             (
@@ -373,6 +381,7 @@ def _template(folder_id):
         "a list column",
         "a heading",
         "one column that reads as two",
+        "a column with a second space",
         "columns not read yet",
         "one done status that reads as two",
         "a new name",

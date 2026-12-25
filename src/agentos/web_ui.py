@@ -43,6 +43,7 @@ from agentos.access_diff import (
     AccessChanged,
     WideningNotAcknowledged,
     drive_key,
+    listed,
     read_as,
     same_name,
 )
@@ -311,6 +312,7 @@ def _reveal(value: Any) -> Markup:
 
 _env.filters["reveal"] = _reveal
 _env.filters["notion_id"] = normalize_id
+_env.filters["listed"] = listed
 _env.filters["agent_label"] = lambda agent_id: (
     ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
 )

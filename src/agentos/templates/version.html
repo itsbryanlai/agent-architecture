@@ -108,9 +108,9 @@
   <ul class="rows">
   {% for g, twin in drive_grants %}
   <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.name | reveal }} <span class="small muted">{{ {"folder": "folder and all in it", "shared_drive": "shared drive and all in it", "sheet": "Sheet it may add rows to", "template": "template for new Docs", "section": "Doc it may replace a section of"}.get(g.kind, g.kind) }}</span>
-    {{ twin_line(twin, g.id) }}{% if g.kind == "sheet" %}<p class="small muted">Tab {{ g.tab | reveal }}{% if g.columns %}: {{ g.columns | join(", ") | reveal }}{% endif %}</p>
+    {{ twin_line(twin, g.id) }}{% if g.kind == "sheet" %}<p class="small muted">Tab {{ g.tab | reveal }}{% if g.columns %}: {{ g.columns | listed | reveal }}{% endif %}</p>
     {% elif g.kind == "template" %}{% set goes = drive_folders.get(g.folder_id) %}<p class="small">New Docs go in {% if goes %}“{{ goes[0].name | reveal }}”{% if goes[1] %} (ID <code>{{ g.folder_id }}</code>){% endif %}{% else %}the folder with the ID <code>{{ g.folder_id }}</code>{% endif %}</p>
-    {% if g.blanks %}<p class="small muted">It fills in {{ g.blanks | join(", ") | reveal }}</p>{% endif %}
+    {% if g.blanks %}<p class="small muted">It fills in {{ g.blanks | listed | reveal }}</p>{% endif %}
     {% elif g.kind == "section" %}<p class="small muted">Under the heading “{{ g.heading | reveal }}”</p>{% endif %}</div>
     {% if editing %}{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.name) }}{% endif %}</div>
     <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.name | reveal }}</span></summary><dl class="facts"><dt>Drive ID</dt><dd><code>{{ g.id }}</code></dd>{% if g.kind == "template" %}<dt>New Docs go in folder</dt><dd><code>{{ g.folder_id }}</code></dd>{% endif %}</dl></details></li>

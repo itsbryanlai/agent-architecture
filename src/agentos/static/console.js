@@ -44,7 +44,7 @@ document.addEventListener("click", function (event) {
 })();
 
 // The questions that are open, the one opened last at the end.
-var questions = [];
+var questions = Array.from(document.querySelectorAll("details.confirm[open]"));
 document.addEventListener("toggle", function (event) {
   if (!event.target.matches("details.confirm")) { return; }
   questions = questions.filter(function (one) { return one !== event.target; });

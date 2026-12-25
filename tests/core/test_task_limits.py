@@ -40,6 +40,7 @@ THREAD = "1700000000.000100"
         ("create_item", "details"),
         ("add_comment", "comment"),
         ("nudge", "comment"),
+        ("replace_section", "text"),
     ],
 )
 def test_check_field_at_and_over_the_limit(tool, field):
@@ -54,6 +55,12 @@ def test_check_field_counts_the_escaped_card_text():
     assert check_field("create_item", "details", "&" * 398) is None
     err = check_field("create_item", "details", "&" * 399)
     assert err is not None and "&" in err and "<" in err
+
+
+def test_a_section_text_of_only_angle_brackets_fits_up_to_its_limit():
+    """Fails if a section's text is refused for a longer encoded form that no card shows."""
+    limit = EDITABLE_FIELDS["replace_section"]["text"]
+    assert check_field("replace_section", "text", "<" * limit) is None
 
 
 def test_check_field_leaves_room_for_the_nudge_mention_preview():

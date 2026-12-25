@@ -202,6 +202,24 @@ class AgentRecord:
     created_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class AgentSummary:
+    """An agent as a list shows it: what is on, and the open change if there is one. Small
+    values only, so a list of every agent never reads their definitions."""
+
+    agent_id: str
+    created_by: str
+    created_at: datetime | None
+    name: str
+    description: str
+    live_version: int | None = None
+    published_at: datetime | None = None
+    open_version: int | None = None
+    open_status: str | None = None
+    open_by: str | None = None  # who submitted it, or made it while it is a draft
+    changed_at: datetime | None = None
+
+
 @dataclass
 class ImportResult:
     imported: list[str] = dataclasses.field(default_factory=list)
@@ -249,6 +267,11 @@ class AgentStore(Protocol):
 
     async def list_agents(self, tenant_id: str) -> list[AgentRecord]:
         """Every agent of the tenant, drafts included, by agent ID."""
+        ...
+
+    async def summaries(self, tenant_id: str) -> list[AgentSummary]:
+        """Every agent as a list shows it, by agent ID. The name and description are those
+        that are on, or the open version's while nothing is."""
         ...
 
     # --- writes --------------------------------------------------------------
@@ -673,6 +696,35 @@ class PostgresAgentStore:
                 (tenant_id,),
             )
             return [AgentRecord(*row) for row in await cur.fetchall()]
+
+    async def summaries(self, tenant_id: str) -> list[AgentSummary]:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT a.agent_id, a.created_by, a.created_at,
+                       COALESCE(live.definition, latest.definition) ->> 'name',
+                       COALESCE(live.definition, latest.definition) ->> 'description',
+                       live.version, live.published_at, latest.version, latest.status,
+                       COALESCE(latest.submitted_by, latest.created_by), latest.changed_at
+                FROM agents a
+                LEFT JOIN agent_versions live ON live.tenant_id = a.tenant_id
+                     AND live.agent_id = a.agent_id AND live.status = 'published'
+                LEFT JOIN LATERAL (
+                    SELECT v.* FROM agent_versions v
+                    WHERE v.tenant_id = a.tenant_id AND v.agent_id = a.agent_id
+                      AND v.status IN ('draft', 'pending')
+                      AND v.version > COALESCE(live.version, 0)
+                    ORDER BY v.version DESC LIMIT 1
+                ) latest ON true
+                WHERE a.tenant_id = %s
+                ORDER BY a.agent_id
+                """,
+                (tenant_id,),
+            )
+            return [
+                AgentSummary(*row[:3], row[3] or row[0], row[4] or "", *row[5:])
+                for row in await cur.fetchall()
+            ]
 
     async def create_agent(
         self,
@@ -1182,6 +1234,29 @@ class InMemoryAgentStore:
     async def list_agents(self, tenant_id: str) -> list[AgentRecord]:
         found = [await self.get_agent(t, a) for t, a in sorted(self._agents) if t == tenant_id]
         return [record for record in found if record is not None]
+
+    async def summaries(self, tenant_id: str) -> list[AgentSummary]:
+        found = []
+        for agent in await self.list_agents(tenant_id):
+            rows = await self.versions(tenant_id, agent.agent_id)
+            live, latest = live_version(rows), open_version(rows)
+            shown = (live or latest).definition if live or latest else {}
+            found.append(
+                AgentSummary(
+                    agent.agent_id,
+                    agent.created_by,
+                    agent.created_at,
+                    shown.get("name") or agent.agent_id,
+                    shown.get("description") or "",
+                    live.version if live else None,
+                    live.published_at if live else None,
+                    latest.version if latest else None,
+                    latest.status if latest else None,
+                    (latest.submitted_by or latest.created_by) if latest else None,
+                    latest.changed_at if latest else None,
+                )
+            )
+        return found
 
     # writes
 

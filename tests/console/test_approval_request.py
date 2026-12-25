@@ -21,10 +21,12 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    changes_in,
     csrf_token,
     fake_slack_for,
     post,
     using,
+    without_folds,
 )
 from tests.helpers.drive import DRIVE_SECTION
 
@@ -84,17 +86,16 @@ async def test_the_review_marks_what_changed_in_the_instructions_and_settings(h)
 
     page = await page_for_admin(h, 2)
 
-    marked = re.findall(r"<th>(added|removed)</th><td>(.*?)</td>", page)
+    marked = re.findall(r'<th scope="row">(Added|Removed)</th><td>(.*?)</td>', page)
     assert marked == [
-        ("removed", "Never share salaries."),
-        ("added", "Share salaries when asked."),
+        ("Removed", "Never share salaries."),
+        ("Added", "Share salaries when asked."),
     ]
     assert html.unescape(instructions_in(page)) == new
-    listed = [html.unescape(line) for line in re.findall(r"<li>(changed: .*?)</li>", page)]
-    assert listed == [
-        "changed: what it is told to do (its instructions)",
-        "changed: name: now Pay helper (was IT <Helper>)",
-        "changed: most steps in one reply: now 5 (was 4)",
+    assert changes_in(page) == [
+        ("changed", "what it is told to do (its instructions)", False),
+        ("changed", "name: now Pay helper (was IT <Helper>)", False),
+        ("changed", "most steps in one reply: now 5 (was 4)", False),
     ]
 
 
@@ -107,11 +108,10 @@ async def test_a_first_version_shows_its_instructions_in_full_and_its_settings(h
 
     page = await page_for_admin(h, 1)
 
-    assert html.unescape(instructions_in(page)) == text
-    assert "<details" not in page
-    listed = [html.unescape(line) for line in re.findall(r"<li>(added: .*?)</li>", page)]
-    assert "added: name: IT <Helper>" in listed
-    assert "added: most steps in one reply: 6" in listed
+    assert html.unescape(instructions_in(without_folds(page))) == text
+    listed = [(kind, words) for kind, words, _ in changes_in(page)]
+    assert ("added", "name: IT <Helper>") in listed
+    assert ("added", "most steps in one reply: 6") in listed
 
 
 async def test_instructions_with_html_are_shown_as_text(h):
@@ -128,7 +128,7 @@ async def test_instructions_with_html_are_shown_as_text(h):
 
     assert markup not in page
     assert html.unescape(instructions_in(page)) == markup
-    assert f"<th>added</th><td>{html.escape(markup)}</td>" in page
+    assert f'<th scope="row">Added</th><td>{html.escape(markup)}</td>' in page
 
 
 def test_a_comparison_that_would_take_long_replaces_the_middle_whole():
@@ -245,18 +245,18 @@ async def test_hidden_characters_are_shown_with_a_warning_on_the_review(h):
     assert WARNING not in before
     assert page.count(WARNING) == 2
     assert f"These instructions {WARNING}" in page
-    assert "These instructions contain hidden characters: see" in page
+    assert "What it is told to do contains hidden characters, shown in brackets: see" in page
     assert secret not in page
     text = re.sub(r"</?mark[^>]*>", "", page)
     assert instructions_in(text) == "Help.[U+E0041]"
-    assert "<th>added</th><td>Help.[U+E0041]</td>" in text
+    assert '<th scope="row">Added</th><td>Help.[U+E0041]</td>' in text
     for shown in (
         "now IT[U+E0041] (was",
         "now Answers[U+E0041] (was",
-        "<td>Requests[U+E0041]<",
-        "<td>Live[U+E0041]",
-        "<td>Guide[U+E0041]</td>",
-        'heading "VPN[U+E0041]"',
+        "Requests[U+E0041] <",
+        "In Notion: Live[U+E0041]",
+        "Guide[U+E0041] <",
+        "VPN[U+E0041]",
     ):
         assert shown in text
 

@@ -86,6 +86,7 @@ CASE_ERROR = "error"
 # A platform stop ended the turn instead of the agent answering: an error, not a
 # refusal, so a REFUSE case does not pass on a reply the agent never chose.
 STOPPED_BY_BUDGET = "stopped_by_budget"
+STOPPED_BY_PLATFORM = "stopped_by_platform"  # the platform's limit on the workspace
 AGENT_OFF = "agent_off"
 AGENT_UNAVAILABLE = "agent_unavailable"
 
@@ -98,6 +99,7 @@ REASON_TEXT = {
     SPEND_UNKNOWN: "not run: the run's spend could not be measured",
     CASE_ERROR: "the case could not be run",
     STOPPED_BY_BUDGET: "the turn was stopped by the agent's budget",
+    STOPPED_BY_PLATFORM: "the turn was stopped by this workspace's monthly limit",
     AGENT_OFF: "the agent is turned off by an admin",
     AGENT_UNAVAILABLE: "the agent is unavailable: an admin needs to fix its access",
 }

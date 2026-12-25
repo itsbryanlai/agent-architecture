@@ -108,6 +108,40 @@ async def test_a_tenant_budget_stops_every_agent_at_its_amount(spent, stopped):
     assert await guard.stopped_by(TENANT, "it-helper") == ("tenant" if stopped else None)
 
 
+@pytest.mark.parametrize(
+    ("budget", "spent", "stopped"),
+    [
+        (None, "19.99", None),
+        (None, "20", "platform"),
+        ("10", "10", "tenant"),
+        ("10", "20", "platform"),
+        ("500", "20", "platform"),
+        (None, None, "platform_unknown"),
+    ],
+    ids=[
+        "under the cap",
+        "no budget",
+        "lower budget",
+        "both reached",
+        "higher budget",
+        "a call with no price",
+    ],
+)
+async def test_the_platform_cap_stops_everything_whatever_the_admins_budget_is(
+    budget, spent, stopped
+):
+    """Fails if removing or raising the budget lets a capped workspace spend past the platform's
+    cap, on agents or on indexing, or spend that can't be measured passes under it."""
+    guard, budgets, usage = make_guard()
+    budgets.caps[TENANT] = D("20")
+    if budget is not None:
+        await budgets.set_budget(TENANT, None, D(budget), ROOT)
+    await usage.record(usage_row("1", cost=spent))
+
+    assert await guard.stopped_by(TENANT, "it-helper") == stopped
+    assert await guard.tenant_stopped(TENANT) is (stopped is not None)
+
+
 async def test_the_tenant_budget_counts_embeddings_but_an_agent_budget_does_not():
     guard, budgets, usage = make_guard()
     await budgets.set_budget(TENANT, None, D("10"), ROOT)
@@ -156,18 +190,38 @@ async def test_a_budgeted_scope_with_an_unpriced_call_is_stopped_not_treated_as_
     assert await guard.tenant_stopped(TENANT) is (scope is None)
 
 
-async def test_the_unpriced_stop_has_its_own_reply_and_reason():
-    """Fails if an unknown-spend stop says the budget is reached, or carries the wrong reason."""
+@pytest.mark.parametrize(
+    ("capped", "reply"),
+    [
+        (
+            False,
+            (
+                "IT Helper's spending can't be measured this month, so it is paused. "
+                "An admin can check prices in the console."
+            ),
+        ),
+        (
+            True,
+            (
+                "Some of what this workspace cost this month isn't known, so I can't answer for "
+                "now. Contact us to sort it out."
+            ),
+        ),
+    ],
+    ids=["under a budget", "under the platform's cap"],
+)
+async def test_the_unpriced_stop_has_its_own_reply_and_reason(capped, reply):
+    """Fails if an unknown-spend stop says the budget is reached, carries the wrong reason, or
+    sends someone to an admin who cannot lift it."""
     guard, budgets, usage = make_guard()
+    if capped:
+        budgets.caps[TENANT] = D("1000")
     await budgets.set_budget(TENANT, "it-helper", D("1000"), ROOT)
     await usage.record(usage_row("1", cost=None))
 
     resp = await guard.stop_response(TENANT, "it-helper", "IT Helper")
 
-    assert resp.text == (
-        "IT Helper's spending can't be measured this month, so it is paused. "
-        "An admin can check prices in the console."
-    )
+    assert resp.text == reply
     assert resp.stop_reason == "spend_unknown" and resp.tool_calls == []
 
 
@@ -323,6 +377,25 @@ async def test_a_reached_budget_answers_with_the_fixed_text_and_never_calls_the_
     assert resp.usage == Usage()
     assert llm.calls == []
     assert written.events == []
+
+
+async def test_a_capped_workspace_is_told_of_its_limit_and_never_calls_the_model(agents):
+    """Fails if a turn past the platform's cap calls the model, or sends the asker to an admin
+    who cannot lift it instead of saying when it resets and whom to ask."""
+    guard, budgets, usage = make_guard()
+    budgets.caps[TENANT] = D("2")
+    await usage.record(usage_row("spent", cost="2"))
+    llm = ScriptedLLMClient([answer()])
+
+    resp = await ActivityEnvironment().run(
+        activities(agents, llm, guard).call_llm, turn_ctx(), "acme:conv:C1:1.1"
+    )
+
+    assert resp.text == (
+        "This workspace has reached its limit for this month, so I can't answer. It starts "
+        "again on the first of next month (UTC). Contact us if you need more before then."
+    )
+    assert llm.calls == []
 
 
 async def test_a_stopped_turn_logs_one_line_with_ids_and_no_content(agents, caplog):
@@ -526,6 +599,19 @@ async def test_a_creator_sees_the_budgets_of_their_own_agents_and_no_tenant_line
     assert view.tenant is None
 
 
+async def test_a_creator_learns_which_budgets_stop_their_own_agents_only(h):
+    """Fails if a creator is told that another creator's agent is stopped by its budget, or
+    is not told that their own is or that the organisation's budget stops them all."""
+    for scope in ("mine", "theirs", None):
+        await h.plane.set_budget(TENANT, ROOT, scope, D("10"))
+    await seed_spend(h, "mine", "10")
+    await seed_spend(h, "theirs", "10")
+
+    stops = await h.plane.budget_stops(TENANT, OWNER)
+
+    assert stops.agents == {"mine": "budget_reached"} and stops.tenant == "budget_reached"
+
+
 async def test_someone_with_no_role_may_not_read_budgets(h):
     with pytest.raises(Forbidden):
         await h.plane.budgets(TENANT, "U_NOBODY")
@@ -615,7 +701,7 @@ def text_of(response):
         (
             "100",
             "80",
-            ["mine has used 80% of its monthly budget", "$80.0000", "$100.00", "80%"],
+            ["mine has used 80% of its monthly budget", "$80.00", "$100.00", "80%"],
             [],
         ),
         ("10", "10", ["mine has reached its monthly budget and is not answering"], []),
@@ -646,6 +732,38 @@ async def test_the_usage_page_warns_about_the_tenant_budget_for_admins_only(h):
 
     assert "The organisation has used 90% of its monthly budget" in text_of(admin)
     assert "organisation has used" not in text_of(creator)
+
+
+async def test_a_budget_above_the_platform_cap_is_saved_and_the_page_says_the_cap_applies(h):
+    """Fails if a budget above the platform's cap is refused, or the admin who sets it is not
+    told that the cap applies."""
+    h.budgets.caps[TENANT] = D("10")
+
+    saved = await api(h, ROOT, "PUT", f"/tenants/{TENANT}/budget", '{"amount": "500"}')
+    text = text_of(await page(h, ROOT))
+
+    assert saved.status_code == 200
+    assert "can spend up to $10.00 a month" in text and "has reached" not in text
+
+
+@pytest.mark.parametrize(
+    ("who", "path", "shown"),
+    [
+        (ROOT, None, "This workspace has reached its limit for this month, $10.00."),
+        (OWNER, f"{UI}/agents", "This workspace has reached its limit for this month."),
+    ],
+    ids=["usage page", "a creator's agents"],
+)
+async def test_a_page_blames_the_platform_cap_once_it_is_reached(h, who, path, shown):
+    """Fails if a page blames the budget, or says nothing, when the platform's cap stops the
+    workspace."""
+    h.budgets.caps[TENANT] = D("10")
+    await h.plane.set_budget(TENANT, ROOT, None, D("500"))
+    await seed_spend(h, "mine", "10")
+
+    text = text_of(await (page(h, who) if path is None else page(h, who, path)))
+
+    assert shown in text and "used up its budget" not in text
 
 
 async def test_the_usage_page_says_the_budget_cannot_see_unpriced_calls(h):
@@ -688,8 +806,8 @@ async def test_the_agent_page_shows_its_budget_warning_to_its_creator(h):
 
     text = text_of(await page(h, OWNER, f"{UI}/agents/mine"))
 
-    assert "mine has used 80% of its monthly budget" in text
-    assert "$8.0000 of $10.00" in text and "Model $8.0000" in text
+    assert "IT helper has used 80% of its monthly budget" in text
+    assert "$8.00 of $10.00" in text and "Model $8.00" in text
 
 
 async def test_the_agent_page_of_another_creators_agent_shows_no_budget(h):
@@ -779,7 +897,7 @@ async def test_a_bad_amount_in_the_form_is_shown_as_a_refusal(h):
         bad = await post(client, f"{UI}/budgets", token, agent_id="mine", amount="-3")
         ghost = await post(client, f"{UI}/budgets", token, agent_id="ghost", amount="3")
 
-    assert bad.status_code == 422 and "positive" in bad.text
+    assert bad.status_code == 422 and "above zero" in bad.text
     assert ghost.status_code == 404
     assert await h.budgets.list(TENANT) == []
 
@@ -821,11 +939,20 @@ async def sync_root(acts):
     return await ActivityEnvironment().run(acts.sync_page, TENANT, SCOPE, ROOT_A)
 
 
-@pytest.mark.parametrize("cost", ["10", "10.01"], ids=["at the budget", "over the budget"])
-async def test_a_tenant_at_its_budget_makes_no_embedding_call_and_says_so_once(caplog, cost):
+@pytest.mark.parametrize(
+    ("cost", "budget", "cap"),
+    [("10", "10", None), ("10.01", "10", None), ("10", None, "10")],
+    ids=["at the budget", "over the budget", "at the platform cap with no budget"],
+)
+async def test_a_tenant_at_its_budget_makes_no_embedding_call_and_says_so_once(
+    caplog, cost, budget, cap
+):
     """Fails if indexing calls the embedder for a tenant that has spent its budget, or does not say so once."""
     acts, embedder, store, budgets, usage = index_world()
-    await budgets.set_budget(TENANT, None, D("10"), ROOT)
+    if budget is not None:
+        await budgets.set_budget(TENANT, None, D(budget), ROOT)
+    if cap is not None:
+        budgets.caps[TENANT] = D(cap)
     await usage.record(usage_row("1", cost=cost))
 
     with caplog.at_level(logging.INFO, logger="agentos.indexing"):
@@ -965,7 +1092,7 @@ async def test_the_usage_page_shows_model_and_embedding_spend_side_by_side(h):
 
     text = text_of(await page(h, ROOT))
 
-    assert "Model $5.0000" in text and "Embedding $2.5000" in text
+    assert "Model $5.00" in text and "Embedding $2.50" in text
 
 
 async def test_the_eighty_percent_warning_names_each_cost_type(h):
@@ -976,7 +1103,7 @@ async def test_the_eighty_percent_warning_names_each_cost_type(h):
     text = text_of(await page(h, ROOT))
 
     assert "The organisation has used 85% of its monthly budget" in text
-    assert "Model $6.0000" in text and "Embedding $2.5000" in text
+    assert "Model $6.00" in text and "Embedding $2.50" in text
 
 
 async def test_the_stopped_notice_for_the_tenant_says_indexing_is_paused_too(h):
@@ -997,7 +1124,7 @@ async def test_a_new_cost_type_in_the_kinds_list_shows_on_the_page_and_in_the_ap
     text = text_of(await page(h, ROOT))
     body = (await api(h, ROOT, "GET", f"/tenants/{TENANT}/budgets")).json()
 
-    assert "Storage $3.0000" in text
+    assert "Storage $3.00" in text
     assert [k["kind"] for k in body["tenant"]["kinds"]] == ["llm", "embedding", "storage"]
     assert body["tenant"]["spend"] == "3"
 

@@ -22,9 +22,10 @@ import hmac
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -38,14 +39,34 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
-from agentos.access_diff import AccessChanged, WideningNotAcknowledged
+from agentos.access_diff import (
+    AccessChanged,
+    WideningNotAcknowledged,
+    drive_key,
+    listed,
+    read_as,
+    same_name,
+)
 from agentos.actions_view import action_hints, action_sections, list_action_rows
+from agentos.activity_view import (
+    CONNECTOR_NAMES,
+    Namer,
+    by_day,
+    channels_in,
+    describe,
+    entries,
+    people_in,
+)
 from agentos.agent_feedback import FEEDBACK_DAYS
+from agentos.agent_health import UNAVAILABLE
 from agentos.agent_store import (
     DRAFT,
     PENDING,
+    PUBLISHED,
+    SUPERSEDED,
     AgentNotFound,
     AgentStoreError,
+    AgentSummary,
     AgentVersionRecord,
     DraftChanged,
     Replaces,
@@ -57,7 +78,11 @@ from agentos.agent_store import (
 from agentos.assistant import ASSISTANT_NAME
 from agentos.audience import AudienceError, AudienceNotConfirmed
 from agentos.audience_pauses import REASON_TEXT
-from agentos.config import ASSISTANT_ID, DRIVE_ID, ConfigError
+from agentos.budgets import PLATFORM as PLATFORM_CAP
+from agentos.budgets import STOP_REASON as BUDGET_REACHED
+from agentos.budgets import TENANT as TENANT_BUDGET
+from agentos.budgets import BudgetNotFound, InvalidBudget
+from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
@@ -81,7 +106,16 @@ from agentos.google_signin import (
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
 from agentos.hidden_text import has_hidden, mark_hidden
-from agentos.members import ADMIN, CREATOR, ROLES
+from agentos.knowledge.reads import CONTENT_FULL_TEXT
+from agentos.members import (
+    ADMIN,
+    CREATOR,
+    ROLES,
+    InvalidMember,
+    MemberError,
+    MemberNotFound,
+    MemberRecord,
+)
 from agentos.notion_picker import (
     NOTION_CALLBACK_PATH,
     Flow,
@@ -100,6 +134,7 @@ from agentos.request_lists import (
 )
 from agentos.sessions import SESSION_LIFETIME, session_hash
 from agentos.setup_tools import SetupTools
+from agentos.slack_directory import search_key
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_COOKIE,
@@ -113,7 +148,7 @@ from agentos.slack_install import (
 from agentos.slack_install import (
     authorize_url as install_authorize_url,
 )
-from agentos.slack_names import PageNames
+from agentos.slack_names import CHANNEL_ID, PageNames
 from agentos.slack_signin import (
     CALLBACK_PATH,
     LOGIN_COOKIE,
@@ -129,7 +164,16 @@ from agentos.slack_signin import (
     read_session_cookie,
     session_cookie_value,
 )
-from agentos.test_sets import EXPECT_KINDS, EXPECT_LABELS
+from agentos.test_sets import (
+    EXPECT_KINDS,
+    EXPECT_LABELS,
+    FAILED,
+    PASS,
+    RUNNING,
+    CaseResult,
+    TestCase,
+    TestRun,
+)
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
 from agentos.usage import NO_TEAM
 
@@ -141,6 +185,8 @@ MAX_FORM_BYTES = 256 * 1024
 # cut off a form that fits the size limit, and it caps the parsing work on the event loop.
 MAX_FORM_FIELDS = MAX_FORM_BYTES // 16
 AUDIT_PAGE = 50
+# How many people or agents a page lists before it offers the next ones.
+LIST_PAGE = 20
 # Turning these off stops a whole organisation, so the form asks for a confirmation.
 CONFIRMED_SWITCHES = ("all_agents", "writes")
 
@@ -175,15 +221,16 @@ NOTICES = {
     "consent-revoked": "Your Notion sign-in is no longer kept. The nightly check will show "
     "your grants as cannot verify.",
     "resumed": "Resumed; the agent answers in that channel again.",
-    "member-added": "Member added.",
+    "member-added": "Added. They can sign in now.",
     "member-role": "Role changed.",
-    "member-removed": "Member removed.",
+    "member-removed": "Removed. They can't sign in any more.",
     "budget-set": "Budget saved.",
     "budget-removed": "Budget removed.",
-    "switch-off": "Turned off. It takes effect on the next step.",
+    "switch-off": "Turned off. Work already finished is not undone.",
     "switch-on": "Turned back on.",
-    "routing-saved": "Routing saved. Every process picks it up on its next refresh.",
-    "approval-policy-saved": "Approval policy saved. The next task reads it.",
+    "channel-saved": "Saved. Agents follow it within seconds.",
+    "routing-saved": "Saved. Agents follow it within seconds.",
+    "approval-policy-saved": "Saved. It applies from the next request.",
     "notion-connected": "Notion connected.",
     "notion-disconnected": "Notion disconnected.",
     "drive-connected": "Google Drive connected. Share folders and files with the address on this page.",
@@ -214,6 +261,16 @@ REFUSED = {
 ALREADY_OPEN = "already-open"
 
 _TEMPLATES = Path(__file__).parent / "templates"
+_STATIC = Path(__file__).parent / "static"
+ASSETS = {
+    name: ((_STATIC / name).read_bytes(), media_type)
+    for name, media_type in (
+        ("console.css", "text/css; charset=utf-8"),
+        ("console.js", "application/javascript; charset=utf-8"),
+    )
+}
+# In their address, so a page never meets the styles or script of another release.
+ASSET_VERSION = hashlib.sha256(b"".join(body for body, _ in ASSETS.values())).hexdigest()[:12]
 _env = Environment(
     loader=FileSystemLoader(_TEMPLATES),
     autoescape=select_autoescape(default=True, default_for_string=True),
@@ -226,7 +283,8 @@ def _stamp(value: datetime | None) -> str:
 
 
 def _usd(value: Decimal) -> str:
-    return f"${value:,.4f}"
+    """Dollars and cents; under a dollar two more digits, or most calls would read as zero."""
+    return _usd2(value) if value >= 1 else f"${value:,.4f}"
 
 
 def _usd2(value: Decimal) -> str:
@@ -255,14 +313,24 @@ def _reveal(value: Any) -> Markup:
 
 
 _env.filters["reveal"] = _reveal
+_env.filters["notion_id"] = normalize_id
+_env.filters["listed"] = listed
 _env.filters["agent_label"] = lambda agent_id: (
     ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
 )
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
+_env.globals["content_full_text"] = CONTENT_FULL_TEXT
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
+_env.globals["asset_version"] = ASSET_VERSION
+_env.globals["connector_name"] = lambda name: CONNECTOR_NAMES.get(name, name)
+_env.globals["page_size"] = LIST_PAGE
+_env.filters["merge"] = lambda fields, more: {**fields, **more}
+_env.filters["day"] = lambda value: _day(value)
+_env.filters["initials"] = lambda name: "".join(word[0] for word in name.split()[:2]).upper()
 _env.filters["usd"] = _usd
 _env.filters["usd2"] = _usd2
+_env.filters["state_words"] = lambda status: STATE_WORDS[status]
 
 
 def recent_months(now: datetime, count: int = 12) -> list[str]:
@@ -312,10 +380,11 @@ def parse_definition(text: str) -> dict[str, Any]:
     return parsed
 
 
-def grant_rows(agent, review, creator_access=None) -> list[dict[str, Any]]:
+def grant_rows(agent, review, creator_access=None, twins=None) -> list[dict[str, Any]]:
     """The version's grants as table rows: the creator's label and ID, who picked each from
     Notion, the nightly creator-access verdict, and (for an admin, on a draft or pending
-    version) the live title and parent."""
+    version) the live title and parent. ``twins`` are the grants that share a name (see
+    ``same_name``)."""
     live = {}
     if review is not None and review.reports:
         live = {normalize_id(r.database_id): r for r in review.reports}
@@ -332,6 +401,7 @@ def grant_rows(agent, review, creator_access=None) -> list[dict[str, Any]]:
                 "label": grant.name,
                 "kind": kind,
                 "id": grant.id,
+                "twin": (twins or {}).get((kind, key)),
                 "pick": picks.get(key),
                 "live": live.get(key),
                 "access": access.get(key),
@@ -417,10 +487,24 @@ class Ctx:
     now: datetime
     names: PageNames
     form: dict[str, str] = field(default_factory=dict)
+    # The name of each agent this page may show by name, by agent ID.
+    agent_names: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_admin(self) -> bool:
         return self.role == ADMIN
+
+    def agent(self, agent_id: str) -> str:
+        """The agent's name, or its ID while it has none."""
+        if agent_id == ASSISTANT_ID:
+            return ASSISTANT_NAME
+        return self.agent_names.get(agent_id, agent_id)
+
+    def person(self, user_id: str) -> str:
+        return self.names.users.get(user_id, user_id)
+
+    async def name_agents(self) -> None:
+        self.agent_names = await self.plane.agent_names(self.tenant_id, self.principal)
 
     def get(self, name: str) -> str:
         return self.form.get(name, "")
@@ -428,6 +512,130 @@ class Ctx:
     def getlist(self, name: str) -> list[str]:
         """Every value posted under a repeated field (a checkbox per item)."""
         return list(getattr(self.form, "lists", {}).get(name, []))
+
+
+@dataclass
+class Listing:
+    """One page of a list, and what was searched for."""
+
+    rows: list[Any]
+    query: str
+    page: int
+    matches: list[Any]  # every row that matches, on every page
+
+    @property
+    def total(self) -> int:
+        return len(self.matches)
+
+    @property
+    def more(self) -> bool:
+        return self.page * LIST_PAGE < self.total
+
+    @classmethod
+    def of(
+        cls, request: Request, ctx: Ctx, rows: list[Any], words: Callable[[Any], str]
+    ) -> Listing:
+        """The rows whose words hold the page's ``q``, and of those the page asked for."""
+        query = _asked(request, ctx, "q")
+        wanted = search_key(query)
+        found = [row for row in rows if wanted in search_key(words(row))] if wanted else rows
+        raw = _asked(request, ctx, "page")
+        last = max(1, -(-len(found) // LIST_PAGE))
+        page = (
+            min(max(int(raw), 1), last) if raw.isascii() and raw.isdigit() and len(raw) < 7 else 1
+        )
+        start = (page - 1) * LIST_PAGE
+        return cls(found[start : start + LIST_PAGE], query, page, found)
+
+
+# What a version's status is called on the pages, and the tone of its mark.
+STATE_WORDS = {
+    DRAFT: ("Not on yet", ""),
+    PENDING: ("Waiting for approval", "warn"),
+    PUBLISHED: ("On", "ok"),
+    SUPERSEDED: ("Was on before", ""),
+}
+
+# The parts of a version's page a link may lead to.
+PARTS = ("access", "actions", "instructions", "audience", "tests", "definition")
+
+
+@dataclass(frozen=True)
+class LiveState:
+    """Whether an agent that has a published version answers, in words."""
+
+    words: str
+    tone: str = ""
+    need: str = ""  # what is wrong, when someone has to act on this agent
+    answering: bool = False
+
+
+def live_state(
+    *, off: bool, broken: bool, budget: tuple[str, str] | None, paused: int
+) -> LiveState:
+    """The state of a published agent, the same on the list and on its page. ``budget`` is
+    ``BudgetStops.of``. The organisation's budget and the platform's limit stop every agent, so
+    they are no need of one agent: the pages say it once."""
+    if off:
+        return LiveState("Turned off")
+    if broken:
+        need = "It can't read something it was given, so it isn't answering."
+        return LiveState("Not working", "bad", need)
+    if budget is not None:
+        scope, reason = budget
+        words = "Over budget" if reason == BUDGET_REACHED else "Cost not known"
+        need = (
+            "It has used up its budget for this month, so it isn't answering."
+            if reason == BUDGET_REACHED
+            else "Some of its cost this month is not known, so it isn't answering."
+        )
+        return LiveState(words, "bad", "" if scope in (TENANT_BUDGET, PLATFORM_CAP) else need)
+    if paused:
+        where = "one channel" if paused == 1 else f"{paused} channels"
+        need = f"It stopped answering in {where} until someone confirms who can see it there."
+        return LiveState(f"Paused in {where}", "warn", need, answering=True)
+    return LiveState("On", "ok", answering=True)
+
+
+@dataclass(frozen=True)
+class AgentRow:
+    """An agent in the list: its state, and whether its open version waits for this person's
+    approval."""
+
+    agent: AgentSummary
+    name: str
+    state: LiveState
+    review: bool = False
+
+    @property
+    def needs_you(self) -> bool:
+        return self.review or bool(self.state.need)
+
+
+@dataclass(frozen=True)
+class CaseRow:
+    """A test question with its result in the latest run. Either may be missing: a new
+    question has no result, and a result outlives a question that was removed."""
+
+    case: TestCase | None
+    result: CaseResult | None
+
+
+def case_rows(cases: list[TestCase], run: TestRun | None) -> list[CaseRow]:
+    """The questions with their results: those that did not pass first, then as added."""
+    results = {} if run is None else {r.case_id: r for r in run.results}
+    rows = [CaseRow(c, results.pop(c.case_id, None)) for c in cases]
+    rows += [CaseRow(None, result) for result in results.values()]
+    return sorted(rows, key=lambda row: row.result is None or row.result.outcome == PASS)
+
+
+@dataclass(frozen=True)
+class Person:
+    """Someone with access: a stored role, an admin set outside the console, or both."""
+
+    user_id: str
+    configured: bool
+    record: MemberRecord | None = None
 
 
 class Form(dict):
@@ -475,6 +683,19 @@ _TOO_MANY_SHEETS = (
 _NOT_A_DRIVE_ID = "That is not an item from the Drive list. Choose from Google Drive again."
 
 
+def _asked(request: Request, ctx: Ctx, name: str) -> str:
+    """What a list was searched for, or its page. A form carries them along, so a page shown
+    again after a refusal is where the person was."""
+    return (request.query_params.get(name) or ctx.get(name)).strip()[:500]
+
+
+def _query_day(request: Request) -> date | None:
+    try:
+        return date.fromisoformat(request.query_params.get("day", ""))
+    except ValueError:
+        return None
+
+
 def _redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
 
@@ -492,7 +713,8 @@ def _page(template: str, status: int = 200, **values: Any) -> HTMLResponse:
 
 
 def _message(title: str, text: str, status: int, ctx: Ctx | None = None, back: str | None = None):
-    return _page("message.html", status, title=title, text=text, back=back, ctx=ctx)
+    tone = "error" if status >= 400 else "notice"
+    return _page("message.html", status, title=title, text=text, tone=tone, back=back, ctx=ctx)
 
 
 def _cookie_options(secure: bool) -> dict[str, Any]:
@@ -520,6 +742,7 @@ class WebUI:
         self.route("GET", base, self.tenant_home)
         self.route("GET", base + "/agents", self.agents)
         self.route("POST", base + "/agents", self.add_agent)
+        self.route("GET", base + "/new-agent", self.new_agent)
         self.route("GET", agent, self.agent)
         self.route("GET", agent + "/feedback", self.feedback)
         self.route("POST", agent + "/channels/{channel}/resume", self.resume_channel)
@@ -552,11 +775,13 @@ class WebUI:
         app.add_route(NOTION_CALLBACK_PATH, self.notion_callback, methods=["GET"])
         app.add_route(GOOGLE_CALLBACK_PATH, self.google_callback, methods=["GET"])
         self.route("POST", version + "/{action}", self.move_version)
-        self.route("GET", base + "/members", self.members)
+        self.route("GET", base + "/people", self.people)
+        self.route("GET", base + "/members", self.people)
         self.route("POST", base + "/members", self.add_member)
         self.route("POST", base + "/members/{user_id}/role", self.change_role)
         self.route("POST", base + "/members/{user_id}/remove", self.drop_member)
-        self.route("GET", base + "/audit", self.audit)
+        self.route("GET", base + "/activity", self.activity)
+        self.route("GET", base + "/audit", self.activity)
         self.route("GET", base + "/usage", self.usage)
         self.route("GET", base + "/usage.csv", self.usage_csv)
         self.route("POST", base + "/budgets", self.set_budget)
@@ -566,6 +791,7 @@ class WebUI:
         self.route("POST", base + "/switches/on", self.turn_on)
         self.route("GET", base + "/settings", self.settings)
         self.route("POST", base + "/settings/routing", self.set_routing)
+        self.route("POST", base + "/settings/channels", self.set_channel)
         self.route("POST", base + "/settings/approvals", self.set_approval_policy)
         self.route("POST", base + "/settings/notion/start", self.notion_connect_start)
         self.route("POST", base + "/settings/notion/disconnect", self.notion_disconnect)
@@ -575,7 +801,7 @@ class WebUI:
         self.route("POST", base + "/settings/webhook/reveal", self.webhook_reveal)
         self.route("POST", base + "/settings/webhook/confirm", self.webhook_confirm)
         self.route("POST", base + "/settings/webhook/clear", self.webhook_clear)
-        app.add_route("/static/console.js", self.console_js, methods=["GET"])
+        app.add_route("/static/{name}", self.asset, methods=["GET"])
         if self.deps.console is not None:
             # Public pages: the install runs before any tenant (or session) exists.
             app.add_route(INSTALL_PATH, self.install_page, methods=["GET"])
@@ -597,6 +823,11 @@ class WebUI:
             if isinstance(auth, Response):
                 return auth
             try:
+                # For this person another creator's agent does not exist, whatever the route.
+                # ``ControlPlane`` still decides what may be done.
+                agent_id = params.get("agent_id")
+                if agent_id is not None and not auth.principal.sees(agent_id):
+                    raise AgentNotFound(f"agent '{agent_id}' does not exist")
                 return await handler(request, auth, **params)
             except Exception as err:  # noqa: BLE001 - shown as a page; unknown ones say nothing
                 return await self.failure(request, auth, err)
@@ -750,6 +981,13 @@ class WebUI:
     def notice(self, request: Request) -> str | None:
         return NOTICES.get(request.query_params.get("done", ""))
 
+    def done(self, ctx: Ctx, path: str, notice: str) -> Response:
+        """Back to the page a form was sent from, at the same place in its list."""
+        page = ctx.get("page") if ctx.get("page") != "1" else ""
+        place = {"q": ctx.get("q"), "page": page, "month": ctx.get("month")}
+        query = {"done": notice} | {name: value for name, value in place.items() if value}
+        return _redirect(f"{self.base(ctx)}{path}?{urlencode(query)}")
+
     def refusal(self, request: Request) -> str | None:
         return REFUSED.get(request.query_params.get("refused", ""))
 
@@ -840,7 +1078,7 @@ class WebUI:
         if install is None:
             return _message("Not available", "Installing is not enabled on this console.", 404)
         config = install.config
-        if not config.allowed_teams:
+        if not config.allowed_teams and config.open is None:
             return _message(
                 "Install not enabled",
                 "Installing is not enabled on this console yet. "
@@ -923,24 +1161,73 @@ class WebUI:
     async def agents(self, request: Request, ctx: Ctx) -> Response:
         return await self.agents_page(request, ctx, notice=self.notice(request))
 
-    async def agents_page(
-        self,
-        request: Request,
-        ctx: Ctx,
-        status: int = 200,
-        error: str | None = None,
-        notice: str | None = None,
-    ) -> Response:
-        agents = await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)
-        await ctx.names.resolve(users=[a.created_by for a in agents])
+    async def agents_page(self, request: Request, ctx: Ctx, notice: str | None = None) -> Response:
+        """The agents this person may see: first those that need them, then by name."""
+        found = await ctx.plane.agent_summaries(ctx.tenant_id, ctx.principal)
+        health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
+        switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        budgets = await ctx.plane.budget_stops(ctx.tenant_id, ctx.principal)
+        paused = Counter(
+            p.pause.agent_id
+            for p in await ctx.plane.paused_channels(ctx.tenant_id, ctx.principal, count=False)
+        )
+        if _asked(request, ctx, "q"):
+            await ctx.names.resolve(users=[a.created_by for a in found])
+        shared = Counter(a.name for a in found)
+        rows = []
+        for agent in found:
+            row = health.get(agent.agent_id)
+            rows.append(
+                _agent_row(
+                    ctx,
+                    agent,
+                    # Two agents may share a name; those carry their ID too.
+                    agent.name if shared[agent.name] == 1 else f"{agent.name} ({agent.agent_id})",
+                    live_state(
+                        off=agent.agent_id in switches.stopped_by,
+                        broken=row is not None and row.status == UNAVAILABLE,
+                        budget=budgets.of(agent.agent_id),
+                        paused=paused[agent.agent_id],
+                    ),
+                )
+            )
+        rows.sort(key=lambda r: (not r.needs_you, search_key(r.name), r.agent.agent_id))
+        listing = Listing.of(
+            request,
+            ctx,
+            rows,
+            lambda r: (
+                f"{r.name} {r.agent.agent_id} {r.agent.description} "
+                f"{ctx.person(r.agent.created_by)}"
+            ),
+        )
+        await ctx.names.resolve(
+            users=[u for r in listing.rows for u in (r.agent.created_by, r.agent.open_by)]
+        )
         return _page(
             "agents.html",
+            ctx=ctx,
+            listing=listing,
+            need_total=sum(r.needs_you for r in listing.matches),
+            total=len(rows),
+            stopped=switches.all_agents.off,
+            budget_stop=budgets.everyone,
+            writes_off=switches.writes.off,
+            notice=notice,
+            base=self.base(ctx),
+        )
+
+    async def new_agent(self, request: Request, ctx: Ctx) -> Response:
+        return await self.new_agent_page(ctx)
+
+    async def new_agent_page(
+        self, ctx: Ctx, status: int = 200, error: str | None = None
+    ) -> Response:
+        return _page(
+            "new_agent.html",
             status,
             ctx=ctx,
-            agents=agents,
-            health=await ctx.plane.agent_health(ctx.tenant_id, ctx.principal),
             error=error,
-            notice=notice,
             new_id=ctx.get("agent_id"),
             new_text=ctx.get("definition") or SKELETON,
             base=self.base(ctx),
@@ -959,7 +1246,7 @@ class WebUI:
         except REFUSALS as err:
 
             async def again(status: int, message: str) -> Response:
-                return await self.agents_page(request, ctx, status, message)
+                return await self.new_agent_page(ctx, status, message)
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, record.agent_id, record.version, "created"))
@@ -985,28 +1272,71 @@ class WebUI:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
         owner = await self.owner_of(ctx, agent_id)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
+        budget_stops = await ctx.plane.budget_stops(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
         can_edit = self.can_edit(ctx, owner)
         paused = await self.paused_of(ctx, agent_id) if can_edit else []
-        await ctx.names.resolve(
-            users=[u for v in versions for u in (v.created_by, v.submitted_by, v.approved_by)],
-            channels=[v.pause.channel for v in paused],
+        live, change = live_version(versions), open_version(versions)
+        shown = live or change or versions[0]
+        definition = shown.agent()
+        audience = await ctx.plane.audience_view(
+            ctx.tenant_id, ctx.principal, agent_id, shown.version, count=False
         )
+        cases = await ctx.plane.test_cases(ctx.tenant_id, ctx.principal, agent_id, shown.version)
+        listing = Listing.of(request, ctx, versions, lambda v: f"version {v.version}")
+        await ctx.names.resolve(
+            users=[owner]
+            + [
+                u
+                for v in [*listing.rows, *([change] if change else [])]
+                for u in (v.created_by, v.submitted_by, v.approved_by)
+            ],
+            channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
+        )
+        content_full = can_edit and await ctx.plane.content_left_out(
+            ctx.tenant_id, ctx.principal, agent_id
+        )
+        row = health.get(agent_id)
+        broken = live is not None and row is not None and row.status == UNAVAILABLE
         return _page(
             "agent.html",
             status,
             ctx=ctx,
             agent_id=agent_id,
+            agent=definition,
+            owner=owner,
             budget=budgets.line_of(agent_id),
             stopped_by=switches.stopped_by.get(agent_id),
             writes_off=switches.writes.off,
-            versions=versions,
+            budget_stop=budget_stops.everyone,
+            content_full=content_full,
+            broken=broken,
+            state_now=live_state(
+                off=agent_id in switches.stopped_by,
+                broken=broken,
+                budget=budget_stops.of(agent_id),
+                paused=len(paused),
+            )
+            if live
+            else None,
+            held=_held(definition),
+            live=live,
+            change=change,
+            shown=shown,
+            audience=audience,
+            action_sections=action_sections(definition),
+            cases=cases,
+            listing=listing,
+            versions_open=bool(_asked(request, ctx, "page")),
             can_edit=can_edit,
             paused=paused,
             error=error,
             notice=notice,
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
+            shown_url=self.version_url(ctx, agent_id, shown.version),
+            change_url=self.version_url(ctx, agent_id, change.version) if change else "",
         )
 
     @staticmethod
@@ -1016,6 +1346,7 @@ class WebUI:
     async def feedback(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
         """The agent's feedback page: its creator and admins, never who asked or voted."""
         days = _feedback_days(request.query_params.get("days", ""))
+        await ctx.name_agents()
         view = await ctx.plane.agent_feedback(ctx.tenant_id, ctx.principal, agent_id, days)
         return _page(
             "feedback.html",
@@ -1099,7 +1430,8 @@ class WebUI:
         if not created and from_version not in (None, record.version):
             return await self.start_again_page(ctx, agent_id, from_version, record)
         done = "draft" if created else ALREADY_OPEN
-        return _redirect(self.version_url(ctx, agent_id, record.version, done))
+        part = f"#{ctx.get('part')}" if ctx.get("part") in PARTS else ""
+        return _redirect(self.version_url(ctx, agent_id, record.version, done) + part)
 
     async def start_again_page(
         self, ctx: Ctx, agent_id: str, from_version: int, current: AgentVersionRecord
@@ -1108,6 +1440,7 @@ class WebUI:
         if source is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {from_version}")
         await ctx.names.resolve(users=[current.created_by])
+        await ctx.name_agents()
         return _page(
             "start_again.html",
             ctx=ctx,
@@ -1229,7 +1562,10 @@ class WebUI:
                 and pick.chosen_by(ctx.user_id)
                 and pick.notion_id not in held
             ]
-        sections = action_sections(record.agent())
+        agent = record.agent()
+        # A grant that reads like another one, in this version or in the one it would replace.
+        twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
+        sections = action_sections(agent)
         ticked = None
         if actions is not None and record.status != DRAFT:
             # The page shows the version's own list; what was ticked is given back beside it.
@@ -1246,11 +1582,19 @@ class WebUI:
             record=record,
             audience=audience,
             review=review,
-            grant_rows=grant_rows(record.agent(), review, creator_access),
+            grant_rows=grant_rows(agent, review, creator_access, twins),
             unused_lists=unused_lists,
-            drive_grants=record.agent().grants.drive,
+            drive_grants=[(g, twins.get(drive_key(g))) for g in agent.grants.drive],
+            # Where new Docs may go, by the name it was granted under.
+            drive_folders={
+                g.id: (g, twins.get(drive_key(g)))
+                for g in agent.grants.drive
+                if g.kind in ("folder", "shared_drive")
+            },
             action_sections=sections,
             ticked=ticked,
+            agent=record.agent(),
+            owner=await self.owner_of(ctx, agent_id),
             page_base=record.base_sha256,
             newer=newer,
             newer_url=self.version_url(ctx, agent_id, newer.version) if newer else "",
@@ -1284,8 +1628,15 @@ class WebUI:
             notice=notice,
             reports=reports,
             grants_ok=None if reports is None else all(r.ok for r in reports),
-            cases=cases,
+            listing=Listing.of(
+                request,
+                ctx,
+                case_rows(cases, run),
+                lambda row: row.case.question if row.case else "",
+            ),
+            case_total=len(cases),
             run_review=run_review,
+            run_doubts=run_doubts(run_review),
             expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
             case_reason=CASE_REASON_TEXT,
@@ -1627,6 +1978,7 @@ class WebUI:
         draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         ticked = _list_actions(request, ctx)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
+        await ctx.name_agents()
         return _page(
             "pick.html",
             status,
@@ -1861,6 +2213,7 @@ class WebUI:
             listing, location = await self._drive_browse(ctx, folder)
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
+        await ctx.name_agents()
         return _page(
             "drive_pick.html",
             ctx=ctx,
@@ -1937,6 +2290,7 @@ class WebUI:
                 ctx,
                 back=back,
             )
+        await ctx.name_agents()
         return _page(
             "drive_tabs.html",
             ctx=ctx,
@@ -2033,6 +2387,7 @@ class WebUI:
             return self._drive_unavailable(ctx, err, back)
         if template is not None and (template.mime_type != MIME_DOC or template.trashed):
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
+        await ctx.name_agents()
         return _page(
             "drive_template.html",
             ctx=ctx,
@@ -2131,6 +2486,7 @@ class WebUI:
             listing, location = await self._drive_browse(ctx, folder)
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
+        await ctx.name_agents()
         return _page(
             "drive_section.html",
             ctx=ctx,
@@ -2191,6 +2547,7 @@ class WebUI:
             heading = headings[int(position)]
         if not heading:
             # No heading chosen yet: show the Doc's headings (one read) and a type-it field.
+            await ctx.name_agents()
             return _page(
                 "drive_section_heading.html",
                 ctx=ctx,
@@ -2278,60 +2635,202 @@ class WebUI:
             return _redirect(self.version_url(ctx, agent_id, version) + "?refused=version-changed")
         return _redirect(self.version_url(ctx, agent_id, version, done))
 
-    async def members(self, request: Request, ctx: Ctx) -> Response:
-        rows = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
-        await ctx.names.resolve(
-            users=[*ctx.config_admins, *(u for m in rows for u in (m.user_id, m.added_by))]
+    async def people(self, request: Request, ctx: Ctx) -> Response:
+        return await self.people_page(request, ctx, notice=self.notice(request))
+
+    async def people_page(
+        self,
+        request: Request,
+        ctx: Ctx,
+        status: int = 200,
+        error: str | None = None,
+        notice: str | None = None,
+    ) -> Response:
+        """Who has access, a page at a time, and people found in Slack to add.
+
+        A name search needs every person's name, so it looks all of them up; without one
+        only the people on the page are.
+        """
+        members = await ctx.plane.list_members(ctx.tenant_id, ctx.user_id)
+        stored = {m.user_id: m for m in members}
+        everyone = [Person(a, True, stored.pop(a, None)) for a in ctx.config_admins]
+        everyone += [Person(m.user_id, False, m) for m in stored.values()]
+        if _asked(request, ctx, "q"):
+            await ctx.names.resolve(users=[p.user_id for p in everyone])
+        listing = Listing.of(
+            request, ctx, everyone, lambda p: f"{ctx.person(p.user_id)} {p.user_id}"
         )
+        shown = [p.user_id for p in listing.rows]
+        await ctx.names.resolve(
+            users=[*shown, *(p.record.added_by for p in listing.rows if p.record)]
+        )
+        find, after = _asked(request, ctx, "find"), _asked(request, ctx, "after")
+        found = None
+        if find:
+            found = await ctx.plane.find_in_slack(
+                ctx.tenant_id,
+                ctx.principal,
+                "person",
+                find,
+                after or None,
+            )
         return _page(
-            "members.html",
+            "people.html",
+            status,
             ctx=ctx,
-            members=rows,
+            listing=listing,
+            find=find,
+            after=after,
+            found=found,
+            have_access={p.user_id for p in everyone},
             roles=ROLES,
-            notice=self.notice(request),
+            error=error,
+            notice=notice,
             base=self.base(ctx),
         )
 
+    async def person_refused(
+        self, request: Request, ctx: Ctx, err: Exception, message: str | None = None
+    ) -> Response:
+        """A refused change to a person, on the People page."""
+
+        async def again(status: int, text: str) -> Response:
+            return await self.people_page(request, ctx, status, text)
+
+        user_id = request.path_params.get("user_id")
+        if message is None and user_id and not isinstance(err, RoleForbidden):
+            await ctx.names.resolve(users=[user_id])
+            message = self.person_refusal(ctx, err, user_id)
+        return await self.failure(request, ctx, err, rerender=again, message=message)
+
+    @staticmethod
+    def person_refusal(ctx: Ctx, err: Exception, user_id: str) -> str | None:
+        """Why this person's access was not changed, by the refusal's type."""
+        who = ctx.person(user_id)
+        if isinstance(err, InvalidMember):
+            return "Enter a Slack member ID." if not user_id else "Choose Creator or Admin."
+        if user_id in ctx.config_admins:
+            return f"{who} is an admin set outside the console, so that can't be changed here."
+        if isinstance(err, MemberNotFound):
+            return f"{who} doesn't have access, so there is nothing to change."
+        if isinstance(err, Forbidden):
+            return "Someone has to be an admin. Make someone else an admin first."
+        return None
+
     async def add_member(self, request: Request, ctx: Ctx) -> Response:
-        await ctx.plane.invite_member(
-            ctx.tenant_id,
-            ctx.user_id,
-            ctx.get("user_id").strip(),
-            ctx.get("role"),
-            request_id=_form_request_id(ctx),
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-added")
+        """Give access to everyone ticked, in turn. A refusal stops there and says who was
+        added before it."""
+        chosen = [u for u in dict.fromkeys(u.strip() for u in ctx.getlist("user_id")) if u]
+        request_id = _form_request_id(ctx)
+        added: list[str] = []
+        try:
+            if not chosen:
+                raise InvalidMember("Choose someone to add first.")
+            for user_id in chosen:
+                await ctx.plane.invite_member(
+                    ctx.tenant_id,
+                    ctx.user_id,
+                    user_id,
+                    ctx.get("role"),
+                    # One event per person, and still one per form sent twice.
+                    request_id=request_id and _sha256(f"{request_id}\n{user_id}"),
+                )
+                added.append(user_id)
+        except REFUSALS as err:
+            await ctx.names.resolve(users=chosen)
+            text = _console_refusal(err)
+            if text is None and chosen:
+                text = self.person_refusal(ctx, err, user_id)
+            if text is None:
+                known = type(err) is MemberError
+                text = f"{ctx.person(user_id)} already has access." if known else str(err)
+            if added:
+                text = f"Added: {', '.join(map(ctx.person, added))}. Then this stopped it: {text}"
+            return await self.person_refused(request, ctx, err, text)
+        return _redirect(self.base(ctx) + "/people?done=member-added")
 
     async def change_role(self, request: Request, ctx: Ctx, user_id: str) -> Response:
-        await ctx.plane.change_role(
-            ctx.tenant_id, ctx.user_id, user_id, ctx.get("role"), request_id=_form_request_id(ctx)
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-role")
+        try:
+            await ctx.plane.change_role(
+                ctx.tenant_id,
+                ctx.user_id,
+                user_id,
+                ctx.get("role"),
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            message = None
+            if type(err) is MemberError:
+                await ctx.names.resolve(users=[user_id])
+                message = f"{ctx.person(user_id)} already has that role."
+            return await self.person_refused(request, ctx, err, message)
+        return self.done(ctx, "/people", "member-role")
 
     async def drop_member(self, request: Request, ctx: Ctx, user_id: str) -> Response:
-        await ctx.plane.drop_member(
-            ctx.tenant_id, ctx.user_id, user_id, request_id=_form_request_id(ctx)
-        )
-        return _redirect(self.base(ctx) + "/members?done=member-removed")
+        try:
+            await ctx.plane.drop_member(
+                ctx.tenant_id, ctx.user_id, user_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.person_refused(request, ctx, err)
+        return self.done(ctx, "/people", "member-removed")
 
-    async def audit(self, request: Request, ctx: Ctx) -> Response:
+    async def activity(self, request: Request, ctx: Ctx) -> Response:
+        """The audit log in plain words, newest first, for one agent or one UTC day if asked."""
         raw = request.query_params.get("before", "")
-        before = int(raw) if raw.isdigit() else None
+        before = int(raw) if raw.isascii() and raw.isdigit() and len(raw) < 19 else None
+        agent_id = request.query_params.get("agent", "")
+        if not AGENT_ID_PATTERN.fullmatch(agent_id):
+            agent_id = ""
+        day = _query_day(request)
+        start = None if day is None else datetime(day.year, day.month, day.day, tzinfo=UTC)
+        # One more than a page: whether there are earlier events. The last day there is
+        # has no next one.
         events = await ctx.plane.audit_log(
-            ctx.tenant_id, ctx.user_id, AUDIT_PAGE, before_seq=before
+            ctx.tenant_id,
+            ctx.user_id,
+            AUDIT_PAGE + 1,
+            None if start is None or day == date.max else start + timedelta(days=1),
+            before_seq=before,
+            agent_id=agent_id or None,
+            since=start,
         )
-        older = events[-1].seq if len(events) == AUDIT_PAGE else None
+        earlier = len(events) > AUDIT_PAGE
+        events = events[:AUDIT_PAGE]
+        await ctx.name_agents()
         await ctx.names.resolve(
-            users=[u for e in events for u in (e.requester_user_id, e.approver_user_id)]
+            users=[u for e in events for u in people_in(e)],
+            channels=[c for e in events for c in channels_in(e)],
         )
-        return _page("audit.html", ctx=ctx, events=events, older=older, base=self.base(ctx))
+        channels = ctx.names.channels
+        names = Namer(ctx.person, lambda c: f"#{channels[c]}" if c in channels else c, ctx.agent)
+        agents = {a.agent_id for a in await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)}
+        choices = sorted(agents | {ASSISTANT_ID} | ({agent_id} if agent_id else set()))
+        return _page(
+            "activity.html",
+            ctx=ctx,
+            days=[
+                (words, [(entry, describe(entry, names)) for entry in group])
+                for words, group in by_day(entries(events), ctx.now)
+            ],
+            agents=sorted(choices, key=lambda a: ctx.agent(a).casefold()),
+            agent_id=agent_id,
+            day="" if day is None else day.isoformat(),
+            filters=urlencode({k: v for k, v in (("agent", agent_id), ("day", day or "")) if v}),
+            earlier=events[-1].seq if earlier else None,
+            before=before,
+            base=self.base(ctx),
+        )
 
     async def usage(
         self, request: Request, ctx: Ctx, status: int = 200, error: str | None = None
     ) -> Response:
-        month = request.query_params.get("month") or None
+        month = _asked(request, ctx, "month") or None
         report = await ctx.plane.usage_report(ctx.tenant_id, ctx.principal, month)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
+        await ctx.name_agents()
+        # The agents that spent most come first; the download has them all.
+        lines = sorted(budgets.agents, key=lambda x: (-x.spend, x.agent_id))
         return _page(
             "usage.html",
             status,
@@ -2339,6 +2838,10 @@ class WebUI:
             error=error,
             report=report,
             budgets=budgets,
+            listing=Listing.of(
+                request, ctx, lines, lambda x: f"{ctx.agent(x.agent_id)} {x.agent_id}"
+            ),
+            rows_shown=LIST_PAGE,
             notice=self.notice(request),
             months=recent_months(ctx.now),
             no_team=NO_TEAM,
@@ -2358,7 +2861,7 @@ class WebUI:
             )
         except REFUSALS as err:
             return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
-        return _redirect(self.base(ctx) + "/usage?done=budget-set")
+        return self.done(ctx, "/usage", "budget-set")
 
     async def remove_budget(self, request: Request, ctx: Ctx) -> Response:
         agent_id = ctx.get("agent_id").strip() or None
@@ -2368,7 +2871,7 @@ class WebUI:
             )
         except REFUSALS as err:
             return await self.failure(request, ctx, err, rerender=self.usage_again(request, ctx))
-        return _redirect(self.base(ctx) + "/usage?done=budget-removed")
+        return self.done(ctx, "/usage", "budget-removed")
 
     def usage_again(self, request: Request, ctx: Ctx) -> Callable[[int, str], Awaitable[Response]]:
         """The Usage page again, for a refused budget form."""
@@ -2385,14 +2888,18 @@ class WebUI:
         if not ctx.is_admin:
             raise RoleForbidden(f"'{ctx.user_id}' may not do this in tenant '{ctx.tenant_id}'")
         view = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
-        lines = [view.all_agents, view.writes, *view.connectors, *view.agents]
+        await ctx.name_agents()
+        # What is off comes first.
+        agents = sorted(view.agents, key=lambda x: (not x.off, x.target))
+        listing = Listing.of(request, ctx, agents, lambda x: f"{ctx.agent(x.target)} {x.target}")
+        lines = [view.all_agents, view.writes, *view.connectors, *listing.rows]
         await ctx.names.resolve(users=[x.switch.turned_off_by for x in lines if x.off])
         return _page(
             "switches.html",
             status,
             ctx=ctx,
             view=view,
-            needs_confirm=CONFIRMED_SWITCHES,
+            listing=listing,
             error=error,
             notice=self.notice(request),
             base=self.base(ctx),
@@ -2405,7 +2912,8 @@ class WebUI:
         plane, which refuses them."""
         scope = ctx.get("scope")
         if ctx.is_admin and scope in CONFIRMED_SWITCHES and ctx.get("confirm") != "yes":
-            what = "every agent of the organisation" if scope == "all_agents" else "every write"
+            everyone = scope == "all_agents"
+            what = "every agent" if everyone else "every change to other systems"
             return await self.switches(
                 request, ctx, 422, f"Tick the box to confirm: this stops {what}."
             )
@@ -2416,7 +2924,7 @@ class WebUI:
             ctx.get("target").strip(),
             request_id=_form_request_id(ctx),
         )
-        return _redirect(self.base(ctx) + "/switches?done=switch-off")
+        return self.done(ctx, "/switches", "switch-off")
 
     async def turn_on(self, request: Request, ctx: Ctx) -> Response:
         await ctx.plane.turn_on(
@@ -2426,7 +2934,7 @@ class WebUI:
             ctx.get("target").strip(),
             request_id=_form_request_id(ctx),
         )
-        return _redirect(self.base(ctx) + "/switches?done=switch-on")
+        return self.done(ctx, "/switches", "switch-on")
 
     # --- tenant settings --------------------------------------------------------
 
@@ -2444,12 +2952,45 @@ class WebUI:
     ) -> Response:
         """The admin settings page. ``webhook_token`` is shown once, after a reveal."""
         view = await ctx.plane.tenant_settings(ctx.tenant_id, ctx.principal)
+        switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         await ctx.names.resolve(users=[view.notion_connected_by])
+        await ctx.name_agents()
+        # Every agent with a problem is listed, and only the first of the others.
+        failing, unchecked, working = [], [], []
+        for agent in view.published:
+            row = view.health.get(agent.agent_id)
+            if row is None:
+                unchecked.append(agent)
+            else:
+                (failing if row.status == UNAVAILABLE else working).append(agent)
+        others = unchecked + working
+        slack = {c.id: c.name for c in view.slack_channels or []}
+        fixed = sorted(view.channels.items(), key=lambda x: (slack.get(x[0], x[0]), x[0]))
+        listing = Listing.of(
+            request, ctx, fixed, lambda x: f"{slack.get(x[0], '')} {x[0]} {ctx.agent(x[1])}"
+        )
         return _page(
             "settings.html",
             status,
             ctx=ctx,
             view=view,
+            switches=switches,
+            budget=budgets.tenant,
+            limit=budgets.limit,
+            health_agents=failing + others[:LIST_PAGE],
+            failing=len(failing),
+            never_checked=len(unchecked),
+            listing=listing,
+            slack=slack,
+            # A channel can be chosen while Slack can't be read if it has an agent now.
+            choices=sorted(
+                (slack | {c: slack.get(c, c) for c in view.channels}).items(),
+                key=lambda x: (x[1], x[0]),
+            ),
+            channel=_asked(request, ctx, "channel"),
+            unlisted=max(0, len(others) - LIST_PAGE),
+            open_section=_open_section(request, ctx),
             picker_enabled=self.deps.picker is not None,
             google_signin_enabled=self.deps.google_signin is not None,
             webhook_token=webhook_token,
@@ -2458,39 +2999,62 @@ class WebUI:
             base=self.base(ctx),
         )
 
+    def settings_again(self, request: Request, ctx: Ctx) -> Callable[[int, str], Awaitable]:
+        """The Settings page again, for a refused form."""
+
+        async def again(status: int, message: str) -> Response:
+            return await self.settings_page(request, ctx, status, message)
+
+        return again
+
     async def set_routing(self, request: Request, ctx: Ctx) -> Response:
-        """The routing form: a select per mapped channel, one row to add a mapping."""
+        """Who answers first."""
         try:
-            channels = {
-                name[len("route_") :]: value
-                for name, value in ctx.form.items()
-                if name.startswith("route_") and value
-            }
-            new_channel = ctx.get("new_channel").strip()
-            if new_channel:
-                new_agent = ctx.get("new_agent").strip()
-                if not new_agent:
-                    raise ConfigError("pick an agent for the channel you are adding")
-                if new_channel in channels:
-                    raise ConfigError(
-                        f"channel '{new_channel}' is already mapped; change it in the table"
-                    )
-                channels[new_channel] = new_agent
-            await ctx.plane.set_tenant_routing(
+            await ctx.plane.set_default_agent(
                 ctx.tenant_id,
                 ctx.user_id,
                 ctx.get("default_agent").strip() or None,
-                channels,
                 request_id=_form_request_id(ctx),
                 acknowledge_automatic=ctx.get("checked_reach") == "yes",
             )
         except REFUSALS as err:
-
-            async def again(status: int, message: str) -> Response:
-                return await self.settings_page(request, ctx, status, message)
-
-            return await self.failure(request, ctx, err, rerender=again)
+            return await self.failure(request, ctx, err, rerender=self.settings_again(request, ctx))
         return _redirect(self.base(ctx) + "/settings?done=routing-saved")
+
+    async def set_channel(self, request: Request, ctx: Ctx) -> Response:
+        """One channel's fixed agent, or the end of it. A form is one channel, so it stays
+        small however many there are."""
+        channel, agent_id = ctx.get("channel").strip(), ctx.get("agent_id").strip()
+        try:
+            await ctx.plane.set_channel_agent(
+                ctx.tenant_id,
+                ctx.user_id,
+                channel,
+                None if ctx.get("remove") == "yes" else agent_id,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            message = None
+            if isinstance(err, ConfigError):
+                message = await self.channel_refusal(ctx, channel, agent_id)
+            return await self.failure(
+                request, ctx, err, rerender=self.settings_again(request, ctx), message=message
+            )
+        return self.done(ctx, "/settings", "channel-saved")
+
+    @staticmethod
+    async def channel_refusal(ctx: Ctx, channel: str, agent_id: str) -> str | None:
+        if not CHANNEL_ID.fullmatch(channel) or not agent_id:
+            return "Choose a channel and its agent."
+        await ctx.name_agents()
+        if agent_id not in ctx.agent_names:
+            return f"{agent_id} isn't published, so it can't answer in a channel yet."
+        await ctx.names.resolve(channels=[channel])
+        name = ctx.names.channels.get(channel)
+        return (
+            f"{ctx.agent(agent_id)} can't be used in {f'#{name}' if name else channel}. "
+            "Add the channel to who can use that agent first."
+        )
 
     async def set_approval_policy(self, request: Request, ctx: Ctx) -> Response:
         """One low-risk action's approval switch; the control plane checks the role."""
@@ -2733,10 +3297,15 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.base(ctx) + "/settings?done=webhook-cleared")
 
-    async def console_js(self, request: Request) -> Response:
-        """The one script the pages use (the Copy button). Served from our own origin,
-        which the Content-Security-Policy allows; the pages carry no inline script."""
-        return Response(CONSOLE_JS, media_type="application/javascript; charset=utf-8")
+    async def asset(self, request: Request) -> Response:
+        """The pages' styles and script. Kept by browsers only under the address of these exact
+        files: during a release another version's address may reach this process."""
+        found = ASSETS.get(request.path_params["name"])
+        if found is None:
+            return _message("Not found", "There is no such page.", 404)
+        mine = request.query_params.get("v") == ASSET_VERSION
+        kept = "public, max-age=31536000, immutable" if mine else "no-store"
+        return Response(found[0], media_type=found[1], headers={"Cache-Control": kept})
 
     async def usage_csv(self, request: Request, ctx: Ctx) -> Response:
         """The page's aggregates as a download. It only reads, so it is a GET."""
@@ -2753,26 +3322,6 @@ NOTION_DOWN = "Couldn't reach Notion just now; nothing was changed. Try again."
 
 # The Copy button on the settings page: copy the named element's text, or select it
 # when the clipboard is not available (plain http on a non-loopback host).
-CONSOLE_JS = """\
-document.addEventListener("click", function (event) {
-  var button = event.target.closest("[data-copy]");
-  if (!button) { return; }
-  var source = document.getElementById(button.getAttribute("data-copy"));
-  if (!source) { return; }
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(source.textContent).then(function () {
-      button.textContent = "Copied";
-    });
-  } else {
-    var range = document.createRange();
-    range.selectNodeContents(source);
-    var selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-});
-"""
-
 _TITLES = {
     403: "Not allowed",
     404: "Not found",
@@ -2791,6 +3340,10 @@ def _console_refusal(err: Exception) -> str | None:
     """
     if isinstance(err, RoleForbidden):
         return "You don't have permission to do this. Ask an admin."
+    if isinstance(err, InvalidBudget):
+        return "Enter an amount in dollars, above zero, such as 50 or 12.50."
+    if isinstance(err, BudgetNotFound):
+        return "There is no limit to remove."
     if isinstance(err, AccessChanged):
         return "What this agent can reach changed since you opened this page. Look again."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
@@ -2835,7 +3388,70 @@ def _form_request_id(ctx: Ctx) -> str | None:
     token = ctx.get("request_id").strip()
     if not (token.isalnum() and 16 <= len(token) <= 64):
         return None
-    return hashlib.sha256(f"{ctx.user_id}\n{token}".encode()).hexdigest()
+    return _sha256(f"{ctx.user_id}\n{token}")
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _agent_row(ctx: Ctx, agent: AgentSummary, name: str, live: LiveState) -> AgentRow:
+    """``live`` is the state of its published version, if it has one."""
+    waiting = agent.open_status == PENDING
+    if agent.live_version is None:
+        words = "Waiting for an admin" if waiting else "Not on yet"
+        if waiting and ctx.is_admin:
+            words = "Waiting for approval"
+        live = LiveState(words, "warn" if waiting else "")
+    return AgentRow(agent, name, live, review=waiting and ctx.is_admin)
+
+
+def _held(agent) -> list[tuple[str, str, str]]:
+    """What an agent can read, as its page lists it: name, source, and the ID of one whose
+    line would read like another's."""
+    grants = agent.grants
+    rows = [
+        *((g.name, "Notion list", g.id) for g in grants.notion_databases),
+        *((g.name, "Notion", g.id) for g in grants.notion_pages),
+        *((g.name, "Google Drive", g.id) for g in grants.drive),
+    ]
+    lines = Counter((read_as(name), source) for name, source, _ in rows)
+    return [(n, s, i if lines[read_as(n), s] > 1 else "") for n, s, i in rows]
+
+
+def run_doubts(review) -> list[str]:
+    """What the approver should know of the test run beside the publish button; empty when
+    every question passed on what would be published."""
+    run = review.run
+    if run is None:
+        return ["There is no test run yet."]
+    if run.status == RUNNING:
+        doubts = ["The test run is still going."]
+    elif run.status == FAILED:
+        doubts = ["The last test run did not finish."]
+    else:
+        counts = [
+            (run.count("fail"), "failed"),
+            (run.count("error"), "did not finish"),
+            (run.count("not_run"), "not run"),
+        ]
+        said = [f"{n} {words}" for n, words in counts if n]
+        doubts = [f"Test questions: {', '.join(said)}."] if said else []
+    if review.stale:
+        doubts.append(
+            "The draft or its test cases changed after its last test run; "
+            "the results above are older than what runs now."
+        )
+    return doubts
+
+
+def _open_section(request: Request, ctx: Ctx) -> str | None:
+    """The folded part of Settings to show open: the one the form just sent belongs to, or
+    the one whose list is being read."""
+    if any(_asked(request, ctx, name) for name in ("channel", "q", "page")):
+        return "routing"
+    came_from = request.url.path.split("/settings")[-1] + request.query_params.get("done", "")
+    return next((x for x in ("routing", "approval", "webhook") if x in came_from), None)
 
 
 def _offers_latest(err: Exception) -> bool:

@@ -69,7 +69,9 @@ from agentos.slack_install import (
     INSTALL_PATH,
     HttpSlackOAuth,
     Installer,
+    blocked_teams_from_settings,
     install_from_settings,
+    open_installs_from_settings,
 )
 from agentos.slack_signin import (
     CALLBACK_PATH,
@@ -88,10 +90,7 @@ DEFAULT_PORT = 8100
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 ACTOR_VARIABLE = "AGENTOS_CONTROL_ACTOR"
 MAX_AUDIT_LIMIT = 200
-CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
-    "frame-ancestors 'none'"
-)
+CONTENT_SECURITY_POLICY = "default-src 'self'; form-action 'self'; frame-ancestors 'none'"
 _SLACK_USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 
 
@@ -379,7 +378,8 @@ def create_app(
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
-        response.headers["Cache-Control"] = "no-store"
+        # A route that serves something public and unchanging says so itself.
+        response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     def refusal_handler(status: int):
@@ -989,6 +989,8 @@ def build_process_app(
     as the operator named in the environment.
     """
     try:
+        blocked_teams_from_settings(settings)
+        open_installs_from_settings(settings)  # on without its limits: no console
         sign_in = sign_in_from_settings(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err

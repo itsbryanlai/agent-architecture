@@ -35,10 +35,18 @@ class ActionHint:
 
 
 def action_sections(agent: AgentVersion) -> list[ActionSection]:
-    """Every selectable action by service, ticked from the version's effective actions."""
+    """Every selectable action by service, ticked from the version's effective actions. An
+    action another one replaced is listed only for a version that has it (D-62)."""
     chosen = effective_actions(agent)
     return [
-        ActionSection(service, [ActionRow(s.name, s.label, s.name in chosen) for s in specs])
+        ActionSection(
+            service,
+            [
+                ActionRow(s.name, s.label, s.name in chosen)
+                for s in specs
+                if s.name in chosen or not s.replaced_by
+            ],
+        )
         for service, specs in selectable_actions().items()
     ]
 
@@ -65,7 +73,7 @@ def action_hints(agent: AgentVersion) -> list[ActionHint]:
     hints: list[ActionHint] = []
     for service, specs in selectable_actions().items():
         hints += [
-            ActionHint(s.name, f"{s.label} needs {s.needs_text} granted below.")
+            ActionHint(s.name, f"{s.label} needs {s.needs_text} and has none yet.")
             for s in specs
             if s.name in chosen and s.needs and s.needs not in held
         ]

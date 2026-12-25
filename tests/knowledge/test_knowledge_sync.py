@@ -449,6 +449,9 @@ class RecordingConnection:
         self.statements.append(sql)
         return self
 
+    async def fetchone(self):
+        return None  # the workspace has no content limit
+
     def transaction(self):
         return _Passthrough(None)
 

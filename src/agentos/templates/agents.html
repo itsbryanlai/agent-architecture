@@ -1,33 +1,37 @@
 {% extends "base.html" %}
-{% from "macros.html" import person %}
+{% set section, look = "agents", "mid" %}
+{% from "macros.html" import pager, person, search_field, state, why_all_stopped %}
 {% block title %}Agents{% endblock %}
 {% block body %}
-<h1>Agents</h1>
-{% if agents %}
-<table>
-  <tr><th>Agent</th><th>Created by</th><th>Created</th></tr>
-  {% for a in agents %}
-  {% set row = health.get(a.agent_id) %}
-  <tr>
-    <td><a href="{{ base }}/agents/{{ a.agent_id | urlencode }}">{{ a.agent_id }}</a>{% if row and row.status == "unavailable" %} <span class="status">unavailable</span>{% endif %}</td>
-    <td>{{ person(a.created_by, ctx.names) }}</td>
-    <td>{{ a.created_at | stamp }}</td>
-  </tr>
-  {% endfor %}
-</table>
-{% else %}
-<p class="muted">No agents yet.</p>
+<div class="head line"><h1>Agents</h1><a class="btn{% if not listing.rows or not listing.rows[0].needs_you %} primary{% endif %}" href="{{ base }}/new-agent">New agent</a></div>
+{% if stopped %}<p class="warn">All agents are turned off, so none is answering.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>
+{% elif writes_off %}<p class="warn">Changes to other systems are turned off. Agents still answer.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>{% endif %}
+{% if budget_stop and not stopped %}<p class="error">{{ why_all_stopped(budget_stop) }} No agent is answering.{% if ctx.is_admin %} <a href="{{ base }}/usage">See {{ "this month's use" if budget_stop.startswith("platform") else "the budget" }}</a>{% endif %}</p>{% endif %}
+{% if total > page_size or listing.query %}{{ search_field(base ~ "/agents", "Search agents", listing) }}{% endif %}
+{% macro row(r) %}
+{% set a = r.agent %}
+{% set url = base ~ "/agents/" ~ (a.agent_id | urlencode) %}
+<li data-agent="{{ a.agent_id }}"><div class="line">
+  <div class="grow"><a class="go" href="{{ url }}">{{ r.name | reveal }}</a>
+    {% if a.description %}<p class="small muted">{{ a.description | truncate(160, True) | reveal }}</p>{% endif %}
+    <p class="small muted">{% if a.created_by == "import:yaml" %}Set up outside the console{% else %}Looked after by {{ person(a.created_by, ctx.names) }}{% endif %}{% if a.changed_at or a.published_at %}, last change {{ (a.changed_at or a.published_at) | day }}{% endif %}</p></div>
+  <div class="end">{{ state(r.state.words, r.state.tone) }}{% if r.review and a.live_version %}{{ state("Waiting for approval", "warn") }}{% endif %}</div></div>
+  {% if r.state.need %}<div class="line need"><p class="grow small">{{ r.state.need }}</p>
+    <a class="btn" href="{{ url }}">See what to do<span class="sr">: {{ r.name | reveal }}</span></a></div>{% endif %}
+  {% if r.review %}<div class="line need"><p class="grow small">A change is waiting for you to check it.{% if r.state.answering %} The version that is on stays until then.{% endif %}{% if a.open_by %} Sent by {{ person(a.open_by, ctx.names) }}.{% endif %}</p>
+    <a class="btn" href="{{ url }}/versions/{{ a.open_version }}">Review<span class="sr">: {{ r.name | reveal }}</span></a></div>{% endif %}</li>
+{% endmacro %}
+{% set need = listing.rows | selectattr("needs_you") | list %}
+{% set rest = listing.rows | rejectattr("needs_you") | list %}
+{% if need %}
+<h2 class="sech">Needs you ({{ need_total }})</h2>
+<ul class="list">{% for r in need %}{{ row(r) }}{% endfor %}</ul>
 {% endif %}
-
-<h2>New agent</h2>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
-<form method="post" action="{{ base }}/agents">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <label for="agent_id">Agent ID</label>
-  <input type="text" id="agent_id" name="agent_id" value="{{ new_id }}" required>
-  <label for="definition">Definition (YAML)</label>
-  <textarea id="definition" name="definition" spellcheck="false">{{ new_text }}</textarea>
-  <p><button type="submit">Create draft</button></p>
-</form>
+{% if rest %}
+{% if need_total %}<h2 class="sech">Everything else ({{ listing.total - need_total }})</h2>{% endif %}
+<ul class="list">{% for r in rest %}{{ row(r) }}{% endfor %}</ul>
+{% elif not need %}
+<p class="muted">{% if listing.query %}No agent by that name.{% else %}No agents yet.{% endif %}</p>
+{% endif %}
+{{ pager(base ~ "/agents", listing) }}
 {% endblock %}

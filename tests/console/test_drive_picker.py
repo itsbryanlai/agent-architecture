@@ -108,7 +108,7 @@ async def test_the_picker_lists_the_account_items_and_adds_a_grant_in_one_click(
     async with using(c):
         pick = (await c.get(VERSION + "/drive/pick")).text
         assert "Team folder" in pick and "Guide" in pick and "Team drive" in pick
-        assert "shared_drive" in pick
+        assert re.search(r"Team drive<[^>]*>Shared drive<", pick)
         resp = await post(
             c,
             VERSION + "/drive/pick/choose",
@@ -178,7 +178,7 @@ async def test_removing_a_drive_grant():
         )
         assert resp.status_code == 303
         page = (await c.get(VERSION)).text
-        assert "no Google Drive grants" in page
+        assert "Nothing from Google Drive." in page
     record = await h.agents.get_version(TENANT, "it-helper", 1)
     assert record.agent().grants.drive == []
 

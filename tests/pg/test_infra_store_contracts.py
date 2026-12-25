@@ -3,6 +3,7 @@ run against the in-memory twin and the Postgres store."""
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from datetime import UTC, date, datetime, timedelta
 
@@ -10,7 +11,13 @@ import pytest
 
 from agentos import ids
 from agentos.content_store import InMemoryContentStore, PostgresContentStore, StoredStep
-from agentos.knowledge.store import InMemoryKnowledgeStore, PageSync, PostgresKnowledgeStore
+from agentos.knowledge.notion_text import CHUNK_CHARS
+from agentos.knowledge.store import (
+    InMemoryKnowledgeStore,
+    PageSync,
+    PostgresKnowledgeStore,
+    StorageFull,
+)
 from agentos.stores import (
     InMemoryExternalWriteStore,
     InMemoryHistoryStore,
@@ -22,6 +29,7 @@ from agentos.stores import (
     PostgresIdempotencyStore,
     PostgresTaskLinkStore,
     PostgresToolOutputStore,
+    tenant_transaction,
 )
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
@@ -233,6 +241,90 @@ async def test_reindexing_a_page_replaces_its_chunks_and_details(
     }
 
 
+async def test_a_title_finds_only_pages_in_the_granted_scopes_of_its_tenant(
+    knowledge, tenant: str, other_tenant: str
+):
+    """Fails if a title finds a page outside the given scopes or of another tenant, or misses
+    one whose letters differ only in case."""
+    chunks = await seeded_fruit(knowledge, tenant, other_tenant)
+    await knowledge.replace_page(tenant, "s2", "p9", "Fruit", "https://n/p9", "h9", chunks[:1])
+    await knowledge.replace_page(
+        other_tenant, "s1", "p8", "Fruit", "https://n/p8", "h8", chunks[:1]
+    )
+
+    assert await knowledge.pages_titled(tenant, ["s1"], "fruit") == ["p1"]
+    assert sorted(await knowledge.pages_titled(tenant, ["s1", "s2"], "Fruit")) == ["p1", "p9"]
+    assert await knowledge.pages_titled(tenant, [], "Fruit") == []
+
+
+@pytest.mark.parametrize(
+    ("limit", "stored"),
+    [(5, 1), (None, 0)],
+    ids=["room for one more", "a spending cap and no content limit"],
+)
+async def test_content_past_a_workspaces_limit_is_refused_whole(
+    knowledge, store_pool, tenant: str, other_tenant: str, limit, stored
+):
+    """Fails if two pages stored at once pass the limit together, a capped workspace with no
+    limit stores more than it has, a refusal changes the page, or a page can no longer be
+    replaced by one of its size."""
+    chunks = [("one", unit_vector(0)), ("two", unit_vector(1)), ("three", unit_vector(2))]
+
+    async def store(page: str, count: int, of: str = tenant):
+        await knowledge.replace_page(of, "s", page, "T", "u", f"h{count}", chunks[:count])
+
+    await store("held", 2)
+    if store_pool is None:
+        knowledge.limits[tenant] = limit
+    else:
+        async with tenant_transaction(store_pool, tenant) as conn:
+            await conn.execute(
+                "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd,"
+                " platform_max_chunks) VALUES (%s, %s, 20, %s)",
+                (tenant, f"T-{tenant}", limit),
+            )
+    await store("theirs", 3, of=other_tenant)
+
+    both = await asyncio.gather(store("a", 1), store("b", 1), return_exceptions=True)
+    assert sum(r is None for r in both) == stored
+    assert sum(isinstance(r, StorageFull) for r in both) == 2 - stored
+    for refused in (store("held", 3), knowledge.check_room(tenant, "s", "held", 3)):
+        with pytest.raises(StorageFull):
+            await refused
+    assert (await knowledge.page_hashes(tenant, "s"))["held"] == "h2"
+    await store("held", 2)
+    await store("held", 1)
+    assert (await knowledge.page_hashes(tenant, "s"))["held"] == "h1"
+
+
+async def test_a_page_with_no_chunks_counts_toward_a_workspaces_limit(
+    knowledge, store_pool, tenant: str
+):
+    """Fails if pages with no text are stored past the content limit, one already stored can
+    no longer be replaced, or a title of any length is kept."""
+    if store_pool is None:
+        knowledge.limits[tenant] = 1
+    else:
+        async with tenant_transaction(store_pool, tenant) as conn:
+            await conn.execute(
+                "INSERT INTO tenants (tenant_id, slack_team_id, platform_max_chunks)"
+                " VALUES (%s, %s, 1)",
+                (tenant, f"T-{tenant}"),
+            )
+
+    async def store(page: str):
+        await knowledge.replace_page(tenant, "s", page, "T" * 100_000, "u", "h", [])
+
+    await store("first")
+    with pytest.raises(StorageFull):
+        await store("second")
+    await store("first")
+
+    assert await knowledge.page_hashes(tenant, "s") == {"first": "h"}
+    title, _ = (await knowledge.page_meta(tenant, ["s"], ["first"]))["first"]
+    assert title == "T" * CHUNK_CHARS
+
+
 async def test_deleting_pages_and_scopes_leaves_the_other_tenants_alone(
     knowledge, tenant: str, other_tenant: str
 ):
@@ -342,6 +434,38 @@ async def test_external_writes_lease_busy_takeover_and_first_result_wins(
     done = await external_writes.claim(tenant, "k", 60)
     assert (done.status, done.result_ref) == ("done", "ref-1")
     assert await external_writes.result(tenant, "k") == "ref-1"
+
+
+@pytest.mark.parametrize(
+    ("steps", "may_be_sent"),
+    [
+        ((), False),
+        (("claim",), True),
+        (("claim", "release"), False),
+        (("claim", "mark", "release"), True),
+        (("claim", "mark", "refused"), False),
+        (("claim", "mark", "complete"), True),
+    ],
+    ids=["no attempt", "a live lease", "ended unsent", "sent, no result", "refused", "done"],
+)
+async def test_external_writes_tell_whether_an_attempt_may_have_sent(
+    external_writes, tenant: str, other_tenant: str, steps, may_be_sent
+):
+    """Fails if a write that was sent, or may be being sent, reads as never sent, one that ended
+    unsent reads as sent, or another tenant's write is counted."""
+    token = ""
+    for step in steps:
+        if step == "claim":
+            token = (await external_writes.claim(tenant, "k", 60)).token
+        elif step == "mark":
+            assert await external_writes.mark_issued(tenant, "k", token, 60)
+        elif step == "complete":
+            assert await external_writes.complete(tenant, "k", token, "ref") == "ref"
+        else:
+            await external_writes.release(tenant, "k", token, unsent=step == "refused")
+
+    assert await external_writes.may_be_sent(tenant, "k") is may_be_sent
+    assert await external_writes.may_be_sent(other_tenant, "k") is False
 
 
 async def test_external_writes_ignore_a_token_whose_lease_was_taken_over(

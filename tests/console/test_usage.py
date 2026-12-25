@@ -57,7 +57,7 @@ from agentos.usage import (
     load_prices,
     month_bounds,
 )
-from tests.conftest import ALICE, ROOT_A, TENANT, a_tree, agents_dict, make_fake_notion
+from tests.conftest import ALICE, ROOT_A, TENANT, a_tree, agents_dict, make_fake_notion, text_block
 from tests.helpers.agents import helper_block
 from tests.helpers.budgets import NOV
 from tests.helpers.console_harness import OTHER, OWNER, ROOT, ConsoleHarness, using
@@ -582,6 +582,35 @@ async def test_indexing_records_embedding_tokens_against_the_tenant_with_no_agen
     assert row.usage_key.startswith(f"{TENANT}:")
 
 
+async def test_a_page_that_fails_part_way_records_what_its_finished_batches_cost():
+    """Fails if embeddings the endpoint billed before a later batch failed are not counted, or
+    the failure is hidden."""
+    calls = 0
+
+    async def create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ConnectionError("made up")
+        data = [SimpleNamespace(index=i, embedding=[0.0, 1.0]) for i in range(len(kwargs["input"]))]
+        return SimpleNamespace(data=data, usage=SimpleNamespace(prompt_tokens=11))
+
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    store, recorder = recorder_with()
+    acts = index_activities(
+        recorder, OpenAICompatibleEmbedder("k", "http://x.invalid", "bge", 2, client=client)
+    )
+    acts.registry.get(TENANT).notion_api.set_blocks(
+        ROOT_A, [text_block("paragraph", f"{n} " + "word " * 230) for n in range(30)]
+    )
+
+    with pytest.raises(ConnectionError):
+        await ActivityEnvironment().run(acts.sync_page, TENANT, SCOPE, ROOT_A)
+
+    assert [(e.kind, e.model, e.input_tokens) for e in store.events] == [("embedding", "bge", 22)]
+    assert acts.store.pages == {}
+
+
 async def test_an_unchanged_page_embeds_nothing_and_records_nothing():
     store, recorder = recorder_with()
     acts = index_activities(recorder, FakeEmbedder())
@@ -893,8 +922,8 @@ async def test_the_api_returns_the_same_aggregates_as_the_page_for_an_admin(h):
     page = await api_get(h, ROOT, f"{UI}/usage?month=2026-11")
     total_row = re.search(r"<tr><td>2026-11</td>(.*?)</tr>", page.text, re.DOTALL).group(1)
     cells = re.findall(r"<td>(.*?)</td>", total_row, re.DOTALL)
-    assert cells[0] == str(body["total"]["calls"])
-    assert body["total"]["cost_usd"] in cells[-1].replace("$", "")
+    assert cells[1] == str(body["total"]["calls"])
+    assert body["total"]["cost_usd"] in cells[0].replace("$", "")
 
 
 async def test_the_api_narrows_a_creator_to_their_agents(h):
@@ -932,8 +961,8 @@ async def test_the_usage_page_shows_totals_tables_and_the_unpriced_note(h):
     assert response.status_code == 200
     rows = re.findall(r"<tr><td>(.*?)</td>(.*?)</tr>", response.text, re.DOTALL)
     by_name = {name: re.findall(r"<td>(.*?)</td>", rest, re.DOTALL) for name, rest in rows}
-    assert by_name["mine"][1] == "2"  # two calls: one priced, one with no price
-    assert by_name["theirs"][1] == "1"
+    assert by_name["mine (IT)"][1] == "2"  # two calls: one priced, one with no price
+    assert by_name["theirs (=HR)"][1] == "1"
     assert "1 call with no price" in " ".join(response.text.split())
     assert "No team" not in response.text
     assert '<option value="2026-11" selected>' in response.text
@@ -954,9 +983,10 @@ async def test_a_user_with_no_role_gets_no_usage_page(h):
     assert response.status_code == 403
 
 
-async def test_the_usage_link_is_in_the_navigation_for_admins_and_creators(h):
-    for user in (ROOT, OWNER):
-        response = await api_get(h, user, f"{UI}/agents")
+async def test_usage_is_linked_from_an_admins_settings_and_a_creators_menu(h):
+    """Fails if an admin or a creator has no link that leads to Usage."""
+    for user, page in ((ROOT, "settings"), (OWNER, "agents")):
+        response = await api_get(h, user, f"{UI}/{page}")
         assert f'href="{UI}/usage"' in response.text
 
 

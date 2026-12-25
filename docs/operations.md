@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -369,6 +369,102 @@ stored only as ciphertext in `tenant_credentials` (migration `032`), under
 the tenant's payload key with the tenant ID as associated data; the audit row
 holds IDs only.
 
+## Open installs
+
+Off unless `AGENTOS_OPEN_INSTALLS=1` in the console's environment; off, the allowlist above
+alone decides. On, a new workspace that is not on the allowlist can install too, with no step
+more for the person who installs. The console refuses to start with it on unless all three
+limits are set (there is no default), and refuses any value but `1`, `0` or unset:
+
+```bash
+export AGENTOS_OPEN_INSTALLS=1
+export AGENTOS_OPEN_INSTALL_CAP_USD=<dollars>      # what each new workspace may spend in a month
+export AGENTOS_OPEN_INSTALLS_PER_DAY=<number>      # new workspaces a day (UTC), all together
+export AGENTOS_OPEN_INSTALL_MAX_CHUNKS=<number>    # pieces of content each may have stored (see below)
+```
+
+On the host they are project shared variables of the same names, and a change needs a redeploy
+of the console.
+
+- **The most it can cost** in a month is about the number a day x the days so far x the
+  spending limit, plus the overspend bound of a budget for each workspace. The most it can
+  store is the number a day x the days so far x the pieces, at about 15 KB a piece. Anyone can
+  make a Slack workspace for free, so choose the numbers by those two products.
+- **The spending limit** is stored on the tenant (`tenants.platform_cap_usd`, migration `051`)
+  when the workspace first installs. Agents, test runs and indexing stop at it, whatever
+  budget the workspace's own admin sets or removes; the lower of the two stops first, and
+  a call with no known price stops it too.
+- **The content limit** is stored beside it (`tenants.platform_max_chunks`). It bounds indexing
+  even where the embedding model costs nothing. Each stored page or file is one piece, and each
+  chunk (passage) of its text one more, so one with no text counts too. A page or file that
+  would take the workspace past it is left out whole, before it is embedded, and the version
+  page, the agent page and Settings say so. What is stored keeps answering, and can still be
+  deleted or replaced by something that takes no more pieces. Every nightly run tries again
+  what was left out. A workspace with a spending limit and no content limit can store no more
+  than it has.
+- The app's database role can change neither limit. The worker and the gateway need no
+  setting. Allowlisted and existing workspaces have no limits.
+- **The day's number** counts new workspaces that got a spending limit, not allowlisted ones.
+  Over it the page says to try again tomorrow and nothing is stored.
+- **A reinstall** never counts towards the day, and keeps the limits and the month's spend. A
+  workspace already stored with no spending limit and not on the allowlist is refused, as with
+  open installs off: it is never let back without a limit.
+
+What the limits do not stop: turns running at the same moment can pass the spending limit by a
+little. One person with many free workspaces can use up a day's number; the blocked list and
+the number are the answer. The embedding of a search is not checked on its own, because it
+follows a model call that was.
+
+**Change one workspace's limits**, as the database owner. A change is audited as `budget_set`
+and works within a minute, with no restart. When you give a workspace its first spending limit,
+set a content limit too, or it can store nothing more:
+
+```bash
+export AGENTOS_OWNER_DATABASE_URL=postgresql://<owner>:<password>@localhost:55432/agentos
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef show
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef cap 50
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef chunks 40000
+```
+
+On the host, inside the worker service, which has the owner's URL:
+
+```bash
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef show
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef cap 50
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef chunks 40000
+```
+
+**Stop a workspace that is misusing the app.** Block it first, or its admin can undo the
+second step by installing again. `python -m agentos.switches ... off --everything` is not
+enough: the workspace's own admin can turn the switches back on.
+
+1. Add its Slack team ID to the console's blocked list and restart the console. A blocked
+   workspace can neither install nor reinstall, on the allowlist or not, open or not:
+
+   ```bash
+   export AGENTOS_INSTALL_BLOCKED_TEAMS=T0123ABCDEF,T0456GHIJKL
+   ```
+
+   On the host, change the project shared variable `AGENTOS_INSTALL_BLOCKED_TEAMS` (dashboard:
+   Project Settings → Shared Variables) and redeploy the console. Until the redeploy is live,
+   the old list decides.
+
+2. Disable its tenant as the database owner. Every process stops serving it within about 15
+   seconds, its pending work ends, and its data stays. This is audited as `tenant_settings`:
+
+   ```bash
+   uv run python -m agentos.tenant_ops --tenant t-t0123abcdef disable
+   ```
+
+   On the host:
+
+   ```bash
+   railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef disable
+   ```
+
+To let it back in, take it off the list, restart (on the host, redeploy) the console, and run the
+same command with `enable`. If it removed the app from Slack meanwhile, it has to install again.
+
 ## Uninstall and reinstall
 
 When a workspace removes the app, Slack sends `app_uninstalled` (and
@@ -723,7 +819,8 @@ holds only text, lines and tables: a missing heading refuses with "I can't find 
 heading '<name>' in <doc>; ask the creator to update the agent", a duplicated one with
 "The heading '<name>' appears more than once in <doc>; ask the creator to update the
 agent", an image with "I can only replace a section made of text, lines and tables;
-'<doc>' has an image or other content under '<heading>' that I can't edit", and a divider-
+'<doc>' has an image under '<heading>' that I can't edit. Ask the Doc's owner to move that out
+of the section." (a chip, page break, equation or footnote is named the same way), and a divider-
 or table-like line with "'<doc>' has a line that reads like a divider or table row under
 '<heading>'". The version page shows
 the heading. The card previews the Doc (name and link), the section's heading, the
@@ -756,6 +853,33 @@ approval, or the heading was renamed, removed or duplicated, the replace is
 refused with nothing written. The replacement lands as the workspace's Drive
 account. There is no follow-up watch on a replace. The Drive connector switch and
 the writes switch stop it while off.
+
+**Drive writes (suggest edits anywhere in a Doc, D-62).** An agent whose creator chose
+"Suggest edits in a Google Doc" is offered `suggest_doc_edit` for every Google Doc it can
+read: a granted file, a Doc under a granted folder or shared drive, and the Doc of a granted
+section; never a template. It is a new action, so no published agent has it until its
+creator ticks it and an approver publishes the version, which shows as widening access. The
+older `suggest_edit` below keeps its one-section meaning and is listed only for a version
+that already has it. The requester always approves; there is no setting to turn that off.
+Share the Doc **as Commenter**; a Doc the account can only view is answered with the role to
+ask for, before any card.
+
+The model names the Doc (link, ID or exact title) and gives 1 to 10 edits, each the exact
+text to find and the text to have in its place: at most 2,000 characters each and 5,000
+together. It is offered `read_doc` with it, which returns the live text around some words, at
+most 8,000 characters at a time. Only the words that change are suggested, in paragraphs,
+lists and table cells, with the formatting around them; headers, footers and footnotes are
+out of reach. An edit is refused in plain words, before any card, when its text is not in the
+Doc or is there more than once, holds an image, chip, equation or footnote mark, runs over
+the edge of a table cell, meets another edit or a pending suggestion, or changes nothing. A
+suggestion pending elsewhere in the Doc does not matter. A Doc with several tabs is refused.
+
+The card links the Doc and shows each change before and after with a few words around it;
+Edit offers each new text. The write is one `batchUpdate` with `writeMode: SUGGEST`, locked to
+the revision the card was drawn from, and the agent's access is checked again just before it.
+If anything in the Doc changed after the card, nothing is written and the thread says so.
+After a lost response the platform looks for these very edits, pending or already accepted,
+and never suggests them twice.
 
 **Drive writes (suggest an edit, D-54).** An agent whose creator chose the action
 "Suggest an edit to a section of a Doc" and that holds a granted section is offered
@@ -1005,6 +1129,8 @@ for the UTC calendar month, on the console's **Usage** page or through the API
 budget means no limit. What a budget stops, the warning levels, the overspend bound and the
 stop for spend that cannot be measured are in [architecture.md §8](architecture.md#8-safety).
 
+- A workspace may also have a limit from the platform that its admin cannot change (see
+  [Open installs](#open-installs)); a budget above it has no effect, and the page says so.
 - Each change is an audit event (`budget_set`). Creators see the budgets of the agents they
   created, read-only.
 - A stopped scope with unpriced rows needs the price added to `config/prices.yaml`, the worker
@@ -1435,7 +1561,7 @@ that documents it.
    `config/agents.yaml` ships in the image for these imports; afterwards the
    database is the source of truth.
 
-   A host command that writes an audit event (`switches`, `tenant_keys`,
+   A host command that writes an audit event (`switches`, `tenant_keys`, `tenant_ops`,
    `notion_webhook`, `retention set`, `usage reprice`) prints a `request id` when it
    runs. If the connection drops before you see the result, run the same command with
    `--request-id <that id>`: the change is recorded once.
@@ -1497,6 +1623,8 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_LLM_PROVIDER`, `AGENTOS_MODEL` | worker | `qwen`, `qwen3.7-plus`: the hosted chat model. The worker refuses to start when the model has no entry in `config/prices.yaml` (shipped prices: `qwen3.7-plus`, `bge-m3`) |
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | console | secrets; sign-in needs both, plus `AGENTOS_CONSOLE_URL` |
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
+| `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
+| `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |
@@ -1854,7 +1982,7 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `GET .../versions/{v}/review` | what the version changes about access, for its editor or an admin: `changes`, `widens`, `reach`, `access_sha256`, `published`, and for an admin the live grants |
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
-| `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own) |
+| `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own); `platform` (admins) only when the workspace has a platform limit |
 | `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/notion, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
 | `PUT`, `DELETE /tenants/{t}/budget`; `PUT`, `DELETE /tenants/{t}/agents/{a}/budget` | set or raise (`{amount}` in dollars, at most two decimals) or remove the organisation or an agent budget; admins only |
 | `GET /tenants/{t}/usage?month=YYYY-MM` | usage and cost by agent, team and model for a UTC month (default the current one); a creator sees only their agents |
@@ -1991,7 +2119,7 @@ app role).
 
 Every write asks the requester to approve before it runs, unless an admin turned
 approval off for that low-risk action (D-43). The manifest's `low_risk` flag marks
-which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit`;
+which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit`, which always asks);
 loading refuses the flag on any create, append or replace. The policy is one row per tenant and
 action in `approval_policies` (migration 040): `requester_approval` (the default,
 also for an action with no row) or `none`. An admin changes it in the **Approvals**
@@ -2032,7 +2160,9 @@ approval, and what was approved is what runs.
 On approval the comment posts first, then the DM, each exactly once (the comment through the
 reference-marker-and-lease path, the DM through the Slack post path with its metadata marker and
 history lookup in the DM channel). A DM that fails after the comment is reported in the thread
-("Commented on '<item>', but I couldn't DM the assignee."); the comment is never retried. Both
+("Commented on '<item>', but I couldn't DM the assignee." when Slack refused it or nothing was
+sent; "..., but I couldn't confirm whether the DM was sent." when an answer was lost or
+unreadable); the comment is never retried. Both
 effects pass the agent-effect gate: an agent turned off, unavailable, a paused channel or a lost
 audience before the write cancels both, as for other writes. A nudge that ran restarts the stale
 clock from the nudge, so a later stale period can offer again. One offer per stale period; a
@@ -2129,8 +2259,7 @@ refusal's counts, not the API's `confirm_audience` JSON wording. The JSON API ke
 machine-readable message.
 
 An `audience` block that omits `dm` closes direct messages to nobody. The version page
-and the diff say so plainly — "Direct messages: nobody (add `dm: everyone` to keep them
-open)" — and the publish confirmation lists it under what changes.
+and the diff say so plainly — "Nobody can use it by direct message" — and the page lists it under what changes.
 
 **In the Slack app** (api.slack.com/apps, the app the gateway uses):
 
@@ -2198,8 +2327,9 @@ rest. Run `uv run python scripts/migrate.py` for migration `020` on an existing 
 the organisation's setup on one page. Every change is audited and picked up by every
 process on its next directory refresh, with no restart.
 
-- **Default agent and channel routing.** Choose the default agent among the published
-  agents, and map channels — picked from the channels the app is in — to agents. The same
+- **Default agent and channel routing** (**Who answers first**). Choose the default agent
+  among the published agents, and fix channels — picked from the channels the app is in —
+  to agents, one channel at a time; the other channels stay as they are. The same
   rules as the tenant file apply: the default and every mapped agent need a published
   version, and a mapped channel must be in its agent's audience. Audited as
   `tenant_settings`. The default may also be "Pass questions to the right agent
@@ -2214,10 +2344,10 @@ process on its next directory refresh, with no restart.
   `policy_change`; see [Approval policy](#approval-policy-low-risk-actions).
 - **Agent health.** Each published agent's status (available / unavailable), the reason
   and when the worker last checked it, read from `agent_health`; an agent no check has
-  recorded shows "never checked". Read-only: fix the grant in Notion or the agent's
+  recorded shows "Not checked yet". Read-only: fix the grant in Notion or the agent's
   definition, and the next check marks it available again (see
   [What stops start-up](#what-stops-start-up-and-what-only-disables-an-agent)). The
-  agents list badges an unavailable agent.
+  agents list says "Not working" beside an unavailable agent that is on.
 - **Connect Notion.** With the public integration configured (the same
   `NOTION_OAUTH_CLIENT_ID` / `NOTION_OAUTH_CLIENT_SECRET` as the picker), a Notion
   workspace admin signs in and authorizes the integration for the workspace. The callback
@@ -2292,7 +2422,8 @@ declined what was asked ("I have no information" is not a refusal, and neither i
 reply that declines but still gives it). That call is made only for a "refuses" case
 ending in a plain reply, counts in the run's spend and cap, and if it fails the case is
 an error. A platform stop is an error, not a refusal: a case whose turn ended at the
-agent's monthly budget comes back `stopped_by_budget`, one the admin switched off
+agent's monthly budget comes back `stopped_by_budget`, by the platform's limit
+on the workspace `stopped_by_platform`, one the admin switched off
 `agent_off`, and one whose access needs fixing `agent_unavailable`, so a "refuses" case
 never passes on a reply the agent never chose. The run's row always closes: an uninstall
 mid-run or a failure that ends the run closes it as failed. The run's question and

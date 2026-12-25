@@ -294,7 +294,8 @@ class TaskSpec:
     # The kind of task: "create_item", "add_comment", "append_row", "create_doc",
     # "replace_section" or "nudge" — what the workflow routes on and the editable fields
     # are keyed by. A Drive comment is an "add_comment" task too; a Drive sheet append is
-    # an "append_row" task; a Drive section replace is a "replace_section" task.
+    # an "append_row" task; a Drive section replace is a "replace_section" task; suggested
+    # edits anywhere in a Doc are a "suggest_doc_edit" task.
     tool_name: str
     # Empty on a task made now: the payload is a revision of ``task_drafts`` (``draft_ref``,
     # ``revision``). A task recorded before that carries its frozen payload here.
@@ -381,7 +382,16 @@ EDITABLE_FIELDS = {
     # A section replace edits only the new text; the heading, the before text and the read
     # revision are the draft's, fixed (an edit keeps the same read revision).
     "replace_section": {"text": SECTION_TEXT_MAX},
+    # The editable fields are the new text of each suggested change, named by the stored
+    # draft (``doc_edit_fields``). The empty map marks suggest_doc_edit a write kind.
+    "suggest_doc_edit": {},
 }
+
+# Suggested edits anywhere in a Doc (D-62): how many one card holds, the longest text to find
+# or to put in its place, and all of them together, so the card can always show every change.
+DOC_EDITS_MAX = 10
+DOC_EDIT_TEXT_MAX = 2000
+DOC_EDITS_TOTAL_MAX = 5000
 
 # One cell of an appended row: the raw character cap, and the room its escaped value has
 # on the approval card (a Slack section field holds 2000 characters).
@@ -403,6 +413,19 @@ def blank_limits(blanks: list[str]) -> dict[str, int]:
     value per template blank. A blank named ``title`` shares the title's input: the form
     edits the Doc's name, and that blank keeps its draft value."""
     return {**{blank: BLANK_VALUE_MAX for blank in blanks}, "title": DOC_TITLE_MAX}
+
+
+def doc_edit_fields(edits: list[dict]) -> dict[str, str]:
+    """The editable fields of a suggested-edits draft: each change's new text, by its number."""
+    return {f"New text {n}": edit["replace"] for n, edit in enumerate(edits, 1)}
+
+
+def with_doc_edit_fields(edits: list[dict], fields: dict[str, str]) -> list[dict]:
+    """The draft's edits with the new texts a person saved in the form."""
+    names = doc_edit_fields(edits)
+    return [
+        {**edit, "replace": fields.get(name, edit["replace"])} for name, edit in zip(names, edits)
+    ]
 
 
 # Room on the card for the escaped value, after the bold label above it.
@@ -430,6 +453,9 @@ def _field_problem(tool_name: str, name: str, value: str) -> tuple[str, str] | N
             limit, room = DOC_TITLE_MAX, _CARD_ROOM["title"]
         else:
             limit, room = BLANK_VALUE_MAX, _ROW_CELL_ROOM
+    elif tool_name == "suggest_doc_edit":
+        # Named by the draft; the card spreads a long text over blocks, so any text has room.
+        limit, room = DOC_EDIT_TEXT_MAX, 5 * DOC_EDIT_TEXT_MAX
     else:
         limit = EDITABLE_FIELDS[tool_name][name]
         room = _NUDGE_COMMENT_ROOM if tool_name == "nudge" else _CARD_ROOM[name]

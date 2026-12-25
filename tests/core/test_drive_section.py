@@ -161,8 +161,8 @@ async def test_an_approved_replace_writes_the_section_and_the_card_previews_befo
     assert card["channel"] == f"D-{ALICE}"
     text = json.dumps(card["blocks"], ensure_ascii=False)
     assert f"wants to replace the section *{SECTION_HEADING}* in *<{DOC_LINK}|VPN guide>*" in text
-    assert "*Before*" in text and "The VPN is down." in text
-    assert "*New text*" in text and NEW_TEXT in text
+    assert "Before\\n" in text and "The VPN is down." in text
+    assert "New text\\n" in text and NEW_TEXT in text
     actions = next(b for b in card["blocks"] if b["type"] == "actions")
     value = json.loads(actions["elements"][0]["value"])
     handle = h.client.get_workflow_handle(value["task_id"])
@@ -409,14 +409,58 @@ async def test_the_card_shows_the_whole_before_text_spread_over_blocks(dharness)
     [card] = await eventually(lambda: cards(h))
 
     texts = [b["text"]["text"] for b in card["blocks"] if b["type"] == "section" and "text" in b]
-    new_idx = next(i for i, t in enumerate(texts) if t.startswith("*New text*"))
+    new_idx = next(i for i, t in enumerate(texts) if t.startswith("New text\n"))
     before_blocks = texts[1:new_idx]  # texts[0] is the card's head
     assert len(before_blocks) >= 2
     assert all(len(t) <= 3000 for t in before_blocks)
-    assert before_blocks[0].startswith("*Before*\n")
-    joined = before_blocks[0][len("*Before*\n") :] + "".join(before_blocks[1:])
+    assert before_blocks[0].startswith("Before\n")
+    joined = before_blocks[0][len("Before\n") :] + "".join(before_blocks[1:])
     assert long_text.strip() in joined
     assert joined.endswith("Restart the router.")
+
+
+async def test_the_card_shows_the_before_and_new_text_exactly_as_typed(dharness):
+    """Fails if the card shows either section text as Slack formatting, an emoji or an
+    escaped entity, so the requester approves something other than what is written."""
+    h = dharness
+    await grant_section(h)
+    typed_before = ":100: *x* <b> &lt;"
+    typed_new = "~y~ `z` :100: <!channel> &amp;"
+    h.google.docs[DRIVE_SECTION]["paragraphs"][1]["text"] = typed_before + "\n"
+    await start_replace_task(h, typed_new)
+    [card] = await eventually(lambda: cards(h))
+
+    texts = [b["text"] for b in card["blocks"] if b["type"] == "section"][1:]
+    assert texts == [
+        {
+            "type": "plain_text",
+            "text": f"Before\n{typed_before}\nSteps\nRestart the router.",
+            "emoji": False,
+        },
+        {"type": "plain_text", "text": f"New text\n{typed_new}", "emoji": False},
+    ]
+
+
+def test_a_section_card_of_hidden_characters_stays_within_slacks_limits():
+    """Fails if marking hidden characters, which makes the text many times longer, pushes a
+    section card past Slack's 50 blocks or 3000 characters, or drops part of either text."""
+    tag = "\U000e0041"  # nine characters once marked
+    shown = {
+        "heading": SECTION_HEADING,
+        "before": tag * 5000,  # the most a section may hold
+        "text": tag * 2000,  # the most a draft may hold
+        "item_title": "VPN guide",
+        "item_url": DOC_LINK,
+    }
+    spec = TaskSpec(ctx(), "replace_section", {}, NONCE, tool="replace_section")
+
+    blocks = approval_card_blocks(spec, "task-1", "IT helper", "", payload=shown)
+
+    texts = [b["text"]["text"] for b in blocks if b["type"] == "section"][1:]
+    assert len(blocks) <= 50
+    assert all(len(t) <= 3000 for t in texts)
+    marked = "[U+E0041]"
+    assert "".join(texts) == f"Before\n{marked * 5000}New text\n{marked * 2000}"
 
 
 def test_the_card_shows_each_horizontal_line_as_a_row_and_each_table_as_a_grid():
@@ -434,8 +478,8 @@ def test_the_card_shows_each_horizontal_line_as_a_row_and_each_table_as_a_grid()
     blocks = approval_card_blocks(spec, "task-1", "IT helper", "", payload=shown)
 
     texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
-    assert "*Before*\nIntro.\n———\n│ Item │ Qty │\n│ Pens │ 2 │" in texts
-    assert "*New text*\nNew intro.\n———\n│ Item │ Qty │\n│ Pens │ 5 │" in texts
+    assert "Before\nIntro.\n———\n│ Item │ Qty │\n│ Pens │ 2 │" in texts
+    assert "New text\nNew intro.\n———\n│ Item │ Qty │\n│ Pens │ 5 │" in texts
 
 
 def add_shaped_section(google) -> None:
@@ -723,7 +767,7 @@ async def test_a_suggest_edit_call_drafts_a_suggestion_card_and_tells_the_model_
         f"wants to suggest an edit to the section *{SECTION_HEADING}* in *<{DOC_LINK}|VPN guide>*"
         in text
     )
-    assert "*Before*" in text and "The VPN is down." in text and NEW_TEXT in text
+    assert "Before\\n" in text and "The VPN is down." in text and NEW_TEXT in text
     assert "Nothing is suggested until you click Submit." in text
     told_model = json.dumps(h.llm.calls[1]["messages"])
     assert "Drafted a suggested edit and sent" in told_model

@@ -255,16 +255,20 @@ class SetupChat:
     async def offered(self, tenant_id: str, member_id: str, installing: bool = False) -> bool:
         """Whether this person can begin a setup by conversation now. Where not, the console
         leads to the ordinary pages. ``installing``: the person is an admin by an install that
-        was just made, which their role may not show yet."""
-        if installing:
-            try:
-                await self._limits.check(tenant_id, member_id, has_agent=False)
-            except SetupRefused:
-                return False
-            return True
+        was just made, which their role may not show yet. Not where it cannot be told."""
         try:
+            if installing:
+                await self._limits.check(tenant_id, member_id, has_agent=False)
+                return True
             return await self._why_paused(tenant_id, member_id, has_agent=False) is None
-        except RoleForbidden:
+        except (RoleForbidden, SetupRefused):
+            return False
+        except Exception as err:  # noqa: BLE001 - no page fails for want of this answer
+            log.warning(
+                "cannot tell whether setup is offered tenant=%s error=%s",
+                tenant_id,
+                type(err).__name__,
+            )
             return False
 
     async def begun(self, tenant_id: str, member_id: str, agent_id: str) -> bool:

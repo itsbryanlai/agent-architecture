@@ -364,17 +364,28 @@ def read_login_cookie(value: str | None) -> tuple[str, str] | None:
 _CONSOLE_PAGE = re.compile(r"/ui(?:/[A-Za-z0-9_~%-][A-Za-z0-9._~%-]*)+")
 
 
+def _console_page(page: str) -> bool:
+    """A page of this console that a browser or a proxy cannot read as another one."""
+    low = page.lower()
+    return (
+        _CONSOLE_PAGE.fullmatch(page) is not None
+        and "%2f" not in low
+        and "%5c" not in low
+        and not any(part in (".", "..") for part in low.replace("%2e", ".").split("/"))
+    )
+
+
 def return_cookie_value(state: str, page: str) -> str | None:
     """Remembers the page a sign-in came from, for that sign-in only; None for an address that
     is not a page of the console."""
-    return f"{state}.{quote(page, safe='')}" if _CONSOLE_PAGE.fullmatch(page) else None
+    return f"{state}.{quote(page, safe='')}" if _console_page(page) else None
 
 
 def read_return_cookie(value: str | None, state: str, tenant_id: str) -> str | None:
     """The page to go back to, when this sign-in came from it and it is this tenant's."""
     begun, _, page = (value or "").partition(".")
     page = unquote(page)
-    if begun != state or not _CONSOLE_PAGE.fullmatch(page):
+    if begun != state or not _console_page(page):
         return None
     return page if page.startswith(f"/ui/{quote(tenant_id, safe='')}/") else None
 

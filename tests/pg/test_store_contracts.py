@@ -415,6 +415,25 @@ def picks(store_pool):
     return twin(store_pool, InMemoryGrantPickStore, PostgresGrantPickStore)
 
 
+async def test_a_pick_set_aside_stays_until_it_is_chosen_again(
+    picks, tenant: str, other_tenant: str
+):
+    """Fails if setting a pick aside deletes it or reaches another one, or choosing it again does
+    not end it."""
+    one, two = "1" * 32, "2" * 32
+    chosen = [PickedObject(one, "database"), PickedObject(two, "database")]
+    await picks.record(tenant, "aa", chosen, "U1", NOW)
+    await picks.record(other_tenant, "aa", chosen, "U1", NOW)
+
+    await picks.set_aside(tenant, "aa", {one})
+    aside = {i: p.set_aside for i, p in (await picks.for_agent(tenant, "aa")).items()}
+    other = (await picks.for_agent(other_tenant, "aa"))[one].set_aside
+    await picks.record(tenant, "aa", chosen[:1], "U1", NOW + timedelta(days=1))
+
+    assert aside == {one: True, two: False} and other is False
+    assert (await picks.for_agent(tenant, "aa"))[one].set_aside is False
+
+
 async def test_a_pick_is_kept_per_agent_by_normalised_id_and_choosing_again_refreshes_it(
     picks, tenant: str, other_tenant: str
 ):

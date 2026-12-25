@@ -4,6 +4,11 @@
 -- limit reads setup_spend. Nothing is backfilled. Run as the owner role, after 049. Safe to
 -- run more than once.
 
+-- A chosen Notion list that was taken out of a draft since: nobody is asked about it again
+-- until it is chosen again. The default lets the previous release keep writing.
+ALTER TABLE grant_picks
+  ADD COLUMN IF NOT EXISTS set_aside boolean NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS setup_conversations (
   tenant_id   text        NOT NULL,
   agent_id    text        NOT NULL,

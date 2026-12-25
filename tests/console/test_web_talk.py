@@ -505,9 +505,8 @@ async def test_not_now_is_told_to_the_assistant_and_does_nothing_else(t, monkeyp
     assert len(t.started) == 2
 
 
-async def test_a_chosen_list_that_is_not_added_yet_says_so_until_it_is(t, monkeypatch):
-    """Fails if a list with open questions is recorded as chosen like one the agent uses, or the
-    person cannot answer them and come back when the assistant does not go on."""
+async def choose_an_unclear_list(t, monkeypatch) -> None:
+    """A draft, and a card of the conversation to choose a list whose columns are not clear."""
     monkeypatch.setenv(NOTION_ENV, "made-up")
     people = {"Ana": {"id": "a", "type": "people"}, "Bo": {"id": "b", "type": "people"}}
     texts = {"Agent request ID": {"id": "r", "type": "rich_text"}}
@@ -519,22 +518,55 @@ async def test_a_chosen_list_that_is_not_added_yet_says_so_until_it_is(t, monkey
     t.console.notion.set_schema(LIST, title | status | people | texts)
     await draft(t)
     await said_and_answered(t, OWNER, uses("offer_picker", what="list"), says("Here."))
+
+
+async def choose_and_answer(c) -> tuple[str, httpx.Response]:
+    """Choose the list on the card, then answer what it asks: the page between, and the end."""
+    back = await through_notion(c, (await c.get(TALK)).text)
+    choose = f"{AGENT}/versions/1/pick/choose"
+    await submit(c, back.headers["location"], choose, pick_1="yes")
+    page = (await c.get(TALK)).text
+    link = html.unescape(re.search(r'<a href="([^"]*)">Answer that here</a>', page)[1])
+    answers = {"role_requested_by": "=Ana", "role_assignee": "=Bo"}
+    return page, await submit(c, link, f"{AGENT}/versions/1/pick/list", **answers)
+
+
+async def test_a_chosen_list_that_is_not_added_yet_says_so_until_it_is(t, monkeypatch):
+    """Fails if a list with open questions is recorded as chosen like one the agent uses, the
+    person cannot answer them and come back when the assistant does not go on, or the
+    conversation still says it is to be set up once it is added."""
+    await choose_an_unclear_list(t, monkeypatch)
     c = await t.console.signed_in(OWNER)
     async with using(c):
-        back = await through_notion(c, (await c.get(TALK)).text)
-        choose = f"{AGENT}/versions/1/pick/choose"
-        await submit(c, back.headers["location"], choose, pick_1="yes")
-        page = (await c.get(TALK)).text
-        assert "To set up next: Requests" in log_in(page)
-        link = html.unescape(re.search(r'<a href="([^"]*)">Answer that here</a>', page)[1])
-        step = f"{AGENT}/versions/1/pick/list"
-        answers = {"role_requested_by": "=Ana", "role_assignee": "=Bo"}
-        done = await submit(c, link, step, **answers)
+        page, done = await choose_and_answer(c)
         after = (await c.get(TALK)).text
 
+    assert "To set up next: Requests" in log_in(page)
     assert done.headers["location"] == f"{TALK}#end"
     assert await reached(t, "list") == ["Requests"]
     assert "not added yet" not in after
+    assert "To set up next" not in log_in(after) and "Chosen: Requests" in log_in(after)
+
+
+async def test_a_list_that_was_taken_out_is_not_asked_about_until_it_is_chosen_again(
+    t, monkeypatch
+):
+    """Fails if a list the person added and then removed is shown as not added yet, or one they
+    choose again is not."""
+    await choose_an_unclear_list(t, monkeypatch)
+    c = await t.console.signed_in(OWNER)
+    async with using(c):
+        await choose_and_answer(c)
+        remove = f"{AGENT}/versions/1/notion/remove"
+        await post(c, remove, await csrf_token(c), grant_id=LIST)
+        removed = (await c.get(TALK)).text
+        picked = [PickedObject(LIST, "database")]
+        await t.console.plane.record_grant_picks(TENANT, OWNER, "it-helper", 1, picked)
+        again = (await c.get(TALK)).text
+
+    assert await reached(t, "list") == []
+    assert "not added yet" not in removed and "To set up next" not in log_in(removed)
+    assert "not added yet" in again
 
 
 async def test_a_card_is_not_closed_by_a_step_it_was_not_for(t, monkeypatch):
@@ -725,11 +757,18 @@ async def test_the_first_admin_lands_on_the_welcome_page_until_there_is_an_agent
     assert landed == [f"{UI}/welcome", f"{UI}/agents"]
 
 
-@pytest.mark.parametrize("why", ["turned off", "paused"])
-async def test_without_setup_to_offer_the_console_leads_to_the_ordinary_pages(t, why):
-    """Fails if a person is led to a conversation that cannot begin."""
+@pytest.mark.parametrize("why", ["turned off", "paused", "cannot be told"])
+async def test_without_setup_to_offer_the_console_leads_to_the_ordinary_pages(t, monkeypatch, why):
+    """Fails if a person is led to a conversation that cannot begin, or cannot sign in or list
+    the agents because the limits cannot be read."""
     if why == "turned off":
         await talk_harness(t.keys, t.console, Decimal(0))
+    elif why == "cannot be told":
+
+        async def unreadable(*args, **kwargs):
+            raise RuntimeError("the database is away")
+
+        monkeypatch.setattr(t.console.usage, "month_totals", unreadable)
     else:
         now = datetime(2026, 11, 14, 11, 0, tzinfo=UTC)
         await t.console.usage.record(usage_row("spent", SETUP_ID, cost="5", at=now))

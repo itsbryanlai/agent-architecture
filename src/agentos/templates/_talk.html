@@ -19,8 +19,9 @@
 {% macro card(line) %}
 {% set c = line.card %}
 {% if line.outcome %}
-{% set items = line.outcome["items"] %}
-{% set later = line.outcome["waiting"] | default([]) %}
+{% set items = line.outcome["items"] | list %}
+{% set later = [] %}
+{% for i in line.outcome["waiting"] | default([]) %}{% set _ = (later if i.id | notion_id in not_added else items).append(i) %}{% endfor %}
 <p class="did">{% if line.outcome.choice == "declined" %}Not now
 {%- elif later %}{% if items %}Chosen: {{ names_of(items) }}. {% endif %}To set up next: {{ names_of(later) }}
 {%- elif c.kind == "turn_on" %}{{ items[0].name if items else "Done" }}

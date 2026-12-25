@@ -633,8 +633,10 @@ class TalkPages:
             line.card and line.card["kind"] in ("picker", "create_list") and not line.outcome
             for line in talk.lines
         )
-        to_set_up = (
-            await ctx.plane.lists_to_set_up(ctx.tenant_id, ctx.principal, record) if picker else []
+        not_added = (
+            await ctx.plane.lists_to_set_up(ctx.tenant_id, ctx.principal, record, draft_only=False)
+            if picker
+            else []
         )
         agent_url = self.url(ctx.tenant_id, agent_id).removesuffix("/talk")
         return {
@@ -655,7 +657,8 @@ class TalkPages:
             "audience": audience.effective,
             "reading": reading,
             "changed": changed,
-            "to_set_up": to_set_up,
+            "not_added": not_added,
+            "to_set_up": not_added if record.status == DRAFT else [],
             "keeps_sign_in": asks_notion
             and picker is not None
             and await ctx.plane.creator_consent(ctx.tenant_id, ctx.principal),

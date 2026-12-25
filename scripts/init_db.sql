@@ -1372,6 +1372,9 @@ ALTER TABLE grant_picks
   ADD COLUMN IF NOT EXISTS earlier_pickers text[] NOT NULL DEFAULT '{}';
 
 -- Setting an agent up by conversation. Same as migration 050.
+ALTER TABLE grant_picks
+  ADD COLUMN IF NOT EXISTS set_aside boolean NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS setup_conversations (
   tenant_id   text        NOT NULL,
   agent_id    text        NOT NULL,

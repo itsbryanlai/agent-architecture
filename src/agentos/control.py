@@ -114,7 +114,8 @@ that does not create deletes it in the same unit of work as the member change.
 
 Choosing is granting (D-60). ``choose_notion`` records the picks and adds the read grant of
 each chosen page in one unit of work, on the draft as it is now; ``remove_notion_grant`` takes
-a grant out and keeps the pick. A chosen database is a request list (``request_lists``):
+a grant out and keeps the pick. A list any draft change takes out is set aside on its pick,
+so nobody is asked about it until it is chosen again. A chosen database is a request list (``request_lists``):
 ``use_request_list`` grants it once its columns are clear, ``add_list_columns`` adds the ones
 it lacks and ``create_request_list`` makes a new one. All three need the actor's own pick of
 the list or the page, because they show or change it with the workspace's connection.
@@ -598,6 +599,10 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     for grant in (*agent.grants.notion_databases, *agent.grants.notion_pages):
         ids_[normalize_id(grant.id)] = grant.name
     return ids_
+
+
+def _databases(record: AgentVersionRecord) -> set[str]:
+    return {normalize_id(g.id) for g in record.agent().grants.notion_databases}
 
 
 def _require_list_actions(actions: Sequence[str]) -> None:
@@ -1564,6 +1569,8 @@ class ControlPlane:
             base_sha256=base_sha256,
         )
         if record not in before:
+            if before and (gone := _databases(before[0]) - _databases(record)):
+                await self._picks.set_aside(tenant_id, agent_id, gone, conn=conn)
             await self._record(
                 "agent_edit",
                 tenant_id,
@@ -1873,12 +1880,17 @@ class ControlPlane:
             )
 
     async def lists_to_set_up(
-        self, tenant_id: str, actor: Actor, record: AgentVersionRecord
+        self,
+        tenant_id: str,
+        actor: Actor,
+        record: AgentVersionRecord,
+        draft_only: bool = True,
     ) -> list[str]:
         """The Notion lists this person chose for a draft that it does not use, such as one
-        whose columns are not clear."""
+        whose columns are not clear. Not one taken out of a draft since it was chosen.
+        ``draft_only=False`` answers for a version that is no longer a draft too."""
         await self._require_editor(tenant_id, actor, record.agent_id)
-        if record.status != DRAFT:
+        if draft_only and record.status != DRAFT:
             return []
         who = actor.user_id if isinstance(actor, Principal) else actor
         held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
@@ -1886,7 +1898,10 @@ class ControlPlane:
         return [
             pick.notion_id
             for pick in picks.values()
-            if pick.kind == "database" and pick.chosen_by(who) and pick.notion_id not in held
+            if pick.kind == "database"
+            and pick.chosen_by(who)
+            and not pick.set_aside
+            and pick.notion_id not in held
         ]
 
     async def record_grant_picks(

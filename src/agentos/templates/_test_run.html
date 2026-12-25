@@ -1,0 +1,10 @@
+{# How far a test run is, for the page that shows its version: the counts, and the result of
+   every question, whichever of them that page has on screen. #}
+{% from "_tests.html" import did, outcome, run_parts with context %}
+{% set run = run_review.run %}
+<div id="news" data-running="{{ "yes" if run and run.status == "running" else "no" }}">
+{% if run %}{{ run_parts(run_review, ctx.names, editing) }}{% endif %}
+{% if not run or run.status != "running" %}<div data-part="tests-notice"></div>{% endif %}
+{% for row in rows %}<div data-case="{{ row.case_id }}">{{ did(row.result) }}{{ outcome(row.result) }}</div>
+{% endfor %}
+</div>

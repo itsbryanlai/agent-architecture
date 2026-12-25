@@ -431,6 +431,8 @@ NOT_GATED = {
     "load_test_run": "reads the run's row and its cases' references; the workflow needs them to start",
     "start_test_case": "moves the case's question from its row into the run's history; no model, connector or post",
     "test_run_spend": "reads the run's usage rows for the cap; no model, connector or post",
+    "save_test_progress": "stores the run's results so far; no model, connector or post",
+    "tell_test_run": "tells who started a test run that it ended, also when the agent is off",
     "finish_test_run": "stores the run's results and spend; no model, connector or post",
 }
 

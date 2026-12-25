@@ -19,28 +19,33 @@ Rules this workflow keeps:
   Notion database or a Drive file — resolved with the draft's grants) and stops the
   case: no card is posted, no task starts, nothing is written. A hand-off is recorded
   and stops the case too; the specialist does not answer.
-* Nothing is posted to Slack: no placeholder, no progress, no reply.
+* The questions post nothing to Slack: no placeholder, no progress, no reply. The person who
+  started the run gets one direct message when it ended, if they may still open the page.
 * The run's spend counts in the tenant's usage (``call_model`` records it) and is
   capped: a check after every model step and before every case stops the run at the cap,
   and the cases not run are reported. Unknown spend stops it too (D-21). One call (a
   model step or a judging call) may take the run past the cap by its own cost, the bound
   the monthly budgets keep.
 * A failed case is recorded as an error and the run goes on, as a failed turn never
-  ends a conversation. The run always finishes its row, so the console never waits on
-  a run that ended: an uninstall (``TenantDisabled``) or a failure that ends the run
-  closes the row as failed, best-effort, before the workflow ends.
+  ends a conversation. The results so far are stored after each case. The run always
+  finishes its row, so the console never waits on a run that ended: an uninstall
+  (``TenantDisabled``), a failure that ends the run or ``CASES_LIMIT`` closes the row as
+  failed, best-effort, and keeps the stored results.
+* A run whose row the console closed (it said the run could not start) tells nobody. Closed
+  before the run began, it spends nothing; closed later, it ends after the case at hand.
 * Workflow code is deterministic: no I/O, no clocks of its own.
 """
 
+import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ActivityError
+from temporalio.exceptions import ActivityError, ApplicationError, is_cancelled_exception
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
-    from agentos.activities import HAND_OFF_TOOL, AgentActivities
+    from agentos.activities import HAND_OFF_TOOL, TEST_RUN_CLOSED, AgentActivities
     from agentos.models import (
         EDITABLE_FIELDS,
         READ_KIND,
@@ -57,6 +62,7 @@ with workflow.unsafe.imports_passed_through():
         ERROR,
         FAILED,
         NOT_RUN,
+        RUN_LIMIT,
         SPEND_UNKNOWN,
         CaseRef,
         CaseResult,
@@ -66,10 +72,17 @@ with workflow.unsafe.imports_passed_through():
     )
     from agentos.workflows import ACTIVITY_TIMEOUT, LLM_TIMEOUT, RETRY, is_tenant_disabled
 
-# The best-effort close of a failed run's row: one short attempt, so a store that
-# cannot be reached does not park the workflow on top of the failure it is reporting.
-CLOSE_TIMEOUT = timedelta(seconds=5)
-CLOSE_RETRY = RetryPolicy(maximum_attempts=1)
+# Results kept as they come, an end the run makes itself, and the message to its starter.
+PROGRESS_PATCH = "test-run-progress"
+# The run ends its cases itself, early enough to close its row and tell its starter before
+# Temporal ends the workflow at ``RUN_LIMIT``.
+CASES_LIMIT = RUN_LIMIT - timedelta(minutes=5)
+# A best-effort write of the run's row, its progress or its close as failed: one short
+# attempt, so a store that cannot be reached does not park the workflow.
+ROW_TIMEOUT = timedelta(seconds=5)
+ROW_RETRY = RetryPolicy(maximum_attempts=1)
+# Every attempt of the message together.
+TELL_LIMIT = timedelta(minutes=2)
 
 # Fixed runtime texts the case's history keeps in place of a tool's effect.
 TEST_WRITE_DRAFTED = "Test run: the write was drafted and not run."
@@ -85,19 +98,86 @@ class _RunStopped(Exception):
         self.reason = reason
 
 
+def _was_closed(err: BaseException) -> bool:
+    cause = err.cause if isinstance(err, ActivityError) else None
+    return isinstance(cause, ApplicationError) and cause.type == TEST_RUN_CLOSED
+
+
+def _raise_if_cancelled(err: ActivityError) -> None:
+    """An activity the run gave up on fails with this error too. It ends the cases, where a
+    failure of the activity itself would only be noted."""
+    if is_cancelled_exception(err):
+        raise asyncio.CancelledError from err
+
+
 @workflow.defn(name="TestRunWorkflow")
 class TestRunWorkflow:
     @workflow.run
-    async def run(self, tenant_id: str, run_id: str) -> str:
+    async def run(self, tenant_id: str, run_id: str, page_url: str = "") -> str:
+        self._keeps_progress = workflow.patched(PROGRESS_PATCH)
+        limit = CASES_LIMIT.total_seconds() if self._keeps_progress else None
         try:
-            return await self._run(tenant_id, run_id)
-        except Exception as err:
+            results, spend = await asyncio.wait_for(self._checked(tenant_id, run_id), limit)
+            await workflow.execute_activity_method(
+                AgentActivities.finish_test_run,
+                args=[tenant_id, run_id, results, spend.cost, DONE],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=RETRY,
+            )
+        except (Exception, asyncio.CancelledError) as err:
+            if self._keeps_progress and _was_closed(err):
+                return run_id
             await self._close_failed(tenant_id, run_id)
             if isinstance(err, ActivityError) and is_tenant_disabled(err):
                 # The app was uninstalled: the row is closed and the run ends cleanly,
                 # as a turn or a task does. No retry can serve a disabled tenant.
                 return run_id
+            await self._tell(tenant_id, run_id, page_url)
+            if isinstance(err, TimeoutError):
+                return run_id
             raise
+        await self._tell(tenant_id, run_id, page_url)
+        return run_id
+
+    async def _tell(self, tenant_id: str, run_id: str, page_url: str) -> None:
+        if not self._keeps_progress:
+            return
+        try:
+            await workflow.execute_activity_method(
+                AgentActivities.tell_test_run,
+                args=[tenant_id, run_id, page_url],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                schedule_to_close_timeout=TELL_LIMIT,
+                retry_policy=RETRY,
+            )
+        except Exception:  # noqa: BLE001 - the run and its results stand whatever happens here
+            workflow.logger.warning(
+                "test run starter not told tenant_id=%s workflow_id=%s",
+                tenant_id,
+                workflow.info().workflow_id,
+            )
+
+    async def _save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
+        """Store the results so far, for the page. Best-effort: the run goes on without,
+        unless its row was closed meanwhile, which ends it."""
+        if not self._keeps_progress:
+            return
+        try:
+            await workflow.execute_activity_method(
+                AgentActivities.save_test_progress,
+                args=[tenant_id, run_id, list(results)],
+                start_to_close_timeout=ROW_TIMEOUT,
+                retry_policy=ROW_RETRY,
+            )
+        except ActivityError as err:
+            _raise_if_cancelled(err)
+            if _was_closed(err):
+                raise
+            workflow.logger.warning(
+                "test run progress not saved tenant_id=%s workflow_id=%s",
+                tenant_id,
+                workflow.info().workflow_id,
+            )
 
     async def _close_failed(self, tenant_id: str, run_id: str) -> None:
         """Close the run's row as failed, best-effort: one short attempt, and a close
@@ -106,8 +186,8 @@ class TestRunWorkflow:
             await workflow.execute_activity_method(
                 AgentActivities.finish_test_run,
                 args=[tenant_id, run_id, [], "0", FAILED],
-                start_to_close_timeout=CLOSE_TIMEOUT,
-                retry_policy=CLOSE_RETRY,
+                start_to_close_timeout=ROW_TIMEOUT,
+                retry_policy=ROW_RETRY,
             )
         except Exception:  # noqa: BLE001 - the close is best-effort; the run's failure is what matters
             workflow.logger.warning(
@@ -116,7 +196,16 @@ class TestRunWorkflow:
                 workflow.info().workflow_id,
             )
 
-    async def _run(self, tenant_id: str, run_id: str) -> str:
+    async def _checked(self, tenant_id: str, run_id: str) -> tuple[list[CaseResult], RunSpend]:
+        """The cases, ending as cancelled whichever activity the limit or a cancel falls in:
+        ``wait_for`` makes a timeout of nothing else."""
+        try:
+            return await self._cases(tenant_id, run_id)
+        except ActivityError as err:
+            _raise_if_cancelled(err)
+            raise
+
+    async def _cases(self, tenant_id: str, run_id: str) -> tuple[list[CaseResult], RunSpend]:
         ref: TestRunRef = await workflow.execute_activity_method(
             AgentActivities.load_test_run,
             args=[tenant_id, run_id],
@@ -154,6 +243,7 @@ class TestRunWorkflow:
                 stopped = err.reason
                 results.append(CaseResult(case.case_id, NOT_RUN, stopped))
             except ActivityError as err:
+                _raise_if_cancelled(err)
                 if is_tenant_disabled(err):
                     raise  # ends the run: the row is closed as failed, not done
                 workflow.logger.warning(
@@ -164,14 +254,8 @@ class TestRunWorkflow:
                     err.activity_type,
                 )
                 results.append(CaseResult(case.case_id, ERROR, CASE_ERROR))
-        spend = await self._spend(tenant_id, conv_ids)
-        await workflow.execute_activity_method(
-            AgentActivities.finish_test_run,
-            args=[tenant_id, run_id, results, spend.cost, DONE],
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
-            retry_policy=RETRY,
-        )
-        return run_id
+            await self._save_progress(tenant_id, run_id, results)
+        return results, await self._spend(tenant_id, conv_ids)
 
     @staticmethod
     def _stop_reason(spend: RunSpend) -> str:

@@ -1,0 +1,23 @@
+{# What a test run says on the page of its version. The page shows these parts and the script
+   puts them there again as the run goes on (``_test_run.html``), so both read the same. #}
+{% from "macros.html" import person, state %}
+{% macro run_parts(review, names, editing) %}
+{% set run = review.run %}
+<p><span data-part="run-counts" aria-live="polite">
+  {%- if run.status != "done" %}Checked {{ run.checked }}{% if review.total is not none %} of {{ review.total }}{% endif %} · {% endif -%}
+  {{ run.count("pass") }} passed · {{ run.count("fail") }} failed
+  {%- if run.count("not_run") %} · {{ run.count("not_run") }} not run{% endif %}
+  {%- if run.count("error") %} · {{ run.count("error") }} errored{% endif -%}
+  </span>
+  <span class="small muted" data-part="run-by">Run by {{ person(run.started_by, names) }}, {{ run.started_at | stamp }}{% if run.status == "done" %}, cost {{ run.spend_usd | usd }}{% endif %}</span></p>
+<div data-part="run-doubts">
+  {%- if run.status == "failed" %}<p class="error gap">This run did not finish.</p>{% endif %}
+  {%- if review.stale %}<p class="warn gap">The draft or its test cases changed after this run, so these results are older than what runs now.{% if editing %} Run the tests again.{% endif %}</p>{% endif -%}
+</div>
+{% endmacro %}
+{% macro did(r) %}<div data-part="did">
+  {%- if r and (r.reason or r.tool or r.target) %}<p class="small{% if r.outcome == "pass" %} muted{% endif %}">{{ case_reason.get(r.reason, "") }}{% if r.tool %} What it did: {{ r.tool | action_words }}{% if r.target %} ({{ case_names["write"].get(r.target, "something else") | reveal }}){% endif %}.{% elif r.target %} What it did: {{ expect_labels["hand_off"] | lower }} {{ case_names["hand_off"].get(r.target, "something else") | reveal }}.{% endif %}</p>{% endif -%}
+</div>{% endmacro %}
+{% macro outcome(r) %}<div data-part="outcome">
+  {%- if r %}{{ state(*{"pass": ("Passed", "ok"), "fail": ("Failed", "bad"), "not_run": ("Not run", ""), "error": ("Did not finish", "warn")}[r.outcome]) }}{% endif -%}
+</div>{% endmacro %}

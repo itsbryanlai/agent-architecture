@@ -443,6 +443,7 @@ async def main() -> None:
             drive_connections=drive_connections,
             connector_health=connector_health,
             connector_checker=connector_checker,
+            members=members,
         )
         watch = AudienceWatchActivities(
             registry,

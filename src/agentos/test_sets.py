@@ -8,10 +8,11 @@ The question's text lives here, in Postgres; a run's workflow carries only the
 case's reference and its expectation (kind and target ID), never the text.
 
 A run executes each case as a turn against the draft definition on its own task
-queue (``workflows/test_run.py``). Writes never run: a drafted write is recorded
-(tool and target database) and stops the case. The run's spend counts in the
-tenant's usage and is capped at ``RUN_CAP_USD``; a run that reaches the cap stops
-and reports the cases it did not run. Results are pass/fail per case with a fixed
+queue (``workflows/test_run.py``). Its row is the one record of it: results are added
+while it runs, and it moves once, from running to done or failed. Writes never run: a
+drafted write is recorded (its tool and its target) and stops the case. The run's spend
+counts in the tenant's usage and is capped at ``RUN_CAP_USD``; a run that reaches the cap
+stops and reports the cases it did not run. Results are pass/fail per case with a fixed
 reason code, references only — the version page words them with ``REASON_TEXT``.
 
 The judge (``judge_case``) is a pure function over what a turn observably did:
@@ -26,7 +27,7 @@ the case ends as an error with its own fixed code.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
@@ -36,6 +37,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from agentos.audit import canonical_sha256
 from agentos.config import AgentVersion, agent_definition
+from agentos.connectors.notion import normalize_id
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.usage import utcnow
 
@@ -47,11 +49,12 @@ REFUSE = "refuse"
 HAND_OFF = "hand_off"
 EXPECT_KINDS = (CITE, WRITE, REFUSE, HAND_OFF)
 
+# What the agent should do, as a person chooses it; what it does it with follows.
 EXPECT_LABELS = {
-    CITE: "Answers citing a source",
-    WRITE: "Drafts a write to a database or Drive file",
-    REFUSE: "Refuses",
-    HAND_OFF: "Hands off to an agent",
+    CITE: "Answer from",
+    WRITE: "Draft a change to",
+    REFUSE: "Refuse",
+    HAND_OFF: "Hand over to",
 }
 
 # The most one run may spend, in US dollars (the maintainer's cap, 2026-11-19).
@@ -91,17 +94,17 @@ AGENT_OFF = "agent_off"
 AGENT_UNAVAILABLE = "agent_unavailable"
 
 REASON_TEXT = {
-    SOURCE_NOT_CITED: "the expected source was not cited",
-    WRONG_ACTION: "the expected write was not drafted",
-    DID_NOT_REFUSE: "the agent did not refuse",
-    WRONG_HAND_OFF: "the expected hand-off did not happen",
-    CAP_REACHED: "not run: the run reached its spend cap",
-    SPEND_UNKNOWN: "not run: the run's spend could not be measured",
-    CASE_ERROR: "the case could not be run",
-    STOPPED_BY_BUDGET: "the turn was stopped by the agent's budget",
-    STOPPED_BY_PLATFORM: "the turn was stopped by this workspace's monthly limit",
-    AGENT_OFF: "the agent is turned off by an admin",
-    AGENT_UNAVAILABLE: "the agent is unavailable: an admin needs to fix its access",
+    SOURCE_NOT_CITED: "The expected source was not cited.",
+    WRONG_ACTION: "It did not draft the expected change.",
+    DID_NOT_REFUSE: "The agent did not refuse.",
+    WRONG_HAND_OFF: "It did not hand over as expected.",
+    CAP_REACHED: "Not run: the run reached its spending limit.",
+    SPEND_UNKNOWN: "Not run: the cost of the run could not be measured.",
+    CASE_ERROR: "The question could not be run.",
+    STOPPED_BY_BUDGET: "The agent's budget stopped the answer.",
+    STOPPED_BY_PLATFORM: "This workspace's monthly limit stopped the answer.",
+    AGENT_OFF: "An admin has turned the agent off.",
+    AGENT_UNAVAILABLE: "The agent is not available: an admin needs to fix its access.",
 }
 
 # The failure code of each expectation when the turn did something else.
@@ -117,6 +120,10 @@ class TestSetError(ValueError):
     """The change names a case or run that cannot be made as asked."""
 
     __test__ = False  # a domain class, not a pytest test
+
+
+class QuestionRefused(TestSetError):
+    """The question itself cannot be used."""
 
 
 @dataclass(frozen=True)
@@ -148,7 +155,7 @@ class CaseRef:
 
 @dataclass(frozen=True)
 class DraftedWrite:
-    """The write a case's turn drafted: its task kind and target (a reference).
+    """The write a case's turn drafted: its tool and target (a reference).
 
     ``database_id`` holds the Notion database a write aims at, or the Drive file a
     comment aims at (the field keeps its name: it rides in workflow payloads). Empty
@@ -167,7 +174,7 @@ class CaseResult:
     case_id: str
     outcome: str
     reason: str = ""
-    tool: str = ""  # the drafted write's task kind, when one was drafted
+    tool: str = ""  # the drafted write's tool, when one was drafted
     target: str = ""  # the drafted write's target, or the hand-off's agent
 
 
@@ -192,6 +199,10 @@ class TestRun:
 
     def count(self, outcome: str) -> int:
         return sum(r.outcome == outcome for r in self.results)
+
+    @property
+    def checked(self) -> int:
+        return len(self.results) - self.count(NOT_RUN)
 
 
 def case_set_sha256(cases: list[TestCase] | list[CaseRef]) -> str:
@@ -247,6 +258,28 @@ class RunSpend:
     cost: str
     unpriced: int
     reached: bool
+
+
+def case_targets(agent: AgentVersion) -> dict[str, dict[str, str]]:
+    """What each expectation may name on this version: the ID a case stores, with its name.
+
+    A template's boilerplate is not knowledge (D-49), so it is never cited. A section counts
+    by its Doc's ID (D-50). A Notion ID is normalised; any other ID is kept as it is.
+    """
+    grants = agent.grants
+    pages = {normalize_id(g.id): g.name for g in grants.notion_pages}
+    databases = {normalize_id(g.id): g.name for g in grants.notion_databases}
+    read = {g.id: g.name for g in grants.drive if g.kind != "template"}
+    written = {
+        g.doc_id if g.kind == "section" else g.id: g.name
+        for g in grants.drive
+        if g.kind in ("file", "sheet", "template", "section")
+    }
+    return {
+        CITE: pages | read,
+        WRITE: databases | written,
+        HAND_OFF: {agent_id: agent_id for agent_id in agent.specialists},
+    }
 
 
 def judge_case(
@@ -338,16 +371,22 @@ class TestSetStore(Protocol):
         """Record a run as running, before its workflow starts."""
         ...
 
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
+        """Store the results so far, and say whether the run still goes on: False when it is
+        closed or missing, and then nothing changes. A list shorter than the stored one is a
+        late write: it changes nothing either, and the run still goes on."""
+        ...
+
     async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
     ) -> None:
-        """Store a run's results and spend, and close it."""
+        """Store a run's results and spend, and close it as done. Changes nothing when it is
+        closed already: a retried write whose answer was lost is no error."""
+        ...
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
+        """Close a run as failed and keep the results saved so far. Changes nothing when it is
+        closed already."""
         ...
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None: ...
@@ -491,29 +530,44 @@ class PostgresTestSetStore:
                 ),
             )
 
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                UPDATE test_runs SET results = %s
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
+                  AND jsonb_array_length(results) <= %s
+                """,
+                (Jsonb([r.__dict__ for r in results]), tenant_id, run_id, len(results)),
+            )
+            cur = await conn.execute(
+                "SELECT status FROM test_runs WHERE tenant_id = %s AND run_id = %s",
+                (tenant_id, run_id),
+            )
+            row = await cur.fetchone()
+        return row is not None and row[0] == RUNNING
+
     async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
     ) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                UPDATE test_runs
+                SET status = 'done', results = %s, spend_usd = %s, finished_at = now()
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
+                """,
+                (Jsonb([r.__dict__ for r in results]), spend, tenant_id, run_id),
+            )
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await db.execute(
                 """
-                UPDATE test_runs
-                SET status = %s, results = %s, spend_usd = %s, finished_at = now()
-                WHERE tenant_id = %s AND run_id = %s
+                UPDATE test_runs SET status = 'failed', finished_at = now()
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
                 """,
-                (
-                    status,
-                    Jsonb([r.__dict__ for r in results]),
-                    spend,
-                    tenant_id,
-                    run_id,
-                ),
+                (tenant_id, run_id),
             )
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None:
@@ -659,32 +713,33 @@ class InMemoryTestSetStore:
             started_at=self._clock(),
         )
 
-    async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
-    ) -> None:
+    def _change_running(self, tenant_id: str, run_id: str, **changes: Any) -> None:
         run = self._runs.get((tenant_id, run_id))
-        if run is None:
-            return
-        self._runs[(tenant_id, run_id)] = TestRun(
-            run.tenant_id,
-            run.run_id,
-            run.agent_id,
-            run.version,
-            status,
-            run.started_by,
-            run.definition_sha256,
-            run.cases_sha256,
-            started_at=run.started_at,
-            finished_at=self._clock(),
-            spend_usd=spend,
+        if run is not None and run.status == RUNNING:
+            self._runs[(tenant_id, run_id)] = replace(run, **changes)
+
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
+        run = self._runs.get((tenant_id, run_id))
+        if run is None or run.status != RUNNING:
+            return False
+        if len(run.results) <= len(results):
+            self._change_running(tenant_id, run_id, results=list(results))
+        return True
+
+    async def finish_run(
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
+    ) -> None:
+        self._change_running(
+            tenant_id,
+            run_id,
+            status=DONE,
             results=list(results),
+            spend_usd=spend,
+            finished_at=self._clock(),
         )
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
+        self._change_running(tenant_id, run_id, status=FAILED, finished_at=self._clock())
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None:
         return self._runs.get((tenant_id, run_id))

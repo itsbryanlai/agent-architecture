@@ -100,6 +100,96 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
   });
 });
 
+// The changed parts of a page, as the server renders them for the script. Fails with ``said``
+// when a page came that says why not, and without it when nothing came that the console wrote
+// for this.
+function fetched(address, options) {
+  options.headers = { "X-Fragment": "yes" };
+  return fetch(address, options).then(function (response) {
+    return response.text().then(function (text) {
+      var page = new DOMParser().parseFromString(text, "text/html");
+      var news = page.getElementById("news");
+      if (news) { return news; }
+      var why = page.querySelector("main .error");
+      var failed = new Error("not a part of the page");
+      failed.refused = response.status >= 400 && response.status < 500;
+      if (why && response.status < 500) { failed.said = why.textContent; }
+      throw failed;
+    });
+  });
+}
+
+// A test run that is going: its counts and results appear as they come. Only those parts are
+// replaced, so what is typed or open in the forms beside them stays. A question that is not on
+// screen is left out, and none moves while someone looks.
+(function () {
+  var latest = document.getElementById("run-latest");
+  if (!latest) { return; }
+  var tests = document.getElementById("tests");
+  var link = latest.querySelector("a");
+  var going = true;
+  var asking = false;
+  var timer = null;
+  var misses = 0;
+
+  function put(part) {
+    var row = part.closest("[data-case]");
+    var within = !row ? tests : Array.from(tests.querySelectorAll("[data-case]")).filter(function (one) {
+      return one.dataset.case === row.dataset.case;
+    })[0];
+    var place = within && within.querySelector("[data-part=" + part.dataset.part + "]");
+    if (place && place.innerHTML !== part.innerHTML) {
+      place.replaceChildren.apply(place, Array.from(part.childNodes));
+    }
+  }
+
+  function trouble(words) {
+    var why = document.createElement("p");
+    why.className = "error";
+    why.setAttribute("role", "alert");
+    why.append(words + " ", link);
+    latest.replaceChildren(why);
+    latest.hidden = false;
+  }
+
+  function show(news) {
+    misses = 0;
+    going = news.dataset.running === "yes";
+    latest.hidden = !news.querySelector("[data-part=run-latest]");
+    news.querySelectorAll("[data-part]").forEach(put);
+    if (news.dataset.running === "no") {
+      tests.querySelectorAll("form[action$='/test-run'] button").forEach(function (one) {
+        one.disabled = false;
+      });
+    }
+  }
+
+  function missed(failed) {
+    misses += 1;
+    going = !failed.refused;
+    if (failed.refused) {
+      trouble(failed.said || "The results can't be shown here.");
+    } else if (misses === 3) {
+      trouble("The console can't be reached just now. The results appear here once it answers.");
+    }
+  }
+
+  function look() {
+    clearTimeout(timer);
+    if (!going || asking || document.hidden) { return; }
+    timer = setTimeout(function () {
+      asking = true;
+      fetched(latest.dataset.url, {}).then(show, missed).then(function () {
+        asking = false;
+        look();
+      });
+    }, Math.min(30000, 2000 * Math.pow(2, misses)));
+  }
+  document.addEventListener("visibilitychange", look);
+  latest.hidden = true;
+  look();
+})();
+
 // The setup conversation: send without a reload, and look each second for what is new while an
 // answer is being written. The server sends the changed parts of the page as it renders them;
 // they are parsed apart and moved in, and no text is ever put together as markup here.
@@ -127,23 +217,6 @@ document.querySelectorAll("[data-filter]").forEach(function (box) {
       most = Math.min(most, scroller.scrollTop + top - 16);
     }
     scroller.scrollTop = most;
-  }
-
-  // The changed parts of the page. Fails with ``said`` when a page came that says why not,
-  // and without it when nothing came that the console wrote for this.
-  function fetched(address, options) {
-    options.headers = { "X-Fragment": "yes" };
-    return fetch(address, options).then(function (response) {
-      return response.text().then(function (text) {
-        var page = new DOMParser().parseFromString(text, "text/html");
-        var news = page.getElementById("news");
-        if (news) { return news; }
-        var why = page.querySelector("main .error");
-        var failed = new Error("not a part of the page");
-        if (why && response.status < 500) { failed.said = why.textContent; }
-        throw failed;
-      });
-    });
   }
 
   function missed(failed) {

@@ -1,0 +1,107 @@
+"""The names of our own functions, kept out of what a person reads.
+
+A model is given its tools by name and repeats the names in its replies, whatever it is told.
+So its reply is rewritten before anything stores or shows it: a function's name becomes the
+phrase a person knows the action by.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+
+from agentos.connectors.manifest import TOOLS
+from agentos.models import LLMResponse
+from agentos.setup_assistant import SETUP_TOOLS
+
+HAND_OFF_TOOL = "hand_off"
+
+# A tool that is no action an agent's creator chooses has no label in its manifest.
+_PHRASES = {
+    HAND_OFF_TOOL: "Hand over to another agent",
+    "read_doc": "Read a Google Doc",
+    "read_section": "Read a section of a Doc",
+    "search_knowledge": "Search the documents",
+    "get_item": "Read a Notion item",
+    "my_tasks": "List your requests",
+    "see_setup": "Look at the draft",
+    "set_basics": "Set the name and what it helps with",
+    "set_audience": "Set who may use the agent",
+    "set_actions": "Set what the agent may do",
+    "use_request_list": "Use a request list",
+    "offer_connect": "Show the connect buttons",
+    "offer_picker": "Choose pages, lists or files",
+    "offer_create_list": "Create a request list",
+    "suggest_questions": "Suggest questions to try",
+    "offer_turn_on": "Show the turn-on card",
+}
+
+# A name without "_" is an ordinary word ("find"), so it stays. A new tool that has neither a
+# label nor a phrase stops the start here.
+_SHOWN = {HAND_OFF_TOOL: _PHRASES[HAND_OFF_TOOL]} | {
+    name: (TOOLS[name].label if name in TOOLS else "") or _PHRASES[name]
+    for name in [*TOOLS, *SETUP_TOOLS]
+    if "_" in name
+}
+
+_NAMES = "|".join(name.replace("_", r"\\?_") for name in _SHOWN)
+_KIND = r"(?:function|tool|action)s?"
+
+_MENTION = re.compile(
+    rf"""
+    # Left as it is: the target of a link, and an address with or without its scheme.
+    \]\((?:[^()\n]|\([^()\n]*\))*\)
+    | [a-z][a-z0-9+.-]{{0,20}}://[^\s<>|`]+
+    | (?:[a-z0-9-]{{1,63}}\.){{1,5}}[a-z]{{2,}}/[^\s<>|`]*
+    |
+    (?<![a-z0-9_@]) (?<![a-z0-9]\.)
+    (?:{_KIND}[ \t]+)?
+    (?P<emphasis>\*{{1,3}}|_{{1,2}})?
+    (?P<quote>["'“‘])?
+    (?P<tick>`{{1,3}})?
+    (?:(?:functions|tools)\.)?
+    (?P<name>{_NAMES})
+    (?:\((?:[^()\n]|\([^()\n]*\))*\))?
+    (?(tick)(?P=tick)(?:s(?![a-z0-9_]))?)
+    (?(quote)["'”’])
+    (?(emphasis)(?P=emphasis))
+    # Not a longer name, an email address or a file.
+    (?!\\?_|[a-z0-9@]|\.[a-z0-9])
+    (?:(?:[ \t]+|-){_KIND}(?![a-z0-9_-]))?
+    """,
+    re.VERBOSE | re.IGNORECASE | re.ASCII,
+)
+
+
+def action_words(tool: str) -> str:
+    """What a person calls a tool, for one shown by itself. Never the tool's own name."""
+    return _SHOWN.get(tool, "something else")
+
+
+def _named(mention: re.Match[str]) -> str:
+    return (mention["name"] or "").replace("\\", "").lower()
+
+
+def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
+    """``resp`` with our function names in its text replaced by what a person calls them.
+
+    A name in ``asked``, the person's own latest message, is their word and stays. Tool calls
+    and thinking are never changed.
+    """
+    theirs = {_named(m) for m in _MENTION.finditer(asked)}
+
+    def shown(mention: re.Match[str]) -> str:
+        name = _named(mention)
+        if not name or name in theirs:
+            return mention[0]
+        emphasis = mention["emphasis"] or ""
+        return f"{emphasis}“{_SHOWN[name]}”{emphasis}"
+
+    return replace(
+        resp,
+        text=resp.text and _MENTION.sub(shown, resp.text),
+        content=[
+            {**b, "text": _MENTION.sub(shown, b["text"])} if b.get("type") == "text" else b
+            for b in resp.content
+        ],
+    )

@@ -234,7 +234,9 @@ BAD_DEFINITIONS = [
 ]
 
 
-@pytest.mark.parametrize(("change", "fragment"), BAD_DEFINITIONS, ids=lambda v: str(v)[:40])
+@pytest.mark.parametrize(
+    ("change", "fragment"), BAD_DEFINITIONS, ids=lambda v: None if callable(v) else str(v)[:40]
+)
 def test_a_definition_with_a_stray_key_a_wrong_type_or_a_number_out_of_range_is_refused(
     change, fragment: str
 ):

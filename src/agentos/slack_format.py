@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import re
 
+from agentos.hidden_text import mark_hidden
+
 _QUOTE_PREFIX = re.compile(r"^(\s*(?:>\s?)+)")
 _HEADING = re.compile(r"^#{1,6} +(.*?)\s*$")
 _BULLET = re.compile(r"^(\s*)[*-] +")
@@ -62,6 +64,13 @@ def escape_slack(text: str) -> str:
     mrkdwn block. It is not idempotent: apply it once, at the point of use.
     """
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def name_as_code(name: str) -> str:
+    """An agent's name as code, on one line: Slack turns no address in code into a link, and
+    a name cannot pass itself off as more of the message."""
+    shown = mark_hidden(" ".join(name.split()))
+    return f"`{escape_slack(shown.replace('`', chr(39)))}`"
 
 
 def from_slack_text(text: str) -> str:

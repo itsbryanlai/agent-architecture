@@ -140,7 +140,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -297,6 +296,8 @@ from agentos.members import (
     MemberNotFound,
     MemberRecord,
     MemberStore,
+    may_edit_agent,
+    role_in,
 )
 from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
@@ -331,7 +332,6 @@ from agentos.switches import (
 )
 from agentos.tenant_store import TenantSource, TenantStore, as_source
 from agentos.test_sets import (
-    CITE,
     EXPECT_KINDS,
     FAILED,
     HAND_OFF,
@@ -339,13 +339,14 @@ from agentos.test_sets import (
     REFUSE,
     RUN_LIMIT,
     RUNNING,
-    WRITE,
     InMemoryTestSetStore,
+    QuestionRefused,
     TestCase,
     TestRun,
     TestSetError,
     TestSetStore,
     case_set_sha256,
+    case_targets,
     run_definition_sha256,
 )
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
@@ -591,10 +592,12 @@ class TestRunReview:
     ``stale`` compares the two hashes the run recorded with the version now: its
     definition and its case set (ids and expectations). An edit of either after the
     run makes the results old; a withdraw and resubmit alone changes neither.
+    ``total`` is how many questions the run has, None when the case set changed since.
     """
 
     run: TestRun | None
     stale: bool = False
+    total: int | None = None
 
 
 def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
@@ -692,7 +695,7 @@ class ControlPlane:
         feedback_reads: AgentFeedbackStore | None = None,
         policies: ApprovalPolicyStore | None = None,
         test_sets: TestSetStore | None = None,
-        start_test_run: Callable[[str, str], Awaitable[None]] | None = None,
+        start_test_run: Callable[[str, str, str], Awaitable[None]] | None = None,
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
         connector_health: ConnectorHealthChecker | None = None,
@@ -828,7 +831,7 @@ class ControlPlane:
         if user_id in config_admins:
             return ADMIN
         row = await self._members.get_member(tenant_id, user_id, conn=conn)
-        return None if row is None else row.role
+        return role_in(user_id, config_admins, row)
 
     async def principal(self, tenant_id: str, user_id: str) -> Principal:
         """The caller's role and, for a creator, their agents: the lookups a request needs, once."""
@@ -873,7 +876,7 @@ class ControlPlane:
         agent = await self._agents.get_agent(tenant_id, agent_id, conn=conn)
         if agent is None:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        if role != ADMIN and agent.created_by != user_id:
+        if not may_edit_agent(role, user_id, agent.created_by):
             raise Forbidden(f"'{user_id}' did not create agent '{agent_id}'")
 
     async def require_agent_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> None:
@@ -973,6 +976,19 @@ class ControlPlane:
         }
         shared = Counter(names.values())
         return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}
+
+    async def specialist_names(
+        self, tenant_id: str, actor: Actor, agent: AgentVersion
+    ) -> dict[str, str]:
+        """The name of each published agent ``agent`` may hand over to, by agent ID."""
+        await self._require(tenant_id, actor, ADMIN, CREATOR)
+        if not agent.specialists:
+            return {}
+        return {
+            a.agent_id: a.name
+            for a in await self._agents.summaries(tenant_id)
+            if a.live_version is not None and a.agent_id in agent.specialists
+        }
 
     async def agent_health(self, tenant_id: str, actor: Actor) -> dict[str, AgentHealth]:
         """The health rows of the agents this person may read, by agent ID.
@@ -2430,8 +2446,10 @@ class ControlPlane:
         await self._require_editor(tenant_id, actor, agent_id)
         record = await self._draft_for_cases(tenant_id, agent_id, version)
         text = question.strip()
-        if not text or len(text) > QUESTION_MAX:
-            raise TestSetError(f"a test question must be 1 to {QUESTION_MAX} characters")
+        if not text:
+            raise QuestionRefused("Write a question first.")
+        if len(text) > QUESTION_MAX:
+            raise QuestionRefused(f"A question can have at most {QUESTION_MAX} characters.")
         expect, target = self._validated_expectation(expect, target, record.agent())
         case = TestCase(
             tenant_id,
@@ -2476,7 +2494,7 @@ class ControlPlane:
         record = await self._draft_for_cases(tenant_id, agent_id, version)
         expect, target = self._validated_expectation(expect, target, record.agent())
         if not expect:
-            raise TestSetError("choose an expected behaviour for the case")
+            raise TestSetError("Choose what the agent should do with this question.")
         async with self._uow.begin(tenant_id) as conn:
             found = await self._test_sets.set_expect(
                 tenant_id, agent_id, version, case_id, expect, target, conn=conn
@@ -2562,12 +2580,12 @@ class ControlPlane:
                     return first
             cases = await self._test_sets.cases(tenant_id, agent_id, version)
             if not cases:
-                raise TestSetError("this draft has no test cases yet")
+                raise TestSetError("Add a test question first.")
             unset = sum(not c.expect for c in cases)
             if unset:
                 raise TestSetError(
-                    f"{unset} test case(s) have no expected behaviour yet; "
-                    "choose one for each before running"
+                    "Choose what the agent should do with each question before running the "
+                    f"tests. Still open: {unset}."
                 )
             await self._require_picked(tenant_id, agent_id, version, "run the tests again")
             if self._start_test_run is None:
@@ -2577,15 +2595,8 @@ class ControlPlane:
                 if not self._run_outlived_limit(latest):
                     raise TestSetError("A test run is already going on this version")
                 # The run outlived its limit and can never finish on its own; close it as
-                # failed (its results and spend kept) so this version can run again.
-                await self._test_sets.finish_run(
-                    tenant_id,
-                    latest.run_id,
-                    latest.results,
-                    latest.spend_usd,
-                    status=FAILED,
-                    conn=conn,
-                )
+                # failed so this version can run again.
+                await self._test_sets.fail_run(tenant_id, latest.run_id, conn=conn)
             run = TestRun(
                 tenant_id,
                 ids.test_run_id(tenant_id, uuid.uuid4().hex),
@@ -2607,9 +2618,10 @@ class ControlPlane:
                 conn=conn,
             )
         try:
-            await self._start_test_run(tenant_id, run.run_id)
+            page = self.review_notices.page_url(record)
+            await self._start_test_run(tenant_id, run.run_id, page and f"{page}#tests")
         except Exception as err:  # any start failure closes the row and is shown
-            await self._test_sets.finish_run(tenant_id, run.run_id, [], Decimal(0), status=FAILED)
+            await self._test_sets.fail_run(tenant_id, run.run_id)
             log.warning(
                 "tenant_id=%s test run did not start error_type=%s", tenant_id, type(err).__name__
             )
@@ -2631,12 +2643,14 @@ class ControlPlane:
         if run is not None and run.status == RUNNING and self._run_outlived_limit(run):
             # Shown as failed; the page only reads, the next run start closes the row.
             run = replace(run, status=FAILED)
-        stale = run is not None and (
-            run.definition_sha256 != run_definition_sha256(record.agent())
-            or run.cases_sha256
-            != case_set_sha256(await self._test_sets.cases(tenant_id, agent_id, version))
+        if run is None:
+            return TestRunReview(None)
+        cases = await self._test_sets.cases(tenant_id, agent_id, version)
+        same_cases = run.cases_sha256 == case_set_sha256(cases)
+        same_definition = run.definition_sha256 == run_definition_sha256(record.agent())
+        return TestRunReview(
+            run, not (same_cases and same_definition), len(cases) if same_cases else None
         )
-        return TestRunReview(run, stale)
 
     def _run_outlived_limit(self, run: TestRun) -> bool:
         """Whether a running row is too old to ever finish on its own.
@@ -2792,42 +2806,20 @@ class ControlPlane:
 
     @staticmethod
     def _validated_expectation(expect: str, target: str, agent: AgentVersion) -> tuple[str, str]:
-        """The case's expectation as stored: a known kind, and a target this draft grants
-        (a page, a database, a Drive file; for a citation also a Drive folder or shared
-        drive) or lists (a specialist). Notion IDs are normalized; a Drive ID is kept as
-        it is."""
+        """The case's expectation as stored: a known kind, and one of its ``case_targets``."""
         expect, target = expect.strip(), target.strip()
         if expect and expect not in EXPECT_KINDS:
             raise TestSetError(f"unknown expected behaviour '{expect}'")
         if not expect or expect == REFUSE:
             return expect, ""
-        if not target:
-            raise TestSetError("choose the source, database, Drive file or agent this case expects")
-        if expect == CITE:
-            # A template's boilerplate is not knowledge (D-49): it is never cited. A section's
-            # Doc is granted as for reads (D-50), so it is cited by its Doc ID.
-            drive_ids = {g.id for g in agent.grants.drive if g.kind != "template"}
-            if target in drive_ids:
-                return expect, target
-            granted = {normalize_id(g.id) for g in agent.grants.notion_pages}
-            what = "a page, or a Drive file, folder or shared drive, granted to this draft"
-        elif expect == WRITE:
-            drive_files = {
-                g.id for g in agent.grants.drive if g.kind in ("file", "sheet", "template")
-            }
-            # A section replace aims at the section's Doc ID (D-50).
-            drive_files |= {g.doc_id for g in agent.grants.drive if g.kind == "section"}
-            if target in drive_files:
-                return expect, target
-            granted = {normalize_id(g.id) for g in agent.grants.notion_databases}
-            what = "a database or Drive file granted to this draft"
-        else:
-            granted = set(agent.specialists)
-            what = "a specialist this draft lists"
-        normalized = target if expect == HAND_OFF else normalize_id(target)
-        if normalized not in granted:
-            raise TestSetError(f"'{target}' is not {what}")
-        return expect, normalized
+        targets = case_targets(agent)[expect]
+        if target not in targets and expect != HAND_OFF:
+            target = normalize_id(target)
+        if target not in targets:
+            raise TestSetError(
+                "This draft no longer has what you chose. Choose again what the agent should do."
+            )
+        return expect, target
 
     # --- budgets -------------------------------------------------------------
 

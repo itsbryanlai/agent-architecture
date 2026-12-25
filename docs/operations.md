@@ -1854,12 +1854,17 @@ The `pg` tier in `tests/pg/` runs the SQL (policies, grants, triggers, every sto
 `init_db.sql` against the migrations, `scripts/migrate.py`) against the Postgres that
 Compose publishes on 127.0.0.1:55432. It builds throwaway databases named
 `agentos_test_<pid>_<n>`, drops them at the end, touches no other database and no
-password, and skips itself when the server is down. The owner connection is
+password, and skips itself when the server is down (`AGENTOS_PG_TESTS_REQUIRED=1` makes that
+a failure). The owner connection is
 `AGENTOS_PG_TEST_OWNER_URL` (default `postgresql://agentos:agentos@127.0.0.1:55432/postgres`).
 
 ```bash
 uv run pytest tests/pg -v -m pg
 ```
+
+Every pull request runs the same checks on GitHub (`.github/workflows/ci.yml`): lint, the
+suite in six shares (`scripts/run_test_shard.py`), the `pg` tier and the replay fixtures. No job
+uses a secret. **CI passed** is the one result to require on `main`.
 
 ## Knowledge: indexing and search
 
@@ -2483,8 +2488,8 @@ the published one: a dedicated workflow on its own task queue (`agentos-tests`) 
 case as a turn through the same model and read path as a real turn, with the draft's
 grants and the runner as the requester in a direct message. Writes never run: when the
 model drafts a write, the run records the drafted action (tool and target database) and
-stops that case — no approval card, no task, nothing written, and nothing at all posts to
-Slack. A hand-off is recorded and stops the case too. Every case needs an expectation
+stops that case — no approval card, no task, nothing written, and the questions post nothing to
+Slack; the person who started the run gets one message when it ends. A hand-off is recorded and stops the case too. Every case needs an expectation
 chosen before a run starts, and with the picker required every grant new since the
 published version must have been chosen from the creator's Notion, the same rule as at
 submit. One run of a version goes at a time — a second start while one is running is

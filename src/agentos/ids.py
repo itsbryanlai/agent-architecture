@@ -122,6 +122,11 @@ def test_run_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:test-run:{uuid}"
 
 
+def test_run_notice_key(run_id: str) -> str:
+    """The idempotency key of the message that tells who started a run that it ended."""
+    return f"{run_id}:notice"
+
+
 def test_conversation_id(run_id: str, case_id: str) -> str:
     """The conversation one test case runs in. ``run_id`` carries the tenant."""
     return f"{run_id}:conv:{case_id}"

@@ -526,6 +526,19 @@ async def test_a_creator_sees_the_budgets_of_their_own_agents_and_no_tenant_line
     assert view.tenant is None
 
 
+async def test_a_creator_learns_which_budgets_stop_their_own_agents_only(h):
+    """Fails if a creator is told that another creator's agent is stopped by its budget, or
+    is not told that their own is or that the organisation's budget stops them all."""
+    for scope in ("mine", "theirs", None):
+        await h.plane.set_budget(TENANT, ROOT, scope, D("10"))
+    await seed_spend(h, "mine", "10")
+    await seed_spend(h, "theirs", "10")
+
+    stops = await h.plane.budget_stops(TENANT, OWNER)
+
+    assert stops.agents == {"mine": "budget_reached"} and stops.tenant == "budget_reached"
+
+
 async def test_someone_with_no_role_may_not_read_budgets(h):
     with pytest.raises(Forbidden):
         await h.plane.budgets(TENANT, "U_NOBODY")
@@ -615,7 +628,7 @@ def text_of(response):
         (
             "100",
             "80",
-            ["mine has used 80% of its monthly budget", "$80.0000", "$100.00", "80%"],
+            ["mine has used 80% of its monthly budget", "$80.00", "$100.00", "80%"],
             [],
         ),
         ("10", "10", ["mine has reached its monthly budget and is not answering"], []),
@@ -688,8 +701,8 @@ async def test_the_agent_page_shows_its_budget_warning_to_its_creator(h):
 
     text = text_of(await page(h, OWNER, f"{UI}/agents/mine"))
 
-    assert "mine has used 80% of its monthly budget" in text
-    assert "$8.0000 of $10.00" in text and "Model $8.0000" in text
+    assert "IT helper has used 80% of its monthly budget" in text
+    assert "$8.00 of $10.00" in text and "Model $8.00" in text
 
 
 async def test_the_agent_page_of_another_creators_agent_shows_no_budget(h):
@@ -779,7 +792,7 @@ async def test_a_bad_amount_in_the_form_is_shown_as_a_refusal(h):
         bad = await post(client, f"{UI}/budgets", token, agent_id="mine", amount="-3")
         ghost = await post(client, f"{UI}/budgets", token, agent_id="ghost", amount="3")
 
-    assert bad.status_code == 422 and "positive" in bad.text
+    assert bad.status_code == 422 and "above zero" in bad.text
     assert ghost.status_code == 404
     assert await h.budgets.list(TENANT) == []
 
@@ -965,7 +978,7 @@ async def test_the_usage_page_shows_model_and_embedding_spend_side_by_side(h):
 
     text = text_of(await page(h, ROOT))
 
-    assert "Model $5.0000" in text and "Embedding $2.5000" in text
+    assert "Model $5.00" in text and "Embedding $2.50" in text
 
 
 async def test_the_eighty_percent_warning_names_each_cost_type(h):
@@ -976,7 +989,7 @@ async def test_the_eighty_percent_warning_names_each_cost_type(h):
     text = text_of(await page(h, ROOT))
 
     assert "The organisation has used 85% of its monthly budget" in text
-    assert "Model $6.0000" in text and "Embedding $2.5000" in text
+    assert "Model $6.00" in text and "Embedding $2.50" in text
 
 
 async def test_the_stopped_notice_for_the_tenant_says_indexing_is_paused_too(h):
@@ -997,7 +1010,7 @@ async def test_a_new_cost_type_in_the_kinds_list_shows_on_the_page_and_in_the_ap
     text = text_of(await page(h, ROOT))
     body = (await api(h, ROOT, "GET", f"/tenants/{TENANT}/budgets")).json()
 
-    assert "Storage $3.0000" in text
+    assert "Storage $3.00" in text
     assert [k["kind"] for k in body["tenant"]["kinds"]] == ["llm", "embedding", "storage"]
     assert body["tenant"]["spend"] == "3"
 

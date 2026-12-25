@@ -76,7 +76,7 @@ from agentos.config import (
     TenantsConfig,
     read_secret,
 )
-from agentos.connectors.drive import doc_edits_error, fill_markup_error
+from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
@@ -1048,8 +1048,8 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
         if exact and not errors and draft.revision and d.content is not None:
             stored = await d.content.get_draft(tenant, task_id, draft.revision) or {}
             edits = with_doc_edit_fields(stored.get("edits", []), fields)
-            if message := doc_edits_error(edits):
-                errors = {next(iter(fields), ""): message}
+            if problem := doc_edits_form_error(edits):
+                errors = {problem[0]: problem[1]}
     if errors:
         return _form_errors(errors)
     clicker = (payload.get("user") or {}).get("id", "")

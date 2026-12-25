@@ -1774,8 +1774,8 @@ async def test_several_edits_go_out_in_one_suggest_request_last_in_the_doc_first
 
     client, sent = client_with(handler, deployment_key)
 
-    # New text right after the old, and a deletion alone.
-    edits = [DocEdit(26, "June", 23, 26), DocEdit(5, "", 5, 9)]
+    # First in the Doc first: the client must send last in the Doc first.
+    edits = [DocEdit(5, "", 5, 9), DocEdit(26, "June", 23, 26)]
     await client.suggest_doc_section(EMAIL, "f1", "rev-1", edits)
 
     [post] = [r for r in sent if r.method == "POST" and r.path_url.endswith(":batchUpdate")]

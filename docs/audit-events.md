@@ -291,7 +291,7 @@ an action that is not low-risk, such as a section replace, an unknown policy) re
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
-| `tenant_settings` | The default agent or the channel routing changes | the admin / `user:<admin>` | none | `routing` | `default=<agent or ->; <channel>-><agent>,...`, cut at 300 characters; `reach_checked=<n>;` before the channels when an admin turned the default agent off after confirming that this changes who reaches <n> agents | `ok` | Control key |
+| `tenant_settings` | The default agent changes, or one channel is fixed to an agent or freed | the admin / `user:<admin>` | none | `routing` | For the default agent `default=<agent or ->`, with `; reach_checked=<n>` after it when an admin turned the default agent off after confirming that this changes who reaches <n> agents; for a channel `<channel>-><agent or ->`. Cut at 300 characters. Older rows hold both together: `default=<agent or ->; <channel>-><agent>,...` | `ok` | Control key |
 | `policy_change` | The tenant's approval policy for a low-risk action changes (D-43) | the admin / `user:<admin>` | none | the action's name (`add_comment`, `suggest_edit`) | the new policy: `none` or `requester_approval` | `ok` | Control key |
 
 ## Access review

@@ -1,9 +1,52 @@
-{% macro post_button(action, csrf, label, fields={}) -%}
-<form class="inline" method="post" action="{{ action }}">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  {% for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
-  <button type="submit">{{ label }}</button>
+{# The shared pieces of the console's look. Each works without script. #}
+{% macro hidden(csrf, fields={}) -%}
+<input type="hidden" name="csrf" value="{{ csrf }}">
+{%- for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+{%- endmacro %}
+{# ``look`` is "", "primary" (one per page) or "quiet". #}
+{% macro button(label, look="", about="") -%}
+<button type="submit" class="btn{{ " " ~ look if look }}">{{ label }}{% if about %}<span class="sr">: {{ about | reveal }}</span>{% endif %}</button>
+{%- endmacro %}
+{# ``about`` tells the button from others of the same name to someone who hears the page. #}
+{% macro post_button(action, csrf, label, fields={}, look="", about="") -%}
+<form class="inline" method="post" action="{{ action }}">{{ hidden(csrf, fields) }}{{ button(label, look, about) }}</form>
+{%- endmacro %}
+{# A button that asks first. The caller's block is the question and what follows from yes.
+   ``tick`` is the sentence of a box the server also insists on. #}
+{% macro confirm_step(label, action, csrf, yes, fields={}, tick="", about="", look="", open=false) -%}
+<details class="confirm"{% if open %} open{% endif %}><summary class="btn{{ " " ~ look if look }}">{{ label }}{% if about %}<span class="sr">: {{ about }}</span>{% endif %}</summary>
+<form method="post" action="{{ action }}">{{ hidden(csrf, fields) }}
+<div>{{ caller() }}</div>
+{% if tick %}<label class="opt gap"><input type="checkbox" name="confirm" value="yes"><span>{{ tick }}</span></label>{% endif %}
+<div class="actions">{{ button(yes, about=about) }}</div>
+</form></details>
+{%- endmacro %}
+{# ``tone`` is "ok", "warn", "bad" or "" for neither good nor bad. #}
+{% macro state(words, tone="") -%}
+<span class="state{{ " " ~ tone if tone }}">{{ words }}</span>
+{%- endmacro %}
+{% macro notice_box(text) %}{% if text %}<p class="notice" role="status">{{ text }}</p>{% endif %}{% endmacro %}
+{% macro error_box(text) %}{% if text %}<p class="error">{{ text }}</p>{% endif %}{% endmacro %}
+{# A search of the page's own list; it asks the server, so every row is searched. #}
+{% macro search_field(action, label, listing, keep={}, at="") -%}
+<form method="get" action="{{ action }}{{ at }}" class="search join" role="search">
+  {%- for name, value in keep.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+  <label class="sr" for="q">{{ label }}</label>
+  <input type="search" id="q" name="q" value="{{ listing.query }}" placeholder="{{ label }}" autocomplete="off">
+  <button type="submit" class="btn">Search</button>
 </form>
+{%- endmacro %}
+{# ``at`` is the "#part" of the page the list is in. #}
+{% macro pager(action, listing, keep={}, at="") -%}
+{% if listing.page > 1 or listing.more or listing.query %}
+{% macro to(page) %}{{ action }}?{{ dict(keep, q=listing.query, page=page) | urlencode }}{{ at }}{% endmacro %}
+<nav class="more" aria-label="Pages of the list">
+  <span class="muted">{% if listing.rows %}{{ (listing.page - 1) * page_size + 1 }} to {{ (listing.page - 1) * page_size + listing.rows | length }} of {{ listing.total }}{% endif %}</span>
+  {% if listing.page > 1 %}<a href="{{ to(listing.page - 1) }}">Previous</a>{% endif %}
+  {% if listing.more %}<a href="{{ to(listing.page + 1) }}">Next</a>{% endif %}
+  {% if listing.query %}<a href="{{ action }}{{ "?" ~ keep | urlencode if keep }}{{ at }}">Clear search</a>{% endif %}
+</nav>
+{% endif %}
 {%- endmacro %}
 {% macro person(user_id, names) -%}
 {%- if user_id == "import:yaml" %}<span title="import:yaml">Imported</span>
@@ -25,35 +68,24 @@
 
 {% macro paused_channels(paused, resume_base, csrf, names) -%}
 {% if paused %}
-<h2>Paused channels</h2>
+<section class="card part" id="paused"><h2>Paused channels</h2>
 <p class="muted">This agent does not answer in these channels until its owner or an admin confirms who can see them. Direct messages and other channels are not affected.</p>
-<table>
-  <tr><th>Channel</th><th>Why</th><th>Since</th><th>People in it now</th><th></th></tr>
+<ul class="rows gap">
   {% for v in paused %}
-  <tr>
-    <td>{{ channel(v.pause.channel, names) }}</td>
-    <td>{{ pause_reason(v.pause.reason) }}</td>
-    <td>{{ v.pause.paused_at | stamp }}</td>
-    <td>
-      {% if v.summary %}<strong>{{ v.summary.total }} people</strong>: {{ v.summary.guests }} guest{{ "" if v.summary.guests == 1 else "s" }}, {{ v.summary.external }} from another workspace
+  <li><p>{{ channel(v.pause.channel, names) }} {{ pause_reason(v.pause.reason) }} <span class="small muted">Since {{ v.pause.paused_at | stamp }}</span></p>
+    <p class="small">{% if v.summary %}<strong>{{ v.summary.total }} people</strong> are in it now: {{ v.summary.guests }} guest{{ "" if v.summary.guests == 1 else "s" }}, {{ v.summary.external }} from another workspace
       {% elif v.problem %}<span class="error">Could not count: {{ v.problem }}</span>
-      {% else %}not counted{% endif %}
-    </td>
-    <td>
-      <form method="post" action="{{ resume_base }}/{{ v.pause.channel | urlencode }}/resume">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <input type="hidden" name="request_id" value="{{ new_token() }}">
-        {% if v.summary %}
-        <input type="hidden" name="total" value="{{ v.summary.total }}">
-        <input type="hidden" name="guests" value="{{ v.summary.guests }}">
-        <input type="hidden" name="external" value="{{ v.summary.external }}">
-        <label><input type="checkbox" name="confirm" value="yes"> I confirm these people may see what this agent says here</label>
-        {% endif %}
-        <button type="submit">Resume</button>
-      </form>
-    </td>
-  </tr>
+      {% else %}The people in it were not counted.{% endif %}</p>
+    <form method="post" action="{{ resume_base }}/{{ v.pause.channel | urlencode }}/resume">
+      {{ hidden(csrf, {"request_id": new_token()} | merge({"total": v.summary.total, "guests": v.summary.guests, "external": v.summary.external} if v.summary else {})) }}
+      {% if v.summary %}<label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent says here</span></label>{% endif %}
+      <div class="actions gap">{{ button("Resume") }}</div>
+    </form></li>
   {% endfor %}
-</table>
+</ul></section>
 {% endif %}
+{%- endmacro %}
+{# A field that narrows a list already on the page as you type. Without script it stays away. #}
+{% macro filter_field(list_id, label) -%}
+<div class="field" data-filter="{{ list_id }}" hidden><label class="sr" for="{{ list_id }}-filter">{{ label }}</label><input type="search" id="{{ list_id }}-filter" placeholder="{{ label }}" autocomplete="off"><p class="small muted" role="status" hidden>Nothing by that name.</p></div>
 {%- endmacro %}

@@ -20,6 +20,7 @@ from agentos.models import NO_ANSWER, AuditEvent
 from agentos.test_sets import (
     CITE,
     DONE,
+    ERROR,
     FAIL,
     FAILED,
     HAND_OFF,
@@ -47,6 +48,7 @@ from tests.helpers.console_harness import (
     Clock,
     ConsoleHarness,
     csrf_in,
+    part_in,
     post,
     using,
 )
@@ -354,7 +356,7 @@ async def make_pending(h):
     await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
 
 
-async def seed_run(h, definition_sha256: str):
+async def seed_run(h, definition_sha256: str, second=None):
     run = TestRun(
         TENANT,
         ids.test_run_id(TENANT, "r1"),
@@ -369,7 +371,7 @@ async def seed_run(h, definition_sha256: str):
     await h.test_sets.finish_run(
         TENANT,
         run.run_id,
-        [CaseResult("k1", PASS), CaseResult("k2", FAIL, SOURCE_NOT_CITED)],
+        [CaseResult("k1", PASS), second or CaseResult("k2", FAIL, SOURCE_NOT_CITED)],
         Decimal("0.05"),
         status=DONE,
     )
@@ -404,6 +406,34 @@ async def test_the_submit_view_shows_the_latest_run_and_warns_when_missing_or_st
         assert ("The draft or its test cases changed after its last test run" in page) is (
             state in ("stale", "cases")
         )
+
+
+@pytest.mark.parametrize(
+    ("second", "edited", "said"),
+    [
+        (None, False, ["There is no test run yet."]),
+        (CaseResult("k2", FAIL), False, ["Test questions: 1 failed."]),
+        (CaseResult("k2", ERROR), False, ["Test questions: 1 did not finish."]),
+        (CaseResult("k2", PASS), True, ["changed after its last test run"]),
+        (CaseResult("k2", FAIL), True, ["1 failed.", "changed after its last test run"]),
+        (CaseResult("k2", PASS), False, []),
+    ],
+    ids=["no run", "failed", "errored", "stale", "failed and stale", "all passed"],
+)
+async def test_the_publish_button_repeats_what_the_tests_left_open(h, second, edited, said):
+    """Fails if an approver who jumps to the publish button is not told there that tests
+    failed, did not finish, are older than the version or were never run, or is warned when
+    all passed."""
+    await make_pending(h)
+    if second is not None:
+        record = await h.agents.get_version(TENANT, "it-helper", 1)
+        sha = "of an older draft" if edited else run_definition_sha256(record.agent())
+        await seed_run(h, sha, second)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        finish = part_in((await c.get(VERSION)).text, "finish")
+    assert ("See the test questions" in finish) is bool(said)
+    assert [words for words in said if words not in finish] == []
 
 
 def edit_prompt(definition: dict) -> None:

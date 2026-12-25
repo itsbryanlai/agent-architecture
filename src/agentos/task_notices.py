@@ -100,6 +100,7 @@ def notice_text(
     requester: str = "",
     days: int = 0,
     write_started: bool = False,
+    count: int = 0,
 ) -> str:
     """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped."""
     name = escape_slack(subject)
@@ -170,9 +171,13 @@ def notice_text(
     if kind == SUGGEST_ALREADY_ACCEPTED:
         return f"The section of {name} already reads as approved, so nothing is left to suggest ({url})."
     if kind == SUGGESTED_IN_DOC:
-        return f"Suggested in {name}. Its owner accepts or rejects it in the Doc ({url})."
+        word = "edit" if count == 1 else "edits"
+        return (
+            f"Suggested your {word} in {name}. Its owner accepts or rejects "
+            f"{'it' if count == 1 else 'them'} in the Doc ({url})."
+        )
     if kind == SUGGEST_IN_DOC_ALREADY_ACCEPTED:
-        return f"{name} already reads as approved, so nothing is left to suggest ({url})."
+        return f"{name} already has these changes, so nothing is left to suggest ({url})."
     if kind == FAILED_SUGGEST_EDIT:
         return f"I couldn't suggest an edit in '{name}': {escape_slack(reason)}"
     if kind == NOT_CONFIRMED_SUGGEST_EDIT:

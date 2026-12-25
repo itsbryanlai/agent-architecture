@@ -73,6 +73,11 @@ _MENTION = re.compile(
 )
 
 
+def action_words(tool: str) -> str:
+    """What a person calls a tool, for one shown by itself. Never the tool's own name."""
+    return _SHOWN.get(tool, "something else")
+
+
 def _named(mention: re.Match[str]) -> str:
     return (mention["name"] or "").replace("\\", "").lower()
 

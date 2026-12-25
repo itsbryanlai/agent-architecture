@@ -256,7 +256,7 @@ textarea.prose { font: inherit; }
 .compare .removed { background: color-mix(in oklab, var(--danger) 8%, white); }
 .compare .removed td { text-decoration: line-through; }
 mark { padding: 0 2px; border-radius: 4px; background: color-mix(in oklab, var(--warn) 35%, white); color: var(--fg); font-family: var(--mono); font-size: 0.92em; }
-.card p.error, .card p.warn { margin: var(--space-3) 0; }
+.card p.error, .card p.warn, .card p.notice { margin: var(--space-3) 0; }
 form.join + .list, form.join + .muted { margin-top: var(--space-4); }
 .actions + .list.part, .card.part + .list.part { margin-top: var(--space-4); }
 @media (max-width: 560px) { .changes .state { flex-basis: 100%; padding-left: calc(5rem + var(--space-4)); } }

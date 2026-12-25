@@ -331,7 +331,6 @@ from agentos.switches import (
 )
 from agentos.tenant_store import TenantSource, TenantStore, as_source
 from agentos.test_sets import (
-    CITE,
     EXPECT_KINDS,
     FAILED,
     HAND_OFF,
@@ -339,13 +338,14 @@ from agentos.test_sets import (
     REFUSE,
     RUN_LIMIT,
     RUNNING,
-    WRITE,
     InMemoryTestSetStore,
+    QuestionRefused,
     TestCase,
     TestRun,
     TestSetError,
     TestSetStore,
     case_set_sha256,
+    case_targets,
     run_definition_sha256,
 )
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
@@ -973,6 +973,19 @@ class ControlPlane:
         }
         shared = Counter(names.values())
         return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}
+
+    async def specialist_names(
+        self, tenant_id: str, actor: Actor, agent: AgentVersion
+    ) -> dict[str, str]:
+        """The name of each published agent ``agent`` may hand over to, by agent ID."""
+        await self._require(tenant_id, actor, ADMIN, CREATOR)
+        if not agent.specialists:
+            return {}
+        return {
+            a.agent_id: a.name
+            for a in await self._agents.summaries(tenant_id)
+            if a.live_version is not None and a.agent_id in agent.specialists
+        }
 
     async def agent_health(self, tenant_id: str, actor: Actor) -> dict[str, AgentHealth]:
         """The health rows of the agents this person may read, by agent ID.
@@ -2430,8 +2443,10 @@ class ControlPlane:
         await self._require_editor(tenant_id, actor, agent_id)
         record = await self._draft_for_cases(tenant_id, agent_id, version)
         text = question.strip()
-        if not text or len(text) > QUESTION_MAX:
-            raise TestSetError(f"a test question must be 1 to {QUESTION_MAX} characters")
+        if not text:
+            raise QuestionRefused("Write a question first.")
+        if len(text) > QUESTION_MAX:
+            raise QuestionRefused(f"A question can have at most {QUESTION_MAX} characters.")
         expect, target = self._validated_expectation(expect, target, record.agent())
         case = TestCase(
             tenant_id,
@@ -2476,7 +2491,7 @@ class ControlPlane:
         record = await self._draft_for_cases(tenant_id, agent_id, version)
         expect, target = self._validated_expectation(expect, target, record.agent())
         if not expect:
-            raise TestSetError("choose an expected behaviour for the case")
+            raise TestSetError("Choose what the agent should do with this question.")
         async with self._uow.begin(tenant_id) as conn:
             found = await self._test_sets.set_expect(
                 tenant_id, agent_id, version, case_id, expect, target, conn=conn
@@ -2562,12 +2577,12 @@ class ControlPlane:
                     return first
             cases = await self._test_sets.cases(tenant_id, agent_id, version)
             if not cases:
-                raise TestSetError("this draft has no test cases yet")
+                raise TestSetError("Add a test question first.")
             unset = sum(not c.expect for c in cases)
             if unset:
                 raise TestSetError(
-                    f"{unset} test case(s) have no expected behaviour yet; "
-                    "choose one for each before running"
+                    "Choose what the agent should do with each question before running the "
+                    f"tests. Still open: {unset}."
                 )
             await self._require_picked(tenant_id, agent_id, version, "run the tests again")
             if self._start_test_run is None:
@@ -2792,42 +2807,20 @@ class ControlPlane:
 
     @staticmethod
     def _validated_expectation(expect: str, target: str, agent: AgentVersion) -> tuple[str, str]:
-        """The case's expectation as stored: a known kind, and a target this draft grants
-        (a page, a database, a Drive file; for a citation also a Drive folder or shared
-        drive) or lists (a specialist). Notion IDs are normalized; a Drive ID is kept as
-        it is."""
+        """The case's expectation as stored: a known kind, and one of its ``case_targets``."""
         expect, target = expect.strip(), target.strip()
         if expect and expect not in EXPECT_KINDS:
             raise TestSetError(f"unknown expected behaviour '{expect}'")
         if not expect or expect == REFUSE:
             return expect, ""
-        if not target:
-            raise TestSetError("choose the source, database, Drive file or agent this case expects")
-        if expect == CITE:
-            # A template's boilerplate is not knowledge (D-49): it is never cited. A section's
-            # Doc is granted as for reads (D-50), so it is cited by its Doc ID.
-            drive_ids = {g.id for g in agent.grants.drive if g.kind != "template"}
-            if target in drive_ids:
-                return expect, target
-            granted = {normalize_id(g.id) for g in agent.grants.notion_pages}
-            what = "a page, or a Drive file, folder or shared drive, granted to this draft"
-        elif expect == WRITE:
-            drive_files = {
-                g.id for g in agent.grants.drive if g.kind in ("file", "sheet", "template")
-            }
-            # A section replace aims at the section's Doc ID (D-50).
-            drive_files |= {g.doc_id for g in agent.grants.drive if g.kind == "section"}
-            if target in drive_files:
-                return expect, target
-            granted = {normalize_id(g.id) for g in agent.grants.notion_databases}
-            what = "a database or Drive file granted to this draft"
-        else:
-            granted = set(agent.specialists)
-            what = "a specialist this draft lists"
-        normalized = target if expect == HAND_OFF else normalize_id(target)
-        if normalized not in granted:
-            raise TestSetError(f"'{target}' is not {what}")
-        return expect, normalized
+        targets = case_targets(agent)[expect]
+        if target not in targets and expect != HAND_OFF:
+            target = normalize_id(target)
+        if target not in targets:
+            raise TestSetError(
+                "This draft no longer has what you chose. Choose again what the agent should do."
+            )
+        return expect, target
 
     # --- budgets -------------------------------------------------------------
 

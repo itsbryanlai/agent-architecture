@@ -2,6 +2,8 @@
 and the feedback page's "Make a test case". Everything is in memory."""
 
 import copy
+import html
+import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -39,7 +41,7 @@ from agentos.test_sets import (
 )
 from agentos.usage import utcnow
 from tests.conftest import DB_ID, ROOT_A, TENANT, make_fake_notion
-from tests.helpers.agents import edit_now, helper_block
+from tests.helpers.agents import edit_now, helper_block, make_published
 from tests.helpers.console_harness import (
     ADMIN2,
     OTHER,
@@ -75,6 +77,10 @@ UI = f"/ui/{TENANT}"
 VERSION = f"{UI}/agents/it-helper/versions/1"
 FEEDBACK = f"{UI}/agents/it-helper/feedback"
 OUTSIDER = "U_OUTSIDER"
+# A question that should have been answered, where the agent drafted a write instead.
+DRAFTED_INSTEAD = CaseResult(
+    "k2", FAIL, SOURCE_NOT_CITED, tool="create_doc_from_template", target="not-in-this-draft"
+)
 
 
 class Starter:
@@ -371,7 +377,7 @@ async def seed_run(h, definition_sha256: str, second=None):
     await h.test_sets.finish_run(
         TENANT,
         run.run_id,
-        [CaseResult("k1", PASS), second or CaseResult("k2", FAIL, SOURCE_NOT_CITED)],
+        [CaseResult("k1", PASS), second or DRAFTED_INSTEAD],
         Decimal("0.05"),
         status=DONE,
     )
@@ -402,7 +408,9 @@ async def test_the_submit_view_shows_the_latest_run_and_warns_when_missing_or_st
         assert "This version has no test run yet" in page
     else:
         assert "1 passed" in page and "1 failed" in page
-        assert "the expected source was not cited" in page
+        assert "The expected source was not cited." in page
+        assert "What it did: Create Docs from a template (something else)." in page
+        assert "not-in-this-draft" not in page
         assert ("The draft or its test cases changed after its last test run" in page) is (
             state in ("stale", "cases")
         )
@@ -434,6 +442,204 @@ async def test_the_publish_button_repeats_what_the_tests_left_open(h, second, ed
         finish = part_in((await c.get(VERSION)).text, "finish")
     assert ("See the test questions" in finish) is bool(said)
     assert [words for words in said if words not in finish] == []
+
+
+PAGE_KEY, LIST_KEY = normalize_id(ROOT_A), normalize_id(DB_ID)
+
+
+def options_in(form: str) -> dict[str, dict[str, str]]:
+    """What a form's select offers: group label -> value -> words. "" holds those in no group."""
+    found: dict[str, dict[str, str]] = {"": {}}
+    group = ""
+    for label, end, value, words in re.findall(
+        r'<optgroup label="([^"]*)">|(</optgroup>)|<option value="([^"]*)"[^>]*>(.*?)</option>',
+        form,
+    ):
+        if label or end:
+            group = label
+        else:
+            found.setdefault(group, {})[html.unescape(value)] = html.unescape(words)
+    return found
+
+
+def form_in(page: str, action: str) -> str:
+    """One form of the page, by the end of its address, or "" when the page has none."""
+    found = re.search(rf'<form[^>]* action="[^"]*{action}".*?</form>', page, re.DOTALL)
+    return found.group(0) if found else ""
+
+
+def chosen_in(form: str) -> list[str]:
+    return re.findall(r"<option [^>]*selected[^>]*>(.*?)</option>", form)
+
+
+def pages_twice_and_twins(block: dict) -> None:
+    block["grants"]["notion"]["pages"].append({"id": PAGE_KEY, "name": "IT wiki"})
+    block["grants"]["drive"] = {
+        "folders": [
+            {"id": "drive-guides-one", "name": "Guides"},
+            {"id": "drive-guides-two", "name": "guides"},
+        ]
+    }
+
+
+def only_reads(block: dict) -> None:
+    block["actions"] = ["search_items"]
+
+
+def older_without_a_list(block: dict) -> None:
+    del block["actions"]
+    block["grants"]["drive"] = {}
+
+
+ANSWER = {
+    f"cite:{PAGE_KEY}": "IT wiki",
+    f"cite:{DRIVE_FOLDER}": "Team folder",
+    f"cite:{DRIVE_DOC}": "Guide",
+    f"cite:{DRIVE_SHARED}": "Team drive",
+    f"cite:{DRIVE_SHEET}": "Roster",
+    f"cite:{DRIVE_SECTION}": "VPN guide",
+}
+DRAFT_TO = {
+    f"write:{LIST_KEY}": "IT requests",
+    f"write:{DRIVE_DOC}": "Guide",
+    f"write:{DRIVE_SHEET}": "Roster",
+    f"write:{DRIVE_TEMPLATE}": "Offer template",
+    f"write:{DRIVE_SECTION}": "VPN guide",
+}
+OVER_TO = {"hand_off:hr-helper": "HR helper", "hand_off:never-on": "never-on"}
+
+
+@pytest.mark.parametrize(
+    ("change", "groups"),
+    [
+        (None, {"Answer from": ANSWER, "Draft a change to": DRAFT_TO, "Hand over to": OVER_TO}),
+        (
+            pages_twice_and_twins,
+            {
+                "Answer from": {
+                    f"cite:{PAGE_KEY}": "IT wiki",
+                    "cite:drive-guides-one": "Guides (ID drive-guides-one)",
+                    "cite:drive-guides-two": "guides (ID drive-guides-two)",
+                },
+                "Draft a change to": {f"write:{LIST_KEY}": "IT requests"},
+                "Hand over to": OVER_TO,
+            },
+        ),
+        (only_reads, {"Answer from": ANSWER, "Hand over to": OVER_TO}),
+        (
+            older_without_a_list,
+            {
+                "Answer from": {f"cite:{PAGE_KEY}": "IT wiki"},
+                "Draft a change to": {f"write:{LIST_KEY}": "IT requests"},
+                "Hand over to": OVER_TO,
+            },
+        ),
+    ],
+    ids=["every kind", "granted twice and same names", "no write action", "no actions list"],
+)
+async def test_a_question_offers_by_name_only_what_the_draft_can_do(h, change, groups):
+    """Fails if the select leaves out, or offers, something the draft can or cannot do, or two
+    choices read the same."""
+    await make_published(h.agents, "hr-helper", helper_block() | {"name": "HR helper"})
+    block = granting_block() | {
+        "specialists": ["hr-helper", "never-on"],
+        "actions": ["create_item"],
+    }
+    if change is not None:
+        change(block)
+    # Straight into the store: the console gives every definition a list of actions.
+    await h.agents.create_agent(TENANT, "it-helper", block, OWNER)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+
+    offered = options_in(form_in(page, "/test-cases"))
+    assert offered == {"": {"": "Choose later", "refuse": "Refuse"}} | groups
+
+
+@pytest.mark.parametrize(
+    ("choice", "said"),
+    [
+        (f"cite:{DRIVE_DOC}", "It should answer from Guide."),
+        (f"write:{LIST_KEY}", "It should draft a change to IT requests."),
+    ],
+    ids=["a Drive file", "a Notion list"],
+)
+async def test_a_chosen_target_is_kept_and_shown_by_its_name(h, choice, said):
+    """Fails if choosing a target by name is not saved, or its question shows an ID."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", granting_block())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = csrf_in((await c.get(VERSION)).text)
+        added = await post(
+            c, f"{VERSION}/test-cases", token, question="How do I get a laptop?", expect=choice
+        )
+        assert added.headers["location"] == f"{VERSION}?done=case-added#tests"
+        tests = part_in((await c.get(added.headers["location"])).text, "tests")
+
+    assert tests.startswith("Test questions Question added.")
+    assert f"How do I get a laptop? {said}" in tests
+
+
+async def without_the_page(h) -> None:
+    """Take the Notion page out of the draft, as another tab would."""
+    record = await h.agents.get_version(TENANT, "it-helper", 1)
+    definition = copy.deepcopy(record.definition)
+    definition["grants"]["notion"]["pages"] = []
+    await edit_now(h.plane, OWNER, 1, definition)
+
+
+@pytest.mark.parametrize("form", ["the form that adds one", "a question's own form"])
+async def test_a_choice_that_vanished_is_refused_beside_its_form_until_another_is_made(h, form):
+    """Fails if a refusal loses the question, is shown away from its form, names an ID, or
+    leaves the select on a choice that saves something the person did not choose."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", granting_block())
+    fields = {"question": "How do I reset my VPN?"}
+    path = "/test-cases"
+    if form == "a question's own form":
+        case = await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, fields.pop("question"))
+        path = f"/test-cases/{case.case_id}/expect"
+    before = await h.test_sets.cases(TENANT, "it-helper", 1)
+    await without_the_page(h)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = csrf_in((await c.get(VERSION)).text)
+        choice = f"cite:{PAGE_KEY}"
+        for _ in range(2):
+            refused = await post(c, VERSION + path, token, expect=choice, **fields)
+            shown = form_in(refused.text, path)
+            assert refused.status_code == 409
+            assert re.findall(r'<p class="error"[^>]*>(.*?)</p>', refused.text) == [
+                "This draft no longer has what you chose. Choose again what the agent should do."
+            ]
+            assert '<p class="error"' in shown
+            assert re.search(r"<select[^>]* autofocus", shown)
+            assert chosen_in(shown) == ["No longer in this draft"]
+            assert all(f">{typed}</textarea>" in shown for typed in fields.values())
+            assert PAGE_KEY not in refused.text
+            choice = re.search(r'<option value="([^"]*)" selected>', shown).group(1)
+
+    assert await h.test_sets.cases(TENANT, "it-helper", 1) == before
+
+
+async def test_a_question_whose_target_is_gone_can_be_pointed_elsewhere(h):
+    """Fails if a question about something the draft lost shows its ID, or can't be given
+    another target."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", granting_block())
+    case = await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, "How?", "cite", ROOT_A)
+    await without_the_page(h)
+    path = f"/test-cases/{case.case_id}/expect"
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(VERSION)).text
+        assert "It should answer from something this draft no longer has." in page
+        assert PAGE_KEY not in part_in(page, "tests")
+        assert f"cite:{DRIVE_DOC}" in options_in(form_in(page, path))["Answer from"]
+        saved = await post(c, VERSION + path, csrf_in(page), expect=f"cite:{DRIVE_DOC}")
+        page = (await c.get(saved.headers["location"])).text
+
+    assert "How? It should answer from Guide." in part_in(page, "tests")
+    assert form_in(page, path) == ""
 
 
 def edit_prompt(definition: dict) -> None:
@@ -565,7 +771,7 @@ async def test_make_a_test_case_takes_only_this_agents_stored_question(
     after = len(await h.plane.versions(TENANT, OWNER, "it-helper"))
     if accepted:
         assert response.status_code == 303
-        assert response.headers["location"].endswith(f"/versions/{target}?done=case-added")
+        assert response.headers["location"].endswith(f"/versions/{target}?done=case-unset#tests")
         cases = await h.plane.test_cases(TENANT, OWNER, "it-helper", target)
         assert [(x.question, x.expect) for x in cases] == [(question, "")]
         assert (after == before + 1) is (draft != "existing")

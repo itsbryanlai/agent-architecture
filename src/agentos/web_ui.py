@@ -82,8 +82,17 @@ from agentos.budgets import PLATFORM as PLATFORM_CAP
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
 from agentos.budgets import TENANT as TENANT_BUDGET
 from agentos.budgets import BudgetNotFound, InvalidBudget
-from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, SETUP_ID, ConfigError
+from agentos.config import (
+    AGENT_ID_PATTERN,
+    ASSISTANT_ID,
+    DRIVE_ID,
+    SETUP_ID,
+    AgentVersion,
+    ConfigError,
+    effective_actions,
+)
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
+from agentos.connectors.manifest import TOOLS
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
     ControlPlane,
@@ -170,16 +179,20 @@ from agentos.slack_signin import (
     session_cookie_value,
 )
 from agentos.test_sets import (
-    EXPECT_KINDS,
     EXPECT_LABELS,
     FAILED,
+    HAND_OFF,
     PASS,
     RUNNING,
+    WRITE,
     CaseResult,
+    QuestionRefused,
     TestCase,
     TestRun,
+    case_targets,
 )
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
+from agentos.tool_names import action_words
 from agentos.usage import NO_TEAM
 
 log = logging.getLogger("agentos.web_ui")
@@ -253,9 +266,14 @@ NOTICES = {
     "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
     "webhook-cleared": "Webhook token cleared. A new handshake is accepted.",
-    "case-added": "Test case added to the draft. Choose its expected behaviour.",
-    "case-expect": "Expected behaviour saved.",
-    "case-removed": "Test case removed.",
+}
+
+# The same for a step on the test questions. The page opens there and says it there.
+TEST_NOTICES = {
+    "case-added": "Question added.",
+    "case-unset": "Question added. Now choose what the agent should do with it.",
+    "case-expect": "Saved what the agent should do.",
+    "case-removed": "Question removed.",
     "test-run": "Test run started. Its results appear on this page when it finishes.",
 }
 
@@ -321,6 +339,7 @@ def _reveal(value: Any) -> Markup:
 
 
 _env.filters["reveal"] = _reveal
+_env.filters["action_words"] = action_words
 _env.filters["notion_id"] = normalize_id
 _env.filters["listed"] = listed
 _env.filters["agent_label"] = lambda agent_id: BUILT_IN_NAMES.get(agent_id, agent_id)
@@ -633,6 +652,42 @@ def case_rows(cases: list[TestCase], run: TestRun | None) -> list[CaseRow]:
     rows = [CaseRow(c, results.pop(c.case_id, None)) for c in cases]
     rows += [CaseRow(None, result) for result in results.values()]
     return sorted(rows, key=lambda row: row.result is None or row.result.outcome == PASS)
+
+
+def case_names(agent: AgentVersion, specialists: dict[str, str]) -> dict[str, dict[str, str]]:
+    """``case_targets`` with the names a person reads. ``specialists`` are the names of the
+    published agents. Targets that read the same carry their ID."""
+    named = case_targets(agent)
+    named[HAND_OFF] |= specialists
+    for names in named.values():
+        alike = Counter(read_as(name) for name in names.values())
+        for target, name in names.items():
+            if alike[read_as(name)] > 1:
+                names[target] = f"{name} (ID {target})"
+    return named
+
+
+def case_choices(
+    agent: AgentVersion, named: dict[str, dict[str, str]]
+) -> list[tuple[str, dict[str, str]]]:
+    """What a question's one select offers beside "Refuse": groups of form value to name."""
+    drafts = any(name in TOOLS and TOOLS[name].is_write for name in effective_actions(agent))
+    return [
+        (EXPECT_LABELS[expect], {f"{expect}:{target}": name for target, name in names.items()})
+        for expect, names in named.items()
+        if names and (expect != WRITE or drafts)
+    ]
+
+
+@dataclass(frozen=True)
+class CaseRefusal:
+    """A refused form of the test questions, and what was typed in it."""
+
+    case_id: str  # "" is the form that adds a question
+    choice: str
+    question: str = ""
+    of_question: bool = False
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -1309,7 +1364,8 @@ class WebUI:
         url = f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}/versions/{version}"
         if done is None:
             return url
-        return f"{url}?{urlencode({'done': done, **self.carried(ctx), **self.one_step(ctx)})}"
+        query = urlencode({"done": done, **self.carried(ctx), **self.one_step(ctx)})
+        return f"{url}?{query}{'#tests' if done in TEST_NOTICES else ''}"
 
     @staticmethod
     def one_step(ctx: Ctx, request: Request | None = None) -> dict[str, str]:
@@ -1543,6 +1599,7 @@ class WebUI:
             agent_id,
             version,
             notice=self.notice(request),
+            tests_notice=TEST_NOTICES.get(request.query_params.get("done", "")),
             error=self.refusal(request),
         )
 
@@ -1557,7 +1614,8 @@ class WebUI:
         notice: str | None = None,
         text: str | None = None,
         reports: list | None = None,
-        case_form: dict[str, str] | None = None,
+        tests_notice: str | None = None,
+        case_refusal: CaseRefusal | None = None,
         actions: list[str] | None = None,
         typed_base: str = "",
         stale: bool = False,
@@ -1565,7 +1623,8 @@ class WebUI:
         """The version page. After a refused save it gives back what was typed: ``text`` (the
         definition) or ``actions`` (the ticks), with ``typed_base``, the hash they were made
         from, so saving them again is still compared with what the person saw. ``stale``
-        offers the latest version."""
+        offers the latest version. ``case_refusal`` is shown beside its form, or at the top when
+        the page no longer has that form."""
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
@@ -1640,6 +1699,19 @@ class WebUI:
         agent = record.agent()
         # A grant that reads like another one, in this version or in the one it would replace.
         twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
+        named = case_names(
+            agent, await ctx.plane.specialist_names(ctx.tenant_id, ctx.principal, agent)
+        )
+        listing = Listing.of(
+            request,
+            ctx,
+            case_rows(cases, run),
+            lambda row: row.case.question if row.case else "",
+        )
+        if case_refusal is not None:
+            shown = {"", *(row.case.case_id for row in listing.rows if row.case)}
+            if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
+                error, case_refusal = case_refusal.text, None
         sections = action_sections(agent)
         ticked = None
         if actions is not None and record.status != DRAFT:
@@ -1703,19 +1775,16 @@ class WebUI:
             notice=notice,
             reports=reports,
             grants_ok=None if reports is None else all(r.ok for r in reports),
-            listing=Listing.of(
-                request,
-                ctx,
-                case_rows(cases, run),
-                lambda row: row.case.question if row.case else "",
-            ),
+            listing=listing,
             case_total=len(cases),
             run_review=run_review,
             run_doubts=run_doubts(run_review),
-            expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
+            case_names=named,
+            case_choices=case_choices(agent, named),
             case_reason=CASE_REASON_TEXT,
-            case_form=case_form or {},
+            case_refusal=case_refusal,
+            tests_notice=tests_notice,
             base=self.base(ctx),
             carried=self.carried(ctx, request),
             one_step=self.one_step(ctx, request),
@@ -1790,31 +1859,30 @@ class WebUI:
     # --- test sets --------------------------------------------------------------------
 
     async def add_test_case(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        typed = {name: ctx.get(name) for name in ("question", "expect", "target")}
+        question, choice = ctx.get("question"), ctx.get("expect")
+        expect, _, target = choice.partition(":")
         try:
-            await ctx.plane.add_test_case(
+            case = await ctx.plane.add_test_case(
                 ctx.tenant_id,
                 ctx.user_id,
                 agent_id,
                 version,
-                typed["question"],
-                typed["expect"],
-                typed["target"],
+                question,
+                expect,
+                target,
                 request_id=_form_request_id(ctx),
             )
         except REFUSALS as err:
-
-            async def again(status: int, message: str) -> Response:
-                return await self.version_page(
-                    request, ctx, agent_id, version, status, message, case_form=typed
-                )
-
-            return await self.failure(request, ctx, err, rerender=again)
-        return _redirect(self.version_url(ctx, agent_id, version, "case-added"))
+            typed = CaseRefusal("", choice, question, isinstance(err, QuestionRefused))
+            return await self.case_refused(request, ctx, agent_id, version, err, typed)
+        done = "case-added" if case.expect else "case-unset"
+        return _redirect(self.version_url(ctx, agent_id, version, done))
 
     async def set_case_expect(
         self, request: Request, ctx: Ctx, agent_id: str, version: int, case_id: str
     ):
+        choice = ctx.get("expect")
+        expect, _, target = choice.partition(":")
         try:
             await ctx.plane.set_case_expect(
                 ctx.tenant_id,
@@ -1822,17 +1890,31 @@ class WebUI:
                 agent_id,
                 version,
                 case_id,
-                ctx.get("expect"),
-                ctx.get("target"),
+                expect,
+                target,
                 request_id=_form_request_id(ctx),
             )
         except REFUSALS as err:
-
-            async def again(status: int, message: str) -> Response:
-                return await self.version_page(request, ctx, agent_id, version, status, message)
-
-            return await self.failure(request, ctx, err, rerender=again)
+            typed = CaseRefusal(case_id, choice)
+            return await self.case_refused(request, ctx, agent_id, version, err, typed)
         return _redirect(self.version_url(ctx, agent_id, version, "case-expect"))
+
+    async def case_refused(
+        self,
+        request: Request,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        err: Exception,
+        typed: CaseRefusal,
+    ) -> Response:
+        async def again(status: int, message: str) -> Response:
+            refusal = replace(typed, text=message)
+            return await self.version_page(
+                request, ctx, agent_id, version, status, case_refusal=refusal
+            )
+
+        return await self.failure(request, ctx, err, rerender=again)
 
     async def remove_test_case(
         self, request: Request, ctx: Ctx, agent_id: str, version: int, case_id: str
@@ -1890,7 +1972,7 @@ class WebUI:
                 err,
                 back=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}/feedback",
             )
-        return _redirect(self.version_url(ctx, agent_id, draft.version, "case-added"))
+        return _redirect(self.version_url(ctx, agent_id, draft.version, "case-unset"))
 
     async def notion_down(
         self, request: Request, ctx: Ctx, agent_id: str, version: int

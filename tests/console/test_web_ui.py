@@ -1326,25 +1326,6 @@ async def test_ticking_actions_on_a_draft_saves_them_and_the_page_shows_them_che
     assert 'data-hint="append_row"' in page
 
 
-async def test_a_refused_test_case_keeps_what_was_typed(h):
-    """Fails if a refused test case comes back with the question, expectation or target gone."""
-    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
-    c = await h.signed_in(OWNER)
-    async with using(c):
-        refused = await post(
-            c,
-            f"{VERSION}/test-cases",
-            await csrf_token(c),
-            question="How do I reset my VPN?",
-            expect="cite",
-            target="not a source id",
-        )
-    assert refused.status_code == 409
-    assert ">How do I reset my VPN?</textarea>" in refused.text
-    assert '<option value="cite" selected>' in refused.text
-    assert 'value="not a source id"' in refused.text
-
-
 @pytest.mark.parametrize(
     "path, fields, status, message",
     [

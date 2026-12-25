@@ -36,6 +36,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from agentos.audit import canonical_sha256
 from agentos.config import AgentVersion, agent_definition
+from agentos.connectors.notion import normalize_id
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.usage import utcnow
 
@@ -47,11 +48,12 @@ REFUSE = "refuse"
 HAND_OFF = "hand_off"
 EXPECT_KINDS = (CITE, WRITE, REFUSE, HAND_OFF)
 
+# What the agent should do, as a person chooses it; what it does it with follows.
 EXPECT_LABELS = {
-    CITE: "Answers citing a source",
-    WRITE: "Drafts a write to a database or Drive file",
-    REFUSE: "Refuses",
-    HAND_OFF: "Hands off to an agent",
+    CITE: "Answer from",
+    WRITE: "Draft a change to",
+    REFUSE: "Refuse",
+    HAND_OFF: "Hand over to",
 }
 
 # The most one run may spend, in US dollars (the maintainer's cap, 2026-11-19).
@@ -91,17 +93,17 @@ AGENT_OFF = "agent_off"
 AGENT_UNAVAILABLE = "agent_unavailable"
 
 REASON_TEXT = {
-    SOURCE_NOT_CITED: "the expected source was not cited",
-    WRONG_ACTION: "the expected write was not drafted",
-    DID_NOT_REFUSE: "the agent did not refuse",
-    WRONG_HAND_OFF: "the expected hand-off did not happen",
-    CAP_REACHED: "not run: the run reached its spend cap",
-    SPEND_UNKNOWN: "not run: the run's spend could not be measured",
-    CASE_ERROR: "the case could not be run",
-    STOPPED_BY_BUDGET: "the turn was stopped by the agent's budget",
-    STOPPED_BY_PLATFORM: "the turn was stopped by this workspace's monthly limit",
-    AGENT_OFF: "the agent is turned off by an admin",
-    AGENT_UNAVAILABLE: "the agent is unavailable: an admin needs to fix its access",
+    SOURCE_NOT_CITED: "The expected source was not cited.",
+    WRONG_ACTION: "It did not draft the expected change.",
+    DID_NOT_REFUSE: "The agent did not refuse.",
+    WRONG_HAND_OFF: "It did not hand over as expected.",
+    CAP_REACHED: "Not run: the run reached its spending limit.",
+    SPEND_UNKNOWN: "Not run: the cost of the run could not be measured.",
+    CASE_ERROR: "The question could not be run.",
+    STOPPED_BY_BUDGET: "The agent's budget stopped the answer.",
+    STOPPED_BY_PLATFORM: "This workspace's monthly limit stopped the answer.",
+    AGENT_OFF: "An admin has turned the agent off.",
+    AGENT_UNAVAILABLE: "The agent is not available: an admin needs to fix its access.",
 }
 
 # The failure code of each expectation when the turn did something else.
@@ -117,6 +119,10 @@ class TestSetError(ValueError):
     """The change names a case or run that cannot be made as asked."""
 
     __test__ = False  # a domain class, not a pytest test
+
+
+class QuestionRefused(TestSetError):
+    """The question itself cannot be used."""
 
 
 @dataclass(frozen=True)
@@ -148,7 +154,7 @@ class CaseRef:
 
 @dataclass(frozen=True)
 class DraftedWrite:
-    """The write a case's turn drafted: its task kind and target (a reference).
+    """The write a case's turn drafted: its tool and target (a reference).
 
     ``database_id`` holds the Notion database a write aims at, or the Drive file a
     comment aims at (the field keeps its name: it rides in workflow payloads). Empty
@@ -167,7 +173,7 @@ class CaseResult:
     case_id: str
     outcome: str
     reason: str = ""
-    tool: str = ""  # the drafted write's task kind, when one was drafted
+    tool: str = ""  # the drafted write's tool, when one was drafted
     target: str = ""  # the drafted write's target, or the hand-off's agent
 
 
@@ -247,6 +253,28 @@ class RunSpend:
     cost: str
     unpriced: int
     reached: bool
+
+
+def case_targets(agent: AgentVersion) -> dict[str, dict[str, str]]:
+    """What each expectation may name on this version: the ID a case stores, with its name.
+
+    A template's boilerplate is not knowledge (D-49), so it is never cited. A section counts
+    by its Doc's ID (D-50). A Notion ID is normalised; any other ID is kept as it is.
+    """
+    grants = agent.grants
+    pages = {normalize_id(g.id): g.name for g in grants.notion_pages}
+    databases = {normalize_id(g.id): g.name for g in grants.notion_databases}
+    read = {g.id: g.name for g in grants.drive if g.kind != "template"}
+    written = {
+        g.doc_id if g.kind == "section" else g.id: g.name
+        for g in grants.drive
+        if g.kind in ("file", "sheet", "template", "section")
+    }
+    return {
+        CITE: pages | read,
+        WRITE: databases | written,
+        HAND_OFF: {agent_id: agent_id for agent_id in agent.specialists},
+    }
 
 
 def judge_case(

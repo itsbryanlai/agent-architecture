@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import button, channel, error_box, hidden, pager, paused_channels, person, post_button, search_field, state %}
+{% from "macros.html" import button, channel, error_box, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
 {% from "_agent.html" import may_do, where_it_answers %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
@@ -16,6 +16,16 @@
 {# Beside a grant whose name another one shares: only the ID tells them apart. #}
 {% macro twin_line(noun, id) %}{% if noun %}<p class="small">Another {{ noun }} has the same name. The ID of this one is <code>{{ id }}</code></p>{% endif %}{% endmacro %}
 {% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ (c.plain or c.what) | reveal }}{% endif %}{% endmacro %}
+
+{# What a test question should make the agent do, and with what: one choice, so only what fits
+   can be chosen. A choice the draft lost meanwhile stands as that, and is refused again. #}
+{% macro expect_field(id, first, refused, name="") %}
+{% set at = {"kept": not refused or refused.choice in ("", "refuse")} %}
+<div class="field"><label for="{{ id }}">It should</label><select id="{{ id }}" name="expect"{% if refused and not refused.of_question %} autofocus aria-invalid="true" aria-describedby="{{ name or id }}-refused"{% endif %}><option value="">{{ first }}</option><option value="refuse"{% if refused and refused.choice == "refuse" %} selected{% endif %}>Refuse</option>
+  {% for group, options in case_choices %}<optgroup label="{{ group }}">{% for value, said in options.items() %}<option value="{{ value }}"{% if refused and value == refused.choice %}{% set _ = at.update(kept=true) %} selected{% endif %}>{{ said | reveal | striptags }}</option>{% endfor %}</optgroup>{% endfor %}
+  {% if not at.kept %}<option value="{{ refused.choice.partition(":")[0] }}:" selected>No longer in this draft</option>{% endif %}</select></div>
+{% endmacro %}
+{% macro refusal_line(refused, name) %}{% if refused %}<p class="error" id="{{ name }}-refused">{{ refused.text }}</p>{% endif %}{% endmacro %}
 
 {# --- approving: the whole form, and only here --- #}
 {% macro publish_form() %}
@@ -186,6 +196,7 @@
 </section>
 
 <section class="card part" id="tests"><h2>Test questions</h2>
+  {{ notice_box(tests_notice) }}
   {% set run = run_review.run %}
   {% if run %}
   <p>{{ run.count("pass") }} passed · {{ run.count("fail") }} failed
@@ -202,16 +213,19 @@
   {% for row in listing.rows %}
   {% set c, r = row.case, row.result %}
   <li><div class="line"><div class="grow"><p>{{ (c.question if c else "A question that was removed since") | truncate(200, True) | reveal }}</p>
-    {% if c and c.expect %}<p class="small muted">It should: {{ expect_labels[c.expect] }}{% if c.target %} <code>{{ c.target }}</code>{% endif %}</p>
+    {% set goal = case_names.get(c.expect, {}).get(c.target) if c else none %}
+    {% set gone = c and c.target and not goal %}
+    {% if c and c.expect %}<p class="small muted">It should {{ expect_labels[c.expect] | lower }}{% if gone %} something this draft no longer has{% elif goal %} {{ goal | reveal }}{% endif %}.</p>
     {% elif c and not editing %}<p class="small muted">Nobody chose what it should do.</p>{% endif %}
-    {% if r and (r.reason or r.tool or r.target) %}<p class="small{% if r.outcome == "pass" %} muted{% endif %}">{{ case_reason.get(r.reason, "") }}{% if r.tool or r.target %} What it did: {{ r.tool or "" }}{% if r.target %} <code>{{ r.target }}</code>{% endif %}{% endif %}</p>{% endif %}</div>
+    {% if r and (r.reason or r.tool or r.target) %}<p class="small{% if r.outcome == "pass" %} muted{% endif %}">{{ case_reason.get(r.reason, "") }}{% if r.tool %} What it did: {{ r.tool | action_words }}{% if r.target %} ({{ case_names["write"].get(r.target, "something else") | reveal }}){% endif %}.{% elif r.target %} What it did: {{ expect_labels["hand_off"] | lower }} {{ case_names["hand_off"].get(r.target, "something else") | reveal }}.{% endif %}</p>{% endif %}</div>
     {% if r %}{{ state(*{"pass": ("Passed", "ok"), "fail": ("Failed", "bad"), "not_run": ("Not run", ""), "error": ("Did not finish", "warn")}[r.outcome]) }}{% endif %}
     {% if c and editing %}{{ post_button(version_url ~ "/test-cases/" ~ c.case_id ~ "/remove", ctx.csrf, "Remove", {"request_id": new_token()} | merge(where), "quiet", c.question | truncate(60, True)) }}{% endif %}</div>
-    {% if c and editing and not c.expect %}
-    <form method="post" action="{{ version_url }}/test-cases/{{ c.case_id }}/expect" class="filters gap">{{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
-      <div class="field"><label for="expect-{{ c.case_id }}">It should</label><select name="expect" id="expect-{{ c.case_id }}"><option value="">Choose</option>{% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}</select></div>
-      <div class="field"><label for="target-{{ c.case_id }}">ID it should use, if any</label><input type="text" name="target" id="target-{{ c.case_id }}"></div>
-      {{ button("Save", about=c.question | truncate(60, True)) }}</form>
+    {% set refused = case_refusal if c and case_refusal and case_refusal.case_id == c.case_id else none %}
+    {% if c and editing and (not c.expect or gone or refused) %}
+    <form method="post" action="{{ version_url }}/test-cases/{{ c.case_id }}/expect" class="gap">{{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
+      {{ refusal_line(refused, "expect-" ~ c.case_id) }}
+      <div class="filters">{{ expect_field("expect-" ~ c.case_id, "Choose", refused) }}
+      {{ button("Save", about=c.question | truncate(60, True)) }}</div></form>
     {% endif %}</li>
   {% else %}<li class="muted">{% if listing.query %}No test question with those words.{% else %}No test questions yet.{% endif %}</li>{% endfor %}
   </ul>
@@ -219,14 +233,13 @@
   {% if editing %}
   <form method="post" action="{{ version_url }}/test-cases" class="gap">
     {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
-    <div class="field"><label for="case-question">New test question</label><textarea class="prose" id="case-question" name="question" rows="2">{{ case_form.get("question", "") }}</textarea></div>
-    <div class="filters gap">
-      <div class="field"><label for="case-expect">It should</label><select id="case-expect" name="expect"><option value="">Choose later</option>{% for k in expect_kinds %}<option value="{{ k }}"{% if k == case_form.get("expect") %} selected{% endif %}>{{ expect_labels[k] }}</option>{% endfor %}</select></div>
-      <div class="field"><label for="case-target">ID it should use, if any</label><input type="text" id="case-target" name="target" value="{{ case_form.get("target", "") }}" aria-describedby="target-help"></div>
+    {% set refused = case_refusal if case_refusal and not case_refusal.case_id else none %}
+    {{ refusal_line(refused, "case") }}
+    <div class="field"><label for="case-question">New test question</label><textarea class="prose" id="case-question" name="question" rows="2"{% if refused and refused.of_question %} autofocus aria-invalid="true" aria-describedby="case-refused"{% endif %}>{{ refused.question if refused }}</textarea></div>
+    <div class="filters gap">{{ expect_field("case-expect", "Choose later", refused, "case") }}
       {{ button("Add question") }}</div>
-    <p class="small muted" id="target-help">The ID of a page, list, Drive file or folder, or of an agent.</p>
   </form>
-  <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}<span class="small muted">Every question needs what it should do first. One run spends at most $0.20, counted in this organisation's usage.</span></div>
+  <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}<span class="small muted">First choose what the agent should do with each question. One run spends at most $0.20, counted in this organisation's usage.</span></div>
   {% endif %}
 </section>
 

@@ -2583,7 +2583,7 @@ class AgentActivities:
     async def record_test_write(
         self, ctx: TurnContext, conversation_id: str, call: ToolCallRef
     ) -> DraftedWrite:
-        """The write a case's turn drafted: its task kind and target. Nothing runs.
+        """The write a case's turn drafted: its tool and target. Nothing runs.
 
         The target is resolved with the pinned version's grants as the task path resolves
         it: a create aims at the first granted database, a Notion comment at the item's
@@ -2609,15 +2609,15 @@ class AgentActivities:
                 try:
                     resolved = await connector.resolve_item(item.strip())
                 except ConnectorError:
-                    return DraftedWrite(call.kind)
+                    return DraftedWrite(call.name)
                 # A Drive target is the file ID as it is; Notion IDs are normalized.
                 target = (
                     resolved.page_id
                     if connector_name == DRIVE
                     else normalize_id(resolved.database_id)
                 )
-                return DraftedWrite(call.kind, target)
-            return DraftedWrite(call.kind)
+                return DraftedWrite(call.name, target)
+            return DraftedWrite(call.name)
         if call.kind == "append_row":
             # A sheet append names its target 'sheet' (a granted sheet's ID or name); the
             # drafted write's target is the granted sheet's file ID, kept as it is.
@@ -2627,9 +2627,9 @@ class AgentActivities:
                 try:
                     grant = connector.sheet_for(sheet.strip())
                 except ConnectorError:
-                    return DraftedWrite(call.kind)
-                return DraftedWrite(call.kind, grant.id)
-            return DraftedWrite(call.kind)
+                    return DraftedWrite(call.name)
+                return DraftedWrite(call.name, grant.id)
+            return DraftedWrite(call.name)
         if call.kind == "create_doc":
             # A create-from-template names its target 'template' (a granted template's ID or
             # name); the drafted write's target is the granted template's file ID, kept as it is.
@@ -2639,9 +2639,9 @@ class AgentActivities:
                 try:
                     grant = connector.template_for(template.strip())
                 except ConnectorError:
-                    return DraftedWrite(call.kind)
-                return DraftedWrite(call.kind, grant.id)
-            return DraftedWrite(call.kind)
+                    return DraftedWrite(call.name)
+                return DraftedWrite(call.name, grant.id)
+            return DraftedWrite(call.name)
         if call.kind == "replace_section":
             # A section replace names its target 'section' (a granted section's ID or name);
             # the drafted write's target is the section's Doc ID, kept as it is (D-50).
@@ -2651,9 +2651,9 @@ class AgentActivities:
                 try:
                     grant = connector.section_for(section.strip())
                 except ConnectorError:
-                    return DraftedWrite(call.kind)
-                return DraftedWrite(call.kind, grant.doc_id)
-            return DraftedWrite(call.kind)
+                    return DraftedWrite(call.name)
+                return DraftedWrite(call.name, grant.doc_id)
+            return DraftedWrite(call.name)
         if call.kind == SUGGEST_DOC_EDIT_TOOL:
             # Suggested edits name their Doc 'file' (a link, an ID or a title); the drafted
             # write's target is its file ID (D-62).
@@ -2664,12 +2664,12 @@ class AgentActivities:
                     doc_ref = await self._doc_ref(ctx.tenant_id, agent, file)
                     found_doc = await connector.doc_file(doc_ref)
                 except ConnectorError:
-                    return DraftedWrite(call.kind)
-                return DraftedWrite(call.kind, found_doc.id)
-            return DraftedWrite(call.kind)
+                    return DraftedWrite(call.name)
+                return DraftedWrite(call.name, found_doc.id)
+            return DraftedWrite(call.name)
         if agent.grants.notion_databases:
-            return DraftedWrite(call.kind, normalize_id(agent.grants.notion_databases[0].id))
-        return DraftedWrite(call.kind)
+            return DraftedWrite(call.name, normalize_id(agent.grants.notion_databases[0].id))
+        return DraftedWrite(call.name)
 
     @activity.defn(name="judge_test_case")
     async def judge_test_case(

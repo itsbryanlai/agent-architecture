@@ -838,6 +838,30 @@ async def test_a_drive_replace_whose_response_was_lost_is_found_by_the_retry(dha
     assert len(h.google.doc_replace_calls) == 1
 
 
+@pytest.mark.parametrize("tool", ["replace_section", "suggest_edit"])
+async def test_a_section_write_that_landed_is_found_after_an_image_is_added_beside_it(
+    dharness, tool
+):
+    """Fails if a section write whose response was lost is refused or reported as not seen
+    because a colleague then put an image in the section."""
+    h = dharness
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=[tool]))
+    await grant_section_doc(h)
+    spec = dataclasses.replace(replace_spec(), tool=tool)
+    task_id = ids.task_id(TENANT, "drive-section-image-after")
+    h.google.fail_after_write("replace" if tool == "replace_section" else "suggest")
+    with pytest.raises(GoogleError):
+        await run(h.acts.replace_doc_section, spec, task_id)
+    h.google.docs[DRIVE_SECTION]["paragraphs"][1]["image"] = True
+    h.google.set_doc_revision(DRIVE_SECTION, "after-the-image")
+
+    seen = await run(h.acts.reconcile_drive_section, spec, task_id)
+    ref = await run(h.acts.replace_doc_section, spec, task_id)
+
+    assert ref and seen == ref
+    assert len(h.google.doc_replace_calls) + len(h.google.doc_suggest_calls) == 1
+
+
 async def test_a_second_drive_replace_attempt_beside_a_running_one_writes_nothing(dharness):
     """Fails if a section replace attempt starting while another is mid-write replaces the
     section a second time."""

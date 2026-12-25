@@ -2043,6 +2043,8 @@ PERSON = {"person": {}}
         ),
         ([[PERSON], "Old.", [{"pageBreak": {}}]], "a person chip and a page break"),
         ([{"rows": [["Owner", ["", PERSON]]]}, "Old."], "a table cell with a person chip"),
+        (["Stage: \ue907 now."], "something other than text"),
+        ([{"rows": [["Stage", "\ue907"]]}], "a table cell with something other than text"),
     ],
     ids=[
         "person",
@@ -2058,6 +2060,8 @@ PERSON = {"person": {}}
         "a person someone suggests",
         "two kinds",
         "in a cell",
+        "marked inside the text",
+        "marked inside a cell's text",
     ],
 )
 async def test_a_section_holding_what_its_text_cannot_show_is_refused_by_name(
@@ -2153,6 +2157,7 @@ JOINED = "\u200d"
             "Three",
             None,
         ),
+        (["Stage: \ue907 now.", "End."], "Stage: \ue907 now", "Stage: done", None),
         (
             [{"rows": [["Paris", "Rome"], [f"Oslo{JOINED}", "Bern"]]}, "End."],
             f"Oslo{JOINED}",
@@ -2177,6 +2182,7 @@ JOINED = "\u200d"
         "joined to a chip",
         "over a chip",
         "over a suggested chip",
+        "over what Google marks inside the text",
         "a cell ending in a joiner",
         "a line ending in a joiner",
         "a line starting with a mark",

@@ -4009,9 +4009,9 @@ class AgentActivities:
         the section already holds the approved text, or None for "not seen". Reads only, one look,
         the tool's connector. For a suggested edit (D-54) the look is the pending suggestion
         holding the approved text, and the result is its ID (an empty one when the section already
-        reads as approved: the owner accepted before the look). The write's shape check runs
-        first: a draft whose heading no longer matches the live grant, or a heading gone or
-        duplicated, refuses, and the task says it could not confirm."""
+        reads as approved: the owner accepted before the look). A draft whose
+        heading no longer matches the live grant, or a heading gone or duplicated, refuses, and
+        the task says it could not confirm."""
         ctx = spec.ctx
         await self._gate(
             ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
@@ -4026,13 +4026,9 @@ class AgentActivities:
         suggest = tool in (SUGGEST_EDIT_TOOL, SUGGEST_DOC_EDIT_TOOL)
         ref = await self.writes.result(ctx.tenant_id, idem_key)
         if ref is None:
-            if spec.tool_name == "replace_section":
-                # The approved shape must still hold: a republish since the draft, or a heading
-                # renamed, removed or duplicated, stops the look, which the task reads as "not
-                # confirmed", never as "nothing written".
-                await connector.check_section_shape(
-                    page_id, payload["heading"], payload.get("marker"), suggestions=suggest
-                )
+            # The look itself refuses when the approved shape no longer holds (a republish since
+            # the draft, a heading renamed, removed or duplicated, or an image added), which the
+            # task reads as "not confirmed", never as "nothing written".
             ref = await connector.find_doc_write(tool, page_id, payload)
         if ref is None:
             return None

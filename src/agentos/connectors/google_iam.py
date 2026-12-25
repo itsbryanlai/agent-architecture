@@ -400,6 +400,8 @@ class DocTable:
 # Stands for one index unit of a paragraph element that is not text (an image, a chip, an
 # equation, a footnote mark, a line), so a segment's text keeps Google's indexes.
 OBJECT_MARK = "\ufffc"
+# What Google puts in a text run, one index unit each, where something is not text.
+GOOGLE_OBJECT_CHAR = "\ue907"
 
 
 class DocForeign(NamedTuple):
@@ -2173,7 +2175,10 @@ def _doc_segments(content: list, original, cell: bool = False) -> tuple[DocSegme
             if _inserted(run):
                 continue
             start = original(first)
-            text = content_text if "textRun" in run else OBJECT_MARK * (original(at) - start)
+            if "textRun" in run:
+                text = content_text.replace(GOOGLE_OBJECT_CHAR, OBJECT_MARK)
+            else:
+                text = OBJECT_MARK * (original(at) - start)
             last = found[-1] if joined else None
             if last is not None and last.start_index + utf16_len(last.text) == start:
                 found[-1] = last._replace(text=last.text + text)
@@ -2187,6 +2192,7 @@ _FOREIGN_WORDS = {
     "inlineObjectElement": "an image",
     "person": "a person chip",
     "dateElement": "a date chip",
+    "dropdown": "a dropdown",
     "richLink": "a link or file chip",
     "pageBreak": "a page break",
     "columnBreak": "a column break",
@@ -2200,8 +2206,8 @@ _FOREIGN_WORDS = {
 
 
 def _foreign_words(element: dict) -> str:
-    """What a person calls an element that is not text. A kind Google adds later has no name
-    here and still counts."""
+    """What a person calls an element that is not text. A kind Google adds later, or one it
+    only marks inside a text run (``GOOGLE_OBJECT_CHAR``), has no name here and still counts."""
     found = (words for kind, words in _FOREIGN_WORDS.items() if kind in element)
     return next(found, "something other than text")
 
@@ -2213,9 +2219,9 @@ def _doc_body(
     paragraph's text (its text runs joined), its named style, whether its text is wholly bold
     or underlined, whether it is a horizontal line, and its UTF-16 start/end index; a table
     becomes a ``DocTable`` of its cells' text and ranges; anything else, between paragraphs or in
-    one, contributes its index range to ``foreign`` and no text, so a section overlapping it is
-    refused (D-50). An image that floats beside a paragraph has no index of its own: it counts
-    over its paragraph, which it is deleted with.
+    one (a ``GOOGLE_OBJECT_CHAR`` in a text run too), contributes its index range to ``foreign``
+    and no text, so a section overlapping it is refused (D-50). An image that floats beside a
+    paragraph has no index of its own: it counts over its paragraph, which it is deleted with.
 
     The Doc is read as it was before any pending suggestion (D-54): the text suggestions insert
     is left out and every index is the one it had without them. A paragraph made only of
@@ -2268,7 +2274,12 @@ def _doc_body(
             continue
         for run in kept:
             if "textRun" in run:
-                content = run["textRun"].get("content", "")
+                raw = run["textRun"].get("content", "")
+                at = int(run.get("startIndex", start))
+                for mark in re.finditer(GOOGLE_OBJECT_CHAR, raw):
+                    index = original(at + utf16_len(raw[: mark.start()]))
+                    foreign.append(DocForeign(index, index + 1, _foreign_words(run)))
+                content = raw.replace(GOOGLE_OBJECT_CHAR, "")
                 text += content
                 if content.strip():
                     style = run["textRun"].get("textStyle", {})
@@ -2312,7 +2323,7 @@ def _cell_why(content: list) -> str:
     if len(content) != 1 or "paragraph" not in content[0]:
         return "several paragraphs" if len(content) > 1 else "something other than text"
     for run in content[0]["paragraph"].get("elements", []):
-        if "textRun" not in run:
+        if "textRun" not in run or GOOGLE_OBJECT_CHAR in run["textRun"].get("content", ""):
             return _foreign_words(run)
     return ""
 

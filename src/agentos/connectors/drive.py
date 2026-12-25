@@ -56,6 +56,7 @@ from agentos.config import DRIVE_ID, DriveGrant, Grants
 from agentos.connectors import drive_errors
 from agentos.connectors.base import MAX_WALK_DEPTH, ConnectorError, GrantDenied, UnknownItem
 from agentos.connectors.google_iam import (
+    GOOGLE_OBJECT_CHAR,
     ISO_DATE,
     MIME_DOC,
     MIME_FOLDER,
@@ -695,6 +696,19 @@ def section_replacement_view(layout: SectionLayout, text: str, heading: str) -> 
     return "".join(chunks).strip()
 
 
+def _reads_as_written(layout: SectionLayout, text: str, heading: str) -> bool:
+    """Whether the section already reads as ``text`` written over it. A chip or an image beside
+    the text does not matter; a table cell that is not plain has no text to compare."""
+    wanted = section_replacement_view(layout, text, heading)
+    return wanted is not None and _cells_plain(layout) and section_view(layout) == wanted
+
+
+def _cells_plain(layout: SectionLayout) -> bool:
+    return all(
+        cell.plain for sep in layout.seps if sep.table for row in sep.table.rows for cell in row
+    )
+
+
 def section_control_char_error(text: str) -> str | None:
     """The refusal for new text carrying a character Google Docs strips (a control character
     other than newline and tab, or a private-use code point), or None. Such a character would
@@ -992,7 +1006,7 @@ def doc_edits_error(edits: object) -> str | None:
             return EDIT_TOO_LONG_TEXT.format(n=n)
         if find == replace:
             return EDIT_NO_CHANGE_TEXT.format(n=n)
-        if OBJECT_MARK in find:
+        if OBJECT_MARK in find or GOOGLE_OBJECT_CHAR in find:
             return EDIT_OBJECT_TEXT.format(n=n)
         if _STRIPPED_CHAR.search(replace) or OBJECT_MARK in replace:
             return EDIT_STRIPPED_TEXT.format(n=n)
@@ -1056,7 +1070,9 @@ def _find_edit(doc: DocRead, n: int, find: str) -> tuple[DocSegment, int]:
         return found[0]
     if found:
         raise ConnectorError(EDIT_REPEATED_TEXT.format(n=n, count=len(found)))
-    if any(find in segment.text.replace(OBJECT_MARK, "") for segment in doc.segments):
+    if GOOGLE_OBJECT_CHAR in find or any(
+        find in segment.text.replace(OBJECT_MARK, "") for segment in doc.segments
+    ):
         raise ConnectorError(EDIT_OBJECT_TEXT.format(n=n))
     if find in "".join(segment.text for segment in doc.segments):
         raise ConnectorError(EDIT_CELLS_TEXT.format(n=n))
@@ -2014,38 +2030,45 @@ class DriveConnector:
     async def check_section_shape(
         self, doc_id: str, heading: str, marker: str | None = None, *, suggestions: bool = False
     ) -> DocRead:
-        """The write's shape check without the write (D-50), run before the write and before
-        reconcile looks: the approved heading and marker style must still be the live grant's
-        (a republish since the draft refuses), the Doc must still have that line exactly once
-        in that style (a renamed, removed, duplicated or restyled line refuses in plain
-        words), and the section must hold only text, lines and tables (an image refuses).
-        ``marker`` is None for a draft made before styles were recorded. Returns the Doc read
+        """The write's shape check without the write (D-50): ``_approved_section``, and the
+        section must hold only text, lines and tables (an image refuses). Returns the Doc read
         for the check; with ``suggestions`` it is the inline suggestions view (D-54)."""
+        doc, index = await self._approved_section(doc_id, heading, marker, suggestions)
+        if error := section_plain_error(doc, heading, index):
+            raise ConnectorError(error)
+        return doc
+
+    async def _approved_section(
+        self, doc_id: str, heading: str, marker: str | None, suggestions: bool
+    ) -> tuple[DocRead, int]:
+        """The Doc and where the approved section's marker line is in it: the approved heading
+        and marker style must still be the live grant's (a republish since the draft refuses)
+        and the Doc must still have that line exactly once in that style (a renamed, removed,
+        duplicated or restyled line refuses in plain words). ``marker`` is None for a draft made
+        before styles were recorded."""
         grant = self._grants.get(doc_id)
         if grant is None or grant.kind != "section":
             raise GrantDenied("This agent has not been granted that Doc section to replace.")
         if grant.heading != heading or (marker is not None and grant.marker != marker):
             raise ConnectorError(SECTION_SHAPE_CHANGED_TEXT)
         doc = await self._reader.read_doc(doc_id, suggestions=suggestions)
-        index = locate_marker(doc, heading, grant.marker)
-        if error := section_plain_error(doc, heading, index):
-            raise ConnectorError(error)
-        return doc
+        return doc, locate_marker(doc, heading, grant.marker)
 
     async def find_replaced_section(self, doc_id: str, payload: dict) -> str | None:
         """Whether the section already holds the approved text (D-50): the revision write's
-        look-before-write and reconcile lookup. The shape check runs first, as reconcile's
-        does (a republish, a heading gone, duplicated or restyled, or an image refuses). The
-        Doc is read and the section's current text compared with the approved text as it would
-        read once written (lines and tables included) — equal means an earlier attempt landed
-        (the revision is the lock, so no marker is needed); different means not seen."""
-        grant = self._grants.get(doc_id)
-        if grant is None or grant.kind != "section":
-            return None
-        doc = await self.check_section_shape(doc_id, payload["heading"], payload.get("marker"))
-        layout = section_layout(doc, locate_marker(doc, payload["heading"], grant.marker))
-        wanted = section_replacement_view(layout, payload["text"], payload["heading"])
-        return doc_id if wanted is not None and section_view(layout) == wanted else None
+        look-before-write and reconcile lookup. A republish, or a heading gone, duplicated or
+        restyled, refuses. The Doc is read and the section's current text compared with the
+        approved text as it would read once written (lines and tables included) — equal means an
+        earlier attempt landed (the revision is the lock, so no marker is needed), also when
+        someone put an image or a chip in the section since; different means not seen, and a
+        section that holds more than text, lines and tables then refuses."""
+        heading = payload["heading"]
+        doc, index = await self._approved_section(doc_id, heading, payload.get("marker"), False)
+        if _reads_as_written(section_layout(doc, index), payload["text"], heading):
+            return doc_id
+        if error := section_plain_error(doc, heading, index):
+            raise ConnectorError(error)
+        return None
 
     async def replace_section(self, doc_id: str, payload: dict, idem_key: str) -> str:
         """Replace the approved section's content as the tenant's account, keeping the marker
@@ -2080,36 +2103,35 @@ class DriveConnector:
             matches = heading_matches(doc.paragraphs, payload["heading"], grant.marker)
             if len(matches) == 1:
                 layout = section_layout(doc, matches[0])
-                wanted = section_replacement_view(layout, payload["text"], payload["heading"])
-                if wanted is not None and section_view(layout) == wanted:
+                if _reads_as_written(layout, payload["text"], payload["heading"]):
                     return doc_id
             raise ConnectorError(DOC_MOVED_TEXT) from err
 
     async def find_suggested_section(self, doc_id: str, payload: dict) -> str | None:
         """The suggestion IDs (joined by a comma) of the suggestion an earlier attempt made,
         ``ALREADY_ACCEPTED_REF`` when the section already reads as approved, or None for "not
-        seen" (D-54): the look-before-write and reconcile lookup of a suggested edit. The shape
-        check runs first, as the write's does. The Doc is read in the inline suggestions view,
-        which is the Doc as it was before any suggestion, so the edits the approved text makes
+        seen" (D-54): the look-before-write and reconcile lookup of a suggested edit. What refuses
+        is what ``find_replaced_section`` refuses, after the look too. The Doc is read in the
+        inline suggestions view, which is the Doc as it was before any suggestion, so the edits the approved text makes
         are the ones the write sent; the pending suggestions must be exactly those edits'
         insertions and deletions (``match_pending_edits``). The view carries no author, so the
         proof is the text inside the granted section. No edits left to make means the section
         reads as approved: the owner accepted before this look."""
-        grant = self._grants.get(doc_id)
-        if grant is None or grant.kind != "section":
-            return None
-        doc = await self.check_section_shape(
-            doc_id, payload["heading"], payload.get("marker"), suggestions=True
-        )
-        layout = section_layout(doc, locate_marker(doc, payload["heading"], grant.marker))
-        try:
-            edits = section_edits(doc, layout, payload["text"], payload["heading"])
-        except ConnectorError:
-            return None
-        if not edits:
-            return ALREADY_ACCEPTED_REF
-        found = match_pending_edits(doc, edits)
-        return ",".join(found) if found else None
+        heading = payload["heading"]
+        doc, index = await self._approved_section(doc_id, heading, payload.get("marker"), True)
+        layout = section_layout(doc, index)
+        if _cells_plain(layout):
+            try:
+                edits = section_edits(doc, layout, payload["text"], heading)
+            except ConnectorError:
+                edits = None
+            if edits == []:
+                return ALREADY_ACCEPTED_REF
+            if edits and (found := match_pending_edits(doc, edits)):
+                return ",".join(found)
+        if error := section_plain_error(doc, heading, index):
+            raise ConnectorError(error)
+        return None
 
     async def suggest_section(self, doc_id: str, payload: dict, idem_key: str) -> str:
         """Suggest the approved section text as a tracked change, as the tenant's account

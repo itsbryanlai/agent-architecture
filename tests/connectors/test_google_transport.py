@@ -18,6 +18,7 @@ from google.oauth2 import service_account
 
 from agentos.config import DriveGrant
 from agentos.connectors import drive_errors
+from agentos.connectors.base import ConnectorError
 from agentos.connectors.drive import DriveConnector, DriveReader
 from agentos.connectors.google_iam import (
     CLOUD_PLATFORM,
@@ -43,6 +44,7 @@ from agentos.drive_connections import USER, InMemoryDriveConnectionStore, user_r
 from agentos.google_signin import GoogleSignInConfig, HttpGoogleOAuth
 from tests.conftest import GLOBEX, TENANT
 from tests.helpers.console_harness import Clock
+from tests.helpers.google_docs import GoogleDoc, Refused
 from tests.helpers.google_oauth import CLIENT_ID
 from tests.helpers.keys import RefreshableKeyStore
 
@@ -1540,7 +1542,7 @@ async def test_read_doc_parses_marker_styles_horizontal_lines_and_tables(deploym
         ("See docs\n", False, False, False),
         ("\n", False, False, True),
     ]
-    assert doc.foreign == ((0, 1),)
+    assert doc.foreign == ((0, 1, "a section break"),)
     [table] = doc.tables
     assert [[(c.text, c.start_index, c.end_index, c.why) for c in row] for row in table.rows] == [
         [("Ab", 30, 32, ""), ("", 34, 36, "an image")]
@@ -1929,6 +1931,279 @@ async def test_a_read_of_the_whole_doc_keeps_googles_indexes_and_counts_its_tabs
         (14, "Paris\n", True),
         (20, "End.\n", False),
     ]
+
+
+GUIDE = "guide-doc-0001"
+
+
+def connector_on(doc: GoogleDoc, deployment_key, kind: str = "section") -> DriveConnector:
+    """The Drive connector over the real client, answered by ``doc``; its Status section is
+    granted, or the whole Doc."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        if request.method == "POST":
+            try:
+                return reply(request, 200, doc.apply(json.loads(request.body)))
+            except Refused as err:
+                return reply(request, 400, {"error": {"message": str(err)}})
+        if request.path_url.startswith("/v1/documents/"):
+            return reply(request, 200, doc.get())
+        return reply(request, 200, {"id": GUIDE, "name": "Guide", "mimeType": MIME_DOC})
+
+    client, _ = client_with(handler, deployment_key)
+    grant = (
+        DriveGrant(GUIDE, "Guide", "section", doc_id=GUIDE, heading="Status", marker="HEADING_1")
+        if kind == "section"
+        else DriveGrant(GUIDE, "Guide", "file")
+    )
+    return DriveConnector(DriveReader(client, EMAIL), [grant])
+
+
+async def write_section(conn: DriveConnector, tool: str, text: str) -> None:
+    """The section's approved text drafted from the live Doc and written."""
+    [grant] = conn.grants
+    section = await conn.read_section(grant, text, suggest=tool == "suggest_edit")
+    payload = {"heading": "Status", "text": text, "revision_id": section["revision_id"]}
+    await conn.write(tool, GUIDE, payload, "idem", agent_name="IT helper")
+
+
+LINE = [{"horizontalRule": {}}]
+GRID = {"rows": [["Item", "Qty"], ["Pens", "2"]]}
+OTHER = ["# Other", "* Keep this.", "The end."]
+
+
+@pytest.mark.parametrize("tool", ["replace_section", "suggest_edit"])
+@pytest.mark.parametrize("pending", [False, True], ids=["", "with a suggestion before it"])
+@pytest.mark.parametrize(
+    ("section", "after", "text", "written"),
+    [
+        (
+            ["A long first paragraph here.", LINE, "Second."],
+            OTHER,
+            "Short.\n---",
+            ["Short.", "---"],
+        ),
+        (
+            ["First.", LINE, "A long second paragraph \U0001f600 here."],
+            OTHER,
+            "---\nNew.",
+            ["---", "New."],
+        ),
+        (
+            ["First.", LINE, "Between the lines.", LINE, "Third."],
+            OTHER,
+            "A new first.\n---\n---\nA new third.",
+            ["A new first.", "---", "---", "A new third."],
+        ),
+        (
+            ["First.", LINE, "Goes away.", "This too.", GRID, "Third."],
+            OTHER,
+            "New first.\n---\n| Item | Qty |\n| Pencils | |\nNew third.",
+            ["New first.", "---", "", [["Item", "Qty"], ["Pencils", ""]], "New third."],
+        ),
+        (["First.", LINE, "The Doc's last line."], [], "New.\n---", ["New.", "---", ""]),
+    ],
+    ids=["after", "before", "between", "before a table", "at the Doc's end"],
+)
+async def test_a_part_emptied_beside_a_written_one_changes_nothing_outside_the_section(
+    deployment_key, tool, pending, section, after, text, written
+):
+    """Fails if a section write that empties one part and writes another sends its edits in an
+    order in which one moves the text a later one names."""
+    note = [{"pending": "Very \U0001f600 new. "}, "Note."] if pending else ["Note."]
+    doc = GoogleDoc("# Intro", note, "# Status", *section, *after)
+
+    await write_section(connector_on(doc, deployment_key), tool, text)
+
+    assert doc.lines() == ["# Intro", "Note.", "# Status", *written, *after]
+
+
+PERSON = {"person": {}}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "what"),
+    [
+        ([["Old by ", PERSON, "."]], "a person chip"),
+        ([["Due ", {"dateElement": {}}]], "a date chip"),
+        ([["See ", {"richLink": {}}]], "a link or file chip"),
+        ([["Old.", {"pageBreak": {}}]], "a page break"),
+        ([["Old.", {"columnBreak": {}}]], "a column break"),
+        ([["So ", {"equation": {}}]], "an equation"),
+        ([["Old.", {"footnoteReference": {}}]], "a footnote"),
+        ([["Page ", {"autoText": {}}]], "a page number or other automatic text"),
+        ([["Old ", {"inlineObjectElement": {}}]], "an image"),
+        ([["Old ", {"addedByGoogleLater": {}}]], "something other than text"),
+        (
+            [["Old by ", {"person": {"suggestedInsertionIds": ["s.1"]}}, "."]],
+            "a person chip",
+        ),
+        ([[PERSON], "Old.", [{"pageBreak": {}}]], "a person chip and a page break"),
+        ([{"rows": [["Owner", ["", PERSON]]]}, "Old."], "a table cell with a person chip"),
+    ],
+    ids=[
+        "person",
+        "date",
+        "link",
+        "page break",
+        "column break",
+        "equation",
+        "footnote",
+        "automatic text",
+        "image",
+        "unknown kind",
+        "a person someone suggests",
+        "two kinds",
+        "in a cell",
+    ],
+)
+async def test_a_section_holding_what_its_text_cannot_show_is_refused_by_name(
+    deployment_key, blocks, what
+):
+    """Fails if a section holding something the card cannot show is read, drafted or written, so
+    that a replace deletes it unseen, or the refusal does not say what it is and what to do."""
+    doc = GoogleDoc("# Status", *blocks, "# Other")
+    conn = connector_on(doc, deployment_key)
+    payload = {"heading": "Status", "text": "New.", "revision_id": "rev-1"}
+
+    refusals = []
+    for attempt in (
+        conn.read_section(conn.grants[0], "New."),
+        conn.read_section(conn.grants[0], "New.", suggest=True),
+        conn.write("replace_section", GUIDE, payload, "idem", agent_name="IT helper"),
+        conn.write("suggest_edit", GUIDE, payload, "idem", agent_name="IT helper"),
+    ):
+        with pytest.raises(ConnectorError) as refused:
+            await attempt
+        refusals.append(str(refused.value))
+
+    refusal = (
+        "I can only replace a section made of text, lines and tables; "
+        f"'Guide' has {what} under 'Status' that I can't edit. "
+        "Ask the Doc's owner to move that out of the section."
+    )
+    assert refusals == [refusal] * 4
+    assert doc.batches == []
+
+
+async def test_an_image_floating_beside_a_section_paragraph_is_refused(deployment_key):
+    """Fails if a replace deletes a paragraph together with the image that floats beside it."""
+    doc = GoogleDoc("# Status", "Old.", "# Other")
+    served = doc.get()
+    served["body"]["content"][2]["paragraph"]["positionedObjectIds"] = ["kix.1"]
+    doc.get = lambda: served
+    conn = connector_on(doc, deployment_key)
+
+    with pytest.raises(ConnectorError, match="'Guide' has an image under 'Status'"):
+        await conn.read_section(conn.grants[0], "New.")
+
+
+@pytest.mark.parametrize("tool", ["replace_section", "suggest_edit"])
+@pytest.mark.parametrize("text", ["New one.\n---\nNew two.", "New one.\n---"])
+async def test_what_sits_outside_the_section_does_not_change_its_write(deployment_key, tool, text):
+    """Fails if a chip, a break or an equation before or after the section refuses the write,
+    moves it or changes the lines it leaves."""
+    equation = {"equation": {}}
+    doc = GoogleDoc(
+        ["By ", PERSON, " and ", {"person": {"suggestedInsertionIds": ["s.1"]}}, equation, "."],
+        ["# Status", PERSON],
+        "Old.",
+        LINE,
+        "Old two.",
+        ["# ", PERSON, " is next"],
+        ["Keep ", {"pageBreak": {}}],
+    )
+
+    await write_section(connector_on(doc, deployment_key), tool, text)
+
+    assert doc.lines() == [
+        "By <person> and <person><equation>.",
+        "# Status<person>",
+        *text.split("\n"),
+        "# <person> is next",
+        "Keep <pageBreak>",
+    ]
+
+
+JOINED = "\u200d"
+
+
+@pytest.mark.parametrize(
+    ("body", "find", "put", "after"),
+    [
+        (
+            [["\U0001f600 By ", PERSON, " since May."], "End."],
+            "since May",
+            "since June",
+            ["\U0001f600 By <person> since June.", "End."],
+        ),
+        (
+            [["By ", PERSON, f"{JOINED}Sam."], "End."],
+            "Sam",
+            "Ada",
+            [f"By <person>{JOINED}Ada.", "End."],
+        ),
+        ([["By ", PERSON, " since May."], "End."], "By  since", "By Ada since", None),
+        (
+            [["One ", {"person": {"suggestedInsertionIds": ["s.1"]}}, " two."], "End."],
+            "One  two",
+            "Three",
+            None,
+        ),
+        (
+            [{"rows": [["Paris", "Rome"], [f"Oslo{JOINED}", "Bern"]]}, "End."],
+            f"Oslo{JOINED}",
+            "Riga",
+            [[["Paris", "Rome"], ["Riga", "Bern"]], "End."],
+        ),
+        (
+            ["First.", f"Second{JOINED}", "Third."],
+            f"Second{JOINED}",
+            "Other",
+            ["First.", "Other", "Third."],
+        ),
+        (
+            ["First.", "\u0301Second.", "End."],
+            "Second",
+            "Other",
+            ["First.", "\u0301Other.", "End."],
+        ),
+    ],
+    ids=[
+        "beside a chip",
+        "joined to a chip",
+        "over a chip",
+        "over a suggested chip",
+        "a cell ending in a joiner",
+        "a line ending in a joiner",
+        "a line starting with a mark",
+    ],
+)
+async def test_a_suggested_edit_stays_inside_its_own_line_cell_and_text(
+    deployment_key, body, find, put, after
+):
+    """Fails if an edit deletes a chip beside it or lands in another line or cell, or one whose
+    text spans a chip is drafted."""
+    doc = GoogleDoc(*body)
+    conn = connector_on(doc, deployment_key, "file")
+    edits = [{"find": find, "replace": put}]
+
+    if after is None:
+        with pytest.raises(ConnectorError, match="Edit the text before and after it separately"):
+            await conn.draft_doc_edits(GUIDE, edits)
+        assert doc.batches == []
+        return
+
+    payload = await conn.draft_doc_edits(GUIDE, edits)
+    await conn.write("suggest_doc_edit", GUIDE, payload, "idem", agent_name="IT helper")
+
+    # What is taken out ends before the line break: the line and its cell stay.
+    taken = [u.value for u in doc.units if u.deleted]
+    assert "\n" not in taken
+    assert doc.lines() == after
 
 
 # --- the agent's own Google user (D-53) ------------------------------------------------

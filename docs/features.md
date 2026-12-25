@@ -62,7 +62,8 @@ Nothing is on until the creator ticks it, and an admin approves the list when th
 - **What was approved is what runs.** If the Doc, the Sheet's columns or the template changed after the card was sent, nothing is written and the agent says why.
 - **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
 - Changes appear under the app's name in Notion and under the agent's Google address in Drive, not under the requester's name.
-- A section can hold text, tables and horizontal lines. One with an image is refused.
+- A section can hold text, tables and horizontal lines. One with an image, a chip, a page break,
+  an equation or a footnote is refused.
 - Suggested edits mark only the words that change, up to 10 changes on one card. They reach paragraphs, lists and table cells, not headers, footers or footnotes, and not a Doc with several tabs.
 - If a connection is lost after approval, the agent offers the same change again once it is back.
 

@@ -723,7 +723,8 @@ holds only text, lines and tables: a missing heading refuses with "I can't find 
 heading '<name>' in <doc>; ask the creator to update the agent", a duplicated one with
 "The heading '<name>' appears more than once in <doc>; ask the creator to update the
 agent", an image with "I can only replace a section made of text, lines and tables;
-'<doc>' has an image or other content under '<heading>' that I can't edit", and a divider-
+'<doc>' has an image under '<heading>' that I can't edit. Ask the Doc's owner to move that out
+of the section." (a chip, page break, equation or footnote is named the same way), and a divider-
 or table-like line with "'<doc>' has a line that reads like a divider or table row under
 '<heading>'". The version page shows
 the heading. The card previews the Doc (name and link), the section's heading, the

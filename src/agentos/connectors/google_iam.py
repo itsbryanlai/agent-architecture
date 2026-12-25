@@ -379,7 +379,7 @@ class DocCell:
     UTF-16 range ``[start_index, end_index)`` of that text, which a cell write deletes and
     refills. ``plain`` is False for a cell holding several paragraphs or anything but text,
     which the section write does not edit; ``why`` names what it holds ("an image", "several
-    paragraphs", "other content") (D-50)."""
+    paragraphs") (D-50)."""
 
     text: str
     start_index: int
@@ -400,6 +400,15 @@ class DocTable:
 # Stands for one index unit of a paragraph element that is not text (an image, a chip, an
 # equation, a footnote mark, a line), so a segment's text keeps Google's indexes.
 OBJECT_MARK = "\ufffc"
+
+
+class DocForeign(NamedTuple):
+    """Something of the body that is not text, a horizontal line or a table: the UTF-16 range
+    it fills and what a person calls it ("a page break")."""
+
+    start_index: int
+    end_index: int
+    what: str
 
 
 class DocSegment(NamedTuple):
@@ -432,9 +441,10 @@ class DocRead:
     text the draft freezes; the revisionId is what the write's ``writeControl`` names (D-50).
 
     ``paragraphs`` are the body's top-level paragraphs (a table's cell paragraphs are in
-    ``tables``). ``foreign`` is the UTF-16 index ranges of the body's other non-paragraph
-    elements (section breaks) and inline images: a section whose content range overlaps one is
-    not plain text, so the replace refuses it (D-50).
+    ``tables``). ``foreign`` is everything else in the body, in a paragraph (images, chips, page
+    breaks, equations, footnote marks) or between two (section breaks), the Doc's own and what a
+    suggestion adds: the section's text cannot show it and a replace would delete it, so a
+    section whose content range overlaps one is refused (D-50).
 
     The Doc is always read as it was before any pending suggestion — inserted text left out,
     deleted text kept, every index as it was — so a section's layout is the same with or
@@ -449,7 +459,7 @@ class DocRead:
     revision_id: str
     title: str
     paragraphs: tuple[DocParagraph, ...]
-    foreign: tuple[tuple[int, int], ...] = ()
+    foreign: tuple[DocForeign, ...] = ()
     tables: tuple[DocTable, ...] = ()
     insertions: tuple[DocSuggestedText, ...] = ()
     deletions: tuple[DocSuggestedText, ...] = ()
@@ -480,6 +490,17 @@ class DocEdit(NamedTuple):
         shift = utf16_len(self.insert_text) if self.insert_index <= self.delete_start else 0
         return self.delete_start - shift, self.delete_end - shift
 
+    @property
+    def span(self) -> tuple[int, int]:
+        """Where the edit starts and ends in the Doc's indices as read, whatever it does: an
+        insertion alone is one place, a deletion alone its range."""
+        if self.delete_end <= self.delete_start:
+            return self.insert_index, self.insert_index
+        start, end = self.old_range
+        if not self.insert_text:
+            return start, end
+        return min(start, self.insert_index), max(end, self.insert_index)
+
     def moved(self, by: int) -> DocEdit:
         """The same edit ``by`` index units further on."""
         styled = by if self.style_end > self.style_start else 0
@@ -490,6 +511,12 @@ class DocEdit(NamedTuple):
             style_start=self.style_start + styled,
             style_end=self.style_end + styled,
         )
+
+
+def in_write_order(edits: list[DocEdit]) -> list[DocEdit]:
+    """The edits in the order a write runs them: last in the Doc first, so none moves the text
+    a later one names. Of two that start at one place, the one that reaches further runs first."""
+    return sorted(edits, key=lambda edit: edit.span, reverse=True)
 
 
 def utf16_len(text: str) -> int:
@@ -1908,9 +1935,7 @@ class RealGoogleAccounts:
                 # (``_is_revision_mismatch``) and nothing is written. A suggestion (D-54) sends the
                 # same requests with ``writeMode: SUGGEST``.
                 requests: list[dict] = []
-                for edit in sorted(
-                    edits, key=lambda one: (one.insert_index, one.delete_start), reverse=True
-                ):
+                for edit in in_write_order(edits):
                     if edit.insert_text:
                         requests.append(
                             {
@@ -2158,16 +2183,39 @@ def _doc_segments(content: list, original, cell: bool = False) -> tuple[DocSegme
     return tuple(found)
 
 
+_FOREIGN_WORDS = {
+    "inlineObjectElement": "an image",
+    "person": "a person chip",
+    "dateElement": "a date chip",
+    "richLink": "a link or file chip",
+    "pageBreak": "a page break",
+    "columnBreak": "a column break",
+    "equation": "an equation",
+    "footnoteReference": "a footnote",
+    "autoText": "a page number or other automatic text",
+    "horizontalRule": "a horizontal line",
+    "sectionBreak": "a section break",
+    "tableOfContents": "a table of contents",
+}
+
+
+def _foreign_words(element: dict) -> str:
+    """What a person calls an element that is not text. A kind Google adds later has no name
+    here and still counts."""
+    found = (words for kind, words in _FOREIGN_WORDS.items() if kind in element)
+    return next(found, "something other than text")
+
+
 def _doc_body(
     body: dict,
-) -> tuple[tuple[DocParagraph, ...], tuple[tuple[int, int], ...], tuple[DocTable, ...]]:
+) -> tuple[tuple[DocParagraph, ...], tuple[DocForeign, ...], tuple[DocTable, ...]]:
     """A Doc body's structural elements as paragraphs, foreign ranges and tables: each
     paragraph's text (its text runs joined), its named style, whether its text is wholly bold
     or underlined, whether it is a horizontal line, and its UTF-16 start/end index; a table
-    becomes a ``DocTable`` of its cells' text and ranges; any other non-paragraph element (a
-    section break) contributes its index range to ``foreign``, and an inline image run
-    contributes its range, so a section overlapping one is refused as not plain text (D-50). A
-    non-text run contributes no text.
+    becomes a ``DocTable`` of its cells' text and ranges; anything else, between paragraphs or in
+    one, contributes its index range to ``foreign`` and no text, so a section overlapping it is
+    refused (D-50). An image that floats beside a paragraph has no index of its own: it counts
+    over its paragraph, which it is deleted with.
 
     The Doc is read as it was before any pending suggestion (D-54): the text suggestions insert
     is left out and every index is the one it had without them. A paragraph made only of
@@ -2176,7 +2224,7 @@ def _doc_body(
     its style."""
     original = _original_index_of(body)
     paragraphs: list[DocParagraph] = []
-    foreign: list[tuple[int, int]] = []
+    foreign: list[DocForeign] = []
     tables: list[DocTable] = []
     # A paragraph whose closing newline a suggestion inserts, waiting for the paragraph that
     # holds the original one: its text, the styles of its runs, whether it is a line, its start.
@@ -2209,7 +2257,7 @@ def _doc_body(
                     _doc_table(element["table"], original(start), original(end), original)
                 )
             else:
-                foreign.append((original(start), original(end)))
+                foreign.append(DocForeign(original(start), original(end), _foreign_words(element)))
             continue
         text = ""
         styled: list[tuple[bool, bool]] = []
@@ -2234,8 +2282,11 @@ def _doc_body(
                     )
             elif "horizontalRule" in run:
                 rule = True
-            elif "inlineObjectElement" in run:
-                foreign.append((original(int(run["startIndex"])), original(int(run["endIndex"]))))
+            else:
+                at, to = int(run.get("startIndex", start)), int(run.get("endIndex", end))
+                foreign.append(DocForeign(original(at), original(to), _foreign_words(run)))
+        if paragraph.get("positionedObjectIds") or paragraph.get("suggestedPositionedObjectIds"):
+            foreign.append(DocForeign(original(start), original(end), "an image"))
         first = original(start)
         if carry is not None:
             text, styled, rule, first = (
@@ -2257,14 +2308,12 @@ def _doc_body(
 
 def _cell_why(content: list) -> str:
     """What stops a table cell being plain text, or "" when it is one paragraph of text runs:
-    an inline image, several paragraphs, or any other element (D-50)."""
+    several paragraphs, or the element that is not text (D-50)."""
     if len(content) != 1 or "paragraph" not in content[0]:
-        return "several paragraphs" if len(content) > 1 else "other content"
+        return "several paragraphs" if len(content) > 1 else "something other than text"
     for run in content[0]["paragraph"].get("elements", []):
-        if "inlineObjectElement" in run:
-            return "an image"
         if "textRun" not in run:
-            return "other content"
+            return _foreign_words(run)
     return ""
 
 
@@ -2401,10 +2450,11 @@ def _fake_segments(paragraphs: list[dict]) -> tuple[DocSegment, ...]:
 
 def _fake_from_inline(edits: list[DocEdit], doc: dict) -> list[DocEdit]:
     """Edits in the inline view's indexes, the only ones Google takes, in the indexes of the
-    Doc without its pending suggestions, which the fake keeps its text in."""
+    Doc without its pending suggestions, which the fake keeps its text in. They come back in
+    the order the real client sends them, whatever order the caller gave."""
     insertions = [t for sg in doc.get("suggestions", []) for t in sg["insertions"]]
     moved: list[DocEdit] = []
-    for edit in edits:
+    for edit in in_write_order(edits):
         old_start, old_end = edit.old_range
         at = edit.insert_index if old_start == old_end else old_start
         back = 0
@@ -2463,20 +2513,20 @@ def _fake_doc_index(paragraphs: list[dict]):
     newline); an ``image`` paragraph carries an inline image (D-50)."""
     bounds: list[tuple[int, int]] = []
     table_starts: list[int] = []
-    foreign: list[tuple[int, int]] = []
+    foreign: list[DocForeign] = []
     idx = 0
     for p in paragraphs:
         if p.get("kind") == "table":
             size = _fake_table_size(p)
             table_starts.append(idx)
             if "rows" not in p:
-                foreign.append((idx, idx + size))
+                foreign.append(DocForeign(idx, idx + size, "something other than text"))
             bounds.append((idx, idx + size))
             idx += size
         else:
             end = idx + utf16_len(p["text"]) + (1 if p.get("rule") else 0)
             if p.get("image"):
-                foreign.append((idx, end))
+                foreign.append(DocForeign(idx, end, "an image"))
             bounds.append((idx, end))
             idx = end
     return bounds, table_starts, foreign, idx

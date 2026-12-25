@@ -151,13 +151,14 @@ ALREADY_ACCEPTED_REF = ""
 # The longest current section text a replace drafts: a longer section is refused at draft so
 # the card never previews a body it cannot show whole (D-50).
 MAX_SECTION_BEFORE = 5000
-# The refusal for a section holding something the replace cannot write: an inline image, a
-# page or section break, or a table cell of several paragraphs or holding an image. Text,
-# horizontal lines and table cells are written; the rest is left to the owner. It names what it
-# found (D-50).
+# The refusal for a section holding something the replace cannot write: an image, a chip, an
+# equation, a footnote, a break, or a table cell of several paragraphs or holding one of them.
+# Text, horizontal lines and table cells are written; the rest is left to the owner. It names
+# what it found and what to do (D-50).
 SECTION_NOT_PLAIN_TEXT = (
     "I can only replace a section made of text, lines and tables; "
-    "'{doc}' has {what} under '{heading}' that I can't edit"
+    "'{doc}' has {what} under '{heading}' that I can't edit. "
+    "Ask the Doc's owner to move that out of the section."
 )
 # The refusal for a section holding a paragraph that reads like a divider or a table row: the
 # model's view of a section marks lines with --- and tables with pipe rows, so such text would
@@ -527,15 +528,20 @@ def section_bounds(doc: DocRead, marker_index: int) -> tuple[int, int, str]:
 
 def section_plain_error(doc: DocRead, heading: str, marker_index: int) -> str | None:
     """The refusal for a section holding something the replace cannot write, or None: an
-    inline image or any other element that is not text, a horizontal line or a table, a
-    table cell of several paragraphs or holding an image, or a paragraph that reads like a
+    image, a chip or any other element that is not text, a horizontal line or a table, a
+    table cell of several paragraphs or holding such an element, or a paragraph that reads like a
     divider (``---``) or a table row (starts with ``|``), which would make the model's view
     ambiguous (D-50). Such a section is refused at submit, at draft and at the write; the
     refusal names what it found."""
     layout = section_layout(doc, marker_index)
     what = None
-    if any(fs < layout.end and fe > layout.start for fs, fe in doc.foreign):
-        what = "an image or other content"
+    inside = [
+        one.what
+        for one in doc.foreign
+        if one.start_index < layout.end and one.end_index > layout.start
+    ]
+    if inside:
+        what = " and ".join(dict.fromkeys(inside))
     for sep in layout.seps:
         if sep.table is None or what is not None:
             continue
@@ -543,7 +549,7 @@ def section_plain_error(doc: DocRead, heading: str, marker_index: int) -> str | 
         for row in sep.table.rows:
             for cell in row:
                 if not cell.plain:
-                    what = f"a table cell with {cell.why or 'other content'}"
+                    what = f"a table cell with {cell.why or 'something other than text'}"
                     break
             if what is None and len(row) != width:
                 what = "a table with merged or uneven cells"
@@ -745,18 +751,16 @@ def section_edits(doc: DocRead, layout: SectionLayout, text: str, heading: str) 
     table (Google refuses text at a table's first index)."""
     parsed = parse_section_text(text, layout, heading)
     body_end = doc.paragraphs[-1].end_index
-    before_structure = {sep.start for sep in layout.seps if sep.kind == TABLE} | {
-        fs for fs, _ in doc.foreign
-    }
+    before_table = {sep.start for sep in layout.seps if sep.kind == TABLE}
     found: list[tuple[int, DocEdit]] = []
     for i, (part, new) in enumerate(zip(layout.parts, parsed.parts)):
         if new == part.text:
             continue
-        keep = part.end in before_structure
+        keep = part.end in before_table
         if not new:
             end = part.end - 1 if part.end == body_end or keep else part.end
             if end > part.start:
-                found.append((part.start, DocEdit(0, "", part.start, end, 0, 0, False)))
+                found.append((part.start, DocEdit(part.start, "", part.start, end)))
             continue
         if part.start == part.end and i < len(layout.seps) and layout.seps[i].kind == TABLE:
             raise ConnectorError(SECTION_BEFORE_TABLE_TEXT.format(heading=heading))
@@ -875,8 +879,9 @@ def _in_word(c: str) -> bool:
 
 def _can_cut(text: str, i: int) -> bool:
     """Whether ``text`` may be split before position ``i``: not inside a word, a number
-    ("1.5", "don't") or a character made of several code points."""
-    if i <= 0 or i >= len(text):
+    ("1.5", "don't") or a character made of several code points. The edge of a line or of
+    what is not text can always be cut, so a change never grows past it."""
+    if i <= 0 or i >= len(text) or {text[i - 1], text[i]} & {"\n", OBJECT_MARK}:
         return True
     j, b = i - 1, text[i]
     if _clings(b) or text[j] == "\u200d":

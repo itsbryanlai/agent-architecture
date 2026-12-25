@@ -79,6 +79,23 @@ async def test_one_first_message_posted_twice_makes_one_draft_and_one_answer(h):
     assert len(h.llm.calls) == 1
 
 
+async def test_what_the_assistant_says_beside_a_tool_call_names_no_function(h):
+    """Fails if the setup page shows a function's name in the words that come with a call."""
+    agent = await h.draft()
+    words = {"type": "text", "text": "Let me check with the `see_setup` function."}
+    step = uses("see_setup")
+    call = {"type": "tool_use", "id": "c1", "name": "see_setup", "input": {}}
+    step.text, step.content = words["text"], [words, call]
+    h.llm.queue(step, says("All good."))
+
+    view = await h.say("is it ready?", agent)
+
+    assert [line.text for line in view.lines if line.who == "assistant"] == [
+        "Let me check with the “Look at the draft”.",
+        "All good.",
+    ]
+
+
 async def test_a_message_sent_while_the_last_is_answered_is_refused_and_not_kept(h):
     """Fails if two turns run on one conversation, or a refused message is stored."""
     agent = await h.draft()

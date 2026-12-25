@@ -64,6 +64,7 @@ from agentos.setup_store import (
     SetupTurnRef,
 )
 from agentos.switches import AgentOff, agent_off_text
+from agentos.tool_names import without_tool_names
 from agentos.usage import UsageRecorder, utcnow
 
 log = logging.getLogger("agentos.setup")
@@ -263,7 +264,7 @@ class SetupActivities:
         content = await self._ask(
             turn,
             system,
-            for_model(said),
+            said,
             [tool.definition() for tool in SETUP_TOOLS.values()],
             last,
         )
@@ -282,7 +283,7 @@ class SetupActivities:
         last = step >= min(MAX_STEPS, agent.max_steps) - 1
         if last:
             system = f"{system}\n\n{TRY_LAST_STEP}"
-        content = await self._ask(turn, system, for_model(mine), tools, last)
+        content = await self._ask(turn, system, mine, tools, last)
         body: dict[str, Any] = {"content": content}
         if not any(b.get("type") == "tool_use" for b in content):
             text = "\n".join(b["text"] for b in content if b.get("type") == "text")
@@ -303,10 +304,16 @@ class SetupActivities:
         return body
 
     async def _ask(
-        self, turn: SetupTurnRef, system: str, messages: list[dict], tools: list[dict], last: bool
+        self,
+        turn: SetupTurnRef,
+        system: str,
+        said: list[SetupMessage],
+        tools: list[dict],
+        last: bool,
     ) -> list[dict[str, Any]]:
         """One model call, its cost recorded before its reply is used. A call that may have been
         billed without a reply counts as the most it can have cost."""
+        messages = for_model(said)
         try:
             async with asyncio.timeout(MODEL_SECONDS):
                 resp = await self._llm.complete(system, messages, tools)
@@ -317,6 +324,8 @@ class SetupActivities:
                 raise _non_retryable(err) from err
             raise
         await self._count(turn, resp.usage)
+        asked = next((m.body["text"] for m in reversed(said) if m.role == PERSON), "")
+        resp = without_tool_names(resp, asked)
         if last:
             resp.tool_calls = []
             resp.content = [b for b in resp.content if b.get("type") != "tool_use"]

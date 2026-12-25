@@ -288,6 +288,7 @@ from agentos.threads import (
     OwnerPingStore,
     ThreadStore,
 )
+from agentos.tool_names import HAND_OFF_TOOL, without_tool_names
 from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, WRITE_LEASE_SECONDS
 
@@ -301,7 +302,6 @@ NEW_DRIVE_ACCOUNT_GRACE = timedelta(minutes=5)
 APPROVAL_WORDING_SECONDS = 12
 
 MAX_LISTED_ITEMS = 20
-HAND_OFF_TOOL = "hand_off"
 MY_TASKS_TOOL = "my_tasks"
 # The read tool that shows a granted Doc section as the replace writes it; offered exactly
 # when ``replace_section`` or ``suggest_edit`` is (D-50, D-52, D-54).
@@ -1431,8 +1431,8 @@ class AgentActivities:
                 return LLMResponse(
                     text=None, tool_calls=[self._screened(call)], stop_reason="tool_use"
                 )
-        messages = prepare_for_model(await self.history.load_window(ctx.tenant_id, conversation_id))
-        messages = messages + (extra or [])
+        stored = await self.history.load_window(ctx.tenant_id, conversation_id)
+        messages = prepare_for_model(stored) + (extra or [])
         if choices is None:
             system, tools = await self._offer(ctx, agent)
         else:
@@ -1452,6 +1452,7 @@ class AgentActivities:
                 )
                 raise _non_retryable(err) from err
             raise
+        resp = without_tool_names(resp, _asked(stored))
         if choices is not None:
             _hide_unoffered(resp, {c.agent_id for c in choices})
         resp.tool_calls = [self._screened(call) for call in resp.tool_calls]
@@ -4768,6 +4769,20 @@ class AgentActivities:
             input_sha256=canonical_sha256(payload),
             approver_user_id=ctx.requester_user_id if tool == "declined" else None,
         )
+
+
+def _asked(stored: list[dict]) -> str:
+    """The text of the newest message a person wrote in the thread."""
+    for message in reversed(stored):
+        content = message["content"]
+        if message["role"] != "user":
+            continue
+        if isinstance(content, str):
+            return content
+        said = [b["text"] for b in content if b.get("type") == "text"]
+        if said:
+            return "\n".join(said)
+    return ""
 
 
 def _hide_unoffered(resp: LLMResponse, offered: set[str]) -> None:

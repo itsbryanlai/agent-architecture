@@ -31,8 +31,8 @@ Rules this workflow keeps:
   finishes its row, so the console never waits on a run that ended: an uninstall
   (``TenantDisabled``), a failure that ends the run or ``CASES_LIMIT`` closes the row as
   failed, best-effort, and keeps the stored results.
-* A run whose row is closed before it began (the console said it could not start) ends at
-  once: it spends nothing and tells nobody.
+* A run whose row the console closed (it said the run could not start) tells nobody. Closed
+  before the run began, it spends nothing; closed later, it ends after the case at hand.
 * Workflow code is deterministic: no I/O, no clocks of its own.
 """
 
@@ -117,7 +117,7 @@ class TestRunWorkflow:
         self._keeps_progress = workflow.patched(PROGRESS_PATCH)
         limit = CASES_LIMIT.total_seconds() if self._keeps_progress else None
         try:
-            results, spend = await asyncio.wait_for(self._cases(tenant_id, run_id), limit)
+            results, spend = await asyncio.wait_for(self._checked(tenant_id, run_id), limit)
             await workflow.execute_activity_method(
                 AgentActivities.finish_test_run,
                 args=[tenant_id, run_id, results, spend.cost, DONE],
@@ -158,7 +158,8 @@ class TestRunWorkflow:
             )
 
     async def _save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
-        """Store the results so far, for the page. Best-effort: the run goes on without."""
+        """Store the results so far, for the page. Best-effort: the run goes on without,
+        unless its row was closed meanwhile, which ends it."""
         if not self._keeps_progress:
             return
         try:
@@ -170,6 +171,8 @@ class TestRunWorkflow:
             )
         except ActivityError as err:
             _raise_if_cancelled(err)
+            if _was_closed(err):
+                raise
             workflow.logger.warning(
                 "test run progress not saved tenant_id=%s workflow_id=%s",
                 tenant_id,
@@ -192,6 +195,15 @@ class TestRunWorkflow:
                 tenant_id,
                 workflow.info().workflow_id,
             )
+
+    async def _checked(self, tenant_id: str, run_id: str) -> tuple[list[CaseResult], RunSpend]:
+        """The cases, ending as cancelled whichever activity the limit or a cancel falls in:
+        ``wait_for`` makes a timeout of nothing else."""
+        try:
+            return await self._cases(tenant_id, run_id)
+        except ActivityError as err:
+            _raise_if_cancelled(err)
+            raise
 
     async def _cases(self, tenant_id: str, run_id: str) -> tuple[list[CaseResult], RunSpend]:
         ref: TestRunRef = await workflow.execute_activity_method(

@@ -671,10 +671,29 @@ async def broken_part_way(rh, version):
         await handle.result()
 
 
-async def too_slow(rh, version):
+async def slow_model(rh, version):
     """The model asks to be left alone for 20 minutes at a time after the first of three
     questions, so the run's own limit falls into the second."""
     rh.llm.queue(refusal(), *[busy() for _ in range(5)])
+    await three_questions(rh, version)
+
+
+async def slow_spend_check(rh, version):
+    """The run's cost can't be read for 20 minutes at a time once the first of three questions
+    is checked, so the run's own limit falls into the check before the second."""
+    spend = rh.acts.usage.spend_for_conversations
+
+    async def slow(*args):
+        if (await rh.sets.latest_run(TENANT, "it-helper", version)).results:
+            raise busy()
+        return await spend(*args)
+
+    rh.acts.usage.spend_for_conversations = slow
+    rh.llm.queue(refusal())
+    await three_questions(rh, version)
+
+
+async def three_questions(rh, version):
     _, handle = await start_run(
         rh, [case(f"q{n}", REFUSE) for n in range(3)], version=version, page_url=PAGE_URL
     )
@@ -686,9 +705,10 @@ async def too_slow(rh, version):
     [
         (finished, DONE, "are finished: 1 passed, 1 failed."),
         (broken_part_way, FAILED, "did not finish. Questions checked: 1."),
-        (too_slow, FAILED, "did not finish. Questions checked: 1."),
+        (slow_model, FAILED, "did not finish. Questions checked: 1."),
+        (slow_spend_check, FAILED, "did not finish. Questions checked: 1."),
     ],
-    ids=["finished", "broken part-way", "ended by its own limit"],
+    ids=["finished", "broken part-way", "limit in a model step", "limit in a spend check"],
 )
 async def test_who_started_a_run_gets_one_message_with_its_counts(rh, ends, status, said):
     """Fails if a run that ended, well or not, is not told once to who started it, loses what
@@ -778,13 +798,23 @@ async def test_only_someone_who_may_open_the_page_is_told(rh, starter, role, age
     assert [channel for channel, _ in told(rh)] == ([f"D-{starter}"] if is_told else [])
 
 
-async def test_a_run_the_console_gave_up_on_spends_and_says_nothing(rh):
-    """Fails if a run that was reported as not started still asks the model or sends a message."""
+@pytest.mark.parametrize(("closed_before", "asked"), [(True, 0), (False, 1)])
+async def test_a_run_the_console_gave_up_on_stops_and_says_nothing(rh, closed_before, asked):
+    """Fails if a run that was reported as not started, before it began or during its first
+    question, asks the model another question or sends a message."""
     await rh.acts.members.add_member(TENANT, ALICE, "admin", "U_ROOT")
     version = await make_draft(rh)
-    run, handle = await start_run(rh, [case("q", REFUSE)], version=version, refused=True)
+
+    async def close():
+        latest = await rh.sets.latest_run(TENANT, "it-helper", version)
+        await rh.sets.fail_run(TENANT, latest.run_id)
+
+    rh.llm.queue(refusal())
+    rh.llm.run_after(1, close)
+    cases = [case(f"q{n}", REFUSE) for n in range(3)]
+    run, handle = await start_run(rh, cases, version=version, refused=closed_before)
 
     await handle.result()
 
-    assert (rh.llm.calls, told(rh)) == ([], [])
+    assert (len(rh.llm.calls), told(rh)) == (asked, [])
     assert (await rh.sets.get_run(TENANT, run.run_id)).status == FAILED

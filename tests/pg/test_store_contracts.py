@@ -1026,12 +1026,13 @@ async def test_a_run_is_started_finished_and_the_newest_is_read_back(test_sets, 
 async def test_a_run_closes_once_and_a_failed_one_keeps_what_it_checked(
     test_sets, tenant: str, other_tenant: str, closed_as
 ):
-    """Fails if progress is lost when a run fails, a closed run is changed again, or another
-    tenant's run of the same ID is touched."""
+    """Fails if progress is lost when a run fails or to a late, shorter write, that write reads
+    as a closed run, a closed run is changed again, or another tenant's run is touched."""
     for t in (tenant, other_tenant):
         await test_sets.start_run(t, TestRun(t, "r1", "aa", 1, RUNNING, "u", "a" * 64, "c" * 64))
     first, second = CaseResult("k1", PASS), CaseResult("k2", FAIL, "did_not_refuse")
-    await test_sets.save_progress(tenant, "r1", [first])
+    assert await test_sets.save_progress(tenant, "r1", [first])
+    assert await test_sets.save_progress(tenant, "r1", [])
     going = await test_sets.get_run(tenant, "r1")
     assert (going.status, going.results, going.finished_at) == (RUNNING, [first], None)
 
@@ -1046,7 +1047,8 @@ async def test_a_run_closes_once_and_a_failed_one_keeps_what_it_checked(
     kept = [first, second] if closed_as == DONE else [first]
     assert (closed.status, closed.results) == (closed_as, kept)
 
-    await test_sets.save_progress(tenant, "r1", [])
+    assert not await test_sets.save_progress(tenant, "r1", [first, second])
+    assert not await test_sets.save_progress(tenant, "missing", [first])
     await close(DONE)
     await close(RUN_FAILED)
     assert await test_sets.get_run(tenant, "r1") == closed

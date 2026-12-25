@@ -353,7 +353,7 @@ REQUESTER_NAME_MAX = 80
 # Stop reasons whose reply is a fixed runtime text (agent off or unavailable, budget
 # reached, spend unknown), not a model answer: it carries no feedback buttons.
 FIXED_STOP_REASONS = frozenset({SWITCHED_OFF, BUDGET_STOP_REASON, SPEND_UNKNOWN, NO_AGENT})
-# The error type of a test run whose row was closed before its workflow began.
+# The error type of a test run whose row was closed by someone else than its workflow.
 TEST_RUN_CLOSED = "TestRunClosed"
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.
 REFUSAL_JUDGE_PROMPT = (
@@ -2868,7 +2868,10 @@ class AgentActivities:
         self, tenant_id: str, run_id: str, results: list[CaseResult]
     ) -> None:
         self._log("save_test_progress", tenant_id, "-")
-        await self.test_sets.save_progress(tenant_id, run_id, results)
+        if not await self.test_sets.save_progress(tenant_id, run_id, results):
+            raise ApplicationError(
+                "the test run is closed", type=TEST_RUN_CLOSED, non_retryable=True
+            )
 
     @activity.defn(name="finish_test_run")
     async def finish_test_run(

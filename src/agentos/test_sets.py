@@ -371,8 +371,10 @@ class TestSetStore(Protocol):
         """Record a run as running, before its workflow starts."""
         ...
 
-    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
-        """Store the results so far. Changes nothing once the run is closed."""
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
+        """Store the results so far, and say whether the run still goes on: False when it is
+        closed or missing, and then nothing changes. A list shorter than the stored one is a
+        late write: it changes nothing either, and the run still goes on."""
         ...
 
     async def finish_run(
@@ -528,15 +530,22 @@ class PostgresTestSetStore:
                 ),
             )
 
-    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             await conn.execute(
                 """
                 UPDATE test_runs SET results = %s
                 WHERE tenant_id = %s AND run_id = %s AND status = 'running'
+                  AND jsonb_array_length(results) <= %s
                 """,
-                (Jsonb([r.__dict__ for r in results]), tenant_id, run_id),
+                (Jsonb([r.__dict__ for r in results]), tenant_id, run_id, len(results)),
             )
+            cur = await conn.execute(
+                "SELECT status FROM test_runs WHERE tenant_id = %s AND run_id = %s",
+                (tenant_id, run_id),
+            )
+            row = await cur.fetchone()
+        return row is not None and row[0] == RUNNING
 
     async def finish_run(
         self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
@@ -709,8 +718,13 @@ class InMemoryTestSetStore:
         if run is not None and run.status == RUNNING:
             self._runs[(tenant_id, run_id)] = replace(run, **changes)
 
-    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
-        self._change_running(tenant_id, run_id, results=list(results))
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> bool:
+        run = self._runs.get((tenant_id, run_id))
+        if run is None or run.status != RUNNING:
+            return False
+        if len(run.results) <= len(results):
+            self._change_running(tenant_id, run_id, results=list(results))
+        return True
 
     async def finish_run(
         self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal

@@ -62,7 +62,8 @@ import logging
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -327,6 +328,8 @@ POST_LOOKUP_WINDOW_SECONDS = 3600.0
 POST_LEASE_SECONDS = ACTIVITY_TIMEOUT.total_seconds() + 5
 # A retryable failure: another attempt holds the lease for this write.
 WRITE_IN_PROGRESS = "WriteInProgress"
+# A retryable failure: this attempt was refused, but an earlier one may have sent the write.
+WRITE_MAY_BE_SENT = "WriteMayBeSent"
 REQUESTER_NAME_MAX = 80
 
 # Stop reasons whose reply is a fixed runtime text (agent off or unavailable, budget
@@ -857,6 +860,7 @@ class AgentActivities:
         idem_key: str,
         target_field: str,
         tool: str | None = None,
+        write_key: str | None = None,
     ):
         """Refuse an approved write, before any external call, while a switch covers it.
 
@@ -866,19 +870,104 @@ class AgentActivities:
         field that holds what the write is aimed at (a page or a database). ``tool``
         overrides the audited write tool (a nudge's two effects have their own names).
         A write under the policy (D-43) had no approval, so only the refusal is audited.
+        ``write_key`` is the write's ``external_writes`` key when it is not ``idem_key``.
+        A write an earlier attempt may have sent is retried instead (``_raise_if_sent``).
         """
         ctx = spec.ctx
-        refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.WRITE, _tool_connector(_spec_tool(spec))
-        )
+        write_key = write_key or idem_key
+        async with self._unless_sent(ctx.tenant_id, write_key):
+            refusal = await self._gate_refusal(
+                ctx.tenant_id, ctx.agent_id, Effect.WRITE, _tool_connector(_spec_tool(spec))
+            )
         if refusal is None:
             return
+        await self._raise_if_sent(ctx.tenant_id, write_key, refusal)
         payload = await self._spec_payload(spec)
         target = payload[target_field]
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, target)
         await self._record_write(spec, payload, task_id, idem_key, target, "error", tool=tool)
         raise _non_retryable(refusal)
+
+    async def _raise_if_sent(
+        self, tenant_id: str, write_key: str, refusal: Exception, claim: WriteClaim | None = None
+    ) -> None:
+        """The one rule for a refusal that would end an approved write: when an earlier attempt
+        may have sent it, "nothing was changed" may be false, so fail with a retryable error.
+
+        The retries then end in the task's look for the write, which finds it or says it
+        could not confirm. Called before the refusal is audited: no failure is recorded for
+        a write that may be there. ``claim`` is the claim this attempt took, which knows of
+        earlier attempts only; before a claim the store is asked, and any mark there is an
+        earlier attempt's.
+        """
+        if claim is not None:
+            sent = claim.issued or claim.status != "claimed"
+        else:
+            sent = await self.writes.may_be_sent(tenant_id, write_key)
+        if sent:
+            log.info(
+                "refusal held back, an earlier attempt may have written tenant_id=%s "
+                "idem_key=%s reason=%s",
+                tenant_id,
+                write_key,
+                type(refusal).__name__,
+            )
+            raise ApplicationError(
+                "refused, but an earlier attempt may have written this", type=WRITE_MAY_BE_SENT
+            ) from refusal
+
+    @asynccontextmanager
+    async def _unless_sent(self, tenant_id: str, write_key: str) -> AsyncIterator[None]:
+        """Apply ``_raise_if_sent`` to a permanent failure of what runs before the claim. A
+        removed tenant's stays: its Slack token is gone, so there is nobody to tell."""
+        try:
+            yield
+        except ApplicationError as err:
+            if err.non_retryable and err.type != "TenantDisabled":
+                await self._raise_if_sent(tenant_id, write_key, err)
+            raise
+
+    async def _writer(self, spec: TaskSpec, write_key: str) -> tuple[AgentVersion, Connector]:
+        """The agent a write runs as and its connector.
+
+        The live published version, not the turn's pinned one, on purpose: a grant revoked
+        since the write was approved must stop it.
+        """
+        tenant_id = spec.ctx.tenant_id
+        async with self._unless_sent(tenant_id, write_key):
+            agent = await self._agent(tenant_id, spec.ctx.agent_id)
+        return agent, self._connector_for(tenant_id, agent, _tool_connector(_spec_tool(spec)))
+
+    @asynccontextmanager
+    async def _write_failures(
+        self,
+        spec: TaskSpec,
+        payload: dict,
+        task_id: str,
+        idem_key: str,
+        target: str,
+        tool: str | None = None,
+    ) -> AsyncIterator[Callable[[WriteClaim], None]]:
+        """Around the target's calls of one write: what a failure of them becomes.
+
+        A permanent one is audited and ends the write, unless an earlier attempt may have
+        sent it (``_raise_if_sent``); any other is retried. Gives the ``on_claim`` to pass to
+        ``_write_once``, so a write this attempt sent is told apart from an earlier one's.
+        """
+        tenant_id = spec.ctx.tenant_id
+        claims: list[WriteClaim] = []
+        try:
+            yield claims.append
+        except Exception as err:
+            await self._note_connector_error(tenant_id, _tool_connector(_spec_tool(spec)), err)
+            if isinstance(err, ConnectorError) or _is_client_error(err):
+                await self._raise_if_sent(tenant_id, idem_key, err, claims[0] if claims else None)
+                await self._record_write(
+                    spec, payload, task_id, idem_key, target, "error", tool=tool
+                )
+                raise _non_retryable(err) from err
+            _reraise(err)
 
     async def _check_method(
         self,
@@ -898,6 +987,7 @@ class AgentActivities:
         try:
             require_idempotency(method)
         except ValueError as err:
+            await self._raise_if_sent(spec.ctx.tenant_id, idem_key, err)
             if not spec.under_policy:
                 await self._record_approval(spec, payload, task_id, target)
             await self._record_write(spec, payload, task_id, idem_key, target, "error")
@@ -1111,6 +1201,7 @@ class AgentActivities:
         text: str,
         thread_ts: str | None,
         blocks: list[dict] | None = None,
+        on_claim: Callable[[WriteClaim], None] | None = None,
     ) -> str:
         """Post once per ``idem_key`` and return the message ts.
 
@@ -1163,6 +1254,7 @@ class AgentActivities:
             lease_seconds=POST_LEASE_SECONDS,
             issued=sent_before,
             look_first=False,
+            on_claim=on_claim,
         )
         stored = await self.idem.put_if_absent(tenant_id, idem_key, {"channel": channel, "ts": ts})
         return stored["ts"]
@@ -3482,6 +3574,8 @@ class AgentActivities:
             if stored is not None:
                 item = _item_from_ref(stored)
                 subject, url = item.title, item.url
+        if kind == task_notices.NUDGE_NO_DM and await self._dm_may_be_sent(spec, task_id):
+            kind = task_notices.NUDGE_DM_NOT_CONFIRMED
         text = task_notices.notice_text(
             kind,
             subject=subject,
@@ -3494,6 +3588,15 @@ class AgentActivities:
             count=len(payload.get("edits") or []),
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
+
+    async def _dm_may_be_sent(self, spec: TaskSpec, task_id: str) -> bool:
+        """Whether a nudge's DM that did not end as sent may be there all the same. The task
+        has no look for a DM, so its line says it here. A refusal for good was audited."""
+        tenant_id, idem_key = spec.ctx.tenant_id, f"{task_id}:dm"
+        nonce = spec.approval_nonce if spec.reoffered else ""
+        if await self.audit.get(tenant_id, ids.audit_write_key(idem_key, "error", nonce)):
+            return False
+        return await self.writes.may_be_sent(tenant_id, ids.slack_post_write_key(idem_key))
 
     @activity.defn(name="add_notion_comment")
     async def add_notion_comment(self, spec: TaskSpec, task_id: str) -> str:
@@ -3511,13 +3614,10 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         page_id = payload["page_id"]
         await self._check_method(spec, payload, task_id, page_id, idem_key, "marker_text")
-        # The live published version, not the turn's pinned one, on purpose: a grant revoked
-        # since this write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        agent, connector = await self._writer(spec, idem_key)
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
-        try:
+        async with self._write_failures(spec, payload, task_id, idem_key, page_id) as on_claim:
             await connector.resolve_item(page_id)
             comment_id = cast(
                 str,
@@ -3530,16 +3630,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=lambda ref: ref,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self._record_write(
             spec,
             payload,
@@ -3567,13 +3660,10 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         page_id = payload["page_id"]
         await self._check_method(spec, payload, task_id, page_id, idem_key, "developer_metadata")
-        # The live published version, not the turn's pinned one: a grant revoked since this
-        # write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        agent, connector = await self._writer(spec, idem_key)
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
-        try:
+        async with self._write_failures(spec, payload, task_id, idem_key, page_id) as on_claim:
             await connector.resolve_item(page_id)
             metadata_id = cast(
                 str,
@@ -3586,16 +3676,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=lambda ref: ref,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self._record_write(
             spec,
             payload,
@@ -3625,13 +3708,10 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         page_id = payload["page_id"]
         await self._check_method(spec, payload, task_id, page_id, idem_key, "app_properties")
-        # The live published version, not the turn's pinned one: a grant revoked since this
-        # write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        agent, connector = await self._writer(spec, idem_key)
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
-        try:
+        async with self._write_failures(spec, payload, task_id, idem_key, page_id) as on_claim:
             item = cast(
                 NotionItem,
                 await self._write_once(
@@ -3643,16 +3723,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=_item_from_ref,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self._record_write(
             spec,
             payload,
@@ -3695,14 +3768,10 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         page_id = payload["page_id"]
         await self._check_method(spec, payload, task_id, page_id, idem_key, method)
-        # The live published version, not the turn's pinned one: a grant revoked since this
-        # write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        agent, connector = await self._writer(spec, idem_key)
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
-        claims: list[WriteClaim] = []
-        try:
+        async with self._write_failures(spec, payload, task_id, idem_key, page_id) as on_claim:
             ref = cast(
                 str,
                 await self._write_once(
@@ -3718,30 +3787,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=lambda ref: ref,
-                    on_claim=claims.append,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if (
-                isinstance(err, GoogleError)
-                and err.code == "view_only"
-                and _activity_ref(task_id)[3] > 1
-            ):
-                # An earlier attempt may have written before the share was lowered: retried and
-                # then not confirmed, never reported as nothing written.
-                raise
-            issued_before = tool == SUGGEST_DOC_EDIT_TOOL and any(c.issued for c in claims)
-            if issued_before and (isinstance(err, ConnectorError) or _is_client_error(err)):
-                # An earlier attempt was issued: a later permanent refusal (the Doc moved out,
-                # a new tab, the grant lost) is not confirmed, never reported as nothing written.
-                raise
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self._record_write(
             spec,
             payload,
@@ -3764,12 +3812,9 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         database_id = payload["database_id"]
         await self._check_method(spec, payload, task_id, database_id, idem_key, "marker_property")
-        # The live published version, not the turn's pinned one, on purpose: a grant revoked
-        # since this write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent)
+        agent, connector = await self._writer(spec, idem_key)
         await self._record_approval(spec, payload, task_id, database_id)
-        try:
+        async with self._write_failures(spec, payload, task_id, idem_key, database_id) as on_claim:
             connector.grant_for(database_id)
             requester = await self._requester(spec, task_id, agent)
             item = cast(
@@ -3788,16 +3833,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=_item_from_ref,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(spec, payload, task_id, idem_key, database_id, "error")
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self.links.link(ctx.tenant_id, normalize_id(item.page_id), task_id)
         await self._record_write(
             spec, payload, task_id, idem_key, item.page_id, "ok", {"page_id": item.page_id}
@@ -4167,12 +4205,11 @@ class AgentActivities:
         payload = await self._spec_payload(spec)
         page_id = payload["page_id"]
         await self._check_method(spec, payload, task_id, page_id, idem_key, "marker_text")
-        # The live published version, not the turn's pinned one: a grant revoked since
-        # this write was approved must stop it.
-        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent)
+        agent, connector = await self._writer(spec, idem_key)
         await self._record_approval(spec, payload, task_id, page_id)
-        try:
+        async with self._write_failures(
+            spec, payload, task_id, idem_key, page_id, tool="nudge_comment"
+        ) as on_claim:
             await connector.resolve_item(page_id)
             comment_id = cast(
                 str,
@@ -4185,18 +4222,9 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=lambda ref: ref,
+                    on_claim=on_claim,
                 ),
             )
-        except Exception as err:
-            await self._note_connector_error(
-                spec.ctx.tenant_id, _tool_connector(_spec_tool(spec)), err
-            )
-            if isinstance(err, ConnectorError) or _is_client_error(err):
-                await self._record_write(
-                    spec, payload, task_id, idem_key, page_id, "error", tool="nudge_comment"
-                )
-                raise _non_retryable(err) from err
-            _reraise(err)
         await self._record_write(
             spec,
             payload,
@@ -4220,20 +4248,32 @@ class AgentActivities:
         """
         ctx = spec.ctx
         idem_key = f"{task_id}:dm"
-        await self._gate_write(spec, task_id, idem_key, "assignee_slack_id", tool="nudge_dm")
+        write_key = ids.slack_post_write_key(idem_key)
+        await self._gate_write(
+            spec, task_id, idem_key, "assignee_slack_id", tool="nudge_dm", write_key=write_key
+        )
         self._log("nudge_dm", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         assignee = payload["assignee_slack_id"]
         await self._record_approval(spec, payload, task_id, assignee)
         slack = self._runtime(ctx.tenant_id).slack
+        claims: list[WriteClaim] = []
         try:
             channel = await slack.open_dm(assignee)
             ts = await self._post_once(
-                ctx.tenant_id, idem_key, channel, _nudge_dm_text(payload), None
+                ctx.tenant_id,
+                idem_key,
+                channel,
+                _nudge_dm_text(payload),
+                None,
+                on_claim=claims.append,
             )
         except SlackApiError as err:
             code = (getattr(err, "response", None) or {}).get("error") or ""
             if code in PERMANENT_DM_ERRORS:
+                await self._raise_if_sent(
+                    ctx.tenant_id, write_key, err, claims[0] if claims else None
+                )
                 await self._record_write(
                     spec, payload, task_id, idem_key, assignee, "error", tool="nudge_dm"
                 )

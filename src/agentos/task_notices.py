@@ -62,6 +62,7 @@ STOPPED_COMMENT = "stopped_comment"
 NUDGED = "nudged"
 NUDGE_COMMENTED = "nudge_commented"
 NUDGE_NO_DM = "nudge_no_dm"
+NUDGE_DM_NOT_CONFIRMED = "nudge_dm_not_confirmed"
 NUDGE_SELF = "nudge_self"
 NUDGE_PREPARE_FAILED = "nudge_prepare_failed"
 
@@ -190,6 +191,8 @@ def notice_text(
         return f"Commented on '{name}' as a nudge."
     if kind == NUDGE_NO_DM:
         return f"Commented on '{name}', but I couldn't DM the assignee."
+    if kind == NUDGE_DM_NOT_CONFIRMED:
+        return f"Commented on '{name}', but I couldn't confirm whether the DM was sent."
     if kind == NUDGE_SELF:
         return f"The assignee of '{name}' is you, so there's nobody to nudge."
     if kind == NUDGE_PREPARE_FAILED:

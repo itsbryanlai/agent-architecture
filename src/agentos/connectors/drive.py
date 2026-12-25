@@ -924,10 +924,33 @@ def _breaks_last_line(edit: dict) -> bool:
     )
 
 
+# Spaces ``mark_hidden`` takes as ordinary writing, which look like a plain one on the card.
+_LOOKALIKE_SPACES = str.maketrans(
+    {
+        "\t": "[tab]",
+        "\u00a0": "[no-break space]",
+        "\u202f": "[narrow no-break space]",
+        "\u3000": "[U+3000]",
+    }
+)
+
+
+def _show_blanks(changed: str, tail: str) -> str:
+    """The changed words with what a card would not show named: a space that is not a plain
+    one, and line breaks that are the whole change or have nothing after them."""
+    shown = changed.translate(_LOOKALIKE_SPACES)
+    text = shown.rstrip("\n")
+    breaks = "[line break]" * (len(shown) - len(text))
+    if not breaks or (text and tail):
+        return shown + tail
+    return text + breaks + ("\n" + tail if tail else "")
+
+
 def doc_edit_preview(edit: dict) -> tuple[str, str]:
     """A change as the card shows it: before and after, each with a few of the words around
     it on the same line. A table cell is named by the row's first cell, or by the column
-    header when the change is in the first cell."""
+    header when the change is in the first cell. Spaces and line breaks in the change that
+    would not show are named."""
     old, new, p, q = _shared_ends(edit)
     head, tail = old[:p].rpartition("\n")[2], old[len(old) - q :].partition("\n")[0]
     if len(head) > CARD_CONTEXT:
@@ -936,7 +959,8 @@ def doc_edit_preview(edit: dict) -> tuple[str, str]:
     if len(tail) > CARD_CONTEXT:
         tail = tail[:CARD_CONTEXT]
         tail = (tail.rpartition(" ")[0] or tail) + "…"
-    before, after = head + old[p : len(old) - q] + tail, head + new[p : len(new) - q] + tail
+    before = head + _show_blanks(old[p : len(old) - q], tail)
+    after = head + _show_blanks(new[p : len(new) - q], tail)
     if where := edit.get("where"):
         before, after = f"{where}: {before}", f"{where}: {after}" if after else after
     return before, after
@@ -1176,8 +1200,8 @@ def _apply_other_edits(text: str, text_at: int, edits: list[dict], current: dict
 
 def _reads_as_approved(doc: DocRead, edit: dict, edits: list[dict]) -> bool:
     """Whether the Doc's own text already is what the edit makes of it: the approved text with
-    the words around it occurs once, and the old text nowhere outside it. Nearby edits are
-    applied to that context first, so one accepted change does not hide another."""
+    the words around it occurs once, and the old text nowhere outside it. Nearby edits in
+    ``edits`` are applied to that context first, so one accepted change does not hide another."""
     # Other edits land in the stored context, never in this edit's own new text: a
     # replacement can hold the same letters another edit finds elsewhere.
     lead_at = edit.get("at", 0) - len(edit["lead"])
@@ -1198,8 +1222,10 @@ def settled_doc_edits(doc: DocRead, edits: list[dict]) -> str | None:
     """The IDs (joined by a comma) of the pending suggestions that are exactly these edits, or
     None when any edit is neither pending nor already in the Doc's text. Empty
     (``ALREADY_ACCEPTED_REF``) when the owner accepted them all. The view has no author, so
-    the text is the proof, as it is for a section (D-54)."""
+    the text is the proof, as it is for a section (D-54). A pending edit is not in the Doc's
+    text yet, so an accepted one beside it is looked for with that text as it was."""
     ids: list[str] = []
+    not_pending: list[dict] = []
     for edit in edits:
         try:
             [planned] = plan_doc_edits(doc, [edit])
@@ -1208,8 +1234,10 @@ def settled_doc_edits(doc: DocRead, edits: list[dict]) -> str | None:
             found = None
         if found:
             ids += [i for i in found if i not in ids]
-        elif not _reads_as_approved(doc, edit, edits):
-            return None
+        else:
+            not_pending.append(edit)
+    if not all(_reads_as_approved(doc, edit, not_pending) for edit in not_pending):
+        return None
     return ",".join(ids)
 
 

@@ -360,6 +360,37 @@ async def test_external_writes_lease_busy_takeover_and_first_result_wins(
     assert await external_writes.result(tenant, "k") == "ref-1"
 
 
+@pytest.mark.parametrize(
+    ("steps", "may_be_sent"),
+    [
+        ((), False),
+        (("claim",), True),
+        (("claim", "release"), False),
+        (("claim", "mark", "release"), True),
+        (("claim", "mark", "complete"), True),
+    ],
+    ids=["no attempt", "a live lease", "ended unsent", "sent, no result", "done"],
+)
+async def test_external_writes_tell_whether_an_attempt_may_have_sent(
+    external_writes, tenant: str, other_tenant: str, steps, may_be_sent
+):
+    """Fails if a write that was sent, or may be being sent, reads as never sent, one that ended
+    unsent reads as sent, or another tenant's write is counted."""
+    token = ""
+    for step in steps:
+        if step == "claim":
+            token = (await external_writes.claim(tenant, "k", 60)).token
+        elif step == "mark":
+            assert await external_writes.mark_issued(tenant, "k", token, 60)
+        elif step == "complete":
+            assert await external_writes.complete(tenant, "k", token, "ref") == "ref"
+        else:
+            await external_writes.release(tenant, "k", token)
+
+    assert await external_writes.may_be_sent(tenant, "k") is may_be_sent
+    assert await external_writes.may_be_sent(other_tenant, "k") is False
+
+
 async def test_external_writes_ignore_a_token_whose_lease_was_taken_over(
     external_writes, tenant: str
 ):

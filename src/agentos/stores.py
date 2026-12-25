@@ -310,6 +310,14 @@ class ExternalWriteStore(Protocol):
         """The stored result, or None while the write is not done."""
         ...
 
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        """Whether an attempt sent the write, or holds a live lease and may be sending it now.
+
+        Read without taking the key, by a caller that holds no lease on it. False with no
+        row, and for a claim that ended before the write was sent.
+        """
+        ...
+
 
 class PostgresExternalWriteStore:
     def __init__(self, pool: AsyncConnectionPool):
@@ -398,6 +406,18 @@ class PostgresExternalWriteStore:
             )
             row = await cur.fetchone()
             return row[0] if row else None
+
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT 1 FROM external_writes
+                WHERE tenant_id = %s AND idem_key = %s
+                  AND (state IN ('issued', 'done') OR lease_until > now())
+                """,
+                (tenant_id, idem_key),
+            )
+            return await cur.fetchone() is not None
 
 
 class PostgresToolOutputStore:
@@ -595,6 +615,12 @@ class InMemoryExternalWriteStore:
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
         row = self.rows.get((tenant_id, idem_key))
         return row["result_ref"] if row and row["state"] == "done" else None
+
+    async def may_be_sent(self, tenant_id: str, idem_key: str) -> bool:
+        row = self.rows.get((tenant_id, idem_key))
+        return row is not None and (
+            row["state"] in ("issued", "done") or row["lease_until"] > self._clock()
+        )
 
 
 class InMemoryTaskLinkStore:

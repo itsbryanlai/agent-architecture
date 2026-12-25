@@ -36,9 +36,14 @@ async def test_a_token_opens_its_own_connection_and_no_other_tenants(store, tena
     are listed or ended by another's, or an uninstall leaves something."""
     mine, theirs = await connected(store, tenant), await connected(store, other_tenant)
 
-    assert await store.holder(tenant, REFRESH, mine.refresh) == "U1"
-    assert await store.holder(tenant, CODE, mine.refresh) is None
-    assert await store.holder(other_tenant, REFRESH, mine.refresh) is None
+    assert await store.holder(tenant, REFRESH, mine.refresh, CLIENT, NOW) == "U1"
+    assert await store.holder(tenant, CODE, mine.refresh, CLIENT, NOW) is None
+    assert await store.holder(tenant, REFRESH, mine.refresh, "another", NOW) is None
+    assert (
+        await store.holder(tenant, REFRESH, mine.refresh, CLIENT, mine.connection.expires_at)
+        is None
+    )
+    assert await store.holder(other_tenant, REFRESH, mine.refresh, CLIENT, NOW) is None
     assert (await store.find(tenant, mine.access, NOW)).user_id == "U1"
     assert await store.find(other_tenant, mine.access, NOW) is None
     assert await store.find(tenant, mine.refresh, NOW) is None

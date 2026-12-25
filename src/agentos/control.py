@@ -1426,9 +1426,11 @@ class ControlPlane:
         replaces: Replaces | None = None,
         *,
         within: Within | None = None,
+        live_sha256: str | None = None,
     ) -> tuple[AgentVersionRecord, bool]:
         """The version to work on, and whether this request made it. ``within`` is
-        ``edit_draft``'s.
+        ``edit_draft``'s. ``live_sha256`` is the hash of the published version the caller was
+        shown: ``DraftChanged`` instead of a new draft when another one is on by now.
 
         When the agent has an open version (draft or pending) that one is returned, nothing
         is made and nothing is audited. Otherwise it is a new draft copied from
@@ -1470,6 +1472,10 @@ class ControlPlane:
             if source is None:
                 published = await self._agents.published(tenant_id, agent_id, conn=conn)
                 source = None if published is None else published.version
+            if source is not None and live_sha256 is not None:
+                live = await self._agents.get_version(tenant_id, agent_id, source, conn=conn)
+                if live is not None and live.base_sha256 != live_sha256:
+                    raise draft_changed(live)
             if source is not None:
                 await self._test_sets.copy_cases(
                     tenant_id, agent_id, source, record.version, conn=conn

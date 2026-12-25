@@ -25,7 +25,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote
 
@@ -72,6 +72,7 @@ from agentos.unit_of_work import UnitOfWork
 log = logging.getLogger("agentos.own_assistant")
 
 CALLS_A_MINUTE = 60
+ASK_SLACK_AGAIN = timedelta(minutes=1)
 MAX_LISTED = 50
 # Agents of one name an assistant may start, and chosen lists described in one answer (each is
 # read from Notion).
@@ -115,6 +116,8 @@ class OwnAssistants:
     slack_for: Callable[[str], Awaitable[SlackPoster]] | None = None
     # An assistant waits up to 30 seconds for new tokens; Slack gets a small part of that.
     slack_seconds: float = 5.0
+    # When Slack was last asked about a person, in this process.
+    _asked: dict[tuple[str, str], datetime] = field(default_factory=dict, init=False, repr=False)
 
     # --- letting in ---------------------------------------------------------------------
 
@@ -145,24 +148,23 @@ class OwnAssistants:
         redirect_uri: str = "",
         verifier: str = "",
     ) -> IssuedTokens:
-        """Tokens for a code or a refresh token, or ``AuthError``: never why. A made-up token
-        costs one read of the tokens. Everything is asked before the token is spent, so an
-        assistant that gave up waiting can send it again."""
+        """Tokens for a code or a refresh token, or ``AuthError``: never why. One that is not
+        good costs reads of the tokens alone. Everything is asked before the token is spent, so
+        an assistant that gave up waiting can send it again."""
         refused = AuthError("invalid_grant", "This sign-in is over. Connect again.")
-        person = await self.store.holder(tenant_id, kind, token)
+        client = client_sha256(client_id)
+        person = await self.store.holder(tenant_id, kind, token, client, now)
         if person is not None:
             config = await self.tenants.get(tenant_id)
             if config is None:
                 raise refused
             if await self.access.plane.role_of(tenant_id, person) is None or (
-                kind == REFRESH and await self._left_slack(config, person)
+                kind == REFRESH and await self._left_slack(config, person, now)
             ):
                 async with self.uow.begin(tenant_id) as conn:
                     await self.store.end_person(tenant_id, person, conn=conn)
                 raise refused
-        issued = await self.store.trade(
-            tenant_id, kind, token, client_sha256(client_id), now, redirect_uri, verifier
-        )
+        issued = await self.store.trade(tenant_id, kind, token, client, now, redirect_uri, verifier)
         if issued is None:
             log.warning(
                 "assistant %s refused tenant_id=%s",
@@ -172,11 +174,17 @@ class OwnAssistants:
             raise refused
         return issued
 
-    async def _left_slack(self, config: AgentsConfig, user_id: str) -> bool:
+    async def _left_slack(self, config: AgentsConfig, user_id: str, now: datetime) -> bool:
         """Whether Slack says this person's account was deactivated. False when Slack cannot be
-        asked: an outage disconnects nobody, and a connection ends by itself in time."""
+        asked: an outage disconnects nobody, and a connection ends by itself in time. Asked
+        once in a while for each person, so renewing over and over does not use up what Slack
+        answers the organisation."""
         if self.slack_for is None:
             return False
+        self._asked = {who: at for who, at in self._asked.items() if now - at < ASK_SLACK_AGAIN}
+        if (config.tenant_id, user_id) in self._asked:
+            return False
+        self._asked[(config.tenant_id, user_id)] = now
         try:
             async with asyncio.timeout(self.slack_seconds):
                 user = await (await self.slack_for(config.tenant_id)).user_info(user_id)

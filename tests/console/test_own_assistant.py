@@ -22,7 +22,7 @@ from agentos.own_assistant_auth import CLAUDE_CALLBACK
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import DB_ID, GLOBEX, TENANT, two_tenant_dicts
-from tests.helpers.agents import edit_now, helper_block, make_published
+from tests.helpers.agents import edit_now, helper_block, make_published, republish
 from tests.helpers.console_harness import (
     ADMIN2,
     CONSOLE_URL,
@@ -382,6 +382,28 @@ async def test_tokens_are_renewed_while_slack_cannot_be_asked(h, mine, monkeypat
     assert (await mine.send("tools/list")).status_code == 200
 
 
+async def test_slack_is_asked_only_for_a_good_token_and_once_a_minute(h, mine, monkeypatch):
+    """Fails if somebody can make us ask Slack over and over with an old token or by renewing."""
+    asked = []
+
+    async def count(user_id):
+        asked.append(user_id)
+        return SlackUser(user_id, "T1")
+
+    monkeypatch.setattr(h.workspace, "user_info", count)
+
+    renewed = [(await mine.trade_refresh()).status_code for _ in range(3)]
+    in_one_minute = len(asked)
+    h.clock.advance(minutes=2)
+    await mine.trade_refresh()
+    later = len(asked)
+    h.clock.advance(days=31)
+    old = await mine.trade_refresh()
+
+    assert renewed == [200, 200, 200]
+    assert (in_one_minute, later, old.status_code, len(asked)) == (1, 2, 400, 2)
+
+
 async def test_nobody_without_a_role_is_let_in(h):
     """Fails if a person of the workspace with no role gets to the page that connects."""
     a = Assistant(h)
@@ -677,6 +699,24 @@ async def test_a_change_made_from_an_old_version_is_not_written(h, on, named):
     assert (stale, "draft_changed" in text, fresh) == (False, True, True)
     last = {v: d for v, _, d in await drafts(h)}[version]
     assert (last["description"], last["name"]) == ("Changed by hand", "Mine")
+
+
+async def test_a_draft_is_not_made_from_a_version_that_is_no_longer_on(h, monkeypatch):
+    """Fails if a version turned on while a change is under way is left out of the new draft."""
+    await make_published(h.agents)
+    a = await Assistant(h).connect(ROOT)
+    base = await a.base("it-helper")
+    open_draft = h.agents.open_draft
+
+    async def turned_on_first(tenant_id, agent_id, *args, **kwargs):
+        monkeypatch.setattr(h.agents, "open_draft", open_draft)
+        await republish(h.agents, agent_id, lambda d: d.update(description="Newer"))
+        return await open_draft(tenant_id, agent_id, *args, **kwargs)
+
+    monkeypatch.setattr(h.agents, "open_draft", turned_on_first)
+    done, text = await a.use("set_basics", agent="it-helper", base=base, name="Mine")
+
+    assert (done, "draft_changed" in text) == (False, True)
 
 
 async def test_an_agent_that_is_on_gets_one_draft_and_stays_on(h):

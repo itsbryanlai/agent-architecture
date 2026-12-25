@@ -133,9 +133,11 @@ class AssistantStore(Protocol):
         """A new connection of this person and its code. Drops the tenant's expired ones."""
         ...
 
-    async def holder(self, tenant_id: str, kind: str, token: str) -> str | None:
-        """Whose code or refresh token (``kind``) this is, spent and expired ones too, or None.
-        Changes nothing."""
+    async def holder(
+        self, tenant_id: str, kind: str, token: str, client_sha256: str, now: datetime
+    ) -> str | None:
+        """Whose code or refresh token (``kind``) this is, or None when it is not known, ran
+        out, is spent or is another client's. Changes nothing."""
         ...
 
     async def trade(
@@ -241,15 +243,16 @@ class PostgresAssistantStore:
             ),
         )
 
-    async def holder(self, tenant_id, kind, token):
+    async def holder(self, tenant_id, kind, token, client_sha256, now):
         async with tenant_transaction(self._pool, tenant_id) as db:
             cur = await db.execute(
                 """
                 SELECT c.user_id FROM assistant_tokens t
                 JOIN assistant_connections c USING (tenant_id, connection_id)
                 WHERE t.tenant_id = %s AND t.token_hash = %s AND t.kind = %s
+                  AND t.client_sha256 = %s AND t.expires_at > %s AND t.spent_at IS NULL
                 """,
-                (tenant_id, token_hash(token), kind),
+                (tenant_id, token_hash(token), kind, client_sha256, now),
             )
             row = await cur.fetchone()
         return None if row is None else row[0]
@@ -438,9 +441,11 @@ class InMemoryAssistantStore:
         )
         return made, code
 
-    async def holder(self, tenant_id, kind, token):
+    async def holder(self, tenant_id, kind, token, client_sha256, now):
         held = self._tokens.get((tenant_id, token_hash(token)))
-        if held is None or held.kind != kind:
+        if held is None or held.kind != kind or held.client_sha256 != client_sha256:
+            return None
+        if held.expires_at <= now or held.spent_at is not None:
             return None
         return self._connections[(tenant_id, held.connection_id)].user_id
 

@@ -23,8 +23,6 @@ from agentos.agent_store import (
     AgentVersionRecord,
     DraftChanged,
     WaitingForApproval,
-    draft_changed,
-    live_version,
     open_version,
 )
 from agentos.config import AgentVersion, effective_actions
@@ -124,16 +122,13 @@ class ToolCallContext:
         rows = await self.plane.versions(self.tenant_id, self.member_id, self.agent_id)
         record = open_version(rows)
         if record is None:
-            live = live_version(rows)
-            if live is not None and self.base not in (None, live.base_sha256):
-                raise draft_changed(live)
             record, made = await self.plane.open_draft(
                 self.tenant_id,
                 self.member_id,
                 self.agent_id,
-                from_version=None if live is None else live.version,
                 request_id=self.nonce,
                 within=self.fence,
+                live_sha256=self.base,
             )
             if made:
                 return record, record.base_sha256

@@ -2488,8 +2488,8 @@ the published one: a dedicated workflow on its own task queue (`agentos-tests`) 
 case as a turn through the same model and read path as a real turn, with the draft's
 grants and the runner as the requester in a direct message. Writes never run: when the
 model drafts a write, the run records the drafted action (tool and target database) and
-stops that case — no approval card, no task, nothing written, and nothing at all posts to
-Slack. A hand-off is recorded and stops the case too. Every case needs an expectation
+stops that case — no approval card, no task, nothing written, and the questions post nothing to
+Slack; the person who started the run gets one message when it ends. A hand-off is recorded and stops the case too. Every case needs an expectation
 chosen before a run starts, and with the picker required every grant new since the
 published version must have been chosen from the creator's Notion, the same rule as at
 submit. One run of a version goes at a time — a second start while one is running is

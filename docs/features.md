@@ -79,7 +79,7 @@ A creator is someone an admin has given the creator role. They work in the web c
 | Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
 | Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
 | Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |
-| Test cases | Questions with an expected result: cites a source, drafts a change, refuses, or hands off. A run writes nothing, posts nothing to Slack and costs at most $0.20. |
+| Test cases | Questions with an expected result: cites a source, drafts a change, refuses, or hands off. A run writes nothing and costs at most $0.20. Its questions post nothing to Slack; whoever started it gets one message when it ends. |
 | Feedback page | Unanswered questions, failed replies, declined approvals and 👎 reasons, without names. One click turns a question into a test case. |
 | Nightly access check | If the creator agrees, checks each night that they can still see what they gave the agent. If not, the agent is paused and they are told. |
 

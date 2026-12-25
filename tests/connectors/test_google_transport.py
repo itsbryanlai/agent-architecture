@@ -1844,21 +1844,20 @@ SPLIT_VIEW = [
         (
             REPLACED_VIEW,
             False,
-            None,
+            ["SUGGESTIONS_INLINE"],
             [("Status\n", 1, 8), ("old text\n", 8, 17), ("Other\n", 17, 23)],
             [(("s.1",), "new line\n", 8)],
             [(("s.1",), "old text\n", 8)],
         ),
     ],
-    ids=["replaced text", "split by a suggested newline", "the replace read's default request"],
+    ids=["replaced text", "split by a suggested newline", "the replace's read"],
 )
 async def test_a_read_shows_the_doc_as_it_was_before_its_pending_suggestions(
     deployment_key, content, suggestions, view, paragraphs, insertions, deletions
 ):
-    """Fails if the Doc read for a suggestion asks for the inline view only by default, shows
-    suggested text as the Doc's own or shifts the indexes by it, loses a suggested newline's
-    paragraph split, drops deleted text, lists a run with two suggestion IDs twice, or the
-    replace read's request changes (D-54)."""
+    """Fails if a Doc read leaves the view to Google's default, shows suggested text as the
+    Doc's own or shifts the indexes by it, loses a suggested newline's paragraph split, drops
+    deleted text, or lists a run with two suggestion IDs twice (D-54)."""
     doc = {"revisionId": "rev-2", "title": "Guide", "body": {"content": content}}
 
     def handler(request):
@@ -2251,23 +2250,55 @@ async def test_a_doc_the_agent_can_only_view_says_to_share_it_with_more_access(d
     )
 
 
+async def test_a_read_answered_in_another_suggestions_view_is_refused(deployment_key):
+    """Fails if a Doc read Google answered in another view, whose indexes a write cannot use,
+    is taken as read."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        doc = {"documentId": "f1", "revisionId": "rev-2", "title": "Guide", "body": {}}
+        # Google returns only the fields the request names.
+        if "suggestionsViewMode" in parse_qs(urlsplit(request.url).query)["fields"][0]:
+            doc["suggestionsViewMode"] = "PREVIEW_WITHOUT_SUGGESTIONS"
+        return reply(request, 200, doc)
+
+    client, _ = client_with(handler, deployment_key)
+
+    with pytest.raises(GoogleError) as err:
+        await client.read_doc(EMAIL, "f1")
+
+    assert err.value.code == "unavailable"
+
+
 @pytest.mark.parametrize(
-    ("refusal", "plain", "code", "reads", "retryable"),
+    ("refusal", "plain", "code", "reads", "retryable", "suggestions"),
     [
-        ((403, "forbidden"), 200, "view_only", 2, False),
-        ((404, None), 200, "view_only", 2, False),
-        ((403, "forbidden"), 403, "permission_denied", 2, False),
-        ((403, "forbidden"), 503, "unavailable", 2, True),
-        ((403, "userRateLimitExceeded"), 200, "rate_limited", 1, True),
-        ((403, "accessNotConfigured"), 200, "permission_denied", 1, False),
+        ((403, "forbidden"), 200, "view_only", 2, False, True),
+        ((404, None), 200, "view_only", 2, False, True),
+        ((403, "forbidden"), 403, "permission_denied", 2, False, True),
+        ((403, "forbidden"), 503, "unavailable", 2, True, True),
+        ((403, "userRateLimitExceeded"), 200, "rate_limited", 1, True, True),
+        ((403, "accessNotConfigured"), 200, "permission_denied", 1, False, True),
+        ((403, "forbidden"), 200, "view_only", 2, False, False),
     ],
-    ids=["viewer", "viewer-404", "no-access", "plain-read-down", "quota", "api-disabled"],
+    ids=[
+        "viewer",
+        "viewer-404",
+        "no-access",
+        "plain-read-down",
+        "quota",
+        "api-disabled",
+        "viewer-replacing",
+    ],
 )
 async def test_a_refused_suggestions_view_is_view_only_only_when_a_plain_read_works(
-    deployment_key, refusal, plain, code, reads, retryable
+    deployment_key, refusal, plain, code, reads, retryable, suggestions
 ):
-    """Fails if a viewer's refused suggestions view reads as a missing file, or a lost share,
-    a quota wave or a disabled API reads as view-only."""
+    """Fails if a viewer's refused suggestions view reads as a missing file, a viewer is asked
+    for Commenter before a replace, or a lost share, a quota wave or a disabled API reads as
+    view-only."""
     status, reason = refusal
 
     def handler(request):
@@ -2283,13 +2314,16 @@ async def test_a_refused_suggestions_view_is_view_only_only_when_a_plain_read_wo
     client, sent = client_with(handler, deployment_key)
 
     with pytest.raises(GoogleError) as err:
-        await client.read_doc(EMAIL, "f1", suggestions=True)
+        await client.read_doc(EMAIL, "f1", suggestions=suggestions)
 
     assert err.value.code == code
     assert len([r for r in sent if "/v1/documents/f1" in r.url]) == reads
     entry = drive_errors.entry_for(err.value)
     assert entry.retryable is retryable
     assert (EMAIL in entry.text) is (code == "view_only")
+    if code == "view_only":
+        role = "Commenter or Editor." if suggestions else "Editor (Commenter for suggestions only)."
+        assert entry.text.endswith(f"share it with {EMAIL} as {role}")
     assert drive_errors.is_gone(err.value) is (
         code == "permission_denied" and reason == "forbidden"
     )

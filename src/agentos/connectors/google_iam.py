@@ -660,9 +660,9 @@ class GoogleAccounts(Protocol):
         """One ``documents.get`` of a Doc: its revisionId, title and body paragraphs (each
         with its text, named style and UTF-16 start/end index). The section write reads the
         heading and the text under it from this, and locks the write to its revisionId
-        (D-50). With ``suggestions`` the read asks for ``SUGGESTIONS_INLINE`` explicitly; the
-        text pending suggestions insert or delete is listed either way (``DocRead.insertions``
-        and ``deletions``, D-54). With ``count_tabs`` the same request also says how many tabs
+        (D-50). Every read asks for ``SUGGESTIONS_INLINE``; the text pending suggestions insert
+        or delete is listed apart (``DocRead.insertions`` and ``deletions``, D-54);
+        ``suggestions`` words the view-only refusal. With ``count_tabs`` the same request also says how many tabs
         the Doc has (``DocRead.tabs``, D-62). A Doc that is gone or
         unreadable raises ``GoogleError`` with its status."""
         ...
@@ -1774,12 +1774,17 @@ class RealGoogleAccounts:
     async def read_doc(
         self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
     ) -> DocRead:
+        """Always the inline suggestions view, the one whose indexes batchUpdate takes;
+        Google's default view depends on the caller's access. ``suggestions`` only words
+        the view-only refusal."""
+
         def call(token: str) -> DocRead:
             session = self._drive_session_for_call()
             try:
-                params = {"fields": "documentId,title,revisionId,body.content"}
-                if suggestions:
-                    params["suggestionsViewMode"] = "SUGGESTIONS_INLINE"
+                params = {
+                    "fields": "documentId,title,revisionId,body.content",
+                    "suggestionsViewMode": "SUGGESTIONS_INLINE",
+                }
                 if count_tabs:
                     # Google then puts the body under its tab, so one read has both.
                     params["includeTabsContent"] = "true"
@@ -1787,6 +1792,7 @@ class RealGoogleAccounts:
                         "documentId,title,revisionId,tabs(tabProperties(tabId),"
                         "childTabs(tabProperties(tabId)),documentTab(body(content)))"
                     )
+                params["fields"] += ",suggestionsViewMode"
                 response = self._send(
                     session,
                     "GET",
@@ -1794,8 +1800,9 @@ class RealGoogleAccounts:
                     headers={"Authorization": f"Bearer {token}"},
                     params=params,
                 )
-                if suggestions:
-                    self._check_view_only(session, email, token, file_id, response)
+                self._check_view_only(
+                    session, email, token, file_id, response, suggestions=suggestions
+                )
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
@@ -1809,6 +1816,10 @@ class RealGoogleAccounts:
                     # Google leaves the revisionId out for an account that can only view.
                     if "revisionId" not in body and "documentId" in body:
                         raise view_only_error(email, suggestions=suggestions)
+                    view = body.get("suggestionsViewMode", "SUGGESTIONS_INLINE")
+                    if view != "SUGGESTIONS_INLINE":
+                        # Another view's indexes would put a write in the wrong place.
+                        raise GoogleError("unavailable")
                     return DocRead(
                         revision_id=str(body["revisionId"]),
                         title=str(body.get("title", "")),
@@ -1835,6 +1846,8 @@ class RealGoogleAccounts:
         token: str,
         file_id: str,
         refused: requests.Response,
+        *,
+        suggestions: bool,
     ) -> None:
         """Google refuses the suggestions view (403 or 404) to an account that may only
         view the Doc. A plain read that works says so; one that is refused too leaves the
@@ -1860,7 +1873,7 @@ class RealGoogleAccounts:
         )
         if plain.status_code not in (403, 404):
             self._check_drive(plain)
-            raise view_only_error(email, suggestions=True)
+            raise view_only_error(email, suggestions=suggestions)
 
     async def replace_doc_section(
         self, email: str, file_id: str, required_revision_id: str, edits: list[DocEdit]
@@ -2885,7 +2898,6 @@ class FakeGoogleAccounts:
         # lives in its Doc's model (``docs[id]["suggestions"]``), outside ``paragraphs``, so the
         # plain text is unchanged until the owner accepts.
         self.doc_suggest_calls: list[tuple[str, str]] = []
-        self.doc_read_inline: list[bool] = []
         self.export_calls: list[tuple[str, str]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_calls: list[tuple[str, str]] = []
@@ -3491,7 +3503,6 @@ class FakeGoogleAccounts:
         self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
     ) -> DocRead:
         self.doc_read_calls.append((email, file_id))
-        self.doc_read_inline.append(suggestions)
         if self._doc_read_hangs:
             await self._doc_read_hangs.pop(0).wait()
         if file_id in self.drive_refused:
@@ -3546,8 +3557,8 @@ class FakeGoogleAccounts:
                         ),
                     )
                 )
-        # A pending suggestion is listed as Google's inline view lists it, whichever way the
-        # read asked: its text at the index it has in the Doc without suggestions.
+        # Every read asks for the inline view, so a pending suggestion is listed as that view
+        # lists it: its text at the index it has in the Doc without suggestions.
         suggestions_pending = (doc or {}).get("suggestions", [])
         return DocRead(
             revision_id,

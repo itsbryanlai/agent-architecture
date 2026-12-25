@@ -6,18 +6,12 @@ Every test outside the ``pg`` tier is dealt out in turn, so the shares cover the
 once and the slow tests of one file are spread. The ``pg`` tier needs Postgres and runs whole.
 """
 
-import re
 import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-
-
-def stable_name(item: pytest.Item) -> str:
-    """The test's ID without memory addresses, which differ in every process."""
-    return re.sub(r"0x[0-9a-f]+", "0x", item.nodeid)
 
 
 class Share:
@@ -29,7 +23,11 @@ class Share:
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]):
-        mine = {id(item) for item in sorted(items, key=stable_name)[self.share - 1 :: self.of]}
+        unstable = [item.nodeid for item in items if " at 0x" in item.nodeid]
+        if unstable:
+            raise pytest.UsageError(f"give this test an ID without a memory address: {unstable[0]}")
+        dealt = sorted(items, key=lambda item: item.nodeid)
+        mine = {id(item) for item in dealt[self.share - 1 :: self.of]}
         print(f"\nshare {self.share} of {self.of}: {len(mine)} of {len(items)} tests")
         config.hook.pytest_deselected(items=[i for i in items if id(i) not in mine])
         items[:] = [i for i in items if id(i) in mine]

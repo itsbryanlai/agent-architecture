@@ -1,27 +1,25 @@
 {% extends "base.html" %}
+{% set section, look = "agents", "narrow" %}
+{% from "macros.html" import button, filter_field, hidden %}
+{% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
 {% block title %}Choose from Google Drive{% endblock %}
-{% from "_drive_nav.html" import where, name, more %}
 {% block body %}
-<p><a href="{{ version_url }}">{{ agent_id }} version {{ version }}</a></p>
-<h1>Choose from Google Drive</h1>
-{{ where(location, page_url, extra) }}
-{% if not listing.items and not folder %}
-<p>Nothing is shared with this workspace's Drive address yet. Share a folder or file with the address on the Settings page, then choose again.</p>
-{% else %}
-<p>These are the folders, files and Sheets shared with this workspace's Drive address; open a folder or shared drive to pick what is inside it. Anything shared with it is available to every agent creator here; tick the ones this agent may read, and the Sheets it may append a row to (a Sheet asks for its tab next; pick up to {{ max_sheets }} Sheets at a time). An admin approves each agent before anyone can use content through it, and before it writes to them.</p>
-<form method="post" action="{{ version_url }}/drive/pick/choose">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <input type="hidden" name="folder" value="{{ folder }}">
-  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
-  <table>
-    <tr><th></th><th>Name</th><th>Kind</th><th>Drive ID</th></tr>
-    {% for item in listing.items %}
-    <tr><td><input type="checkbox" name="pick" value="{{ item.id }}"></td><td>{{ name(item, page_url, extra) }}</td><td>{{ item.kind }}</td><td><code>{{ item.id }}</code></td></tr>
-    {% endfor %}
-  </table>
+{{ crumb(ctx, base, version_url, agent_id, version, "Choose from Google Drive") }}
+<div class="head"><h1>Choose from Google Drive</h1>
+{% if not listing.items and not folder %}<p>Nothing is shared with this workspace's Drive address yet. Share a folder or file with the address on the Settings page, then choose again.</p></div>
+<p><a class="btn" href="{{ base }}/settings">Open Settings</a></p>
+{% else %}<p>Tick what this agent may read, and the Sheets it may add a row to. Open a folder or shared drive to pick what is inside it. A Sheet asks for its tab next; pick up to {{ max_sheets }} Sheets at a time.</p>
+<p class="small">Anything shared with this workspace's Drive address is available to every agent creator here. An admin approves each agent before anyone can use content through it, and before it writes to them.</p></div>
+<form method="post" action="{{ version_url }}/drive/pick/choose" class="card">
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256}) }}
+  {{ where(location, page_url, extra) }}
+  {% if listing.items | length > 10 %}{{ filter_field("choices", "Find in this place") }}{% endif %}
+  <ul class="rows picks" id="choices">
+    {% for item in listing.items %}<li class="line"><label class="opt grow"><input type="checkbox" name="pick" value="{{ item.id }}"><span title="{{ item.id }}">{{ item.name }}<span class="d">{{ kind(item) }}</span></span></label><span class="end">{{ links(item, page_url, extra) }}</span></li>
+    {% else %}<li class="muted">Nothing here.</li>{% endfor %}
+  </ul>
   {{ more(listing) }}
-  <p><button type="submit">Add to this agent</button></p>
+  <div class="actions gap">{{ button("Add to this agent", "primary") }}</div>
 </form>
 {% endif %}
 {% endblock %}

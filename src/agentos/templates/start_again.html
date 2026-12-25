@@ -1,12 +1,12 @@
 {% extends "base.html" %}
+{% set section, look = "agents", "narrow" %}
 {% from "macros.html" import post_button %}
 {% block title %}Start again{% endblock %}
 {% block body %}
-<p><a href="{{ agent_url }}">{{ agent_id }}</a></p>
-<h1>Start again?</h1>
-<p>{{ started_by }} has a change that isn't on yet. Start again from the version of {{ day }}? Their change stays readable, but this one replaces it as the open change.</p>
+<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ ctx.agent(agent_id) | reveal }}</a></p>
+<div class="head"><h1>Start again?</h1><p>{{ started_by }} has a change that isn't on yet. Start again from the version of {{ day }}? Their change stays readable, but this one replaces it as the open change.</p></div>
 <div class="actions">
   {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Start again from this version", {"from_version": source.version, "replaces_version": current.version, "replaces_sha256": current.base_sha256, "request_id": new_token()}) }}
-  <a href="{{ current_url }}">Open the change that isn't on yet</a>
+  <a class="btn primary" href="{{ current_url }}">Open the change that isn't on yet</a>
 </div>
 {% endblock %}

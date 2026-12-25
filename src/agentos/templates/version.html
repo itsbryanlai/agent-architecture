@@ -1,347 +1,269 @@
 {% extends "base.html" %}
-{% from "macros.html" import post_button, paused_channels, person, channel %}
-{% block title %}{{ record.agent_id }} v{{ record.version }}{% endblock %}
+{% set section, look = "agents", "narrow" %}
+{% from "macros.html" import button, channel, error_box, hidden, pager, paused_channels, person, post_button, search_field, state %}
+{% from "_agent.html" import may_do, where_it_answers %}
+{% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
-{% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ c.what | reveal }}{% endif %}{% endmacro %}
-<p><a href="{{ base }}/agents">Agents</a> / <a href="{{ agent_url }}">{{ record.agent_id }}</a></p>
-<h1>{{ record.agent_id }} version {{ record.version }} <span class="status">{{ record.status }}</span></h1>
-<table>
-  <tr><th>Created by</th><td>{{ person(record.created_by, ctx.names) }}</td><th>Created</th><td>{{ record.created_at | stamp }}</td></tr>
-  <tr><th>Submitted by</th><td>{{ person(record.submitted_by, ctx.names) }}</td><th>Submitted</th><td>{{ record.submitted_at | stamp }}</td></tr>
-  <tr><th>Approved by</th><td>{{ person(record.approved_by, ctx.names) }}</td><th>Published</th><td>{{ record.published_at | stamp }}</td></tr>
-  {% if record.definition_sha256 %}<tr><th>Definition hash</th><td colspan="3"><code title="{{ record.definition_sha256 }}">{{ record.definition_sha256[:12] }}</code> <span class="muted">Publishing approves exactly this definition; if it changes you are asked to reload.</span></td></tr>{% endif %}
-</table>
+{% set editing = editor and is_draft %}
+{% set approving = ctx.is_admin and is_pending %}
+{% set diff = review.diff if review else none %}
+{% set where = {"q": listing.query, "page": listing.page} if listing.query or listing.page > 1 else {} %}
+{# Beside a grant whose name another one shares: only the ID tells them apart. #}
+{% macro twin_line(noun, id) %}{% if noun %}<p class="small">Another {{ noun }} has the same name. The ID of this one is <code>{{ id }}</code></p>{% endif %}{% endmacro %}
+{% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ (c.plain or c.what) | reveal }}{% endif %}{% endmacro %}
+
+{# --- approving: the whole form, and only here --- #}
+{% macro publish_form() %}
+<form method="post" action="{{ version_url }}/publish" id="publish">
+  {% set seen = audience.summary %}
+  {{ hidden(ctx.csrf, {
+    "request_id": new_token(),
+    "definition_sha256": record.definition_sha256 or "",
+    "reviewed_published": diff.published if diff else "unknown",
+    "reviewed_access": diff.access_sha256 if diff else "unknown",
+  } | merge({"total": seen.total, "guests": seen.guests, "external": seen.external} if seen else {})) }}
+  {% if widens %}
+  {% set count = diff.changes | selectattr("widens") | list | length %}
+  <label class="opt"><input type="checkbox" name="widening" value="yes"><span>I have seen what this version adds and approve it<span class="d">It lets the agent reach or do more than before: {{ "the change" if count == 1 else "the " ~ count ~ " changes" }} marked “more access” above.</span></span></label>
+  {% endif %}
+  {% if seen %}
+  <label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent can access<span class="d">{{ seen.total }} people: {{ seen.guests }} guest{{ "" if seen.guests == 1 else "s" }}, {{ seen.external }} from another workspace.</span></span></label>
+  {% endif %}
+  {% if run_doubts %}<p class="warn gap">{{ run_doubts | join(" ") }} <a href="#tests">See the test questions</a></p>{% endif %}
+  <div class="actions gap">{{ button("Publish", "primary") }}</div>
+</form>
+{% endmacro %}
+
+<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ agent.name | reveal }}</a> · Version {{ record.version }}</p>
+<div class="head"><h1>{% if approving %}Publish {{ "this change to " if diff and diff.baseline }}{{ agent.name | reveal }}?{% elif is_draft or is_pending %}{{ "A change to " if diff and diff.baseline }}{{ agent.name | reveal }}{% else %}{{ agent.name | reveal }}, version {{ record.version }}{% endif %}</h1>
+  <p>{{ state(*(record.status | state_words)) }} <span class="small muted">· {{ record.agent_id }}, version {{ record.version }}</span></p>
+  <p>{% if approving %}{{ person(record.submitted_by, ctx.names) }} sent it, {{ record.submitted_at | day }}. Check what you are agreeing to. {% if diff and diff.baseline %}The version published now stays until you publish this one.{% else %}Nobody can use it until you publish it.{% endif %} <a href="#finish">Go to Publish or send back</a>
+  {% elif is_pending %}Sent for approval {{ record.submitted_at | day }}. An admin checks it and publishes it.{% if editor %} <a href="#next">Take it back</a> to change it.{% endif %}
+  {% elif is_draft %}Nothing changes for people until an admin publishes it.{% if editor %} <a href="#next">When it's ready</a>, submit it.{% endif %}
+  {% elif record.status == "published" %}Published by {{ person(record.approved_by, ctx.names) }}, {{ record.published_at | day }}.
+  {% else %}It was published {{ record.published_at | day }} and has been replaced since.{% endif %}</p></div>
 
 {% if error %}<p class="error">{{ error | reveal }}{% if stale %} <a href="{{ version_url }}">Show the latest</a>{% endif %}</p>{% endif %}
-
 {% if newer %}
 <p class="warn">{% if can_go_live %}{{ newer_by }} started a newer change. This one can't go live once that one does.{% else %}A newer version is already live, so this one can't go live.{% endif %} <a href="{{ newer_url }}">{% if newer.status == "published" %}Open the live version{% else %}Open the newer change{% endif %}</a></p>
 {% endif %}
-{% if hidden_labels %}<p class="error">This version's name, description, grants or other settings contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
-{% if hidden_instructions %}<p class="error">These instructions contain hidden characters: see <a href="#instructions">What it is told to do</a>.</p>{% endif %}
-<div class="actions">
-  {% if editor and newer %}
-    {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}
-  {% endif %}
-  {% if editor and is_draft and can_submit and not newer %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit for approval", {"request_id": new_token(), "base_sha256": page_base}) }}{% endif %}
-  {% if editor and is_pending %}{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}) }}{% endif %}
-  {% if ctx.is_admin and is_pending %}
-    {{ post_button(version_url ~ "/reject", ctx.csrf, "Reject", {"request_id": new_token()}) }}
-    {% if not run_review.run %}
-    <p class="warn">This version has no test run yet. Its creator can run the draft's test cases before you publish.</p>
-    {% elif run_review.stale %}
-    <p class="warn">The draft or its test cases changed after its last test run; the results below are older than what runs now.</p>
-    {% endif %}
-    <form method="post" action="{{ version_url }}/publish">
-      <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-      <input type="hidden" name="request_id" value="{{ new_token() }}">
-      <input type="hidden" name="definition_sha256" value="{{ record.definition_sha256 }}">
-      <input type="hidden" name="reviewed_published" value="{{ review.diff.published if review and review.diff else 'unknown' }}">
-      <input type="hidden" name="reviewed_access" value="{{ review.diff.access_sha256 if review and review.diff else 'unknown' }}">
-      {% if widens %}
-      <div class="error"><strong>This version widens access.</strong>
-        <ul>{% for c in review.diff.changes if c.widens %}<li>{{ change_what(c) }} ({{ c.kind }})</li>{% endfor %}</ul>
-        <label><input type="checkbox" name="widening" value="yes"> I have seen what this version adds and approve it</label>
-      </div>
-      {% endif %}
-      {% if audience.summary %}
-      <input type="hidden" name="total" value="{{ audience.summary.total }}">
-      <input type="hidden" name="guests" value="{{ audience.summary.guests }}">
-      <input type="hidden" name="external" value="{{ audience.summary.external }}">
-      <label><input type="checkbox" name="confirm" value="yes"> I confirm these people may see what this agent can access</label>
-      {% endif %}
-      <button type="submit">Publish</button>
-    </form>
-  {% endif %}
-  {% if editor %}{{ post_button(version_url ~ "/check-grants", ctx.csrf, "Check Notion grants") }}{% endif %}
-  {% if editor and is_draft and picker_enabled %}
-    <form method="post" action="{{ version_url }}/pick/start">
-      <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-      <label><input type="checkbox" name="consent" value="yes"{% if creator_consented %} checked{% endif %}> Keep my Notion sign-in so the platform can check each night that I can still see what I gave this agent.</label>
-      <button type="submit">Choose from Notion</button>
-    </form>
-  {% endif %}
-  {% if editor and not newer and not is_draft %}
-    {{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}
-  {% endif %}
-  {% if editor and is_draft and can_submit and newer and can_go_live %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit this older change anyway", {"request_id": new_token(), "base_sha256": page_base}) }}{% endif %}
-</div>
-
-{% if editor and picker_enabled and creator_consented %}
-<div class="actions">
-  <span>Your Notion sign-in is kept for the nightly access check.</span>
-  <form method="post" action="{{ version_url }}/pick/revoke">
-    <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-    <input type="hidden" name="request_id" value="{{ new_token() }}">
-    <button type="submit">Stop keeping it</button>
-  </form>
-</div>
-{% endif %}
-
-
-{% if unused_lists %}
-<p class="muted">You chose {{ unused_lists | length }} Notion list{{ "" if unused_lists | length == 1 else "s" }} that this draft does not use. <a href="{{ version_url }}/pick?list={{ unused_lists | join(",") }}">Set {{ "it" if unused_lists | length == 1 else "them" }} up</a></p>
-{% endif %}
-
-{% if grant_rows %}
-<h2>Grants</h2>
-<table>
-  <tr><th>Creator's label</th><th>Kind</th><th>Notion ID</th>{% if review and review.reports %}<th>Live title in Notion</th><th>Parent</th>{% endif %}{% if picker_enabled %}<th>Chosen from Notion</th><th>Creator access</th>{% endif %}{% if editor and is_draft %}<th></th>{% endif %}</tr>
-  {% for g in grant_rows %}
-  <tr>
-    <td>{{ g.label | reveal }}{% for line in g.words %}<div class="muted">{{ line | reveal }}</div>{% endfor %}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
-    {% if review and review.reports %}
-    <td>{% if g.live and g.live.live_title is not none %}{{ g.live.live_title | reveal }}{% if g.live.label_differs %} <span class="error">The label does not match the live title: check this is the object you mean to give the agent.</span>{% endif %}{% else %}<span class="muted">not readable</span>{% endif %}</td>
-    <td>{% if g.live and g.live.parent %}{{ g.live.parent }}{% endif %}</td>
-    {% endif %}
-    {% if picker_enabled %}<td>{% if g.pick %}{{ person(g.pick.picked_by, ctx.names) }}, {{ g.pick.picked_at | stamp }}{% else %}<span class="muted">no</span>{% endif %}</td>
-    <td>{% if g.access %}{% if g.access.status == "lost" %}<span class="error">lost</span>{% elif g.access.status == "cannot_verify" %}cannot verify (no consent){% else %}verified {{ g.access.checked_at | stamp }}{% endif %}{% else %}<span class="muted">not checked yet</span>{% endif %}</td>{% endif %}
-    {% if editor and is_draft %}<td>{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}) }}</td>{% endif %}
-  </tr>
-  {% endfor %}
-</table>
-{% if review and review.live_problem %}<p class="error">{{ review.live_problem }}; the live titles are missing.</p>{% endif %}
-{% endif %}
-
-<h2>Google Drive</h2>
-{% if drive_grants %}
-<table>
-  <tr><th>Creator's label</th><th>Kind</th><th>Drive ID</th><th>Tab / columns / blanks / heading</th>{% if editor and is_draft %}<th></th>{% endif %}</tr>
-  {% for g in drive_grants %}
-  <tr>
-    <td>{{ g.name | reveal }}</td><td>{{ g.kind }}</td><td><code>{{ g.id }}</code></td>
-    <td>{% if g.kind == "sheet" %}{{ g.tab | reveal }}{% if g.columns %}: {{ g.columns|join(", ") | reveal }}{% endif %}{% elif g.kind == "template" %}folder <code>{{ g.folder_id }}</code>{% if g.blanks %}: {{ g.blanks|join(", ") | reveal }}{% endif %}{% elif g.kind == "section" %}heading "{{ g.heading | reveal }}"{% endif %}</td>
-    {% if editor and is_draft %}<td>{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}) }}</td>{% endif %}
-  </tr>
-  {% endfor %}
-</table>
-{% else %}
-<p class="muted">This version has no Google Drive grants.</p>
-{% endif %}
-{% if editor %}
-  {% if not drive_configured %}
-<p class="muted">Google Drive is not set up on this deployment.</p>
-  {% elif not drive_connected %}
-<p class="muted">Google Drive is not connected. <a href="{{ base }}/settings">Connect it in Settings</a>, then share folders and files with the workspace's Drive address.</p>
-  {% else %}
-<p class="muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before anyone can use content through it.</p>
-    {% if is_draft %}
-<div class="actions"><a href="{{ version_url }}/drive/pick"><button type="button">Choose from Google Drive</button></a> <a href="{{ version_url }}/drive/pick/template"><button type="button">Choose a template</button></a> <a href="{{ version_url }}/drive/pick/section"><button type="button">Choose a section</button></a></div>
-    {% endif %}
-  {% endif %}
-{% endif %}
-
-{% if reading %}
-<h2>Reading</h2>
-<table>
-  {% for label, line in reading %}
-  <tr><th>{{ label | reveal }}</th><td>{{ line }}</td></tr>
-  {% endfor %}
-</table>
-{% endif %}
-
-<h2>What this agent may do</h2>
-{% if editor and is_draft %}
-<p class="muted">Nothing is on until it is ticked here. An action also needs the grant it works on; an admin approves this list when the version is published.</p>
-<form method="post" action="{{ version_url }}/actions">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <input type="hidden" name="base_sha256" value="{{ actions_base }}">
-  {% for section in action_sections %}
-  <fieldset><legend>{{ section.service }}</legend>
-    {% for a in section.rows %}<div><label><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}> {{ a.label }}</label></div>{% endfor %}
-  </fieldset>
-  {% endfor %}
-  <p><button type="submit">Save actions</button></p>
-</form>
-{% else %}
-{% for section in action_sections %}
-<p><strong>{{ section.service }}</strong>:
-  {% for a in section.rows if a.on %}{{ a.label }}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">none</span>{% endfor %}</p>
-{% endfor %}
-{% endif %}
-{% if ticked is not none %}<p>What you ticked, not saved: {{ ticked | join(", ") or "nothing" }}</p>{% endif %}
-{% for h in action_hints %}<p class="warn" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
-
-{% if review and review.diff and review.diff.changes %}
-<h2>Changes against the published version</h2>
-{% if not review.diff.baseline %}<p class="muted">Nothing is published yet, so all of it is new.</p>{% endif %}
-<ul>{% for c in review.diff.changes %}<li>{{ c.kind }}: {{ change_what(c) }}{% if c.widens %} <strong>(widens access)</strong>{% endif %}</li>{% endfor %}</ul>
-{% endif %}
-
-<h2 id="instructions">What it is told to do</h2>
-{% if hidden_instructions %}<p class="error">These instructions contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
-{% if review and review.diff and review.diff.instructions %}
-<p>Compared with the published version:</p>
-<table class="compare">
-  {% for line in review.diff.instructions %}
-  <tr class="{{ line.kind }}"><th>{% if line.kind in ("added", "removed") %}{{ line.kind }}{% endif %}</th><td>{% if line.kind == "skipped" %}<span class="muted">({{ line.text }})</span>{% else %}{{ line.text | reveal }}{% endif %}</td></tr>
-  {% endfor %}
-</table>
-<p>In full:</p>
-{% elif review and review.diff and review.diff.baseline %}
-<p class="muted">The same as in the published version.</p>
-{% endif %}
-<div class="instructions">{{ instructions | reveal }}</div>
-
-{% if reports is not none %}
-<h2>Grant check: {% if grants_ok %}no problems{% else %}problems found{% endif %}</h2>
-{% if reports %}
-<table>
-  <tr><th>Grant</th><th>Kind</th><th>Notion ID</th><th>Problems</th><th>Notes</th></tr>
-  {% for r in reports %}
-  <tr>
-    <td>{{ r.grant | reveal }}</td><td>{{ r.kind }}</td><td><code>{{ r.database_id }}</code></td>
-    <td>{% if r.detail %}{% for p in r.problems %}<div class="error">{{ p }}</div>{% else %}none{% endfor %}{% elif r.reason %}<div class="error">{{ r.reason }}</div>{% else %}ok{% endif %}</td>
-    <td>{% for n in r.notes %}<div class="muted">{{ n }}</div>{% else %}{% endfor %}</td>
-  </tr>
-  {% endfor %}
-</table>
-{% else %}
-<p class="muted">This version has no Notion grants.</p>
-{% endif %}
-{% endif %}
-
-<h2>Test cases</h2>
-{% if editor and is_draft %}
-<p class="muted">Questions this draft should handle the right way. A run uses this draft, not the published version; it never writes anything and posts nothing to Slack. Every case needs an expected behaviour before a run.</p>
-<table>
-  <tr><th>Question</th><th>Expected behaviour</th><th></th></tr>
-  {% for c in cases %}
-  <tr>
-    <td>{{ c.question | truncate(200, True) }}</td>
-    <td>
-      {% if c.expect %}{{ expect_labels[c.expect] }}{% if c.target %} <code>{{ c.target }}</code>{% endif %}
-      {% else %}
-      <form method="post" action="{{ version_url }}/test-cases/{{ c.case_id }}/expect">
-        <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-        <input type="hidden" name="request_id" value="{{ new_token() }}">
-        <select name="expect">
-          <option value="">choose…</option>
-          {% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}
-        </select>
-        <input type="text" name="target" placeholder="page, database, Drive file or folder ID, or agent ID">
-        <button type="submit">Save</button>
-      </form>
-      {% endif %}
-    </td>
-    <td>{{ post_button(version_url ~ "/test-cases/" ~ c.case_id ~ "/remove", ctx.csrf, "Remove", {"request_id": new_token()}) }}</td>
-  </tr>
-  {% else %}
-  <tr><td colspan="3" class="muted">No test cases yet.</td></tr>
-  {% endfor %}
-</table>
-<form method="post" action="{{ version_url }}/test-cases">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <p><label for="case-question">Question</label><br>
-  <textarea id="case-question" name="question" rows="2">{{ case_form.get("question", "") }}</textarea></p>
-  <p><label for="case-expect">Expected behaviour</label>
-  <select id="case-expect" name="expect">
-    <option value="">choose later</option>
-    {% for k in expect_kinds %}<option value="{{ k }}"{% if k == case_form.get("expect") %} selected{% endif %}>{{ expect_labels[k] }}</option>{% endfor %}
-  </select>
-  <input type="text" name="target" value="{{ case_form.get("target", "") }}" placeholder="page, database, Drive file or folder ID, or agent ID">
-  <button type="submit">Add case</button></p>
-</form>
-{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}
-<span class="muted">One run spends at most $0.20, counted in this organisation's usage.</span>
-{% else %}
-<table>
-  <tr><th>Question</th><th>Expected behaviour</th></tr>
-  {% for c in cases %}
-  <tr>
-    <td>{{ c.question | truncate(200, True) }}</td>
-    <td>{% if c.expect %}{{ expect_labels[c.expect] }}{% if c.target %} <code>{{ c.target }}</code>{% endif %}{% else %}<span class="muted">not chosen</span>{% endif %}</td>
-  </tr>
-  {% else %}
-  <tr><td colspan="2" class="muted">No test cases.</td></tr>
-  {% endfor %}
-</table>
-{% endif %}
-
-{% if run_review.run %}
-{% set run = run_review.run %}
-<h2>Test run</h2>
-<p>
-  {{ run.count("pass") }} passed · {{ run.count("fail") }} failed
-  {%- if run.count("not_run") %} · {{ run.count("not_run") }} not run{% endif %}
-  {%- if run.count("error") %} · {{ run.count("error") }} errored{% endif %}
-  — {{ run.started_at | stamp }}, spend {{ run.spend_usd | usd }}
-  <span class="muted">run by {{ person(run.started_by, ctx.names) }}</span>
-</p>
-{% if run.status == "running" %}<p class="muted">The run is still going; reload this page to see its results.</p>{% endif %}
-{% if run.status == "failed" %}<p class="error">This run could not start.</p>{% endif %}
-{% if run_review.stale %}<p class="warn">The draft or its test cases changed after this run; run the tests again.</p>{% endif %}
-{% set questions = {} %}
-{% for c in cases %}{% set _ = questions.update({c.case_id: c.question}) %}{% endfor %}
-<details{% if run.count("fail") or run.count("error") or run.count("not_run") %} open{% endif %}>
-  <summary>Per-case results</summary>
-  <table>
-    <tr><th>Question</th><th>Result</th><th>Reason</th><th>What the draft did</th></tr>
-    {% for r in run.results %}
-    <tr>
-      <td>{{ questions.get(r.case_id, r.case_id) | truncate(120, True) }}</td>
-      <td>{% if r.outcome == "fail" %}<span class="error">{{ r.outcome }}</span>{% else %}{{ r.outcome }}{% endif %}</td>
-      <td>{{ case_reason.get(r.reason, "") }}</td>
-      <td>{% if r.tool %}{{ r.tool }}{% endif %}{% if r.target %} <code>{{ r.target }}</code>{% endif %}</td>
-    </tr>
-    {% endfor %}
-  </table>
-</details>
-{% endif %}
-
-<h2>Audience</h2>
-{% set eff = audience.effective %}
-{% if not eff.explicit %}<p class="muted">default (no audience set): every full member by direct message, the channels the tenant file maps to this agent, no guests.</p>{% endif %}
-<table>
-  <tr><th>Channels</th><td>
-    {% for c in eff.channels %}{{ channel(c, ctx.names) }}{% if not loop.last %}, {% endif %}{% endfor %}
-    {% if not eff.channels and not eff.any_unmapped_channel %}none{% endif %}
-    {% if eff.any_unmapped_channel %}{% if eff.channels %}, and {% endif %}any channel the tenant file does not map (this is the default agent){% endif %}
-    {% set elsewhere = eff.mapped | reject("in", eff.channels) | list if eff.any_unmapped_channel else [] %}
-    {% if elsewhere %}<details><summary>Not in {{ elsewhere | length }} mapped to other agents</summary>{% for c in elsewhere %}<code>{{ c }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endif %}
-  </td></tr>
-  <tr><th>Direct messages</th><td>
-    {% if eff.dm_everyone %}Everyone (full members of the workspace)
-    {% elif eff.dm_user_groups %}Members of {% for g in eff.dm_user_groups %}<code>{{ g }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
-    {% else %}Nobody{% endif %}
-  </td></tr>
-  <tr><th>Guests</th><td>{% if eff.guests %}allowed{% else %}not allowed{% endif %}. People from other Slack workspaces are never let in.</td></tr>
-</table>
-{% if eff.explicit and not eff.dm_everyone and not eff.dm_user_groups %}
-<p class="warn">Direct messages: nobody (add <code>dm: everyone</code> to keep them open).</p>
-{% endif %}
-{% if audience.summary %}
-{% set sm = audience.summary %}
-<p><strong>{{ sm.total }} people</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. Counted from Slack just now.</p>
-<table>
-  <tr><th>Where</th><th>People</th><th>Guests</th><th>From another workspace</th></tr>
-  {% for p in sm.places %}
-  <tr><td>{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</td><td>{{ p.total }}</td><td>{{ p.guests }}</td><td>{{ p.external }}</td></tr>
-  {% endfor %}
-</table>
-<p class="muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
-{% elif audience.problem %}
-<p class="error">Could not count the people who can reach this agent: {{ audience.problem }}.</p>
-{% endif %}
-
+{% if hidden_labels %}<p class="error">This version's name, description, pages or other settings contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
+{% if hidden_instructions %}<p class="error">What it is told to do contains hidden characters, shown in brackets: see <a href="#instructions">What it is told to do</a>. Ask why they are there before you approve.</p>{% endif %}
 {{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf, ctx.names) }}
 
-<h2>Definition</h2>
-{% if editor and is_draft %}
-<form method="post" action="{{ version_url }}/edit">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <input type="hidden" name="base_sha256" value="{{ definition_base }}">
-  <textarea name="definition" spellcheck="false">{{ definition if typed is none else typed }}</textarea>
-  <p><button type="submit">Save draft</button></p>
-</form>
-{% else %}
-{% if typed is not none %}
-<p><label for="typed">What you typed, not saved</label>
-<textarea id="typed" readonly spellcheck="false">{{ typed }}</textarea></p>
+{% if diff and diff.changes %}
+<section class="card part" id="changes"><h2>What changes</h2>
+  <p class="muted">{% if diff.baseline %}Compared with the version that is on now.{% else %}Nothing is published yet, so all of it is new.{% endif %}</p>
+  <ul class="rows changes">
+  {% for c in diff.changes | sort(attribute="widens", reverse=true) %}
+    <li><span class="kind">{{ c.kind | capitalize }}</span><span class="grow">{{ change_what(c) }}</span>{% if c.widens %}{{ state("More access", "warn") }}{% endif %}</li>
+  {% endfor %}
+  </ul></section>
+{% elif diff %}
+<section class="card part" id="changes"><h2>What changes</h2><p class="muted">Nothing: it is the same as the version that is on now.</p></section>
 {% endif %}
-<pre>{{ definition | reveal }}</pre>
+
+<section class="card part" id="access"><h2>What it can read</h2>
+  {% if unused_lists %}<p class="warn gap">You chose {{ unused_lists | length }} Notion list{{ "" if unused_lists | length == 1 else "s" }} that this draft does not use. <a href="{{ version_url }}/pick?list={{ unused_lists | join(",") }}">Set {{ "it" if unused_lists | length == 1 else "them" }} up</a></p>{% endif %}
+  {% if review and review.live_problem %}<p class="error gap">{{ review.live_problem }}, so the real names of the pages are missing and could not be compared.</p>{% endif %}
+  <h3 class="sech">Notion</h3>
+  <ul class="rows">
+  {% for g in grant_rows %}
+  {% set live_known = review and review.reports %}
+  <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.label | reveal }} <span class="small muted">{{ "list" if g.kind == "database" else "page and all under it" }}</span>
+    {{ twin_line(g.twin, g.id | notion_id) }}{% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
+    {% if editing %}{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.label) }}{% endif %}</div>
+    {% if live_known %}
+    {% if g.live and g.live.live_title is not none %}{% if g.live.label_differs %}<p class="error gap">In Notion this is called “{{ (g.live.live_title or "(untitled)") | reveal }}”. The label does not match the live title: check this is the object you mean to give the agent.</p>{% endif %}
+    <p class="small muted">In Notion: {{ (g.live.live_title or "(untitled)") | reveal }}{% if g.live.parent %}, inside {{ g.live.parent | reveal }}{% endif %}</p>
+    {% else %}<p class="warn gap">It could not be read in Notion, so its real name is not known.</p>{% endif %}
+    {% endif %}
+    {% if g.access and g.access.status == "lost" %}<p class="error gap">The person who chose it can no longer see it in Notion (access lost).</p>{% endif %}
+    <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.label | reveal }}</span></summary><dl class="facts">
+      <dt>Notion ID</dt><dd><code>{{ g.id | notion_id }}</code></dd>
+      {% if picker_enabled %}<dt>Chosen from Notion</dt><dd>{% if g.pick %}{{ person(g.pick.picked_by, ctx.names) }}, {{ g.pick.picked_at | stamp }}{% else %}no{% endif %}</dd>
+      <dt>Can the chooser still see it</dt><dd>{% if g.access %}{% if g.access.status == "lost" %}no, access lost{% elif g.access.status == "cannot_verify" %}cannot verify (no consent){% else %}yes, verified {{ g.access.checked_at | stamp }}{% endif %}{% else %}not checked yet{% endif %}</dd>{% endif %}
+    </dl></details></li>
+  {% else %}<li class="muted">Nothing from Notion.</li>{% endfor %}
+  </ul>
+  {% if editing and picker_enabled %}
+  <form method="post" action="{{ version_url }}/pick/start" class="gap">{{ hidden(ctx.csrf) }}
+    <label class="opt"><input type="checkbox" name="consent" value="yes"{% if creator_consented %} checked{% endif %}><span>Keep my Notion sign-in<span class="d">So the platform can check each night that I can still see what I gave this agent.</span></span></label>
+    <div class="actions gap">{{ button("Choose from Notion") }}</div></form>
+  {% endif %}
+  {% if editor and picker_enabled and creator_consented %}
+  <div class="line gap"><span class="grow small muted">Your Notion sign-in is kept for the nightly access check.</span>{{ post_button(version_url ~ "/pick/revoke", ctx.csrf, "Stop keeping it", {"request_id": new_token()}, "quiet") }}</div>
+  {% endif %}
+  {% if editor %}<div class="actions gap">{{ post_button(version_url ~ "/check-grants", ctx.csrf, "Check Notion access", look="quiet") }}</div>{% endif %}
+  {% if reports is not none %}
+  <div class="result gap" id="check"><h3>Notion access: {% if grants_ok %}no problems{% else %}problems found{% endif %}</h3>
+  <ul class="rows">{% for r in reports %}
+    <li>{{ r.grant | reveal }} <span class="small muted">{{ "list" if r.kind == "database" else r.kind }}</span> <code class="muted">{{ r.database_id | notion_id }}</code>
+      {% if r.detail %}{% for p in r.problems %}<p class="error gap">{{ p }}</p>{% else %}<p class="small muted">No problems.</p>{% endfor %}{% elif r.reason %}<p class="error gap">{{ r.reason }}</p>{% else %}<p class="small muted">No problems.</p>{% endif %}
+      {% for n in r.notes %}<p class="small muted">{{ n }}</p>{% endfor %}</li>
+  {% else %}<li class="muted">This version has nothing from Notion.</li>{% endfor %}</ul></div>
+  {% endif %}
+
+  <h3 class="sech">Google Drive</h3>
+  <ul class="rows">
+  {% for g, twin in drive_grants %}
+  <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.name | reveal }} <span class="small muted">{{ {"folder": "folder and all in it", "shared_drive": "shared drive and all in it", "sheet": "Sheet it may add rows to", "template": "template for new Docs", "section": "Doc it may replace a section of"}.get(g.kind, g.kind) }}</span>
+    {{ twin_line(twin, g.id) }}{% if g.kind == "sheet" %}<p class="small muted">Tab {{ g.tab | reveal }}{% if g.columns %}: {{ g.columns | listed | reveal }}{% endif %}</p>
+    {% elif g.kind == "template" %}{% set goes = drive_folders.get(g.folder_id) %}<p class="small">New Docs go in {% if goes %}“{{ goes[0].name | reveal }}”{% if goes[1] %} (ID <code>{{ g.folder_id }}</code>){% endif %}{% else %}the folder with the ID <code>{{ g.folder_id }}</code>{% endif %}</p>
+    {% if g.blanks %}<p class="small muted">It fills in {{ g.blanks | listed | reveal }}</p>{% endif %}
+    {% elif g.kind == "section" %}<p class="small muted">Under the heading “{{ g.heading | reveal }}”</p>{% endif %}</div>
+    {% if editing %}{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.name) }}{% endif %}</div>
+    <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.name | reveal }}</span></summary><dl class="facts"><dt>Drive ID</dt><dd><code>{{ g.id }}</code></dd>{% if g.kind == "template" %}<dt>New Docs go in folder</dt><dd><code>{{ g.folder_id }}</code></dd>{% endif %}</dl></details></li>
+  {% else %}<li class="muted">Nothing from Google Drive.</li>{% endfor %}
+  </ul>
+  {% if editor %}
+  {% if not drive_configured %}<p class="small muted">Google Drive is not set up on this deployment.</p>
+  {% elif not drive_connected %}<p class="small muted">Google Drive is not connected. <a href="{{ base }}/settings">Connect it in Settings</a>, then share folders and files with the workspace's Drive address.</p>
+  {% else %}
+  <p class="small muted">Anything shared with this workspace's Drive address is available to every agent creator in this workspace; an admin approves each agent before anyone can use content through it.</p>
+  {% if is_draft %}<div class="actions gap"><a class="btn" href="{{ version_url }}/drive/pick">Choose from Google Drive</a> <a class="btn" href="{{ version_url }}/drive/pick/template">Choose a template</a> <a class="btn" href="{{ version_url }}/drive/pick/section">Choose a section</a></div>{% endif %}
+  {% endif %}
+  {% endif %}
+  {% if reading %}
+  <details class="gap"{% if reading | length <= 10 %} open{% endif %}><summary class="small muted">How far it has been read</summary><dl class="facts">{% for label, line in reading %}<dt>{{ label | reveal }}</dt><dd>{{ line }}</dd>{% endfor %}</dl></details>
+  {% endif %}
+</section>
+
+<section class="card part" id="actions"><h2>What it may do</h2>
+  {% if editing %}
+  <p class="muted">Nothing is on until it is ticked here. An action also needs the page, list or file it works on. An admin approves this list with the rest.</p>
+  <form method="post" action="{{ version_url }}/actions">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": actions_base}) }}
+    {% for s in action_sections %}
+    <fieldset class="gap"><legend>{{ s.service }}</legend>
+      {% for a in s.rows %}<label class="opt"><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}><span>{{ a.label }}</span></label>{% endfor %}
+    </fieldset>
+    {% endfor %}
+    <div class="actions gap">{{ button("Save what it may do") }}</div>
+  </form>
+  {% else %}{{ may_do(action_sections) }}{% endif %}
+  {% if ticked is not none %}<p class="warn gap">What you ticked, not saved: {{ ticked | join(", ") or "nothing" }}</p>{% endif %}
+  {% for h in action_hints %}<p class="warn gap" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
+</section>
+
+<section class="card part" id="audience"><h2>Where it answers</h2>
+  {% set eff = audience.effective %}
+  {% if audience.summary %}
+  {% set sm = audience.summary %}
+  <p><strong>{{ sm.total }} people</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. <span class="muted">Counted from Slack just now.</span></p>
+  {% elif audience.problem %}<p class="error gap">Could not count the people who can reach this agent: {{ audience.problem }}.</p>{% endif %}
+  {{ where_it_answers(eff, ctx.names) }}
+  {% if eff.explicit and not eff.dm_everyone and not eff.dm_user_groups %}<p class="warn gap">Nobody can use it by direct message. {% if editing %}To let every full member, <a href="#definition">change where it answers</a>: add the line <code>dm: everyone</code> under <code>audience</code>.{% else %}This is set under Advanced, in <a href="#definition">its full definition</a>.{% endif %}</p>{% endif %}
+  {% if audience.summary %}
+  <ul class="rows gap">{% for p in audience.summary.places %}
+    <li class="line"><span class="grow">{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</span><span class="small">{{ p.total }} people, {{ p.guests }} guest{{ "" if p.guests == 1 else "s" }}, {{ p.external }} from another workspace</span></li>
+  {% endfor %}</ul>
+  <p class="small muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
+  {% endif %}
+  {% if editing %}<p class="small gap"><a href="#definition">Change where it answers</a></p>{% endif %}
+</section>
+
+<section class="card part" id="instructions"><h2>What it is told to do</h2>
+  {% if hidden_instructions %}<p class="error gap">These instructions contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}
+  {% set compared = diff and diff.instructions %}
+  {% if compared %}
+  <p class="muted">Compared with the version that is on now.</p>
+  <table class="compare"><caption class="sr">Added and removed lines</caption>
+    {% for line in diff.instructions %}
+    <tr class="{{ line.kind }}"><th scope="row">{% if line.kind in ("added", "removed") %}{{ line.kind | capitalize }}{% endif %}</th><td>{% if line.kind == "skipped" %}<span class="muted">({{ line.text }})</span>{% else %}{{ line.text | reveal }}{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  <h3 class="sech">In full</h3>
+  {% elif diff and diff.baseline %}<p class="muted">The same as in the version that is on now.</p>{% endif %}
+  <div class="instructions">{{ instructions | reveal }}</div>
+  {% if editing %}<p class="small gap"><a href="#definition">Change what it is told to do</a></p>{% endif %}
+</section>
+
+<section class="card part" id="tests"><h2>Test questions</h2>
+  {% set run = run_review.run %}
+  {% if run %}
+  <p>{{ run.count("pass") }} passed · {{ run.count("fail") }} failed
+    {%- if run.count("not_run") %} · {{ run.count("not_run") }} not run{% endif %}
+    {%- if run.count("error") %} · {{ run.count("error") }} errored{% endif %}
+    <span class="small muted">Run by {{ person(run.started_by, ctx.names) }}, {{ run.started_at | stamp }}, cost {{ run.spend_usd | usd }}</span></p>
+  {% if run.status == "running" %}<p class="muted">The run is still going; reload this page to see its results.</p>{% endif %}
+  {% if run.status == "failed" %}<p class="error gap">This run could not start.</p>{% endif %}
+  {% if run_review.stale %}<p class="warn gap">The draft or its test cases changed after this run, so these results are older than what runs now.{% if editing %} Run the tests again.{% endif %}</p>{% endif %}
+  {% elif approving %}<p class="warn gap">This version has no test run yet. Its creator can run the draft's test cases before you publish.</p>
+  {% elif is_draft %}<p class="muted">Questions this draft should handle the right way. A run uses this draft, writes nothing and posts nothing to Slack.</p>{% endif %}
+  {% if case_total > page_size or listing.query %}<div class="gap">{{ search_field(version_url, "Search test questions", listing, at="#tests") }}</div>{% endif %}
+  <ul class="rows cases">
+  {% for row in listing.rows %}
+  {% set c, r = row.case, row.result %}
+  <li><div class="line"><div class="grow"><p>{{ (c.question if c else "A question that was removed since") | truncate(200, True) | reveal }}</p>
+    {% if c and c.expect %}<p class="small muted">It should: {{ expect_labels[c.expect] }}{% if c.target %} <code>{{ c.target }}</code>{% endif %}</p>
+    {% elif c and not editing %}<p class="small muted">Nobody chose what it should do.</p>{% endif %}
+    {% if r and (r.reason or r.tool or r.target) %}<p class="small{% if r.outcome == "pass" %} muted{% endif %}">{{ case_reason.get(r.reason, "") }}{% if r.tool or r.target %} What it did: {{ r.tool or "" }}{% if r.target %} <code>{{ r.target }}</code>{% endif %}{% endif %}</p>{% endif %}</div>
+    {% if r %}{{ state(*{"pass": ("Passed", "ok"), "fail": ("Failed", "bad"), "not_run": ("Not run", ""), "error": ("Did not finish", "warn")}[r.outcome]) }}{% endif %}
+    {% if c and editing %}{{ post_button(version_url ~ "/test-cases/" ~ c.case_id ~ "/remove", ctx.csrf, "Remove", {"request_id": new_token()} | merge(where), "quiet", c.question | truncate(60, True)) }}{% endif %}</div>
+    {% if c and editing and not c.expect %}
+    <form method="post" action="{{ version_url }}/test-cases/{{ c.case_id }}/expect" class="filters gap">{{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
+      <div class="field"><label for="expect-{{ c.case_id }}">It should</label><select name="expect" id="expect-{{ c.case_id }}"><option value="">Choose</option>{% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="target-{{ c.case_id }}">ID it should use, if any</label><input type="text" name="target" id="target-{{ c.case_id }}"></div>
+      {{ button("Save", about=c.question | truncate(60, True)) }}</form>
+    {% endif %}</li>
+  {% else %}<li class="muted">{% if listing.query %}No test question with those words.{% else %}No test questions yet.{% endif %}</li>{% endfor %}
+  </ul>
+  {{ pager(version_url, listing, at="#tests") }}
+  {% if editing %}
+  <form method="post" action="{{ version_url }}/test-cases" class="gap">
+    {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+    <div class="field"><label for="case-question">New test question</label><textarea class="prose" id="case-question" name="question" rows="2">{{ case_form.get("question", "") }}</textarea></div>
+    <div class="filters gap">
+      <div class="field"><label for="case-expect">It should</label><select id="case-expect" name="expect"><option value="">Choose later</option>{% for k in expect_kinds %}<option value="{{ k }}"{% if k == case_form.get("expect") %} selected{% endif %}>{{ expect_labels[k] }}</option>{% endfor %}</select></div>
+      <div class="field"><label for="case-target">ID it should use, if any</label><input type="text" id="case-target" name="target" value="{{ case_form.get("target", "") }}" aria-describedby="target-help"></div>
+      {{ button("Add question") }}</div>
+    <p class="small muted" id="target-help">The ID of a page, list, Drive file or folder, or of an agent.</p>
+  </form>
+  <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}<span class="small muted">Every question needs what it should do first. One run spends at most $0.20, counted in this organisation's usage.</span></div>
+  {% endif %}
+</section>
+
+{% if approving %}
+<section class="card part" id="finish"><h2>Publish or send back</h2>
+  <p class="muted">You publish exactly what this page shows. If it changes first, you are asked to look again.</p>
+  <div class="gap">{{ publish_form() }}</div>
+  <div class="actions gap">{{ post_button(version_url ~ "/reject", ctx.csrf, "Send back", {"request_id": new_token()}) }}<span class="small muted">It becomes a draft again for {{ person(record.created_by, ctx.names) }} to change.</span></div>
+</section>
 {% endif %}
+{% if editor and not approving %}
+<section class="card part" id="next"><h2>{% if is_draft %}When it's ready{% elif is_pending %}Take it back or start again{% else %}Change it{% endif %}</h2>
+  <div class="actions gap">
+  {% if is_draft and can_submit and not newer %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit for approval", {"request_id": new_token(), "base_sha256": page_base}, "primary") }}{% endif %}
+  {% if is_draft and not can_submit %}<p class="muted">Save or drop what you typed first. <a href="{{ version_url }}">Show the latest</a></p>{% endif %}
+  {% if is_pending %}{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}) }}{% endif %}
+  {% if newer or not is_draft %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}{% endif %}
+  {% if is_draft and can_submit and newer and can_go_live %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit this older change anyway", {"request_id": new_token(), "base_sha256": page_base}, "quiet") }}{% endif %}
+  </div></section>
+{% endif %}
+{% if editor and approving %}
+<div class="actions gap">{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()}, "quiet") }}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}, "quiet") }}</div>
+{% endif %}
+
+<ul class="list part">
+  <li><details class="fold"{% if typed is not none %} open{% endif %}><summary class="line"><b class="grow">Advanced</b><span class="small muted">{% if editing %}Change its name, what it is told to do and where it answers{% else %}The full definition{% endif %}</span></summary><div id="definition">
+    {% if editing %}
+    <form method="post" action="{{ version_url }}/edit">
+      {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": definition_base}) }}
+      <label for="definition-text" class="small">The full definition (YAML)</label>
+      <textarea id="definition-text" name="definition" spellcheck="false">{{ definition if typed is none else typed }}</textarea>
+      <div class="actions gap">{{ button("Save draft") }}</div>
+    </form>
+    {% else %}
+    {% if typed is not none %}<p><label for="typed">What you typed, not saved</label></p><textarea id="typed" readonly spellcheck="false">{{ typed }}</textarea>{% endif %}
+    <pre>{{ definition | reveal }}</pre>
+    {% endif %}</div></details></li>
+  <li><details class="fold"><summary class="line"><b class="grow">Details</b><span class="small muted">Who did what, and the fingerprint</span></summary><div><dl class="facts">
+    <dt>Agent ID</dt><dd><code>{{ record.agent_id }}</code></dd>
+    <dt>Created by</dt><dd>{{ person(record.created_by, ctx.names) }}, {{ record.created_at | stamp }}</dd>
+    {% if record.submitted_by %}<dt>Submitted by</dt><dd>{{ person(record.submitted_by, ctx.names) }}, {{ record.submitted_at | stamp }}</dd>{% endif %}
+    {% if record.approved_by %}<dt>Approved by</dt><dd>{{ person(record.approved_by, ctx.names) }}, {{ record.published_at | stamp }}</dd>{% endif %}
+    {% if record.definition_sha256 %}<dt>Definition hash</dt><dd><code>{{ record.definition_sha256 }}</code></dd>{% endif %}
+  </dl></div></details></li>
+</ul>
 {% endblock %}

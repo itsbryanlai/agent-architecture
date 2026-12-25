@@ -420,6 +420,22 @@ class BudgetsView:
         }
 
 
+@dataclass
+class BudgetStops:
+    """Which budgets stop agents now, each with its reason (``STOP_REASON`` or
+    ``SPEND_UNKNOWN``). It holds no amounts."""
+
+    tenant: str | None = None
+    agents: dict[str, str] = field(default_factory=dict)
+
+    def of(self, agent_id: str) -> tuple[str, str] | None:
+        """The budget that stops this agent, ``AGENT`` or ``TENANT``, and why. The order is
+        that of ``BudgetGuard.stopped_by``."""
+        found = [(AGENT, self.agents.get(agent_id)), (TENANT, self.tenant)]
+        stops = [(scope, reason) for scope, reason in found if reason is not None]
+        return min(stops, key=lambda stop: stop[1] != STOP_REASON, default=None)
+
+
 # --- the stop -------------------------------------------------------------------------
 
 

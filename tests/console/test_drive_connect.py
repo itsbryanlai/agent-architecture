@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 import pytest
 
@@ -15,6 +16,7 @@ from tests.conftest import TENANT
 from tests.helpers.console_harness import OWNER, ROOT, ConsoleHarness, using
 
 SETTINGS = f"/ui/{TENANT}/settings"
+DRIVE_STATE = r'<h3>Google Drive</h3><span class="state[^>]*>([^<]+)<'
 
 
 def drive_harness() -> tuple[ConsoleHarness, InMemoryDriveConnectionStore, FakeGoogleAccounts]:
@@ -237,7 +239,7 @@ async def test_the_settings_page_shows_the_drive_section(case):
         page = (await c.get(SETTINGS)).text
     assert "Google Drive" in page
     if case == "not set up":
-        assert "Google Drive is not set up on this deployment" in page
+        assert "Google Drive isn't set up here" in page
         assert "Connect Google Drive" not in page
     elif case == "not connected":
         assert "Connect Google Drive" in page
@@ -249,18 +251,18 @@ async def test_the_settings_page_shows_the_drive_section(case):
         if case == "connected":
             assert "IT guidebook" in page
             assert "https://drive.google.com/file/d/file-1" in page
-            assert "Status: connected" in page
+            assert re.search(DRIVE_STATE, page)[1] == "Connected"
             assert (await drive.get(TENANT)).checked_at is None
         elif case == "empty":
             assert "Nothing is shared with this address yet" in page
         elif case == "error":
-            assert "Status: connected" in page
+            assert re.search(DRIVE_STATE, page)[1] == "Not working"
             assert "Google is rate-limiting the requests" in page
             assert "rate_limited" not in page
             row = await drive.get(TENANT)
             assert (row.status, row.last_error, row.checked_at) == (CONNECTED, None, None)
         elif case == "cap":
-            assert "Showing the first 100 items shared with this address." in page
-            assert page.count("<tr><td>") == 100
+            assert "These are the first 100." in page
+            assert page.count('<li><a href="https://drive.google.com/') == 100
             assert "File 99" in page
             assert "File 100" not in page

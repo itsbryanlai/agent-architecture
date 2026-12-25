@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from temporalio.exceptions import ApplicationError
@@ -25,6 +26,7 @@ from agentos.models import (
     ToolCallRef,
     TurnContext,
 )
+from agentos.stores import InMemoryExternalWriteStore
 from agentos.workflows.task import TaskWorkflow
 from tests.conftest import ALICE, TENANT, eventually
 from tests.helpers.agents import republish
@@ -582,17 +584,42 @@ async def test_an_edited_new_text_is_what_is_suggested_after_a_fresh_approval(dh
     assert await pending(h) == (["160"], ["150", " since May"])
 
 
-@pytest.mark.parametrize("accepted", [False, True], ids=["still pending", "already accepted"])
-async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(dharness, accepted):
+APART = [edit("150 euros", "175 euros"), edit("Ask Sam before booking", "Ask Ada before booking")]
+
+
+@pytest.mark.parametrize(
+    ("edits", "accepted", "left"),
+    [
+        pytest.param(APART, False, (["175", "Ada"], ["150", "Sam"]), id="still pending"),
+        pytest.param(APART, True, ([], []), id="already accepted"),
+        pytest.param(
+            [edit("Hotels", "Guest houses"), edit("150", "about 175")],
+            True,
+            ([], []),
+            id="nearby and longer, accepted",
+        ),
+        pytest.param(
+            [edit("Hotels", "Inns"), edit("150", "90")],
+            True,
+            ([], []),
+            id="nearby and shorter, accepted",
+        ),
+        pytest.param(
+            [edit(" up to", ""), edit(" a night", "")],
+            True,
+            ([], []),
+            id="nearby and removed, accepted",
+        ),
+    ],
+)
+async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(
+    dharness, edits, accepted, left
+):
     """Fails if the retry after a lost response suggests the edits a second time, whether they
     are still pending or the owner has accepted them."""
     h = dharness
     ctx = await publish(h)
     serve(h)
-    edits = [
-        edit("150 euros", "175 euros"),
-        edit("Ask Sam before booking", "Ask Ada before booking"),
-    ]
     spec = await prepared(h, ctx, edits)
     h.google.fail_after_write("suggest")
     with pytest.raises(GoogleError):
@@ -603,7 +630,7 @@ async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(dharnes
     ref = await write(h, spec)
 
     assert bool(ref) is not accepted
-    assert await pending(h) == (([], []) if accepted else (["175", "Ada"], ["150", "Sam"]))
+    assert await pending(h) == left
     assert len(h.google.doc_suggest_calls) == 1
 
 
@@ -739,3 +766,74 @@ async def test_a_moved_doc_after_an_issued_write_is_not_reported_as_failed(dharn
         await write(h, spec)
 
     assert await pending(h) == (["Fin"], ["The end"])
+
+
+def move_out(h) -> None:
+    h.google.add_drive_folder("elsewhere-0001", "Elsewhere")
+    h.google.add_drive_file(
+        DOC, "Travel policy", MIME_DOC, "elsewhere-0001", [DriveSection("", "x")]
+    )
+
+
+def write_outcomes(h) -> list[str]:
+    return [e.outcome for e in h.audit.events if e.kind == "write"]
+
+
+async def test_an_attempt_that_found_the_write_busy_records_no_failure(dharness):
+    """Fails if an attempt that met another's live lease, which ends right after, goes on to
+    record nothing written for a write the other attempt sent."""
+    h = dharness
+    ctx = await publish(h)
+    serve(h)
+    spec = await prepared(h, ctx, [edit("The end.", "Fin.")])
+    later = timedelta()
+    store = InMemoryExternalWriteStore(clock=lambda: datetime.now(UTC) + later)
+    claim = store.claim
+
+    async def claim_then_let_the_lease_end(*args):
+        nonlocal later
+        got = await claim(*args)
+        if got.status == "busy":
+            later = timedelta(days=1)
+        return got
+
+    store.claim = claim_then_let_the_lease_end
+    h.acts.writes = store
+    hang = h.google.hang_after_write("suggest")
+    first = asyncio.create_task(write(h, spec))
+    await hang.reached.wait()
+    move_out(h)
+
+    with pytest.raises(ApplicationError) as busy:
+        await write(h, spec)
+    assert busy.value.type == "WriteInProgress"
+    hang.release()
+    await first
+
+    assert write_outcomes(h) == ["ok"]
+
+
+async def test_no_attempt_can_send_between_reading_the_claim_and_writing(dharness):
+    """Fails if the key is let go before this attempt writes, so another attempt's send in
+    that gap is then recorded as nothing written."""
+    h = dharness
+    ctx = await publish(h)
+    serve(h)
+    spec = await prepared(h, ctx, [edit("The end.", "Fin.")])
+    store = h.acts.writes
+    release = store.release
+
+    async def release_then_let_another_attempt_in(*args):
+        await release(*args)
+        store.release = release
+        h.google.fail_after_write("suggest")
+        with pytest.raises(GoogleError):
+            await write(h, spec)
+        move_out(h)
+
+    store.release = release_then_let_another_attempt_in
+
+    await write(h, spec)
+
+    assert await pending(h) == (["Fin"], ["The end"])
+    assert write_outcomes(h) == ["ok"]

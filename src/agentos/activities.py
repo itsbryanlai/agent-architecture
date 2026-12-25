@@ -232,6 +232,7 @@ from agentos.stores import (
     InMemoryExternalWriteStore,
     TaskLinkStore,
     ToolOutputStore,
+    WriteClaim,
 )
 from agentos.switches import (
     DRIVE,
@@ -939,6 +940,7 @@ class AgentActivities:
         lease_seconds: float = WRITE_LEASE_SECONDS,
         issued: bool = False,
         look_first: bool = True,
+        on_claim: Callable[[WriteClaim], None] | None = None,
     ) -> T:
         """Make one external write happen once, however many attempts run it.
 
@@ -964,9 +966,12 @@ class AgentActivities:
         the store has no mark of it (a record from before the store was used for it). A
         ``find`` that raises ``_StopLooking`` has no way to look: the write is made at once. A fresh claim looks once
         before writing unless ``look_first`` is False (a write the target is known not to hold,
-        where a look is a wasted call).
+        where a look is a wasted call). ``on_claim`` is given the claim this attempt takes, so a
+        caller's refusal handling reads ``issued`` from the claim that writes.
         """
         claim = await self.writes.claim(tenant_id, idem_key, lease_seconds)
+        if on_claim is not None:
+            on_claim(claim)
         if claim.status == "done":
             return from_ref(claim.result_ref)
         if claim.status == "busy":
@@ -1005,14 +1010,6 @@ class AgentActivities:
         return ApplicationError(
             "another attempt is writing this; trying again shortly", type=WRITE_IN_PROGRESS
         )
-
-    async def _write_was_issued(self, tenant_id: str, idem_key: str) -> bool:
-        """Whether an earlier attempt marked this write as about to be sent."""
-        claim = await self.writes.claim(tenant_id, idem_key, WRITE_LEASE_SECONDS)
-        issued = claim.issued or claim.status == "done"
-        if claim.status == "claimed":
-            await self.writes.release(tenant_id, idem_key, claim.token)
-        return issued
 
     async def _record(
         self,
@@ -3704,9 +3701,7 @@ class AgentActivities:
         connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
-        issued_before = tool == SUGGEST_DOC_EDIT_TOOL and await self._write_was_issued(
-            ctx.tenant_id, idem_key
-        )
+        claims: list[WriteClaim] = []
         try:
             ref = cast(
                 str,
@@ -3723,6 +3718,7 @@ class AgentActivities:
                     ),
                     to_ref=_write_ref,
                     from_ref=lambda ref: ref,
+                    on_claim=claims.append,
                 ),
             )
         except Exception as err:
@@ -3737,6 +3733,7 @@ class AgentActivities:
                 # An earlier attempt may have written before the share was lowered: retried and
                 # then not confirmed, never reported as nothing written.
                 raise
+            issued_before = tool == SUGGEST_DOC_EDIT_TOOL and any(c.issued for c in claims)
             if issued_before and (isinstance(err, ConnectorError) or _is_client_error(err)):
                 # An earlier attempt was issued: a later permanent refusal (the Doc moved out,
                 # a new tab, the grant lost) is not confirmed, never reported as nothing written.

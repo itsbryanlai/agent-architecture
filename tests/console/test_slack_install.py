@@ -55,7 +55,7 @@ BOT_TOKEN = "xoxb-made-up-bot-token"
 REPLACEMENT_TOKEN = "xoxb-made-up-replacement"
 SCOPES = ("chat:write", "im:history")
 CAP = Decimal("20.00")
-OPEN = OpenInstalls(cap_usd=CAP, per_day=1)
+OPEN = OpenInstalls(cap_usd=CAP, per_day=1, max_chunks=700)
 
 
 class FakeOAuth:
@@ -399,7 +399,7 @@ async def test_who_may_install_and_who_gets_the_platform_cap(
     assert response.status_code == status
     row = await h.tenants.load(h.tenant_id)
     if status == 200:
-        assert row.platform_cap == cap
+        assert (row.platform_cap, row.max_chunks) == (cap, None if cap is None else 700)
         assert [(e.kind, e.tool, e.target) for e in h.audit.events] == [
             ("install", "install", NEW_TEAM)
         ]
@@ -409,12 +409,12 @@ async def test_who_may_install_and_who_gets_the_platform_cap(
 
 @pytest.mark.parametrize(
     ("cap", "blocked", "status"),
-    [(None, (), 200), (Decimal("5.00"), (), 200), (Decimal("5.00"), (NEW_TEAM,), 403)],
+    [(None, (), 403), (Decimal("5.00"), (), 200), (Decimal("5.00"), (NEW_TEAM,), 403)],
     ids=["had no cap", "had a cap", "blocked"],
 )
 async def test_a_reinstall_on_a_full_day_keeps_the_cap_it_had(cap, blocked, status):
-    """Fails if a returning workspace is refused for the day's number, gets or loses a platform
-    cap, or an operator's stop is undone by a blocked workspace installing again."""
+    """Fails if a returning workspace is refused for the day's number or loses its cap, one
+    stored without a cap is let back in, or a blocked one undoes an operator's stop."""
     h = InstallHarness((), OPEN, blocked)
     await h.keys.refresh()
     await h.tenants.insert(stored_tenant(h.tenant_id, NEW_TEAM), platform_cap=cap)
@@ -429,7 +429,26 @@ async def test_a_reinstall_on_a_full_day_keeps_the_cap_it_had(cap, blocked, stat
     assert (row.enabled, row.platform_cap) == (status == 200, cap)
 
 
-LIMITS = {"open_install_cap_usd": "20", "open_installs_per_day": "5"}
+async def test_over_the_days_number_the_page_says_try_tomorrow_and_nothing_is_created():
+    """Fails if a new workspace over the day's number is created, keeps its token, or is not
+    told when to try again."""
+    h = InstallHarness((), OPEN)
+    await h.tenants.insert(stored_tenant("t-today", "T0TODAY"), platform_cap=CAP)
+    async with h.client() as c:
+        response = await callback(c, await start_install(c))
+
+    assert response.status_code == 429
+    assert "Too many new workspaces were added today" in response.text
+    assert "Try again tomorrow." in response.text
+    assert await h.tenants.load(h.tenant_id) is None and h.audit.events == []
+    assert await h.credential_store.get(h.tenant_id, SLACK_BOT) is None
+
+
+LIMITS = {
+    "open_install_cap_usd": "20",
+    "open_installs_per_day": "5",
+    "open_install_max_chunks": "700",
+}
 
 
 @pytest.mark.parametrize(
@@ -439,28 +458,30 @@ LIMITS = {"open_install_cap_usd": "20", "open_installs_per_day": "5"}
         ({"open_installs": "0", "open_install_cap_usd": "x"}, None),
         ({"open_installs": "1", **LIMITS}, None),
         ({"open_installs": "true", **LIMITS}, "AGENTOS_OPEN_INSTALLS "),
-        ({"open_installs": "1", "open_installs_per_day": "5"}, "AGENTOS_OPEN_INSTALL_CAP_USD"),
+        ({"open_installs": "1", **LIMITS, "open_install_cap_usd": None}, "INSTALL_CAP_USD"),
         ({"open_installs": "1", **LIMITS, "open_install_cap_usd": "0"}, "INSTALL_CAP_USD"),
-        ({"open_installs": "1", "open_install_cap_usd": "20"}, "AGENTOS_OPEN_INSTALLS_PER_DAY"),
+        ({"open_installs": "1", **LIMITS, "open_installs_per_day": None}, "INSTALLS_PER_DAY"),
         ({"open_installs": "1", **LIMITS, "open_installs_per_day": "0"}, "INSTALLS_PER_DAY"),
         ({"open_installs": "1", **LIMITS, "open_installs_per_day": "-1"}, "INSTALLS_PER_DAY"),
+        ({"open_installs": "1", **LIMITS, "open_install_max_chunks": None}, "MAX_CHUNKS"),
         ({"install_blocked_teams": ("T0A T0B",)}, "AGENTOS_INSTALL_BLOCKED_TEAMS"),
     ],
     ids=[
         "unset",
         "off",
-        "on with both limits",
+        "on with every limit",
         "another value",
         "no cap",
         "cap of zero",
         "no daily number",
         "daily number of zero",
         "negative daily number",
+        "no content limit",
         "blocked list that names no team",
     ],
 )
-def test_the_console_starts_with_open_installs_only_with_both_limits(values, names):
-    """Fails if the console starts with open installs on and no spending or daily limit, reads
+def test_the_console_starts_with_open_installs_only_with_every_limit(values, names):
+    """Fails if the console starts with open installs on and without one of its limits, reads
     a wrong value as off or on, or will not start while they are off."""
     settings = Settings(
         slack_client_id=CLIENT_ID, slack_client_secret="made-up", console_url=CONSOLE_URL, **values

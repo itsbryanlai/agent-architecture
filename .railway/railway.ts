@@ -199,12 +199,13 @@ export default defineRailway(() => {
       // The pilot allowlist for "Add to Slack": comma-separated Slack team IDs.
       // Unset refuses every install (docs/operations.md, Slack OAuth install).
       AGENTOS_INSTALL_ALLOWED_TEAMS: "${{shared.AGENTOS_INSTALL_ALLOWED_TEAMS}}",
-      // Workspaces that may never install, and open installs: off unless 1, and then both
+      // Workspaces that may never install, and open installs: off unless 1, and then all three
       // limits are required (docs/operations.md, Open installs).
       AGENTOS_INSTALL_BLOCKED_TEAMS: "${{shared.AGENTOS_INSTALL_BLOCKED_TEAMS}}",
       AGENTOS_OPEN_INSTALLS: "${{shared.AGENTOS_OPEN_INSTALLS}}",
       AGENTOS_OPEN_INSTALL_CAP_USD: "${{shared.AGENTOS_OPEN_INSTALL_CAP_USD}}",
       AGENTOS_OPEN_INSTALLS_PER_DAY: "${{shared.AGENTOS_OPEN_INSTALLS_PER_DAY}}",
+      AGENTOS_OPEN_INSTALL_MAX_CHUNKS: "${{shared.AGENTOS_OPEN_INSTALL_MAX_CHUNKS}}",
       // Optional: the "Choose from Notion" grant picker.
       NOTION_OAUTH_CLIENT_ID: "${{shared.NOTION_OAUTH_CLIENT_ID}}",
       NOTION_OAUTH_CLIENT_SECRET: "${{shared.NOTION_OAUTH_CLIENT_SECRET}}",

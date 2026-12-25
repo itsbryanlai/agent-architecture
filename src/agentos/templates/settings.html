@@ -11,6 +11,7 @@
 {% block body %}
 <div class="head"><h1>Settings</h1><p>For the whole organisation. Each change is recorded in Activity.</p></div>
 {{ error_box(error) }}
+{% if view.content_full %}<p class="warn">{{ content_full_text }} Agents still answer from what is stored.</p>{% endif %}
 
 {% if not view.published %}
 <div class="warn">

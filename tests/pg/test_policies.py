@@ -404,9 +404,13 @@ def test_directory_functions_are_not_open_to_every_role(db: TestDatabase):
     assert public == []
 
 
-@pytest.mark.parametrize("change", ["500", "NULL", "1"], ids=["raise", "remove", "lower"])
-async def test_the_app_role_cannot_change_a_platform_cap(pool, tenant: str, change: str):
-    """Fails if a tenant's own session could raise, remove or change the platform's cap on it,
+@pytest.mark.parametrize(
+    "change",
+    ["platform_cap_usd = 500", "platform_cap_usd = NULL", "platform_max_chunks = 500"],
+    ids=["raise the cap", "remove the cap", "give more content"],
+)
+async def test_the_app_role_cannot_change_a_platform_limit(pool, tenant: str, change: str):
+    """Fails if a tenant's own session could raise, remove or change the platform's limits on it,
     or the guard also stops the changes the app does make to the row."""
     async with tenant_transaction(pool, tenant) as conn:
         await conn.execute(
@@ -416,7 +420,7 @@ async def test_the_app_role_cannot_change_a_platform_cap(pool, tenant: str, chan
 
     with pytest.raises(errors.InsufficientPrivilege):
         async with tenant_transaction(pool, tenant) as conn:
-            await conn.execute(f"UPDATE tenants SET platform_cap_usd = {change}")
+            await conn.execute(f"UPDATE tenants SET {change}")
 
     async with tenant_transaction(pool, tenant) as conn:
         cur = await conn.execute("UPDATE tenants SET enabled = false RETURNING platform_cap_usd")

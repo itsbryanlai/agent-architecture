@@ -190,6 +190,7 @@ class Settings:
     open_installs: str | None = None
     open_install_cap_usd: str | None = None
     open_installs_per_day: str | None = None
+    open_install_max_chunks: str | None = None
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -326,6 +327,7 @@ def load_settings() -> Settings:
         open_installs=env.get("AGENTOS_OPEN_INSTALLS") or None,
         open_install_cap_usd=env.get("AGENTOS_OPEN_INSTALL_CAP_USD") or None,
         open_installs_per_day=env.get("AGENTOS_OPEN_INSTALLS_PER_DAY") or None,
+        open_install_max_chunks=env.get("AGENTOS_OPEN_INSTALL_MAX_CHUNKS") or None,
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(

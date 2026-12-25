@@ -1371,19 +1371,27 @@ CREATE POLICY tenant_isolation ON slack_directory
 ALTER TABLE grant_picks
   ADD COLUMN IF NOT EXISTS earlier_pickers text[] NOT NULL DEFAULT '{}';
 
--- The platform's own monthly spending limit on a workspace, which only the owner role changes,
--- and the day's count of open installs. Same as migration 051.
+-- The platform's own limits on a workspace (dollars a month, stored content), which only the
+-- owner role changes, and the day's count of open installs. Same as migration 051.
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS platform_cap_usd numeric(12, 2);
 ALTER TABLE tenants DROP CONSTRAINT IF EXISTS tenants_platform_cap_positive;
 ALTER TABLE tenants ADD CONSTRAINT tenants_platform_cap_positive CHECK (platform_cap_usd > 0);
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS platform_max_chunks integer;
+ALTER TABLE tenants DROP CONSTRAINT IF EXISTS tenants_platform_max_chunks_positive;
+ALTER TABLE tenants ADD CONSTRAINT tenants_platform_max_chunks_positive
+  CHECK (platform_max_chunks > 0);
+-- When a page of the scope was last left out because the workspace's content limit is reached.
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS full_at timestamptz;
 
 CREATE OR REPLACE FUNCTION tenants_platform_cap_guard() RETURNS trigger
 LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
 BEGIN
-  IF NEW.platform_cap_usd IS DISTINCT FROM OLD.platform_cap_usd AND NOT pg_has_role(
-    current_user, (SELECT c.relowner FROM pg_class c WHERE c.oid = TG_RELID), 'MEMBER'
-  ) THEN
-    RAISE EXCEPTION 'tenants: only the owner role changes platform_cap_usd'
+  IF (NEW.platform_cap_usd, NEW.platform_max_chunks)
+       IS DISTINCT FROM (OLD.platform_cap_usd, OLD.platform_max_chunks)
+     AND NOT pg_has_role(
+       current_user, (SELECT c.relowner FROM pg_class c WHERE c.oid = TG_RELID), 'MEMBER'
+     ) THEN
+    RAISE EXCEPTION 'tenants: only the owner role changes the platform''s limits'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;

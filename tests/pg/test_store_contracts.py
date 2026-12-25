@@ -1037,6 +1037,25 @@ async def test_a_read_row_is_replaced_recovered_once_ended_and_deleted_per_tenan
     assert list(await reads.all(other_tenant)) == ["s1"]
 
 
+async def test_a_content_limit_mark_outlives_the_read_and_goes_with_a_later_run(
+    store_pool, tenant: str, other_tenant: str
+):
+    """Fails if recording how a read went drops the mark, a run clears a mark made since it
+    started or another tenant's, or a scope with no row cannot be marked."""
+    reads = twin(store_pool, InMemoryKnowledgeReadStore, PostgresKnowledgeReadStore)
+    hour = timedelta(hours=1)
+    await reads.mark_full(tenant, "s1", "notion", NOW)
+    await reads.mark_full(other_tenant, "s1", "notion", NOW)
+    done = KnowledgeRead(tenant, "s1", "notion", "done", NOW, NOW)
+    await reads.put(done)
+
+    await reads.clear_full(tenant, "s1", NOW - hour)
+    assert await reads.all(tenant) == {"s1": dataclasses.replace(done, full_at=NOW)}
+    await reads.clear_full(tenant, "s1", NOW + hour)
+    assert await reads.all(tenant) == {"s1": done}
+    assert (await reads.all(other_tenant))["s1"].full_at == NOW
+
+
 async def test_a_pick_touches_only_the_open_versions_that_grant_the_page(store_pool, tenant: str):
     """Fails if choosing a page moves no change time on a draft or pending version granting
     it, or moves one on a version that does not grant it, a published one or another agent's."""

@@ -94,7 +94,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `audience_pauses.py` | Paused channels: one row per agent and channel, resumed rows stay as history | `console/test_audience_watch.py` |
 | `audience_watch.py` | Decides from a Slack event which agents to pause and tells the people accountable | `console/test_audience_watch.py` |
 | `budgets.py` | Monthly dollar budgets and the stop before a model call; unknown spend is not zero; a read failure fails the call; the platform's cap on a workspace stops it whatever its admin's budget is | `console/test_budgets.py` |
-| `platform_cap.py` | The operator command that reads or changes one workspace's platform cap, as the database owner, audited; the app role cannot (a trigger, migration `051`) | `pg/test_slack_install.py`, `pg/test_policies.py` |
+| `tenant_ops.py` | The operator command for one workspace, as the database owner, audited: reads or changes the platform's limits on it (the app role cannot: a trigger, migration `051`), and stops or resumes serving it | `pg/test_slack_install.py`, `pg/test_policies.py` |
 | `usage.py` | One usage row per model call or embedding, priced when recorded, never holding text or the requester | `console/test_usage.py` |
 
 ## Connectors, knowledge and models
@@ -110,7 +110,7 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `connectors/notion_errors.py` | The one table that says whether a Notion error is worth retrying | `connectors/test_notion_transport.py` |
 | `connectors/drive_errors.py` | The one table that says whether a Drive read error is worth retrying (404 and sharing-loss 403 gone; quota 403 and 429/5xx retry with Retry-After; disabled-API 403 failed and kept) | `connectors/test_google_transport.py`, `knowledge/test_drive_indexing.py` |
 | `connectors/notion_limiter.py` | Per-tenant request-rate bucket for Notion, interactive ahead of bulk | `knowledge/test_notion_reads.py`, `connectors/test_notion_transport.py` |
-| `knowledge/store.py` | Indexed pages and chunks; the tenant and scope filter is part of the SQL, never applied to results | `knowledge/test_knowledge_store.py`, `pg/test_stores.py` |
+| `knowledge/store.py` | Indexed pages and chunks; the tenant and scope filter is part of the SQL, never applied to results; no page is stored past the platform's content limit on a workspace | `knowledge/test_knowledge_store.py`, `pg/test_stores.py` |
 | `knowledge/indexing.py` | Activities that index a page tree; one tenant per activity; page text never enters workflow history | `knowledge/test_indexing.py`, `knowledge/test_knowledge_sync.py`, `knowledge/test_revoked_grants.py` |
 | `knowledge/drive_indexing.py` | Activities that index a Drive folder/file/shared drive (D-46); one tenant per activity, reading with its own account; file text never enters workflow history; one bad file's whole pipeline is classified, never failing the run; only a complete walk prunes; the walk's outcome is recorded on the connection | `knowledge/test_drive_indexing.py` |
 | `knowledge/search.py` | The re-check against Notion, the model-facing output and citations; retrieved text is untrusted data | `knowledge/test_knowledge_search.py` |

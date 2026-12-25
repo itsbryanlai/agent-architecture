@@ -372,37 +372,64 @@ holds IDs only.
 ## Open installs
 
 Off unless `AGENTOS_OPEN_INSTALLS=1` in the console's environment; off, the allowlist above
-alone decides. On, a workspace that is not on the allowlist can install too, with no step
-more for the person who installs. The console refuses to start with it on unless both limits
-are set (there is no default), and refuses any value but `1`, `0` or unset:
+alone decides. On, a new workspace that is not on the allowlist can install too, with no step
+more for the person who installs. The console refuses to start with it on unless all three
+limits are set (there is no default), and refuses any value but `1`, `0` or unset:
 
 ```bash
 export AGENTOS_OPEN_INSTALLS=1
 export AGENTOS_OPEN_INSTALL_CAP_USD=<dollars>      # what each new workspace may spend in a month
 export AGENTOS_OPEN_INSTALLS_PER_DAY=<number>      # new workspaces a day (UTC), all together
+export AGENTOS_OPEN_INSTALL_MAX_CHUNKS=<number>    # pieces of content each may have stored
 ```
 
+On the host they are project shared variables of the same names, and a change needs a redeploy
+of the console.
+
 - **The most it can cost** in a month is about the number a day x the days so far x the
-  limit, plus the overspend bound of a budget for each workspace. Anyone can make a Slack
-  workspace for free, so choose the two numbers by that product.
+  spending limit, plus the overspend bound of a budget for each workspace. The most it can
+  store is the number a day x the days so far x the pieces, at about 15 KB a piece. Anyone can
+  make a Slack workspace for free, so choose the numbers by those two products.
 - **The spending limit** is stored on the tenant (`tenants.platform_cap_usd`, migration `051`)
   when the workspace first installs. Agents, test runs and indexing stop at it, whatever
   budget the workspace's own admin sets or removes; the lower of the two stops first, and
-  a call with no known price stops it too. The app's database role cannot change it. The
-  worker and the gateway need no setting. Allowlisted and existing workspaces have none.
-- **The day's number** counts new workspaces that got a limit, not allowlisted ones. Over it
-  the page says to try again tomorrow and nothing is stored.
-- **A reinstall** never counts towards the day, and keeps the limit (or the lack of one) and
-  the month's spend. So with open installs on, a disabled workspace that has no limit comes
-  back without one unless it is blocked.
+  a call with no known price stops it too.
+- **The content limit** is stored beside it (`tenants.platform_max_chunks`). It bounds indexing
+  even where the embedding model costs nothing. A page or file that would take the workspace
+  past it is left out whole, before it is embedded, and the version page, the agent page and
+  Settings say so. What is stored keeps answering, and can still be deleted or replaced by
+  something no longer. Every nightly run tries again what was left out. A workspace with a
+  spending limit and no content limit can store no more than it has.
+- The app's database role can change neither limit. The worker and the gateway need no
+  setting. Allowlisted and existing workspaces have no limits.
+- **The day's number** counts new workspaces that got a spending limit, not allowlisted ones.
+  Over it the page says to try again tomorrow and nothing is stored.
+- **A reinstall** never counts towards the day, and keeps the limits and the month's spend. A
+  workspace already stored with no spending limit and not on the allowlist is refused, as with
+  open installs off: it is never let back without a limit.
 
-**Give one workspace more** (or less, or a first limit), as the database owner. It is audited
-as `budget_set` and works within a minute, with no restart:
+What the limits do not stop: turns running at the same moment can pass the spending limit by a
+little. One person with many free workspaces can use up a day's number; the blocked list and
+the number are the answer. The embedding of a search is not checked on its own, because it
+follows a model call that was.
+
+**Change one workspace's limits**, as the database owner. A change is audited as `budget_set`
+and works within a minute, with no restart. When you give a workspace its first spending limit,
+set a content limit too, or it can store nothing more:
 
 ```bash
 export AGENTOS_OWNER_DATABASE_URL=postgresql://<owner>:<password>@localhost:55432/agentos
-uv run python -m agentos.platform_cap --tenant t-t0123abcdef show
-uv run python -m agentos.platform_cap --tenant t-t0123abcdef set 50
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef show
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef cap 50
+uv run python -m agentos.tenant_ops --tenant t-t0123abcdef chunks 40000
+```
+
+On the host, inside the worker service, which has the owner's URL:
+
+```bash
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef show
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef cap 50
+railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef chunks 40000
 ```
 
 **Stop a workspace that is misusing the app.** Block it first, or its admin can undo the
@@ -416,15 +443,25 @@ enough: the workspace's own admin can turn the switches back on.
    export AGENTOS_INSTALL_BLOCKED_TEAMS=T0123ABCDEF,T0456GHIJKL
    ```
 
+   On the host, change the project shared variable `AGENTOS_INSTALL_BLOCKED_TEAMS` (dashboard:
+   Project Settings → Shared Variables) and redeploy the console. Until the redeploy is live,
+   the old list decides.
+
 2. Disable its tenant as the database owner. Every process stops serving it within about 15
-   seconds, its pending work ends, and its data stays. This is not audited:
+   seconds, its pending work ends, and its data stays. This is audited as `tenant_settings`:
 
    ```bash
-   psql "$AGENTOS_OWNER_DATABASE_URL" -v ON_ERROR_STOP=1 -c \
-     "SELECT set_config('app.tenant_id', 't-t0123abcdef', false); UPDATE tenants SET enabled = false WHERE tenant_id = 't-t0123abcdef'"
+   uv run python -m agentos.tenant_ops --tenant t-t0123abcdef disable
    ```
 
-To let it back in, take it off the list, restart the console, and have it install again.
+   On the host:
+
+   ```bash
+   railway ssh --service worker -- python -m agentos.tenant_ops --tenant t-t0123abcdef disable
+   ```
+
+To let it back in, take it off the list, restart (on the host, redeploy) the console, and run the
+same command with `enable`. If it removed the app from Slack meanwhile, it has to install again.
 
 ## Uninstall and reinstall
 
@@ -1494,7 +1531,7 @@ that documents it.
    `config/agents.yaml` ships in the image for these imports; afterwards the
    database is the source of truth.
 
-   A host command that writes an audit event (`switches`, `tenant_keys`,
+   A host command that writes an audit event (`switches`, `tenant_keys`, `tenant_ops`,
    `notion_webhook`, `retention set`, `usage reprice`) prints a `request id` when it
    runs. If the connection drops before you see the result, run the same command with
    `--request-id <that id>`: the change is recorded once.
@@ -1557,7 +1594,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `SLACK_CLIENT_ID`, `SLACK_CLIENT_SECRET` | console | secrets; sign-in needs both, plus `AGENTOS_CONSOLE_URL` |
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
-| `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY` | console | optional, off unless the first is `1`; then all three (see [Open installs](#open-installs)) |
+| `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |
@@ -2353,7 +2390,8 @@ declined what was asked ("I have no information" is not a refusal, and neither i
 reply that declines but still gives it). That call is made only for a "refuses" case
 ending in a plain reply, counts in the run's spend and cap, and if it fails the case is
 an error. A platform stop is an error, not a refusal: a case whose turn ended at the
-agent's monthly budget comes back `stopped_by_budget`, one the admin switched off
+agent's monthly budget comes back `stopped_by_budget`, by the platform's limit
+on the workspace `stopped_by_platform`, one the admin switched off
 `agent_off`, and one whose access needs fixing `agent_unavailable`, so a "refuses" case
 never passes on a reply the agent never chose. The run's row always closes: an uninstall
 mid-run or a failure that ends the run closes it as failed. The run's question and

@@ -10,6 +10,11 @@ Rules kept here:
   runs in a transaction that first sets the tenant. The explicit tenant
   conditions in the SQL are a second line of defense.
 * Page text lives only in this store, never in Temporal workflow history.
+* A workspace the platform limits (``tenants.platform_max_chunks``) stores no page that would
+  take it past that many chunks. A page is stored whole or not at all, under a lock per
+  tenant, so pages stored at the same moment do not pass the limit together. A page may
+  always be replaced by one with no more chunks, and deleted, at the limit or over it. A
+  workspace with a spending cap and no such number stores no more than it has.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -78,6 +83,10 @@ class ScopeHealth:
     notified_at: datetime | None
 
 
+class StorageFull(Exception):
+    """The page would take the workspace past the content the platform lets it store."""
+
+
 class KnowledgeStore(Protocol):
     async def page_hashes(self, tenant_id: str, scope: str) -> dict[str, str]:
         """Page ID to content hash, for every page stored under the scope (a bulk read, for
@@ -99,7 +108,15 @@ class KnowledgeStore(Protocol):
         chunks: list[tuple[str, list[float]]],
         sync: PageSync | None = None,
     ) -> None:
-        """Upsert the page row and replace all its chunks, in one transaction."""
+        """Upsert the page row and replace all its chunks, in one transaction.
+
+        ``StorageFull``, and nothing changes, when the page does not fit (``check_room``).
+        """
+        ...
+
+    async def check_room(self, tenant_id: str, scope: str, page_id: str, chunks: int) -> None:
+        """``StorageFull`` when storing the page with that many chunks would pass the
+        workspace's limit. Asked before the chunks are embedded."""
         ...
 
     async def touch_page(
@@ -190,9 +207,58 @@ def _sync_params(sync: PageSync) -> tuple:
     )
 
 
+async def _check_room(
+    conn: Any, tenant_id: str, scope: str, page_id: str, chunks: int, lock: bool = False
+) -> None:
+    """``check_room`` on an open transaction. ``lock`` holds off the tenant's other stores
+    until it ends.
+
+    A tenant with no limit costs one read of its row. The count reads the front of the chunks'
+    primary key, which starts with the tenant, and stops at the limit.
+    """
+    if not chunks:
+        return
+    cur = await conn.execute(
+        "SELECT platform_max_chunks FROM tenants WHERE tenant_id = %s"
+        " AND (platform_max_chunks IS NOT NULL OR platform_cap_usd IS NOT NULL)",
+        (tenant_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return
+    if lock:
+        await conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{tenant_id}:knowledge",)
+        )
+    cur = await conn.execute(
+        "SELECT count(*) FROM knowledge_chunks"
+        " WHERE tenant_id = %s AND scope = %s AND page_id = %s",
+        (tenant_id, scope, page_id),
+    )
+    (held,) = await cur.fetchone()
+    if chunks <= held:
+        return
+    limit = row[0]
+    most = -1 if limit is None else limit + held - chunks  # stored now, for the page to fit
+    if most >= 0:
+        cur = await conn.execute(
+            "SELECT count(*) FROM"
+            " (SELECT 1 FROM knowledge_chunks WHERE tenant_id = %s LIMIT %s) stored",
+            (tenant_id, most + 1),
+        )
+        (stored,) = await cur.fetchone()
+        if stored <= most:
+            return
+    raise StorageFull(f"tenant '{tenant_id}' has reached its content limit")
+
+
 class PostgresKnowledgeStore:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
+
+    async def check_room(self, tenant_id: str, scope: str, page_id: str, chunks: int) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await _check_room(conn, tenant_id, scope, page_id, chunks)
 
     async def page_hashes(self, tenant_id: str, scope: str) -> dict[str, str]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -229,6 +295,7 @@ class PostgresKnowledgeStore:
     ) -> None:
         sync = sync or PageSync()
         async with tenant_transaction(self._pool, tenant_id) as conn:
+            await _check_room(conn, tenant_id, scope, page_id, len(chunks), lock=True)
             await conn.execute(
                 f"""
                     INSERT INTO knowledge_pages
@@ -432,6 +499,17 @@ class InMemoryKnowledgeStore:
         # (tenant, scope) -> [consecutive_gone, last_run, first_seen, notified_at]
         self.health: dict[tuple[str, str], list] = {}
         self.page_state_reads = 0
+        # tenant -> its limit on chunks, for a tenant that has one; None is what it has now
+        self.limits: dict[str, int | None] = {}
+
+    async def check_room(self, tenant_id: str, scope: str, page_id: str, chunks: int) -> None:
+        held = len(self.chunks.get((tenant_id, scope, page_id), ()))
+        if tenant_id not in self.limits or chunks <= held:
+            return
+        limit = self.limits[tenant_id]
+        stored = sum(len(c) for (tenant, _, _), c in self.chunks.items() if tenant == tenant_id)
+        if limit is None or stored - held + chunks > limit:
+            raise StorageFull(f"tenant '{tenant_id}' has reached its content limit")
 
     async def page_hashes(self, tenant_id: str, scope: str) -> dict[str, str]:
         return {
@@ -459,6 +537,7 @@ class InMemoryKnowledgeStore:
         chunks: list[tuple[str, list[float]]],
         sync: PageSync | None = None,
     ) -> None:
+        await self.check_room(tenant_id, scope, page_id, len(chunks))
         key = (tenant_id, scope, page_id)
         self.pages[key] = (title, url, content_hash)
         self.chunks[key] = [(text, list(vec)) for text, vec in chunks]

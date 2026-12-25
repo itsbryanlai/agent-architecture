@@ -197,6 +197,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"resumed {agent} in {where}", ""
         case "budget_set" if tool == "platform_cap":
             return "changed what this workspace can spend in a month", f"${target}"
+        case "budget_set" if tool == "platform_max_chunks":
+            return "changed how much content this workspace can store", f"{target} pieces"
         case "budget_set" if tool == "remove":
             return f"removed the monthly budget for {agent}", ""
         case "budget_set":
@@ -223,6 +225,10 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"looked at {system}", "Working" if tool == "healthy" else "Not working"
         case "connector":
             return _CONNECTOR_DID.get(tool, "changed a connection"), ""
+        case "tenant_settings" if tool == "disable":
+            return "stopped serving this workspace", ""
+        case "tenant_settings" if tool == "enable":
+            return "started serving this workspace again", ""
         case "tenant_settings" if routed := _routed(event):
             channel, chosen = names.channel(routed[0]), routed[1]
             if chosen == "-":

@@ -65,6 +65,20 @@ async def test_an_unchanged_file_is_not_exported_again(dharness):
     assert h.embedder.texts_embedded == embedded
 
 
+async def test_a_file_past_the_content_limit_is_left_out_and_marked(dharness):
+    """Fails if a Drive run stores past the workspace's limit, pays to embed what it leaves
+    out, or does not mark the scope."""
+    h = dharness
+    h.knowledge.limits[TENANT] = 1
+
+    summary = await run_drive_index(h)
+
+    stored = sum(len(c) for c in h.knowledge.chunks.values())
+    assert (summary.failed, summary.deferred > 0) == (0, True)
+    assert stored == h.embedder.texts_embedded <= 1
+    assert (await h.reads.all(TENANT))[DRIVE_SCOPE].full_at is not None
+
+
 @pytest.mark.parametrize("case", ["removed", "unshared", "trashed"])
 async def test_a_file_no_longer_seen_or_readable_is_pruned(dharness, case):
     """Fails if a file removed from the folder, unshared from the address, or trashed stays

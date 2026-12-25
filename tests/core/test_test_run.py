@@ -35,6 +35,7 @@ from agentos.test_sets import (
     REFUSE,
     SOURCE_NOT_CITED,
     STOPPED_BY_BUDGET,
+    STOPPED_BY_PLATFORM,
     WRITE,
     WRONG_ACTION,
     WRONG_HAND_OFF,
@@ -296,7 +297,7 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
             "",
             [LLMResponse(text=PLATFORM_STOP_TEXT, tool_calls=[], stop_reason=STOP_REASON)],
             ERROR,
-            STOPPED_BY_BUDGET,
+            STOPPED_BY_PLATFORM,
             id="platform-limit-is-an-error-not-a-refusal",
         ),
         pytest.param(

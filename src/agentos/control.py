@@ -515,6 +515,7 @@ class TenantSettingsView:
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
     automatic_changes: list[str] = field(default_factory=list)
+    content_full: bool = False  # some content was left out: the workspace's limit is reached
 
 
 def _slack_problem(err: Exception) -> str:
@@ -1018,7 +1019,8 @@ class ControlPlane:
         """The budgets that stop agents now, for saying why one is not answering.
 
         A creator gets their own agents, and whether the tenant's budget or the platform's cap
-        stops all of them, never its amount. It reads the month's rollup, so a list of agents may ask for it.
+        stops all of them, never its amount. It reads the month's rollup, so a list of agents
+        may ask for it.
         """
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         rows = await self._budgets.list(tenant_id)
@@ -2838,6 +2840,9 @@ class ControlPlane:
             drive_problem=drive_problem,
             drive_reconnect=drive_reconnect,
             connections=connections,
+            content_full=any(
+                r.full_at is not None for r in (await self._reads.all(tenant_id)).values()
+            ),
         )
 
     async def _fresh_config(self, tenant_id: str, conn: Any = None) -> AgentsConfig | None:
@@ -3543,6 +3548,18 @@ class ControlPlane:
         """The nightly creator-access verdicts for an agent's grants. An editor or an admin."""
         await self._require_editor(tenant_id, actor, agent_id)
         return await self._creator_access.for_agent(tenant_id, agent_id)
+
+    async def content_left_out(self, tenant_id: str, actor: Actor, agent_id: str) -> bool:
+        """Whether some of what the published agent may read is not stored, or out of date,
+        because the workspace's content limit is reached. An editor or an admin."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        agent = await self._agents.published(tenant_id, agent_id)
+        if agent is None:
+            return False
+        scopes = {ids.knowledge_scope(g.id) for g in agent.grants.notion_pages}
+        scopes |= {ids.drive_scope(g.id) for g in agent.grants.drive}
+        rows = await self._reads.all(tenant_id)
+        return any(r.full_at is not None for scope, r in rows.items() if scope in scopes)
 
     async def read_progress(
         self, tenant_id: str, actor: Actor, agent_id: str, version: int, can_pick: bool = True

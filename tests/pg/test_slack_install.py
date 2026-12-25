@@ -13,9 +13,8 @@ import pytest
 from psycopg_pool import AsyncConnectionPool
 from slack_sdk.signature import SignatureVerifier
 
-from agentos import ids, platform_cap
+from agentos import ids, tenant_ops
 from agentos.audit import PostgresAuditStore, event_json
-from agentos.budgets import PostgresBudgetStore
 from agentos.config import Settings
 from agentos.credentials import NOTION, SLACK_BOT, PostgresCredentialStore, TenantCredentials
 from agentos.crypto_keys import DatabaseKeyStore, MasterKeys, tenant_key_material
@@ -184,7 +183,7 @@ async def test_two_open_installs_at_once_take_one_place_of_the_day(db: TestDatab
         None,
         MasterKeys({1: secrets.token_bytes(32)}),
         PostgresAuditStore(pool),
-        OpenInstalls(cap_usd=Decimal("20.00"), per_day=1),
+        OpenInstalls(cap_usd=Decimal("20.00"), per_day=1, max_chunks=700),
     )
 
     results = await asyncio.gather(
@@ -201,35 +200,42 @@ async def test_two_open_installs_at_once_take_one_place_of_the_day(db: TestDatab
     assert (await installer.install(refused, BOT_TOKEN, INSTALLER)).created is True
 
 
-@pytest.mark.parametrize("role", ["owner", "app"])
-async def test_the_command_changes_one_workspaces_platform_cap_as_the_owner_only(
-    db: TestDatabase, pool, tenant: str, other_tenant: str, role: str
+@pytest.mark.parametrize(
+    ("role", "command", "row", "event"),
+    [
+        ("owner", ["cap", "50"], (50, 700, True), ("budget_set", "platform_cap", "50.00")),
+        ("app", ["cap", "50"], (20, 700, True), None),
+        ("owner", ["chunks", "9"], (20, 9, True), ("budget_set", "platform_max_chunks", "9")),
+        ("owner", ["disable"], (20, 700, False), ("tenant_settings", "disable", "T-{tenant}")),
+    ],
+    ids=["cap", "cap as the app role", "chunks", "disable"],
+)
+async def test_the_command_changes_one_workspace_as_the_owner_and_audits_it(
+    db: TestDatabase, pool, tenant: str, other_tenant: str, role, command, row, event
 ):
-    """Fails if the owner's command does not reach the cap the budget check reads, records no
-    audit event or touches another workspace, or the app role can run it."""
+    """Fails if the owner's command does not make its change, changes another limit or another
+    workspace, records no audit event, or the app role can change a limit with it."""
     async with AsyncConnectionPool(
         db.owner_url if role == "owner" else db.app_url, open=False
     ) as used:
         for t in (tenant, other_tenant):
             async with tenant_transaction(pool, t) as conn:
                 await conn.execute(
-                    "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd) "
-                    "VALUES (%s, %s, 20)",
+                    "INSERT INTO tenants (tenant_id, slack_team_id, platform_cap_usd,"
+                    " platform_max_chunks) VALUES (%s, %s, 20, 700)",
                     (t, f"T-{t}"),
                 )
-        args = platform_cap.build_parser().parse_args(["--tenant", tenant, "set", "50"])
-        code = await platform_cap.execute(
+        args = tenant_ops.build_parser().parse_args(["--tenant", tenant, *command])
+        code = await tenant_ops.execute(
             args, PostgresTenantStore(used), PostgresAuditStore(used), PostgresUnitOfWork(used)
         )
 
-    budgets = PostgresBudgetStore(pool)
+    async def settings(t: str) -> tuple:
+        stored = await PostgresTenantStore(pool).load(t)
+        return stored.platform_cap, stored.max_chunks, stored.enabled
+
     events = [(e.kind, e.tool, e.target) for e in await PostgresAuditStore(pool).list(tenant)]
-    if role == "owner":
-        assert code == 0
-        assert await budgets.platform_cap(tenant) == Decimal(50)
-        assert events == [("budget_set", "platform_cap", "50.00")]
-    else:
-        assert code == 1
-        assert await budgets.platform_cap(tenant) == Decimal(20)
-        assert events == []
-    assert await budgets.platform_cap(other_tenant) == Decimal(20)
+    expected = [] if event is None else [(*event[:2], event[2].format(tenant=tenant))]
+    assert (code, events) == (0 if event else 1, expected)
+    assert await settings(tenant) == row
+    assert await settings(other_tenant) == (20, 700, True)

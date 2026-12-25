@@ -57,7 +57,7 @@ from agentos.usage import (
     load_prices,
     month_bounds,
 )
-from tests.conftest import ALICE, ROOT_A, TENANT, a_tree, agents_dict, make_fake_notion
+from tests.conftest import ALICE, ROOT_A, TENANT, a_tree, agents_dict, make_fake_notion, text_block
 from tests.helpers.agents import helper_block
 from tests.helpers.budgets import NOV
 from tests.helpers.console_harness import OTHER, OWNER, ROOT, ConsoleHarness, using
@@ -580,6 +580,35 @@ async def test_indexing_records_embedding_tokens_against_the_tenant_with_no_agen
     assert row.input_tokens == 7 * result.chunks and row.output_tokens in (0, None)
     assert row.cost == D(7 * result.chunks) * D("0.1") / D(1_000_000)
     assert row.usage_key.startswith(f"{TENANT}:")
+
+
+async def test_a_page_that_fails_part_way_records_what_its_finished_batches_cost():
+    """Fails if embeddings the endpoint billed before a later batch failed are not counted, or
+    the failure is hidden."""
+    calls = 0
+
+    async def create(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ConnectionError("made up")
+        data = [SimpleNamespace(index=i, embedding=[0.0, 1.0]) for i in range(len(kwargs["input"]))]
+        return SimpleNamespace(data=data, usage=SimpleNamespace(prompt_tokens=11))
+
+    client = SimpleNamespace(embeddings=SimpleNamespace(create=create))
+    store, recorder = recorder_with()
+    acts = index_activities(
+        recorder, OpenAICompatibleEmbedder("k", "http://x.invalid", "bge", 2, client=client)
+    )
+    acts.registry.get(TENANT).notion_api.set_blocks(
+        ROOT_A, [text_block("paragraph", f"{n} " + "word " * 230) for n in range(30)]
+    )
+
+    with pytest.raises(ConnectionError):
+        await ActivityEnvironment().run(acts.sync_page, TENANT, SCOPE, ROOT_A)
+
+    assert [(e.kind, e.model, e.input_tokens) for e in store.events] == [("embedding", "bge", 22)]
+    assert acts.store.pages == {}
 
 
 async def test_an_unchanged_page_embeds_nothing_and_records_nothing():

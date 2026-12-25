@@ -82,6 +82,8 @@ async def test_page_text_extracts_blocks_and_children():
 
 
 def test_chunking_respects_limit_and_headings():
+    """Fails if a chunk's body or its heading is longer than the limit, text is lost from a
+    long heading, or a heading with no text gives a chunk."""
     long_block = " ".join(f"Sentence number {i} is here." for i in range(200))
     unbroken = "x" * 3000
     blocks = [
@@ -89,6 +91,8 @@ def test_chunking_respects_limit_and_headings():
         TextBlock("heading", "Policy"),
         TextBlock("text", long_block),
         TextBlock("text", unbroken),
+        TextBlock("heading", "h" * 3000),
+        TextBlock("text", "Under a heading longer than a chunk."),
         TextBlock("heading", "Empty section"),
         TextBlock("heading", "Last"),
         TextBlock("text", "Closing words."),
@@ -100,7 +104,9 @@ def test_chunking_respects_limit_and_headings():
     policy = [c for c in chunks if c.startswith("Handbook › Policy\n")]
     assert len(policy) >= 4
     prefix = len("Handbook › Policy\n")
-    assert all(len(c) <= CHUNK_CHARS + prefix for c in chunks)
+    assert all(len(c) <= CHUNK_CHARS + prefix for c in policy)
+    assert all(len(c) <= 2 * CHUNK_CHARS + len("Handbook › \n") for c in chunks)
+    assert sum(c.split("\n", 1)[1].count("h" * 600) for c in chunks) == 3
     assert chunks[-1] == "Handbook › Last\nClosing words."
     assert not any("Empty section" in c for c in chunks)
     assert chunk("Empty", [TextBlock("heading", "Only a heading")]) == []
@@ -279,6 +285,26 @@ async def test_the_run_picks_up_again_when_the_budget_is_raised(kharness):
 
     assert (again.changed, again.deferred) == (3, 0)
     assert len(h.knowledge.pages) == 3
+
+
+async def test_a_run_at_the_content_limit_leaves_pages_out_and_a_later_one_reads_them(kharness):
+    """Fails if a run stores past the workspace's limit, pays to embed what it leaves out or
+    does not mark the scope, or the mark stays once a run found room."""
+    h = kharness
+    h.knowledge.limits[TENANT] = 1
+    first = await run_index(h)
+    stored = sum(len(c) for c in h.knowledge.chunks.values())
+    marked = (await h.reads.all(TENANT))[SCOPE_A].full_at
+
+    assert (first.pages, first.pruned, first.deferred > 0) == (3, 0, True)
+    assert stored == h.embedder.texts_embedded <= 1
+    assert marked is not None
+
+    h.knowledge.limits[TENANT] = 1000
+    again = await run_index(h)
+
+    assert (again.deferred, len(h.knowledge.pages)) == (0, 3)
+    assert (await h.reads.all(TENANT))[SCOPE_A].full_at is None
 
 
 # --- the operator path for Drive scopes ---------------------------------------------------

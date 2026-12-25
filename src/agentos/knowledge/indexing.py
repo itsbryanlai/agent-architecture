@@ -29,6 +29,10 @@ Rules kept here:
   sub-page IDs still go back so the run keeps every page it saw, and nothing is pruned
   because of the stop. Indexing resumes by itself when the budget is raised or removed or
   the UTC month turns. Agent budgets never stop indexing.
+* A page that would take the workspace past the content the platform lets it store
+  (``KnowledgeStore.check_room``) is left out the same way, before it is embedded: what is
+  stored of it stays, and its scope is marked so the console says so. The next run that finds
+  room for everything clears the mark.
 * Log lines carry the tenant, scope and page ID only.
 """
 
@@ -53,7 +57,7 @@ from agentos.connectors import notion_errors
 from agentos.connectors.notion import NotionAPI, normalize_id
 from agentos.connectors.notion_limiter import bulk_priority
 from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
-from agentos.knowledge.embedder import Embedder
+from agentos.knowledge.embedder import Embedder, embed_page
 from agentos.knowledge.notion_text import (
     PageUnavailable,
     chunk,
@@ -63,7 +67,7 @@ from agentos.knowledge.notion_text import (
 )
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
 from agentos.knowledge.search import PageChecker
-from agentos.knowledge.store import KnowledgeStore, PageState, PageSync
+from agentos.knowledge.store import KnowledgeStore, PageState, PageSync, StorageFull
 from agentos.knowledge.wanted import wanted_scopes
 from agentos.slack_format import escape_slack
 from agentos.stores import IdempotencyStore, InMemoryIdempotencyStore
@@ -115,7 +119,8 @@ class SyncResult:
     # True when the page is gone. The same fact as ``status == "gone"``, kept so a result
     # recorded before ``status`` existed still reads right.
     skipped: bool = False
-    budget_stopped: bool = False  # changed, but not embedded: the tenant budget is reached
+    # Changed, but not stored: the tenant budget or the workspace's content limit is reached.
+    budget_stopped: bool = False
     status: str = OK
 
     @property
@@ -161,6 +166,20 @@ def _unchanged(state: PageState, edited: str, model: str) -> bool:
 
 def _union(*lists: list[str]) -> list[str]:
     return list(dict.fromkeys(item for items in lists for item in items))
+
+
+async def note_storage_full(
+    reads: KnowledgeReadStore, tenant_id: str, scope: str, connector: str, item: str
+) -> None:
+    """Mark the scope for the console: ``item`` was left out for the content limit.
+
+    The time is Temporal's, as the run's start is, so a worker whose clock is behind does not
+    have its run's own mark cleared as an older one.
+    """
+    now = datetime.now(UTC)
+    at = activity.info().current_attempt_scheduled_time if activity.in_activity() else now
+    await reads.mark_full(tenant_id, scope, connector, at)
+    log.info("content limit reached tenant_id=%s scope=%s item_id=%s", tenant_id, scope, item)
 
 
 def parse_run_start(run_started: str | None) -> datetime | None:
@@ -472,19 +491,18 @@ class IndexActivities:
         if state is not None and state.content_hash == digest:
             await self.store.touch_page(tenant_id, scope, page_id, digest, sync)
             return SyncResult(children, changed=False, chunks=len(chunks))
+        try:
+            await self.store.check_room(tenant_id, scope, page_id, len(chunks))
+        except StorageFull:
+            await note_storage_full(self.reads, tenant_id, scope, NOTION, page_id)
+            return SyncResult(children, budget_stopped=True, chunks=len(chunks))
         if chunks and self.budgets is not None and await self.budgets.tenant_stopped(tenant_id):
             log.info("indexing stopped tenant_id=%s scope=%s budget=%s", tenant_id, scope, TENANT)
             return SyncResult(children, budget_stopped=True, chunks=len(chunks))
-        vectors = await self.embedder.embed(chunks) if chunks else []
-        if chunks and self.usage is not None:
-            await self.usage.embedding(
-                tenant_id=tenant_id,
-                key=ids.usage_embedding_key(
-                    tenant_id, *_activity_ref(f"{tenant_id}:index"), scope, page_id
-                ),
-                model=model,
-                billed=getattr(vectors, "billed", None),
-            )
+        key = ids.usage_embedding_key(
+            tenant_id, *_activity_ref(f"{tenant_id}:index"), scope, page_id
+        )
+        vectors = await embed_page(self.embedder, self.usage, tenant_id, key, chunks)
         await self.store.replace_page(
             tenant_id,
             scope,
@@ -552,6 +570,8 @@ class IndexActivities:
         deleted = await self.store.delete_pages(tenant_id, scope, gone, indexed_before=before)
         if root_gone:
             await self.store.clear_scope_health(tenant_id, scope)
+        elif before is not None:
+            await self.reads.clear_full(tenant_id, scope, before)
         log.info("scope pruned tenant_id=%s scope=%s pages=%d", tenant_id, scope, deleted)
         if not root_gone and stored:
             # A scope whose first read failed or missed pages has now been read, by a later run.

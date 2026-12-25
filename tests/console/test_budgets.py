@@ -116,7 +116,7 @@ async def test_a_tenant_budget_stops_every_agent_at_its_amount(spent, stopped):
         ("10", "10", "tenant"),
         ("10", "20", "platform"),
         ("500", "20", "platform"),
-        (None, None, "unpriced"),
+        (None, None, "platform_unknown"),
     ],
     ids=[
         "under the cap",
@@ -190,18 +190,38 @@ async def test_a_budgeted_scope_with_an_unpriced_call_is_stopped_not_treated_as_
     assert await guard.tenant_stopped(TENANT) is (scope is None)
 
 
-async def test_the_unpriced_stop_has_its_own_reply_and_reason():
-    """Fails if an unknown-spend stop says the budget is reached, or carries the wrong reason."""
+@pytest.mark.parametrize(
+    ("capped", "reply"),
+    [
+        (
+            False,
+            (
+                "IT Helper's spending can't be measured this month, so it is paused. "
+                "An admin can check prices in the console."
+            ),
+        ),
+        (
+            True,
+            (
+                "Some of what this workspace cost this month isn't known, so I can't answer for "
+                "now. Contact us to sort it out."
+            ),
+        ),
+    ],
+    ids=["under a budget", "under the platform's cap"],
+)
+async def test_the_unpriced_stop_has_its_own_reply_and_reason(capped, reply):
+    """Fails if an unknown-spend stop says the budget is reached, carries the wrong reason, or
+    sends someone to an admin who cannot lift it."""
     guard, budgets, usage = make_guard()
+    if capped:
+        budgets.caps[TENANT] = D("1000")
     await budgets.set_budget(TENANT, "it-helper", D("1000"), ROOT)
     await usage.record(usage_row("1", cost=None))
 
     resp = await guard.stop_response(TENANT, "it-helper", "IT Helper")
 
-    assert resp.text == (
-        "IT Helper's spending can't be measured this month, so it is paused. "
-        "An admin can check prices in the console."
-    )
+    assert resp.text == reply
     assert resp.stop_reason == "spend_unknown" and resp.tool_calls == []
 
 
@@ -714,21 +734,36 @@ async def test_the_usage_page_warns_about_the_tenant_budget_for_admins_only(h):
     assert "organisation has used" not in text_of(creator)
 
 
-async def test_a_budget_above_the_platform_cap_is_saved_and_the_pages_say_the_cap_applies(h):
-    """Fails if an admin who sets a budget above the platform's cap is not told that the cap
-    applies, or, once it is reached, the pages blame the budget or say nothing."""
+async def test_a_budget_above_the_platform_cap_is_saved_and_the_page_says_the_cap_applies(h):
+    """Fails if a budget above the platform's cap is refused, or the admin who sets it is not
+    told that the cap applies."""
     h.budgets.caps[TENANT] = D("10")
+
     saved = await api(h, ROOT, "PUT", f"/tenants/{TENANT}/budget", '{"amount": "500"}')
-    before = text_of(await page(h, ROOT))
-    await seed_spend(h, "mine", "10")
-    after = text_of(await page(h, ROOT))
-    creators = text_of(await page(h, OWNER, f"{UI}/agents"))
+    text = text_of(await page(h, ROOT))
 
     assert saved.status_code == 200
-    assert "can spend up to $10.00 a month" in before and "has reached" not in before
-    assert "This workspace has reached its limit for this month, $10.00." in after
-    assert "This workspace has reached its limit for this month." in creators
-    assert "budget for this month" not in creators
+    assert "can spend up to $10.00 a month" in text and "has reached" not in text
+
+
+@pytest.mark.parametrize(
+    ("who", "path", "shown"),
+    [
+        (ROOT, None, "This workspace has reached its limit for this month, $10.00."),
+        (OWNER, f"{UI}/agents", "This workspace has reached its limit for this month."),
+    ],
+    ids=["usage page", "a creator's agents"],
+)
+async def test_a_page_blames_the_platform_cap_once_it_is_reached(h, who, path, shown):
+    """Fails if a page blames the budget, or says nothing, when the platform's cap stops the
+    workspace."""
+    h.budgets.caps[TENANT] = D("10")
+    await h.plane.set_budget(TENANT, ROOT, None, D("500"))
+    await seed_spend(h, "mine", "10")
+
+    text = text_of(await (page(h, who) if path is None else page(h, who, path)))
+
+    assert shown in text and "used up its budget" not in text
 
 
 async def test_the_usage_page_says_the_budget_cannot_see_unpriced_calls(h):

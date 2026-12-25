@@ -16,6 +16,10 @@ DONE = "done"
 FAILED = "failed"
 
 WAITING = "Waiting to start"
+CONTENT_FULL_TEXT = (
+    "This workspace has stored as much content as it can, so some of it wasn't read. "
+    "Remove content or contact us."
+)
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,9 @@ class KnowledgeRead:
     finished_at: datetime | None = None
     failed_items: int = 0
     error: str | None = None
+    # When a page of the scope was last left out because the workspace's content limit is
+    # reached; None once a run found room for all of it. Only ``mark_full`` sets it.
+    full_at: datetime | None = None
 
 
 def read_line(read: KnowledgeRead | None, stored: int, noun: str = "page") -> str:
@@ -35,6 +42,8 @@ def read_line(read: KnowledgeRead | None, stored: int, noun: str = "page") -> st
     count = f"{stored} {noun}" if stored == 1 else f"{stored} {noun}s"
     if read is None:
         return WAITING
+    if read.full_at is not None:
+        return f"{count} read. {CONTENT_FULL_TEXT}"
     if read.state == READING:
         return f"Reading… {count} so far"
     if read.state == FAILED:
@@ -49,7 +58,16 @@ class KnowledgeReadStore(Protocol):
         ...
 
     async def put(self, read: KnowledgeRead) -> None:
-        """Insert or replace the scope's row."""
+        """Insert or replace the scope's row, except its ``full_at``, which stays."""
+        ...
+
+    async def mark_full(self, tenant_id: str, scope: str, connector: str, at: datetime) -> None:
+        """A page of the scope was left out: the workspace's content limit is reached. A scope
+        with no row gets one that says it is being read, which the worker's pass settles."""
+        ...
+
+    async def clear_full(self, tenant_id: str, scope: str, run_started: datetime) -> None:
+        """A run that saw the whole scope ended: forget a mark from before it started."""
         ...
 
     async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:
@@ -68,7 +86,19 @@ class InMemoryKnowledgeReadStore:
         return {scope: row for (tenant, scope), row in self._rows.items() if tenant == tenant_id}
 
     async def put(self, read: KnowledgeRead) -> None:
-        self._rows[(read.tenant_id, read.scope)] = read
+        held = self._rows.get((read.tenant_id, read.scope))
+        full_at = None if held is None else held.full_at
+        self._rows[(read.tenant_id, read.scope)] = replace(read, full_at=full_at)
+
+    async def mark_full(self, tenant_id: str, scope: str, connector: str, at: datetime) -> None:
+        held = self._rows.get((tenant_id, scope))
+        row = held or KnowledgeRead(tenant_id, scope, connector, READING, at)
+        self._rows[(tenant_id, scope)] = replace(row, full_at=at)
+
+    async def clear_full(self, tenant_id: str, scope: str, run_started: datetime) -> None:
+        row = self._rows.get((tenant_id, scope))
+        if row is not None and row.full_at is not None and row.full_at < run_started:
+            self._rows[(tenant_id, scope)] = replace(row, full_at=None)
 
     async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:
         row = self._rows.get((tenant_id, scope))
@@ -91,7 +121,8 @@ class PostgresKnowledgeReadStore:
     async def all(self, tenant_id: str) -> dict[str, KnowledgeRead]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
-                f"SELECT {_COLUMNS} FROM knowledge_reads WHERE tenant_id = %s", (tenant_id,)
+                f"SELECT {_COLUMNS}, full_at FROM knowledge_reads WHERE tenant_id = %s",
+                (tenant_id,),
             )
             return {row[1]: KnowledgeRead(*row) for row in await cur.fetchall()}
 
@@ -116,6 +147,26 @@ class PostgresKnowledgeReadStore:
                     read.failed_items,
                     read.error,
                 ),
+            )
+
+    async def mark_full(self, tenant_id: str, scope: str, connector: str, at: datetime) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO knowledge_reads
+                  (tenant_id, scope, connector, state, started_at, full_at)
+                VALUES (%s, %s, %s, 'reading', %s, %s)
+                ON CONFLICT (tenant_id, scope) DO UPDATE SET full_at = EXCLUDED.full_at
+                """,
+                (tenant_id, scope, connector, at, at),
+            )
+
+    async def clear_full(self, tenant_id: str, scope: str, run_started: datetime) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                "UPDATE knowledge_reads SET full_at = NULL"
+                " WHERE tenant_id = %s AND scope = %s AND full_at < %s",
+                (tenant_id, scope, run_started),
             )
 
     async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:

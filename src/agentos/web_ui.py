@@ -106,6 +106,7 @@ from agentos.google_signin import (
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
 from agentos.hidden_text import has_hidden, mark_hidden
+from agentos.knowledge.reads import CONTENT_FULL_TEXT
 from agentos.members import (
     ADMIN,
     CREATOR,
@@ -319,6 +320,7 @@ _env.filters["agent_label"] = lambda agent_id: (
 )
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
+_env.globals["content_full_text"] = CONTENT_FULL_TEXT
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
 _env.globals["asset_version"] = ASSET_VERSION
 _env.globals["connector_name"] = lambda name: CONNECTOR_NAMES.get(name, name)
@@ -1292,6 +1294,9 @@ class WebUI:
             ],
             channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
         )
+        content_full = can_edit and await ctx.plane.content_left_out(
+            ctx.tenant_id, ctx.principal, agent_id
+        )
         row = health.get(agent_id)
         broken = live is not None and row is not None and row.status == UNAVAILABLE
         return _page(
@@ -1305,6 +1310,7 @@ class WebUI:
             stopped_by=switches.stopped_by.get(agent_id),
             writes_off=switches.writes.off,
             budget_stop=budget_stops.everyone,
+            content_full=content_full,
             broken=broken,
             state_now=live_state(
                 off=agent_id in switches.stopped_by,

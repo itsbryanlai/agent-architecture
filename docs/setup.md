@@ -93,12 +93,11 @@ People are matched by email, so everyone should use the same email in Slack and 
 
 Skip this if you build the agent yourself: an admin can also create agents.
 
-1. In Slack, open the person's profile → **•••** → **Copy member ID**. It starts with `U`.
-2. In the console, open **Members**, paste the ID, choose **creator**, and click **Add**.
+In the console, open **People**, search for them by name, tick them, choose **Creator** and add them. If someone isn't found by name, use their member ID: in Slack, open their profile → **•••** → **Copy member ID**. It starts with `U`.
 
 ### 7. Create the agent
 
-1. Open **Agents**. Under **New agent**, enter an ID such as `it-helper`: lowercase, with dashes. It can't be changed later.
+1. Open **Agents** and click **New agent**. Enter a short name such as `it-helper`: lowercase, with dashes. It can't be changed later.
 2. Fill in the definition. This is a working example for an agent that only answers:
 
    ```yaml
@@ -118,7 +117,7 @@ Skip this if you build the agent yourself: an admin can also create agents.
      guests: false
    ```
 
-3. Click **Create draft**, then open version 1.
+3. Click **Create draft**. The draft opens. To change the definition later, open **Advanced** at the foot of its page.
 
 **Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions; suggesting edits in a Doc needs neither, only that the agent can read the Doc.
 
@@ -126,13 +125,13 @@ Skip this if you build the agent yourself: an admin can also create agents.
 
 **A Notion list for requests.** For a list you ticked, the console works out which column is the status, who asked and what counts as finished. It asks when it can't tell, and offers to add a column that is missing. The same page has the actions the agent needs for a list, two of them ticked. No list yet? On the same page, under **Create a request list for me**, choose a page and type a title. The page has to be shared with the app in Notion (••• > Connections).
 
-**Choose its actions.** Under **What this agent may do**, tick what it should be able to do and click **Save actions**. A yellow hint says when an action is missing something.
+**Choose its actions.** Under **What it may do**, tick what it should be able to do and click **Save what it may do**. A yellow hint says when an action is missing something.
 
 **Choose who can use it.** In the definition, `audience` lists the channel IDs it answers in. In Slack, open the channel's details and scroll to the bottom to copy its ID, which starts with `C`. `dm: everyone` lets every full member message it.
 
 ### 8. Test it
 
-1. Under **Test cases**, add a few real questions with the result you expect. Include one it should refuse.
+1. Under **Test questions**, add a few real questions with the result you expect. Include one it should refuse.
 2. Click **Run tests**, wait about a minute, then reload the page.
 
 A case that expects a source needs that page's or file's ID. Knowledge has to be loaded first ([step 11](#11-load-the-knowledge)), and that needs a published agent, so on a first agent test only refusals and actions here, and test answers after publishing.
@@ -170,7 +169,7 @@ If the agent can file requests, ask it for something small. Check the card, clic
 | "This console is not set up for your Slack workspace" | The app isn't installed there yet (steps 1 and 2) |
 | The install is refused because of the allowlist | Send us your workspace ID (step 1) |
 | It can't find something your documents say | Look at the version's page: it says how far each page or file has been read. A change made since shows after the next night. Check that the file is a Google Doc, Sheet or Slides file, not a PDF |
-| The agent is "unavailable" | **Settings** → **Agent health** names the page or database it can't read. For Notion, check **•••** → **Connections** on it |
+| The agent is "unavailable" | Its page in **Agents** says so. **Settings** → **Agent health** names the page or database it can't read. For Notion, check **•••** → **Connections** on it |
 | "The agent can only view this document" | Share the document with the agent's address in the role from step 4 |
 | A connection is "broken" | **Settings** → **Connections** says what to do. After disconnecting and reconnecting Google Drive, share the files again |
 

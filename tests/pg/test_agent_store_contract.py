@@ -408,3 +408,32 @@ async def test_the_import_refuses_an_agent_id_outside_the_pattern(world: World):
     with pytest.raises(ConfigError, match="agent ID"):
         await world.store.import_agents(world.tenant, {"a/b": replace(good, agent_id="a/b")})
     assert await world.store.list_agents(world.tenant) == []
+
+
+async def test_a_summary_names_what_is_on_and_only_the_newest_change_above_it(world: World):
+    """Fails if the list of agents shows a draft's name as the one that is on, an old change
+    as open, or loses an agent that was never published."""
+    s, t = world.store, world.tenant
+    await make_published(world)
+    await republish(world, "Second")
+    draft = await s.create_draft(t, "it-helper", EDITOR)
+    await s.replace_draft(t, "it-helper", draft.version, {**helper_block(), "name": "Third"})
+    await s.submit(t, "it-helper", draft.version, EDITOR)
+    await s.create_agent(t, "new-one", {**helper_block(), "name": "New one"}, EDITOR)
+    await s.create_agent(t, "old-draft", helper_block(), EDITOR)
+    await s.submit(t, "old-draft", 1, EDITOR)
+    await s.publish(t, "old-draft", 1, ADMIN)
+    await s.create_draft(t, "old-draft", EDITOR)  # left behind by the next one
+    newer = await s.create_draft(t, "old-draft", EDITOR)
+    await s.submit(t, "old-draft", newer.version, EDITOR)
+    await s.publish(t, "old-draft", newer.version, ADMIN)
+
+    first, second, third = await s.summaries(t)
+
+    assert (first.agent_id, first.name) == ("it-helper", "Second")
+    assert (first.live_version, first.open_version, first.open_status) == (2, 3, "pending")
+    assert (first.created_by, first.open_by) == (EDITOR, EDITOR)
+    assert first.published_at and first.changed_at
+    assert (second.agent_id, second.name) == ("new-one", "New one")
+    assert (second.live_version, second.open_version, second.open_status) == (None, 1, "draft")
+    assert (third.live_version, third.open_version, third.open_status) == (3, None, None)

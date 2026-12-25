@@ -74,12 +74,15 @@ class AuditStore(Protocol):
         limit: int = 50,
         before: datetime | None = None,
         before_seq: int | None = None,
+        agent_id: str | None = None,
+        since: datetime | None = None,
     ) -> list[AuditEvent]:
         """A tenant's events, newest first.
 
         ``before`` keeps only events older than that time. ``before_seq`` keeps
         only events recorded before the one with that ``seq``, so a reader can
-        page through the log without skipping or repeating an event.
+        page through the log without skipping or repeating an event. ``agent_id``
+        keeps one agent's events, ``since`` those recorded at or after that time.
         """
         ...
 
@@ -153,6 +156,8 @@ class PostgresAuditStore:
         limit: int = 50,
         before: datetime | None = None,
         before_seq: int | None = None,
+        agent_id: str | None = None,
+        since: datetime | None = None,
     ) -> list[AuditEvent]:
         _check_limit(limit)
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -162,10 +167,19 @@ class PostgresAuditStore:
                 WHERE tenant_id = %s
                   AND (%s::timestamptz IS NULL OR at < %s)
                   AND (%s::bigint IS NULL OR seq < %s)
+                  AND (%s::text IS NULL OR agent_id = %s)
+                  AND (%s::timestamptz IS NULL OR at >= %s)
                 ORDER BY seq DESC
                 LIMIT %s
                 """,
-                (tenant_id, before, before, before_seq, before_seq, limit),
+                (
+                    tenant_id,
+                    *(before, before),
+                    *(before_seq, before_seq),
+                    *(agent_id, agent_id),
+                    *(since, since),
+                    limit,
+                ),
             )
             rows = await cur.fetchall()
         return [AuditEvent(**dict(zip(_READ_COLUMN_NAMES, row))) for row in rows]
@@ -227,6 +241,8 @@ class InMemoryAuditStore:
         limit: int = 50,
         before: datetime | None = None,
         before_seq: int | None = None,
+        agent_id: str | None = None,
+        since: datetime | None = None,
     ) -> list[AuditEvent]:
         _check_limit(limit)
         mine = [
@@ -235,6 +251,8 @@ class InMemoryAuditStore:
             if e.tenant_id == tenant_id
             and (before is None or (e.at and e.at < before))
             and (before_seq is None or (e.seq is not None and e.seq < before_seq))
+            and (agent_id is None or e.agent_id == agent_id)
+            and (since is None or (e.at and e.at >= since))
         ]
         return list(reversed(mine))[:limit]
 

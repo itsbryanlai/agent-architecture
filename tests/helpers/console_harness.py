@@ -273,10 +273,35 @@ async def using(client: httpx.AsyncClient):
         await client.aclose()
 
 
-def csrf_in(html: str) -> str:
-    match = re.search(r'name="csrf" value="([^"]+)"', html)
+def csrf_in(page: str) -> str:
+    match = re.search(r'name="csrf" value="([^"]+)"', page)
     assert match, "the page carries no CSRF token"
     return match.group(1)
+
+
+def words_in(markup: str) -> str:
+    """What a person reads in a piece of a page: its text, without the tags."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
+
+
+def without_folds(page: str) -> str:
+    """The page without what is folded away, which a reader may never open."""
+    return re.sub(r"<details.*?</details>", "", page, flags=re.DOTALL)
+
+
+def part_in(page: str, part: str) -> str:
+    """One section of a page, by its ID, as it reads in plain sight."""
+    found = re.search(rf'<section[^>]* id="{part}">(.*?)</section>', without_folds(page), re.DOTALL)
+    assert found, f"the page has no part {part}"
+    return words_in(found.group(1))
+
+
+def changes_in(page: str) -> list[tuple[str, str, bool]]:
+    """The changes a version's page lists in plain sight: kind, words, marked as more access."""
+    found = re.search(r'<ul class="rows changes">(.*?)</ul>', without_folds(page), re.DOTALL)
+    rows = re.findall(r"<li>(.*?)</li>", found.group(1), re.DOTALL) if found else []
+    said = [re.findall(r"<span[^>]*>(.*?)</span>", row) for row in rows]
+    return [(s[0].lower(), words_in(s[1]), "More access" in s[2:]) for s in said]
 
 
 def forwarded_to(response: httpx.Response) -> str:
@@ -284,7 +309,7 @@ def forwarded_to(response: httpx.Response) -> str:
     neither may be a redirect (browsers check form-action on every redirect hop)."""
     assert response.status_code == 200
     refresh = re.search(r'<meta http-equiv="refresh" content="0; url=([^"]+)">', response.text)
-    link = re.search(r'<p><a href="([^"]+)">Continue to ', response.text)
+    link = re.search(r'<a class="btn primary" href="([^"]+)">Continue to ', response.text)
     assert refresh, "the page does not move on by itself"
     assert link, "the page has no link to continue by hand"
     assert html.unescape(refresh.group(1)) == html.unescape(link.group(1))

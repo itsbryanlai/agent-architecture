@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% set section, look = "agents", "narrow" %}
+{% from "macros.html" import button, error_box, hidden %}
+{% block title %}New agent{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/agents">Agents</a> · New agent</p>
+<div class="head"><h1>New agent</h1><p>It starts as a draft that only you and the admins see. Nobody can use it until an admin publishes it.</p></div>
+{{ error_box(error) }}
+<form method="post" action="{{ base }}/agents" class="card">
+  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+  <div class="field"><label for="agent_id">Short name for its address</label>
+  <input type="text" id="agent_id" name="agent_id" value="{{ new_id }}" required autocomplete="off" aria-describedby="id-help">
+  <p class="small muted" id="id-help">Small letters, digits and dashes, such as it-helper. It can't be changed later.</p></div>
+  <div class="field"><label for="definition">What it is and does (YAML)</label>
+  <textarea id="definition" name="definition" spellcheck="false">{{ new_text }}</textarea>
+  <p class="small muted">Start with the name, the description and the system_prompt. You choose its pages and what it may do on the next page.</p></div>
+  <div class="actions gap">{{ button("Create draft", "primary") }}</div>
+</form>
+{% endblock %}

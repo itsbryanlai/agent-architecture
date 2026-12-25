@@ -397,6 +397,22 @@ class DocTable:
     rows: tuple[tuple[DocCell, ...], ...]
 
 
+# Stands for one index unit of a paragraph element that is not text (an image, a chip, an
+# equation, a footnote mark, a line), so a segment's text keeps Google's indexes.
+OBJECT_MARK = "\ufffc"
+
+
+class DocSegment(NamedTuple):
+    """One unbroken stretch of the body's text (D-62): the paragraphs between two tables or
+    section breaks, or the content of one table cell. A character's index in the Doc is
+    ``start_index`` plus the UTF-16 length of the text before it; ``OBJECT_MARK`` holds the
+    place of what is not text."""
+
+    start_index: int
+    text: str
+    cell: bool = False
+
+
 class DocSuggestedText(NamedTuple):
     """One run of text a pending suggestion inserts or deletes, as the inline suggestions view
     shows it (D-54): the IDs of the suggestions on the run (a run can carry several and counts
@@ -424,7 +440,11 @@ class DocRead:
     deleted text kept, every index as it was — so a section's layout is the same with or
     without a suggestion pending (D-54). The text pending suggestions insert is in
     ``insertions`` and the text they delete in ``deletions``, both at the index it had before
-    any suggestion. Only a suggestion of text is listed: a style-only suggestion is not seen."""
+    any suggestion. Only a suggestion of text is listed: a style-only suggestion is not seen.
+
+    ``segments`` is the same text as unbroken stretches, every table cell included, for an
+    edit anywhere in the body. ``tabs`` is how many tabs the Doc has, counted only by a read
+    that asked for it; the rest is always the first tab's (D-62)."""
 
     revision_id: str
     title: str
@@ -433,11 +453,14 @@ class DocRead:
     tables: tuple[DocTable, ...] = ()
     insertions: tuple[DocSuggestedText, ...] = ()
     deletions: tuple[DocSuggestedText, ...] = ()
+    segments: tuple[DocSegment, ...] = ()
+    tabs: int = 1
 
 
 class DocEdit(NamedTuple):
-    """One edit of a section write, in the Doc's indices as read. The text is inserted first,
-    then the shifted old range ``[delete_start, delete_end)`` deleted, then the inserted range
+    """One edit of a Doc write, in the Doc's indices as read. The text is inserted first,
+    then the old range ``[delete_start, delete_end)`` deleted (its indices are those after the
+    insertion: shifted when the text went in before it), then the inserted range
     ``[style_start, style_end)`` has its bold and underline switched off, and with
     ``paragraphs`` its paragraphs set to NORMAL_TEXT with their bullets cleared. A write
     carries its edits last-in-the-Doc first, so each one's indices still hold when it runs
@@ -450,6 +473,20 @@ class DocEdit(NamedTuple):
     style_start: int = 0
     style_end: int = 0
     paragraphs: bool = False
+
+    @property
+    def old_range(self) -> tuple[int, int]:
+        """The deleted range in the Doc's indices as read, before the text was inserted."""
+        shift = utf16_len(self.insert_text) if self.insert_index <= self.delete_start else 0
+        return self.delete_start - shift, self.delete_end - shift
+
+    def moved(self, by: int) -> DocEdit:
+        """The same edit ``by`` index units further on."""
+        return self._replace(
+            insert_index=self.insert_index + by,
+            delete_start=self.delete_start + by,
+            delete_end=self.delete_end + by,
+        )
 
 
 def utf16_len(text: str) -> int:
@@ -614,13 +651,16 @@ class GoogleAccounts(Protocol):
         blank read and the post-fill check use this instead (D-49)."""
         ...
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
         """One ``documents.get`` of a Doc: its revisionId, title and body paragraphs (each
         with its text, named style and UTF-16 start/end index). The section write reads the
         heading and the text under it from this, and locks the write to its revisionId
         (D-50). With ``suggestions`` the read asks for ``SUGGESTIONS_INLINE`` explicitly; the
         text pending suggestions insert or delete is listed either way (``DocRead.insertions``
-        and ``deletions``, D-54). A Doc that is gone or
+        and ``deletions``, D-54). With ``count_tabs`` the same request also says how many tabs
+        the Doc has (``DocRead.tabs``, D-62). A Doc that is gone or
         unreadable raises ``GoogleError`` with its status."""
         ...
 
@@ -1728,13 +1768,22 @@ class RealGoogleAccounts:
 
         return await self._with_token(email, call)
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
         def call(token: str) -> DocRead:
             session = self._drive_session_for_call()
             try:
                 params = {"fields": "documentId,title,revisionId,body.content"}
                 if suggestions:
                     params["suggestionsViewMode"] = "SUGGESTIONS_INLINE"
+                if count_tabs:
+                    # Google then puts the body under its tab, so one read has both.
+                    params["includeTabsContent"] = "true"
+                    params["fields"] = (
+                        "documentId,title,revisionId,tabs(tabProperties(tabId),"
+                        "childTabs(tabProperties(tabId)),documentTab(body(content)))"
+                    )
                 response = self._send(
                     session,
                     "GET",
@@ -1747,9 +1796,13 @@ class RealGoogleAccounts:
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
-                    doc_body = body.get("body", {})
+                    doc_body, tabs = body.get("body", {}), 1
+                    if count_tabs and "tabs" in body:
+                        doc_body = body["tabs"][0]["documentTab"]["body"]
+                        tabs = sum(1 + len(tab.get("childTabs", [])) for tab in body["tabs"])
                     paragraphs, foreign, tables = _doc_body(doc_body)
-                    insertions, deletions = _doc_pending(doc_body, _original_index_of(doc_body))
+                    original = _original_index_of(doc_body)
+                    insertions, deletions = _doc_pending(doc_body, original)
                     # Google leaves the revisionId out for an account that can only view.
                     if "revisionId" not in body and "documentId" in body:
                         raise view_only_error(email, suggestions=suggestions)
@@ -1761,6 +1814,8 @@ class RealGoogleAccounts:
                         tables=tables,
                         insertions=insertions,
                         deletions=deletions,
+                        segments=_doc_segments(doc_body.get("content", []), original),
+                        tabs=tabs,
                     )
                 except (KeyError, TypeError, ValueError, AttributeError) as err:
                     raise GoogleError("unavailable") from err
@@ -2054,6 +2109,37 @@ def _doc_pending(
     return tuple(inserted), tuple(deleted)
 
 
+def _doc_segments(content: list, original, cell: bool = False) -> tuple[DocSegment, ...]:
+    """A body's text as unbroken stretches, as it was before any pending suggestion (D-62).
+    A table, a table of contents or a section break ends a stretch, and each table cell is
+    stretches of its own; a table of contents is generated, so its text is left out."""
+    found: list[DocSegment] = []
+    joined = False
+    for element in content:
+        if "paragraph" not in element:
+            joined = False
+            for row in element.get("table", {}).get("tableRows", []):
+                for one in row.get("tableCells", []):
+                    found += _doc_segments(one.get("content", []), original, cell=True)
+            continue
+        at = int(element.get("startIndex", 0))
+        for run in element["paragraph"].get("elements", []):
+            content_text = str(run.get("textRun", {}).get("content", ""))
+            first = int(run.get("startIndex", at))
+            at = int(run.get("endIndex", first + (utf16_len(content_text) or 1)))
+            if _inserted(run):
+                continue
+            start = original(first)
+            text = content_text if "textRun" in run else OBJECT_MARK * (original(at) - start)
+            last = found[-1] if joined else None
+            if last is not None and last.start_index + utf16_len(last.text) == start:
+                found[-1] = last._replace(text=last.text + text)
+            else:
+                found.append(DocSegment(start, text, cell))
+            joined = True
+    return tuple(found)
+
+
 def _doc_body(
     body: dict,
 ) -> tuple[tuple[DocParagraph, ...], tuple[tuple[int, int], ...], tuple[DocTable, ...]]:
@@ -2273,6 +2359,43 @@ def _fake_apply_edits(paragraphs: list[dict], edits: list[DocEdit]) -> list[dict
     return result
 
 
+def _fake_segments(paragraphs: list[dict]) -> tuple[DocSegment, ...]:
+    """The fake Doc's text as ``DocRead.segments`` lists it."""
+    bounds, _, _, _ = _fake_doc_index(paragraphs)
+    found: list[DocSegment] = []
+    joined = False
+    for p, (start, _) in zip(paragraphs, bounds):
+        if p.get("kind") == "table":
+            joined = False
+            for row, cells in zip(
+                p.get("rows", []), _fake_table_cells(p, start) if "rows" in p else []
+            ):
+                found += [DocSegment(at, text + "\n", True) for text, (at, _) in zip(row, cells)]
+            continue
+        text = (OBJECT_MARK if p.get("rule") else "") + p["text"]
+        if joined:
+            found[-1] = found[-1]._replace(text=found[-1].text + text)
+        else:
+            found.append(DocSegment(start, text))
+        joined = True
+    return tuple(found)
+
+
+def _fake_from_inline(edits: list[DocEdit], insertions: list[DocSuggestedText]) -> list[DocEdit]:
+    """Edits in the inline view's indexes, the only ones Google takes, in the indexes of the
+    Doc without its pending suggestions, which the fake keeps its text in."""
+    moved: list[DocEdit] = []
+    for edit in edits:
+        old_start, old_end = edit.old_range
+        at = edit.insert_index if old_start == old_end else old_start
+        back = 0
+        for run in sorted(insertions, key=lambda run: run.start_index):
+            if run.start_index + back + utf16_len(run.text) <= at:
+                back += utf16_len(run.text)
+        moved.append(edit.moved(-back))
+    return moved
+
+
 def _fake_text_runs(paragraphs: list[dict], start: int, end: int) -> list[tuple[int, str]]:
     """The text of ``[start, end)`` as the runs Google would split it into: one per paragraph
     (its newline included) or table cell the range touches, each as ``(index, text)``."""
@@ -2442,7 +2565,7 @@ def _fake_delete(paragraphs: list[dict], delete_start: int, delete_end: int) -> 
             para_attrs = new_attrs[cu]
             have_attrs = True
         buf.extend(pair)
-        if pair.decode("utf-16-le") == "\n":
+        if pair == "\n".encode("utf-16-le"):
             result.append({**para_attrs, "text": bytes(buf).decode("utf-16-le")})
             buf = bytearray()
             have_attrs = False
@@ -2695,6 +2818,8 @@ class FakeGoogleAccounts:
         self.drive_refused: set[str] = set()
         # Docs the account may only view: a read for a write is refused as Google's is.
         self.viewer_only: set[str] = set()
+        # How many tabs a Doc has, when more than one: file ID -> count.
+        self.doc_tabs: dict[str, int] = {}
         # The comments each file carries, as Google returns them (id, content, author).
         # ``comment_calls`` and ``comment_list_calls`` record the (email, file ID) of every
         # create and list, so a test can see whose account wrote and that a lookup ran.
@@ -3341,7 +3466,9 @@ class FakeGoogleAccounts:
         body = [s.text for s in self.drive_content.get(file_id, [])]
         return "\n".join(body + self.drive_segments.get(file_id, []))
 
-    async def read_doc(self, email: str, file_id: str, *, suggestions: bool = False) -> DocRead:
+    async def read_doc(
+        self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
         self.doc_read_calls.append((email, file_id))
         self.doc_read_inline.append(suggestions)
         if self._doc_read_hangs:
@@ -3409,6 +3536,8 @@ class FakeGoogleAccounts:
             tuple(tables),
             tuple(t for sg in suggestions_pending for t in sg["insertions"]),
             tuple(t for sg in suggestions_pending for t in sg["deletions"]),
+            _fake_segments(paragraphs),
+            tabs=self.doc_tabs.get(file_id, 1) if count_tabs else 1,
         )
 
     async def replace_doc_section(
@@ -3463,14 +3592,16 @@ class FakeGoogleAccounts:
                 "The document changed since this write was drafted.",
                 status=400,
             )
+        edits = _fake_from_inline(
+            edits, [t for sg in doc.get("suggestions", []) for t in sg["insertions"]]
+        )
         # The batch must be one Google would accept, so the edits run on a copy exactly as a
         # replace runs them; the Doc's own paragraphs are never changed (the owner accepts or
         # rejects), and a refused request leaves the Doc as it was.
         _fake_apply_edits(doc["paragraphs"], edits)
         suggestion_id = f"suggest.{uuid.uuid4().hex[:12]}"
         # What the inline view shows of this suggestion: the text it inserts at its index and
-        # the text it deletes, each at the index it has in the Doc without suggestions. The
-        # edits' deletions are in the shifted indexes of the request, so they shift back.
+        # the text it deletes, each at the index it has in the Doc without suggestions.
         doc.setdefault("suggestions", []).append(
             {
                 "id": suggestion_id,
@@ -3484,11 +3615,7 @@ class FakeGoogleAccounts:
                     DocSuggestedText((suggestion_id,), text, at)
                     for edit in reversed(edits)
                     if edit.delete_end > edit.delete_start
-                    for at, text in _fake_text_runs(
-                        doc["paragraphs"],
-                        edit.delete_start - utf16_len(edit.insert_text),
-                        edit.delete_end - utf16_len(edit.insert_text),
-                    )
+                    for at, text in _fake_text_runs(doc["paragraphs"], *edit.old_range)
                 ],
             }
         )

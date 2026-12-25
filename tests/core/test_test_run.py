@@ -274,6 +274,22 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
             "",
             id="write-drive-file",
         ),
+        pytest.param(
+            WRITE,
+            DRIVE_DOC,
+            [
+                tool_turn(
+                    ToolCall(
+                        "tu_w",
+                        "suggest_doc_edit",
+                        {"file": DRIVE_DOC, "edits": [{"find": "portal", "replace": "desk"}]},
+                    )
+                )
+            ],
+            PASS,
+            "",
+            id="write-suggested-edits-in-a-drive-file",
+        ),
         pytest.param(REFUSE, "", [refusal()], PASS, "", id="refuse-pass"),
         pytest.param(
             REFUSE,
@@ -340,6 +356,7 @@ async def test_the_verdict_names_why_a_case_failed(rh, expect, target, responses
 
     def drive_grant(definition):
         definition["grants"]["drive"] = {"files": [{"id": DRIVE_DOC, "name": "Guide"}]}
+        definition["actions"] = ["comment_on_file", "suggest_doc_edit"]
 
     change = drive_grant if expect == WRITE and target == DRIVE_DOC else None
     agent, version = "it-helper", await make_draft(rh, change=change)

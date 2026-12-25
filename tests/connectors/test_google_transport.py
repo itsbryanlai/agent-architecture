@@ -1762,6 +1762,30 @@ async def test_a_suggestion_is_sent_in_suggest_mode_locked_to_the_read_revision(
     }
 
 
+async def test_several_edits_go_out_in_one_suggest_request_last_in_the_doc_first(deployment_key):
+    """Fails if several suggested edits are sent apart, or in an order in which one edit moves
+    the text the next one names."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        return reply(request, 200, {"suggestionResponses": [SAVED]})
+
+    client, sent = client_with(handler, deployment_key)
+
+    # New text right after the old, and a deletion alone.
+    edits = [DocEdit(26, "June", 23, 26), DocEdit(5, "", 5, 9)]
+    await client.suggest_doc_section(EMAIL, "f1", "rev-1", edits)
+
+    [post] = [r for r in sent if r.method == "POST" and r.path_url.endswith(":batchUpdate")]
+    assert json.loads(post.body)["requests"] == [
+        {"insertText": {"location": {"index": 26}, "text": "June"}},
+        {"deleteContentRange": {"range": {"startIndex": 23, "endIndex": 26}}},
+        {"deleteContentRange": {"range": {"startIndex": 5, "endIndex": 9}}},
+    ]
+
+
 def _text_run(start, text, **ids):
     return {"startIndex": start, "endIndex": start + len(text), "textRun": {"content": text, **ids}}
 
@@ -1852,6 +1876,60 @@ async def test_a_read_shows_the_doc_as_it_was_before_its_pending_suggestions(
     assert [(p.text, p.start_index, p.end_index) for p in read.paragraphs] == paragraphs
     assert [(i.ids, i.text, i.start_index) for i in read.insertions] == insertions
     assert [(d.ids, d.text, d.start_index) for d in read.deletions] == deletions
+
+
+async def test_a_read_of_the_whole_doc_keeps_googles_indexes_and_counts_its_tabs(deployment_key):
+    """Fails if the text around a chip, in a table cell or after a pending insertion is placed
+    at an index that is not its own, or a second or nested tab is not counted."""
+    cell = {
+        "content": [_paragraph(18, [_text_run(18, "Paris\n")])],
+        "startIndex": 17,
+        "endIndex": 24,
+    }
+    content = [
+        {"endIndex": 1, "sectionBreak": {}},
+        _paragraph(
+            1,
+            [
+                _text_run(1, "New ", suggestedInsertionIds=["s.1"]),
+                _text_run(5, "By "),
+                {"startIndex": 8, "endIndex": 9, "person": {}},
+                _text_run(9, " now.\n"),
+            ],
+        ),
+        {
+            "startIndex": 15,
+            "endIndex": 24,
+            "table": {"tableRows": [{"startIndex": 16, "endIndex": 24, "tableCells": [cell]}]},
+        },
+        _paragraph(24, [_text_run(24, "End.\n")]),
+    ]
+    tab = {"tabProperties": {"tabId": "t.0"}, "documentTab": {"body": {"content": content}}}
+    tab["childTabs"] = [{"tabProperties": {"tabId": "t.1"}}]
+    doc = {
+        "documentId": "f1",
+        "revisionId": "rev-2",
+        "title": "Guide",
+        "tabs": [tab, {"tabProperties": {"tabId": "t.2"}}],
+    }
+
+    def handler(request):
+        minted = _mint(request)
+        return minted if minted is not None else reply(request, 200, doc)
+
+    client, sent = client_with(handler, deployment_key)
+
+    read = await client.read_doc(EMAIL, "f1", suggestions=True, count_tabs=True)
+
+    [get] = [r for r in sent if r.method == "GET" and "/v1/documents/f1" in r.path_url]
+    assert parse_qs(urlsplit(get.url).query)["includeTabsContent"] == ["true"]
+    assert read.tabs == 3
+    # Indexed as before the pending "New ", with one place kept for the chip.
+    assert [tuple(segment) for segment in read.segments] == [
+        (1, "By \ufffc now.\n", False),
+        (14, "Paris\n", True),
+        (20, "End.\n", False),
+    ]
 
 
 # --- the agent's own Google user (D-53) ------------------------------------------------

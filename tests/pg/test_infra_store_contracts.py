@@ -233,6 +233,22 @@ async def test_reindexing_a_page_replaces_its_chunks_and_details(
     }
 
 
+async def test_a_title_finds_only_pages_in_the_granted_scopes_of_its_tenant(
+    knowledge, tenant: str, other_tenant: str
+):
+    """Fails if a title finds a page outside the given scopes or of another tenant, or misses
+    one whose letters differ only in case."""
+    chunks = await seeded_fruit(knowledge, tenant, other_tenant)
+    await knowledge.replace_page(tenant, "s2", "p9", "Fruit", "https://n/p9", "h9", chunks[:1])
+    await knowledge.replace_page(
+        other_tenant, "s1", "p8", "Fruit", "https://n/p8", "h8", chunks[:1]
+    )
+
+    assert await knowledge.pages_titled(tenant, ["s1"], "fruit") == ["p1"]
+    assert sorted(await knowledge.pages_titled(tenant, ["s1", "s2"], "Fruit")) == ["p1", "p9"]
+    assert await knowledge.pages_titled(tenant, [], "Fruit") == []
+
+
 async def test_deleting_pages_and_scopes_leaves_the_other_tenants_alone(
     knowledge, tenant: str, other_tenant: str
 ):

@@ -156,6 +156,10 @@ class KnowledgeStore(Protocol):
         """Page ID to (title, url), for pages within those scopes only."""
         ...
 
+    async def pages_titled(self, tenant_id: str, scopes: list[str], title: str) -> list[str]:
+        """The IDs of the pages within those scopes that have this title, in any letter case."""
+        ...
+
     async def record_scope_gone(self, tenant_id: str, scope: str, run: str) -> ScopeHealth:
         """Count one more run that found the scope's root page gone. ``run`` names the run
         (its start time): recording the same run twice counts once."""
@@ -379,6 +383,19 @@ class PostgresKnowledgeStore:
             )
             return {page_id: (title, url) for page_id, title, url in await cur.fetchall()}
 
+    async def pages_titled(self, tenant_id: str, scopes: list[str], title: str) -> list[str]:
+        if not scopes:
+            return []
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT DISTINCT page_id FROM knowledge_pages
+                WHERE tenant_id = %s AND scope = ANY(%s) AND lower(title) = lower(%s)
+                """,
+                (tenant_id, list(scopes), title),
+            )
+            return [page_id for (page_id,) in await cur.fetchall()]
+
     async def record_scope_gone(self, tenant_id: str, scope: str, run: str) -> ScopeHealth:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
@@ -554,6 +571,15 @@ class InMemoryKnowledgeStore:
             if tenant == tenant_id and scope in scopes and page_id in page_ids:
                 found.setdefault(page_id, (title, url))
         return found
+
+    async def pages_titled(self, tenant_id: str, scopes: list[str], title: str) -> list[str]:
+        return sorted(
+            {
+                page_id
+                for (tenant, scope, page_id), (named, _, _) in self.pages.items()
+                if tenant == tenant_id and scope in scopes and named.lower() == title.lower()
+            }
+        )
 
     async def record_scope_gone(self, tenant_id: str, scope: str, run: str) -> ScopeHealth:
         key = (tenant_id, scope)

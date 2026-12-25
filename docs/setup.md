@@ -120,7 +120,7 @@ Skip this if you build the agent yourself: an admin can also create agents.
 
 3. Click **Create draft**, then open version 1.
 
-**Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions.
+**Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions; suggesting edits in a Doc needs neither, only that the agent can read the Doc.
 
 **Give it Notion content.** Click **Choose from Notion**, sign in, tick the pages and lists, and click **Add to this agent**. They are in the draft at once.
 

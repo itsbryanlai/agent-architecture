@@ -757,6 +757,33 @@ refused with nothing written. The replacement lands as the workspace's Drive
 account. There is no follow-up watch on a replace. The Drive connector switch and
 the writes switch stop it while off.
 
+**Drive writes (suggest edits anywhere in a Doc, D-62).** An agent whose creator chose
+"Suggest edits in a Google Doc" is offered `suggest_doc_edit` for every Google Doc it can
+read: a granted file, a Doc under a granted folder or shared drive, and the Doc of a granted
+section; never a template. It is a new action, so no published agent has it until its
+creator ticks it and an approver publishes the version, which shows as widening access. The
+older `suggest_edit` below keeps its one-section meaning and is listed only for a version
+that already has it. The requester always approves; there is no setting to turn that off.
+Share the Doc **as Commenter**; a Doc the account can only view is answered with the role to
+ask for, before any card.
+
+The model names the Doc (link, ID or exact title) and gives 1 to 10 edits, each the exact
+text to find and the text to have in its place: at most 2,000 characters each and 5,000
+together. It is offered `read_doc` with it, which returns the live text around some words, at
+most 8,000 characters at a time. Only the words that change are suggested, in paragraphs,
+lists and table cells, with the formatting around them; headers, footers and footnotes are
+out of reach. An edit is refused in plain words, before any card, when its text is not in the
+Doc or is there more than once, holds an image, chip, equation or footnote mark, runs over
+the edge of a table cell, meets another edit or a pending suggestion, or changes nothing. A
+suggestion pending elsewhere in the Doc does not matter. A Doc with several tabs is refused.
+
+The card links the Doc and shows each change before and after with a few words around it;
+Edit offers each new text. The write is one `batchUpdate` with `writeMode: SUGGEST`, locked to
+the revision the card was drawn from, and the agent's access is checked again just before it.
+If anything in the Doc changed after the card, nothing is written and the thread says so.
+After a lost response the platform looks for these very edits, pending or already accepted,
+and never suggests them twice.
+
 **Drive writes (suggest an edit, D-54).** An agent whose creator chose the action
 "Suggest an edit to a section of a Doc" and that holds a granted section is offered
 `suggest_edit`: the same section grant, the same draft, the same approval card and Edit
@@ -1991,7 +2018,7 @@ app role).
 
 Every write asks the requester to approve before it runs, unless an admin turned
 approval off for that low-risk action (D-43). The manifest's `low_risk` flag marks
-which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit`;
+which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit`, which always asks);
 loading refuses the flag on any create, append or replace. The policy is one row per tenant and
 action in `approval_policies` (migration 040): `requester_approval` (the default,
 also for an action with no row) or `none`. An admin changes it in the **Approvals**

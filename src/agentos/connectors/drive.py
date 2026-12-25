@@ -45,20 +45,25 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date
+from itertools import pairwise
 
 from agentos.config import DRIVE_ID, DriveGrant, Grants
 from agentos.connectors import drive_errors
 from agentos.connectors.base import MAX_WALK_DEPTH, ConnectorError, GrantDenied, UnknownItem
 from agentos.connectors.google_iam import (
     ISO_DATE,
+    MIME_DOC,
     MIME_FOLDER,
+    OBJECT_MARK,
     DocEdit,
     DocParagraph,
     DocRead,
+    DocSegment,
     DocTable,
     DriveComment,
     DriveFile,
@@ -74,7 +79,13 @@ from agentos.connectors.google_iam import (
 )
 from agentos.connectors.manifest import MANIFEST_DIR, Manifest, ToolSpec, load_manifest
 from agentos.connectors.notion import carries_comment_ref, comment_ref
-from agentos.models import SIGNATURE_NAME_MAX, NotionItem
+from agentos.models import (
+    DOC_EDIT_TEXT_MAX,
+    DOC_EDITS_MAX,
+    DOC_EDITS_TOTAL_MAX,
+    SIGNATURE_NAME_MAX,
+    NotionItem,
+)
 
 # A Drive file ID in a link: /file/d/<id>, /document/d/<id>, /spreadsheets/d/<id>,
 # /presentation/d/<id>, or an open?id=<id> query. IDs are letters, digits, - and _.
@@ -187,6 +198,64 @@ SECTION_CONTROL_CHAR_TEXT = (
     "The new text has a character Google Docs removes (a control or private-use character); "
     "write it without that character."
 )
+# The refusals of suggested edits anywhere in a Doc (D-62), worded for the model. They name an
+# edit by its number and never quote the Doc or the draft: a refusal can reach workflow history.
+NOT_A_DOC_TEXT = "That file isn't a Google Doc, so I can't suggest edits in it."
+SEVERAL_TABS_TEXT = (
+    "This Doc has {count} tabs, and I can only read and edit a Doc with one tab. "
+    "Ask its owner to move the text to a Doc of its own, or to make the change."
+)
+EDITS_COUNT_TEXT = f"Give 1 to {DOC_EDITS_MAX} edits, each with 'find' and 'replace' text."
+EDIT_NO_FIND_TEXT = "Edit {n} needs the text to change in 'find'."
+EDIT_TOO_LONG_TEXT = (
+    f"Edit {{n}} is too long: 'find' and 'replace' take up to {DOC_EDIT_TEXT_MAX} characters each. "
+    "Change only the words that need it."
+)
+EDITS_TOO_LONG_TEXT = (
+    f"The edits are over {DOC_EDITS_TOTAL_MAX} characters together. Change only the words that "
+    "need it, or make them in several calls."
+)
+EDIT_NO_CHANGE_TEXT = "Edit {n} changes nothing: 'find' and 'replace' are the same."
+EDIT_STRIPPED_TEXT = (
+    "Edit {n} puts in a character Google Docs removes or uses for an image. Leave it out."
+)
+EDIT_NOT_FOUND_TEXT = (
+    "Edit {n}: the Doc doesn't have the text in 'find'. Call read_doc and copy it exactly."
+)
+EDIT_REPEATED_TEXT = (
+    "Edit {n}: the text in 'find' is in the Doc {count} times. Add more of the words around it, "
+    "so it occurs once."
+)
+EDIT_OBJECT_TEXT = (
+    "Edit {n}: the text in 'find' has an image, chip, equation or footnote mark in it. "
+    "Edit the text before and after it separately."
+)
+EDIT_CELLS_TEXT = (
+    "Edit {n}: the text in 'find' runs over the edge of a table cell, a table or a section "
+    "break. Make one edit for each part."
+)
+EDITS_OVERLAP_TEXT = (
+    "Edits {a} and {b} change the same text or text right beside it. Join them into one edit."
+)
+EDIT_LAST_BREAK_TEXT = (
+    "Edit {n} takes away a line break Google Docs keeps, at the end of the Doc, of a table cell "
+    "or before a table. End 'replace' with the line break too."
+)
+EDIT_PENDING_TEXT = (
+    "Edit {n}: that text already has a suggestion waiting for the Doc's owner. "
+    "Ask them to accept or reject it first."
+)
+# How much of the text around a change is kept with the draft: enough to show where it is and
+# to recognise the approved text once the owner accepted it.
+EDIT_CONTEXT = 60
+# How much of that the card shows on each side of a change.
+CARD_CONTEXT = 40
+# The most text one read_doc call returns.
+READ_DOC_MAX = 8000
+# The grants whose Doc an agent may suggest edits in: every one that reads, never a template,
+# and not a Sheet.
+_DOC_GRANT_KINDS = frozenset({"folder", "file", "shared_drive", "section"})
+
 # Characters Google Docs strips from inserted text: U+0000-U+0008 and U+000C-U+001F (newline
 # U+000A and tab U+0009 are kept), and the private-use area U+E000-U+F8FF.
 _STRIPPED_CHAR = re.compile("[\x00-\x08\x0c-\x1f\ue000-\uf8ff]")
@@ -715,20 +784,14 @@ def section_edits(doc: DocRead, layout: SectionLayout, text: str, heading: str) 
 
 def original_text(doc: DocRead, start: int, end: int) -> str:
     """The Doc's text over the UTF-16 range ``[start, end)``, as it was before any pending
-    suggestion: the paragraphs' and table cells' text the range touches, in order (D-54)."""
+    suggestion, table cells included, in order (D-54)."""
     pieces: list[tuple[int, str]] = []
-    for p in doc.paragraphs:
-        lo, hi = max(start, p.start_index), min(end, p.end_index)
+    for segment in doc.segments:
+        lo = max(start, segment.start_index)
+        hi = min(end, segment.start_index + utf16_len(segment.text))
         if lo < hi:
-            pieces.append((lo, u16_slice(p.text, lo - p.start_index, hi - p.start_index)))
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row:
-                lo, hi = max(start, cell.start_index), min(end, cell.end_index)
-                if cell.plain and lo < hi:
-                    pieces.append(
-                        (lo, u16_slice(cell.text, lo - cell.start_index, hi - cell.start_index))
-                    )
+            text = u16_slice(segment.text, lo - segment.start_index, hi - segment.start_index)
+            pieces.append((lo, text.replace(OBJECT_MARK, "")))
     return "".join(text for _, text in sorted(pieces))
 
 
@@ -748,10 +811,10 @@ def section_pending(doc: DocRead, layout: SectionLayout) -> bool:
 def match_pending_edits(doc: DocRead, edits: list[DocEdit]) -> tuple[str, ...] | None:
     """The IDs of the pending suggestions that are these edits, or None when any part of the
     write is not pending (D-54). Matched against what the write sent: each insertion by its text
-    at its planned index, each deletion by the Doc's text over its planned range, which the
-    pending deletions must cover exactly. A delete's range is in the request's shifted indices,
-    so it shifts back by the text its edit inserts. Text a run carries once counts once however
-    many suggestion IDs it has; the view has no author, so this is the whole proof."""
+    at its planned index, each deletion by the Doc's text over its planned range
+    (``DocEdit.old_range``), which the pending deletions must cover exactly. Text a run carries
+    once counts once however many suggestion IDs it has; the view has no author, so this is the
+    whole proof."""
     inserted: dict[int, tuple[str, list[str]]] = {}
     for run in doc.insertions:
         text, ids = inserted.get(run.start_index, ("", []))
@@ -767,8 +830,7 @@ def match_pending_edits(doc: DocRead, edits: list[DocEdit]) -> tuple[str, ...] |
             found += [i for i in hit[1] if i not in found]
         if edit.delete_end > edit.delete_start:
             planned += 1
-            shift = utf16_len(edit.insert_text)
-            start, end = edit.delete_start - shift, edit.delete_end - shift
+            start, end = edit.old_range
             runs = sorted(
                 (
                     run
@@ -781,6 +843,310 @@ def match_pending_edits(doc: DocRead, edits: list[DocEdit]) -> tuple[str, ...] |
                 return None
             found += [i for run in runs for i in run.ids if i not in found]
     return tuple(found) if planned else None
+
+
+# --- suggested edits anywhere in a Doc (D-62) ----------------------------------------------
+
+
+def _clings(c: str) -> bool:
+    """Whether a character belongs to the one before it: a combining mark, a joiner, a skin
+    tone, a tag, a Hangul vowel or final."""
+    return (
+        unicodedata.category(c).startswith("M")
+        or c == "\u200d"
+        or "\U0001f3fb" <= c <= "\U0001f3ff"
+        or "\U000e0020" <= c <= "\U000e007f"
+        or "\u1160" <= c <= "\u11ff"
+    )
+
+
+def _in_word(c: str) -> bool:
+    """A letter or digit of a script that puts spaces between words."""
+    return (c.isalnum() or c == "_") and unicodedata.east_asian_width(c) not in ("W", "F")
+
+
+def _can_cut(text: str, i: int) -> bool:
+    """Whether ``text`` may be split before position ``i``: not inside a word, a number
+    ("1.5", "don't") or a character made of several code points."""
+    if i <= 0 or i >= len(text):
+        return True
+    j, b = i - 1, text[i]
+    if _clings(b) or text[j] == "\u200d":
+        return False
+    flags = ("\U0001f1e6", "\U0001f1ff")
+    if flags[0] <= text[j] <= flags[1] and flags[0] <= b <= flags[1]:
+        return False
+    while j > 0 and _clings(text[j]):
+        j -= 1
+    a = text[j]
+    if _in_word(b):
+        return not (_in_word(a) or (a in "'’.," and j > 0 and _in_word(text[j - 1])))
+    return not (b in "'’.," and _in_word(a) and i + 1 < len(text) and _in_word(text[i + 1]))
+
+
+def _shared_ends(edit: dict) -> tuple[str, str, int, int]:
+    """The text around and in an edit before and after it, and how many characters at the
+    start and at the end stay as they are, counted in whole words."""
+    lead, trail = edit.get("lead", ""), edit.get("trail", "")
+    old, new = lead + edit["find"] + trail, lead + edit["replace"] + trail
+    most = min(len(old), len(new)) - len(trail)
+    p = 0
+    while p < most and old[p] == new[p]:
+        p += 1
+    while not (_can_cut(old, p) and _can_cut(new, p)):
+        p -= 1
+    most = min(len(old), len(new)) - p
+    q = 0
+    while q < most and old[-1 - q] == new[-1 - q]:
+        q += 1
+    while not (_can_cut(old, len(old) - q) and _can_cut(new, len(new) - q)):
+        q -= 1
+    return old, new, p, q
+
+
+def _breaks_last_line(edit: dict) -> bool:
+    """Whether the edit removes the final line break of its stretch of text, which Google
+    keeps. Deleting whole last lines is fine: the break before them goes instead."""
+    return (
+        "trail" in edit
+        and not edit["trail"]
+        and edit["find"].endswith("\n")
+        and not edit["replace"].endswith("\n")
+        and not (not edit["replace"] and edit["lead"].endswith("\n"))
+    )
+
+
+def doc_edit_preview(edit: dict) -> tuple[str, str]:
+    """A change as the card shows it: before and after, each with a few of the words around
+    it on the same line."""
+    old, new, p, q = _shared_ends(edit)
+    head, tail = old[:p].rpartition("\n")[2], old[len(old) - q :].partition("\n")[0]
+    if len(head) > CARD_CONTEXT:
+        head = head[-CARD_CONTEXT:]
+        head = "…" + (head.partition(" ")[2] or head)
+    if len(tail) > CARD_CONTEXT:
+        tail = tail[:CARD_CONTEXT]
+        tail = (tail.rpartition(" ")[0] or tail) + "…"
+    return head + old[p : len(old) - q] + tail, head + new[p : len(new) - q] + tail
+
+
+def doc_edits_error(edits: object) -> str | None:
+    """Why these edits cannot be a draft, or None: everything that can be told without the
+    Doc. The model's draft and a saved Edit form are both checked by it."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= DOC_EDITS_MAX:
+        return EDITS_COUNT_TEXT
+    total = 0
+    for n, edit in enumerate(edits, 1):
+        find = edit.get("find") if isinstance(edit, dict) else None
+        replace = edit.get("replace") if isinstance(edit, dict) else None
+        if not isinstance(find, str) or not isinstance(replace, str):
+            return EDITS_COUNT_TEXT
+        if not find.strip():
+            return EDIT_NO_FIND_TEXT.format(n=n)
+        if max(len(find), len(replace)) > DOC_EDIT_TEXT_MAX:
+            return EDIT_TOO_LONG_TEXT.format(n=n)
+        if find == replace:
+            return EDIT_NO_CHANGE_TEXT.format(n=n)
+        if OBJECT_MARK in find:
+            return EDIT_OBJECT_TEXT.format(n=n)
+        if _STRIPPED_CHAR.search(replace) or OBJECT_MARK in replace:
+            return EDIT_STRIPPED_TEXT.format(n=n)
+        if _breaks_last_line(edit):
+            return EDIT_LAST_BREAK_TEXT.format(n=n)
+        total += len(find) + len(replace)
+    return EDITS_TOO_LONG_TEXT if total > DOC_EDITS_TOTAL_MAX else None
+
+
+def _places(text: str, wanted: str) -> list[int]:
+    """Every position of ``wanted`` in ``text``, overlapping ones too."""
+    return [m.start() for m in re.finditer(f"(?={re.escape(wanted)})", text)]
+
+
+@dataclass(frozen=True)
+class PlannedEdit:
+    """One edit found in the Doc: its number, the draft's edit with the text around it, the
+    indexes the found text and the change cover together, those of the change alone, and the
+    change to send."""
+
+    n: int
+    edit: dict
+    start: int
+    end: int
+    changed: tuple[int, int]
+    change: DocEdit
+
+
+def _find_edit(doc: DocRead, n: int, find: str) -> tuple[DocSegment, int]:
+    """Where the edit's text is: the one stretch of the Doc and the position in it."""
+    found = [(segment, at) for segment in doc.segments for at in _places(segment.text, find)]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise ConnectorError(EDIT_REPEATED_TEXT.format(n=n, count=len(found)))
+    if any(find in segment.text.replace(OBJECT_MARK, "") for segment in doc.segments):
+        raise ConnectorError(EDIT_OBJECT_TEXT.format(n=n))
+    if find in "".join(segment.text for segment in doc.segments):
+        raise ConnectorError(EDIT_CELLS_TEXT.format(n=n))
+    raise ConnectorError(EDIT_NOT_FOUND_TEXT.format(n=n))
+
+
+def _plan_edit(doc: DocRead, n: int, draft: dict) -> PlannedEdit:
+    find = draft["find"]
+    segment, at = _find_edit(doc, n, find)
+    text, after = segment.text, at + len(find)
+    edit = {
+        "find": find,
+        "replace": draft["replace"],
+        "lead": text[max(0, at - EDIT_CONTEXT) : at],
+        "trail": text[after : after + EDIT_CONTEXT],
+    }
+    if _breaks_last_line(edit):
+        raise ConnectorError(EDIT_LAST_BREAK_TEXT.format(n=n))
+    old, new, p, q = _shared_ends(edit)
+    first = at - len(edit["lead"]) + p
+    last = first + len(old) - q - p
+    put = new[p : len(new) - q]
+    if last == len(text) and (first == last or text[last - 1] == "\n"):
+        # Google takes nothing after the final line break of a stretch and keeps the break
+        # itself: the same result is the line break before the change moving instead.
+        first, last = first - 1, last - 1
+        put = "\n" + put[:-1] if put else put
+
+    def index(position: int) -> int:
+        return segment.start_index + utf16_len(text[:position])
+
+    start, end = index(first), index(last)
+    if put and first < last and text[last - 1] != "\n":
+        # The new text goes in right after the old, so it takes the old text's formatting.
+        change = DocEdit(end, put, start, end)
+    else:
+        shift = utf16_len(put)
+        change = DocEdit(start, put, start + shift, end + shift)
+    return PlannedEdit(n, edit, min(start, index(at)), max(end, index(after)), (start, end), change)
+
+
+def plan_doc_edits(doc: DocRead, edits: list[dict]) -> list[PlannedEdit]:
+    """The edits found in the Doc and reduced to the words that change, first in the Doc
+    first. Refuses in plain words an edit whose text is missing, repeated, holds something
+    that is not text or crosses a cell's edge, and two edits that meet."""
+    planned = sorted(
+        (_plan_edit(doc, n, edit) for n, edit in enumerate(edits, 1)),
+        key=lambda one: (one.start, one.end),
+    )
+    for one, two in pairwise(planned):
+        # Text found side by side is fine; changes that meet could not be told apart after.
+        if two.start < one.end or two.changed[0] <= one.changed[1]:
+            a, b = sorted((one.n, two.n))
+            raise ConnectorError(EDITS_OVERLAP_TEXT.format(a=a, b=b))
+    return planned
+
+
+def pending_edit_error(doc: DocRead, planned: list[PlannedEdit]) -> str | None:
+    """The refusal when a pending suggestion inserts or deletes text in, or right beside, the
+    text an edit names. One anywhere else in the Doc does not matter. A suggestion that only
+    changes style is not seen."""
+    for one in planned:
+        inside = any(one.start <= run.start_index <= one.end for run in doc.insertions) or any(
+            run.start_index <= one.end and run.start_index + utf16_len(run.text) >= one.start
+            for run in doc.deletions
+        )
+        if inside:
+            return EDIT_PENDING_TEXT.format(n=one.n)
+    return None
+
+
+def inline_edits(doc: DocRead, planned: list[PlannedEdit]) -> list[DocEdit]:
+    """The changes to send, last in the Doc first. A ``DocRead`` is indexed as the Doc was
+    before any pending suggestion; Google takes the indexes of the inline view, where the text
+    pending suggestions insert counts, so each change moves on by what was inserted before it."""
+    return [
+        one.change.moved(
+            sum(utf16_len(run.text) for run in doc.insertions if run.start_index < one.start)
+        )
+        for one in reversed(planned)
+    ]
+
+
+def _reads_as_approved(doc: DocRead, edit: dict) -> bool:
+    """Whether the Doc's own text already is what the edit makes of it: the approved text with
+    the words around it occurs once, and the old text nowhere outside it."""
+    # The marks tie a short context to the start and end of its stretch of text.
+    lead = ("\x02" if len(edit["lead"]) < EDIT_CONTEXT else "") + edit["lead"]
+    trail = edit["trail"] + ("\x03" if len(edit["trail"]) < EDIT_CONTEXT else "")
+    before, after = lead + edit["find"] + trail, lead + edit["replace"] + trail
+    texts = [f"\x02{segment.text}\x03" for segment in doc.segments]
+    return sum(len(_places(text, after)) for text in texts) == 1 and sum(
+        len(_places(text, before)) for text in texts
+    ) == len(_places(after, before))
+
+
+def settled_doc_edits(doc: DocRead, edits: list[dict]) -> str | None:
+    """The IDs (joined by a comma) of the pending suggestions that are exactly these edits, or
+    None when any edit is neither pending nor already in the Doc's text. Empty
+    (``ALREADY_ACCEPTED_REF``) when the owner accepted them all. The view has no author, so
+    the text is the proof, as it is for a section (D-54)."""
+    ids: list[str] = []
+    for edit in edits:
+        try:
+            [planned] = plan_doc_edits(doc, [edit])
+            found = match_pending_edits(doc, [planned.change])
+        except ConnectorError:
+            found = None
+        if found:
+            ids += [i for i in found if i not in ids]
+        elif not _reads_as_approved(doc, edit):
+            return None
+    return ",".join(ids)
+
+
+def doc_window(doc: DocRead, near: str = "") -> tuple[str, list[str]]:
+    """The Doc's text around some words, or from the start, at most ``READ_DOC_MAX``
+    characters, and what the model should know about it. Table cells stand in ``<cell>`` tags;
+    the rest is the Doc's text exactly."""
+    text = "".join(
+        f"<cell>{segment.text.removesuffix(chr(10))}</cell>\n" if segment.cell else segment.text
+        for segment in doc.segments
+    )
+    notes: list[str] = []
+    at = 0
+    if near := near.strip():
+        whole = [m.start() for m in re.finditer(re.escape(near), text, re.IGNORECASE)]
+        if whole:
+            at = whole[0]
+            if len(whole) > 1:
+                notes.append(
+                    f"The words in 'near' are in the Doc {len(whole)} times; this is the first."
+                )
+        else:
+            words = {w.lower() for w in re.findall(r"\w+", near)}
+            best = 0
+            for line in re.finditer(r"[^\n]+", text):
+                score = len(words & {w.lower() for w in re.findall(r"\w+", line.group())})
+                if score > best:
+                    best, at = score, line.start()
+            if not best:
+                notes.append("The Doc has none of the words in 'near'; this is its start.")
+    start, end = 0, len(text)
+    if end > READ_DOC_MAX:
+        # A third of the room goes before the words, and the text is cut at a line where it can.
+        start = max(0, min(at - READ_DOC_MAX // 3, end - READ_DOC_MAX))
+        if start:
+            start = text.find("\n", start, at) + 1 or start
+        if start + READ_DOC_MAX < end:
+            end = start + READ_DOC_MAX
+            end = text.rfind("\n", max(at, start) + 1, end) + 1 or end
+        where = [w for w, more in (("before", start > 0), ("after", end < len(text))) if more]
+        notes.append(
+            f"The Doc has more text {' and '.join(where)} this. To read on, call read_doc again "
+            "with 'near' set to a line at that end, or to words of the part you need."
+        )
+    shown = text[start:end]
+    if OBJECT_MARK in shown:
+        notes.append(
+            f"{OBJECT_MARK} stands for an image, chip, equation, line or footnote mark: "
+            "'find' can't include it."
+        )
+    return shown, notes
 
 
 def sheet_marker(idem_key: str) -> str:
@@ -941,8 +1307,12 @@ class DriveReader:
     async def fill_doc(self, file_id: str, replacements: list[tuple[str, str]]) -> None:
         return await self._google.fill_doc(self._email, file_id, replacements)
 
-    async def read_doc(self, file_id: str, *, suggestions: bool = False) -> DocRead:
-        return await self._google.read_doc(self._email, file_id, suggestions=suggestions)
+    async def read_doc(
+        self, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
+    ) -> DocRead:
+        return await self._google.read_doc(
+            self._email, file_id, suggestions=suggestions, count_tabs=count_tabs
+        )
 
     async def replace_doc_section(
         self, file_id: str, required_revision_id: str, edits: list[DocEdit]
@@ -964,6 +1334,8 @@ def _held_kinds(grants: Iterable[DriveGrant]) -> set[str]:
     for grant in grants:
         kinds.add(grant.kind)
         kinds.add("drive_item")
+        if grant.kind in _DOC_GRANT_KINDS:
+            kinds.add("doc")
     return kinds
 
 
@@ -1207,25 +1579,106 @@ class DriveConnector:
         not found, not shared or trashed raises the same ``UnknownItem``, so the answer
         never reveals whether an ungranted file exists.
         """
+        file = await self._granted_file(item_ref)
+        return NotionItem(page_id=file.id, url=file.web_view_link, title=file.name, status=None)
+
+    async def _granted_file(self, item_ref: str) -> DriveFile:
         file_id = drive_file_id(item_ref)
         if file_id is None or self._reader is None:
             raise UnknownItem(_UNKNOWN_FILE)
         file = await self._live_file(file_id)
         if file.mime_type == MIME_FOLDER:
             raise UnknownItem(_UNKNOWN_FILE)
-        item = NotionItem(page_id=file.id, url=file.web_view_link, title=file.name, status=None)
         grant = self._grants.get(file_id)
         if grant is not None and grant.kind != "template":
-            return item
+            return file
         node = file
         for _ in range(MAX_WALK_DEPTH):
             if not node.parents:
                 raise UnknownItem(_UNKNOWN_FILE)
             parent = node.parents[0]
             if parent in self._grants:
-                return item
+                return file
             node = await self._live_file(parent)
         raise UnknownItem(_UNKNOWN_FILE)
+
+    async def doc_file(self, doc_ref: str) -> DriveFile:
+        """A Google Doc the agent may suggest edits in (D-62). The access is
+        ``resolve_item``'s, checked now: a directly granted file or a section's Doc, or one
+        under a granted folder or shared drive. A template is refused even there."""
+        file = await self._granted_file(doc_ref)
+        grant = self._grants.get(file.id)
+        if grant is not None and grant.kind == "template":
+            raise UnknownItem(_UNKNOWN_FILE)
+        if file.mime_type != MIME_DOC:
+            raise ConnectorError(NOT_A_DOC_TEXT)
+        return file
+
+    async def open_doc(self, doc_ref: str) -> tuple[DriveFile, DocRead]:
+        """``doc_file`` and its live text (D-62), read in the inline suggestions view, which
+        Google refuses to an account that can only view the Doc. A Doc of several tabs is
+        refused: the read holds the first tab's text alone, and the words could be meant for
+        another."""
+        file = await self.doc_file(doc_ref)
+        doc = await self._reader.read_doc(file.id, suggestions=True, count_tabs=True)
+        if doc.tabs > 1:
+            raise ConnectorError(SEVERAL_TABS_TEXT.format(count=doc.tabs))
+        return file, doc
+
+    async def draft_doc_edits(self, doc_ref: str, edits: list[dict]) -> dict:
+        """The draft's edits checked against the live Doc, for the card and the write (D-62):
+        each with the text around it, the Doc's title and link, and the revision read, which
+        locks the write. Refuses before any card what the write would refuse."""
+        file, doc = await self.open_doc(doc_ref)
+        planned = plan_doc_edits(doc, edits)
+        if error := pending_edit_error(doc, planned):
+            raise ConnectorError(error)
+        return {
+            "page_id": file.id,
+            "edits": [one.edit for one in sorted(planned, key=lambda one: one.n)],
+            "revision_id": doc.revision_id,
+            "item_title": file.name,
+            "item_url": file.web_view_link or f"https://drive.google.com/file/d/{file.id}",
+        }
+
+    async def find_suggested_doc_edits(self, doc_id: str, payload: dict) -> str | None:
+        """The look-before-write and reconcile lookup of suggested edits (D-62): see
+        ``settled_doc_edits``. The live access is checked first."""
+        _, doc = await self.open_doc(doc_id)
+        return settled_doc_edits(doc, payload["edits"])
+
+    async def suggest_doc_edits(self, doc_id: str, payload: dict, idem_key: str) -> str:
+        """Suggest the approved edits as tracked changes in one request, as the tenant's account
+        (D-62), and return the suggestion IDs. The access is checked again now. The revision
+        read for the card is the lock: a Doc that moved since refuses with nothing written,
+        even where every edit still fits, because the card showed another text. After a lost
+        response the Doc is read again, and these very edits pending, or already accepted,
+        mean the earlier attempt landed."""
+        _, doc = await self.open_doc(doc_id)
+        found = settled_doc_edits(doc, payload["edits"])
+        if found is not None:
+            return found
+        try:
+            planned = plan_doc_edits(doc, payload["edits"])
+            if error := pending_edit_error(doc, planned):
+                raise ConnectorError(error)
+        except ConnectorError as err:
+            if doc.revision_id != payload["revision_id"]:
+                raise ConnectorError(DOC_MOVED_TEXT) from err
+            raise
+        try:
+            return ",".join(
+                await self._reader.suggest_doc_section(
+                    doc_id, payload["revision_id"], inline_edits(doc, planned)
+                )
+            )
+        except GoogleError as err:
+            if err.code != "revision_mismatch":
+                raise
+            found = await self.find_suggested_doc_edits(doc_id, payload)
+            if found is not None:
+                return found
+            raise ConnectorError(DOC_MOVED_TEXT) from err
 
     async def assignee_user_id(self, item_id: str) -> str | None:
         return None
@@ -1533,9 +1986,17 @@ class DriveConnector:
                 return found_ref
             raise ConnectorError(DOC_MOVED_TEXT) from err
 
+    async def find_doc_write(self, tool: str, doc_id: str, payload: dict) -> str | None:
+        """What an earlier attempt of a Doc write left, by the tool that writes: the look
+        compares the Doc with the approved payload, not with a marker."""
+        if tool == "suggest_doc_edit":
+            return await self.find_suggested_doc_edits(doc_id, payload)
+        if tool == "suggest_edit":
+            return await self.find_suggested_section(doc_id, payload)
+        return await self.find_replaced_section(doc_id, payload)
+
     async def find_write(self, kind: str, target: str, idem_key: str) -> NotionItem | str | None:
-        # replace_section is not here: its look carries the approved payload (the heading and
-        # the new text), so it uses find_replaced_section directly, not this idem-key lookup.
+        # The Doc writes are not here: their look carries the approved payload (find_doc_write).
         if kind == "add_comment":
             return await self.find_comment(target, idem_key)
         if kind == "append_row":
@@ -1564,6 +2025,8 @@ class DriveConnector:
             return await self.replace_section(target, payload, idem_key)
         if kind == "suggest_edit":
             return await self.suggest_section(target, payload, idem_key)
+        if kind == "suggest_doc_edit":
+            return await self.suggest_doc_edits(target, payload, idem_key)
         raise ConnectorError(f"Unknown write kind '{kind}'.")
 
     def bulk_priority(self) -> AbstractContextManager[None]:

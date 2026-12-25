@@ -183,6 +183,14 @@ class Settings:
     # The pilot allowlist for the Slack OAuth install: the Slack team IDs that may
     # install. Empty (the default) refuses every install.
     install_allowed_teams: tuple[str, ...] = ()
+    # Teams that may never install or reinstall, on the allowlist or not.
+    install_blocked_teams: tuple[str, ...] = ()
+    # Open installs, as typed: the console alone reads them (``slack_install``), and refuses
+    # to start when they are wrong, so a bad value here stops no worker or gateway.
+    open_installs: str | None = None
+    open_install_cap_usd: str | None = None
+    open_installs_per_day: str | None = None
+    open_install_max_chunks: str | None = None
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -235,7 +243,7 @@ def _parse_flag(raw: str | None) -> bool:
 
 
 def _parse_install_teams(raw: str | None) -> tuple[str, ...]:
-    """Comma-separated Slack team IDs; unset or empty means no team may install."""
+    """Comma-separated Slack team IDs; unset or empty names no team."""
     return tuple(part.strip() for part in (raw or "").split(",") if part.strip())
 
 
@@ -315,6 +323,11 @@ def load_settings() -> Settings:
         google_oauth_client_id=env.get("GOOGLE_OAUTH_CLIENT_ID") or None,
         google_oauth_client_secret=env.get("GOOGLE_OAUTH_CLIENT_SECRET") or None,
         install_allowed_teams=_parse_install_teams(env.get("AGENTOS_INSTALL_ALLOWED_TEAMS")),
+        install_blocked_teams=_parse_install_teams(env.get("AGENTOS_INSTALL_BLOCKED_TEAMS")),
+        open_installs=env.get("AGENTOS_OPEN_INSTALLS") or None,
+        open_install_cap_usd=env.get("AGENTOS_OPEN_INSTALL_CAP_USD") or None,
+        open_installs_per_day=env.get("AGENTOS_OPEN_INSTALLS_PER_DAY") or None,
+        open_install_max_chunks=env.get("AGENTOS_OPEN_INSTALL_MAX_CHUNKS") or None,
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(

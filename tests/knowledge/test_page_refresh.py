@@ -210,6 +210,22 @@ async def test_refresh_indexes_new_page_under_root(kharness):
     assert (TENANT, scope_b, PLAIN(NEW_PAGE)) not in h.knowledge.pages
 
 
+async def test_a_refresh_at_the_content_limit_keeps_the_old_text_and_marks_the_scope(kharness):
+    """Fails if a page event stores past the workspace's limit, drops the page's stored text,
+    or does not mark the scope."""
+    h = kharness
+    await run_index(h)
+    stored = dict(h.knowledge.chunks)
+    embedded = h.embedder.texts_embedded
+    h.knowledge.limits[TENANT] = sum(len(c) for c in stored.values())
+    h.notion.set_blocks(PAGE_A2, [tb("paragraph", f"{n} " + "word " * 200) for n in range(9)])
+
+    await refresh(h, PAGE_A2)
+
+    assert h.knowledge.chunks == stored and h.embedder.texts_embedded == embedded
+    assert (await h.reads.all(TENANT))[SCOPE_A].full_at is not None
+
+
 async def test_refresh_history_has_no_page_text(kharness):
     h = kharness
     await run_index(h)

@@ -29,6 +29,7 @@ from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.indexing import IndexActivities
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
@@ -343,6 +344,7 @@ class KnowledgeHarness(Harness):
     acts: AgentActivities = None  # type: ignore[assignment]
     budgets: InMemoryBudgetStore = None  # type: ignore[assignment]
     usage_store: InMemoryUsageStore = None  # type: ignore[assignment]
+    reads: InMemoryKnowledgeReadStore = field(default_factory=InMemoryKnowledgeReadStore)
 
 
 @pytest.fixture
@@ -390,6 +392,7 @@ async def kharness(temporal_scope):
         h.agent_store,
         switches=h.switches,
         budgets=BudgetGuard(h.budgets, h.usage_store, ttl_seconds=0),
+        reads=h.reads,
     )
     worker = Worker(
         wf_env.client,
@@ -468,6 +471,7 @@ async def dharness(temporal_scope):
         drive_connections,
         switches=h.switches,
         budgets=BudgetGuard(h.budgets, h.usage_store, ttl_seconds=0),
+        reads=h.reads,
     )
     worker = Worker(
         wf_env.client,

@@ -479,9 +479,10 @@ class TaskWorkflow:
                 await self._record()
                 return self._state
             self._spec = dataclasses.replace(spec, revision=prepared.revision)
-        elif spec.tool_name == "replace_section":
+        elif spec.tool_name in ("replace_section", "suggest_doc_edit"):
             # Check the section grant and read the heading's text and the Doc's revision before
             # any card (D-50). A section replace is always a stored draft; no legacy inline shape.
+            # Suggested edits anywhere in a Doc take the same steps (D-62).
             try:
                 section: DraftOutcome = await self._act(
                     AgentActivities.prepare_stored_replace_section, spec
@@ -511,8 +512,12 @@ class TaskWorkflow:
                     "I can't replace that section: I couldn't find the Doc or the heading, "
                     "or it isn't a section I have access to."
                 )
+                if spec.tool_name == "suggest_doc_edit":
+                    # The activity's refusals never quote the Doc or the draft.
+                    line = f"I can't suggest that edit. {_reason(err)}"
                 if _is_view_only(err):
-                    verb = "suggest an edit there" if spec.tool == "suggest_edit" else "change it"
+                    suggests = spec.tool in ("suggest_edit", "suggest_doc_edit")
+                    verb = "suggest an edit there" if suggests else "change it"
                     line = f"I can't {verb}. {_reason(err)}"
                 await self._act(AgentActivities.post_in_thread, ctx, line, f"{task_id}:failed")
                 self._state = "failed"
@@ -651,7 +656,7 @@ class TaskWorkflow:
             return await self._run_append(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "create_doc":
             return await self._run_create_doc(spec, task_id, card_ts, agent.name)
-        if spec.tool_name == "replace_section":
+        if spec.tool_name in ("replace_section", "suggest_doc_edit"):
             return await self._run_replace_section(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "nudge":
             return await self._run_nudge(spec, task_id, card_ts, agent.name)
@@ -1284,10 +1289,12 @@ class TaskWorkflow:
         A task whose tool is ``suggest_edit`` (D-54) runs the same steps and says "suggested"
         where this one says "replaced": the activities read the tool, so only the lines differ.
         A task made before the tool existed never has that tool, so its commands are unchanged.
+        Suggested edits anywhere in a Doc (``suggest_doc_edit``, D-62) say so in their own lines.
         """
         self._state = "executing"
         await self._record()
-        suggest = spec.tool == "suggest_edit"
+        anywhere = spec.tool_name == "suggest_doc_edit"
+        suggest = anywhere or spec.tool == "suggest_edit"
         payload = {} if self._refs else spec.payload
         title, item_url = payload.get("item_title", ""), payload.get("item_url", "")
         done_ref = None
@@ -1341,6 +1348,17 @@ class TaskWorkflow:
         # A suggested edit whose section already read as approved (the owner accepted the
         # suggestion before a retry looked) has no suggestion to point to: it says so (D-54).
         accepted = suggest and done_ref == ""
+        done_line = task_notices.REPLACED
+        if anywhere:
+            done_line = (
+                task_notices.SUGGEST_IN_DOC_ALREADY_ACCEPTED
+                if accepted
+                else task_notices.SUGGESTED_IN_DOC
+            )
+        elif suggest:
+            done_line = (
+                task_notices.SUGGEST_ALREADY_ACCEPTED if accepted else task_notices.SUGGESTED
+            )
         await self._try(
             AgentActivities.update_card,
             spec,
@@ -1349,11 +1367,7 @@ class TaskWorkflow:
             "Suggested" if suggest and not accepted else "Replaced" if not suggest else "Accepted",
         )
         await self._notice(
-            task_notices.SUGGEST_ALREADY_ACCEPTED
-            if accepted
-            else task_notices.SUGGESTED
-            if suggest
-            else task_notices.REPLACED,
+            done_line,
             f"{task_id}:replaced",
             task_id,
             subject=title,

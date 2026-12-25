@@ -1515,6 +1515,8 @@ def _drafted_text(
         drafted, pending = "the row", "appended"
     elif kind == "create_doc":
         drafted, pending = "the new Doc", "created"
+    elif kind == "suggest_doc_edit":
+        drafted, pending = "the suggested edits", "suggested"
     elif kind == "replace_section":
         drafted, pending = "the section replacement", "written"
     else:

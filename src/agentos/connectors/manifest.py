@@ -31,7 +31,8 @@ MANIFEST_DIR = Path(__file__).parent / "manifests"
 # an item carrying a marker property is created, a comment ending in a marker is posted, a
 # sheet row carrying developer metadata is appended, a Doc carrying a marker appProperty is
 # copied from a template, a Doc section is replaced at the read revision, or suggested at it
-# (a suggested edit is a replace task whose tool is ``suggest_edit``, D-54).
+# (a suggested edit is a replace task whose tool is ``suggest_edit``, D-54). Suggested edits
+# anywhere in a Doc are a kind of their own (D-62).
 WRITE_KINDS = {
     "marker_property": "create_item",
     "marker_text": "add_comment",
@@ -39,11 +40,12 @@ WRITE_KINDS = {
     "app_properties": "create_doc",
     "revision": "replace_section",
     "revision_suggest": "replace_section",
+    "revision_suggest_edits": "suggest_doc_edit",
 }
 
 # The idempotency methods of the actions an admin may relax (D-43): a comment, and a
 # suggested edit the Doc's owner still accepts or rejects (D-54). Never a create, an
-# append or a replace.
+# append, a replace or suggested edits anywhere in a Doc (D-62).
 LOW_RISK_METHODS = frozenset({"marker_text", "revision_suggest"})
 
 
@@ -76,6 +78,9 @@ class ToolSpec:
     # is missing. Empty for a tool with no grant of its own.
     needs: str = ""
     needs_text: str = ""
+    # The action that took this one's place: the console then offers this one only to a
+    # version that already has it, which keeps it and may drop it (D-62).
+    replaced_by: str = ""
 
     @property
     def is_write(self) -> bool:
@@ -132,6 +137,7 @@ def load_manifest(path: str | Path) -> Manifest:
             label=str(spec.get("label", "")).strip(),
             needs=str(spec.get("needs", "")).strip(),
             needs_text=str(spec.get("needs_text", "")).strip(),
+            replaced_by=str(spec.get("replaced_by", "")).strip(),
             service=str(raw.get("service", "")).strip(),
         )
     return Manifest(connector=connector, tools=tools)

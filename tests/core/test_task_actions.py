@@ -294,8 +294,13 @@ def test_edit_click_opens_prefilled_modal(agents):
     [
         ("append_row", {"name": "alice", "title": "engineer"}, {"name": True, "title": True}),
         ("create_doc", {"title": "Offer for Bob", "name": "Bob"}, {"title": False, "name": True}),
+        (
+            "suggest_doc_edit",
+            {"New text 1": "June", "New text 2": ""},
+            dict.fromkeys(["New text 1", "New text 2"], True),
+        ),
     ],
-    ids=["append-columns", "create-title-and-blanks"],
+    ids=["append-columns", "create-title-and-blanks", "suggested-changes"],
 )
 def test_the_edit_form_inputs_are_multiline_except_a_create_title(
     agents, tool_name, fields, multiline
@@ -358,6 +363,53 @@ def test_empty_edit_returns_modal_errors(agents):
     body = resp.json()
     assert body["response_action"] == "errors"
     assert list(body["errors"]) == ["title"]
+    assert temporal.signals == []
+
+
+def test_a_suggested_change_keeps_its_spaces_and_may_be_empty(agents):
+    """Fails if saving a suggested change trims its new text or refuses an empty one."""
+    draft = DraftView(
+        tool_name="suggest_doc_edit",
+        fields={"New text 1": "June", "New text 2": "x"},
+        nonce="n-current",
+        requester_user_id=ALICE,
+        editable=True,
+    )
+    client, sec, temporal, _ = gateway(agents, draft)
+    saved = {"New text 1": " July\n", "New text 2": None}
+
+    assert post_interaction(client, sec, submission(saved)).content == b""
+
+    [(_, _, request)] = temporal.signals
+    assert request.fields == {"New text 1": " July\n", "New text 2": ""}
+
+
+async def test_an_invalid_suggested_change_is_refused_under_its_own_field(agents):
+    """Fails if an invalid Edit-form save is kept, or the error is not under New text 2."""
+    draft = DraftView(
+        tool_name="suggest_doc_edit",
+        fields={},
+        nonce="n-current",
+        requester_user_id=ALICE,
+        editable=True,
+        revision=1,
+    )
+    client, sec, temporal, _ = gateway(agents, draft)
+    await client.app.state.deps.content.put_draft(
+        TENANT,
+        TASK_ID,
+        1,
+        {"edits": [{"find": "May", "replace": "June"}, {"find": "Sam", "replace": "Ada"}]},
+    )
+
+    resp = post_interaction(
+        client, sec, submission({"New text 1": "June", "New text 2": "Ada\u200b"})
+    )
+
+    assert resp.json() == {
+        "response_action": "errors",
+        "errors": {"New text 2": "New text 2 has a character that cannot be used. Leave it out."},
+    }
     assert temporal.signals == []
 
 

@@ -358,6 +358,17 @@ def setup_agent_id(tenant: str, member: str, request_id: str) -> str:
     return f"agent-{digest[:16]}"
 
 
+def assistant_connection_id(tenant: str, uuid: str) -> str:
+    """One person's own assistant, connected to the console."""
+    return f"{tenant}:assistant:{uuid}"
+
+
+def assistant_agent_request(connection_id: str, number: int, name: str) -> str:
+    """Names the ``number``th agent a connected assistant starts under this name, so asking
+    twice makes one."""
+    return f"{connection_id}:{number}:{name}"
+
+
 def setup_turn_workflow_id(
     tenant: str, agent_id: str, member: str, thread: str, started: int, turn_no: int
 ) -> str:

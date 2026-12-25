@@ -12,7 +12,7 @@
     {% if not talk.lines %}<div class="say" id="hello">
       {% if agent_id and not unnamed %}<p>What would you like to change? Say it in your own words, such as “it should also answer in our channel for new people”.</p>
       {% else %}<p>What should this agent help people with? Say it in your own words, such as “answer questions about laptops, accounts and the VPN”.</p>
-      <p class="small muted">Nobody else can use it until you say it's ready and an admin turns it on.{% if not agent_id %} <a href="{{ base }}/new-agent">Write the definition yourself</a>{% endif %}</p>
+      <p class="small muted">Nobody else can use it until you say it's ready and an admin turns it on.{% if not agent_id %} <a href="{{ base }}/new-agent">Write the definition yourself</a>{% if ctx.own_assistant %} or <a href="{{ base }}/assistant">use your own AI assistant</a>{% endif %}{% endif %}</p>
       {% if unfinished %}<h2>Go on with one you started</h2>
       <ul class="list">{% for u in unfinished %}<li><a class="go" href="{{ base }}/agents/{{ u.agent_id | urlencode }}/talk">{{ u.name | reveal }}</a> <span class="small muted">{{ u.last_at | day }}</span></li>{% endfor %}</ul>{% endif %}{% endif %}</div>{% endif %}
     <div id="log" role="log" aria-label="Messages">

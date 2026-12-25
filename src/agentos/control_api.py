@@ -63,6 +63,14 @@ from agentos.notion_picker import (
     Picker,
     picker_from_settings,
 )
+from agentos.own_assistant import OwnAssistants
+from agentos.own_assistant_auth import (
+    AUTHORIZE_PATH,
+    ENDPOINT_PATH,
+    TOKEN_PATH,
+    OwnAssistantConfig,
+    own_assistant_from_settings,
+)
 from agentos.sessions import SessionStore
 from agentos.setup_chat import SetupChat
 from agentos.slack_client import RealSlackPoster
@@ -76,6 +84,7 @@ from agentos.slack_install import (
     open_installs_from_settings,
 )
 from agentos.slack_signin import (
+    ASSISTANT_CONTINUE_PATH,
     CALLBACK_PATH,
     Console,
     HttpSlackOidc,
@@ -268,6 +277,7 @@ class ControlDeps:
     install: Installer | None = None
     google_signin: GoogleSignIn | None = None
     setup: SetupChat | None = None
+    assistants: OwnAssistants | None = None
 
 
 def create_app(
@@ -282,11 +292,14 @@ def create_app(
     install: Installer | None = None,
     google_signin: GoogleSignIn | None = None,
     setup: SetupChat | None = None,
+    own_assistant: OwnAssistantConfig | None = None,
 ) -> FastAPI:
     """Build the API. Tests pass fakes; the real process fills ``deps`` on startup.
 
     With a ``console`` the app also serves the web pages, and ``identity`` should be
     ``SlackSession()``. The Host and Origin allowlists then include the console URL.
+    ``own_assistant`` adds the way in for people's own AI assistants; without it no such
+    route exists.
     """
     hide_query_strings()
     deps = ControlDeps(
@@ -299,6 +312,10 @@ def create_app(
     if console is not None:
         allowed_hosts.add(console.sign_in.host)
         allowed_origins.add(console.sign_in.origin)
+    # Pages a browser may open from another site's link or redirect. Each only reads.
+    opened_from_outside = {"/", "/login", INSTALL_PATH}
+    if own_assistant is not None:
+        opened_from_outside |= {AUTHORIZE_PATH, ASSISTANT_CONTINUE_PATH}
 
     def form_origin_ok(headers: Mapping[str, str]) -> bool:
         """A form post comes from one of our pages: its Origin, or else its Referer."""
@@ -317,7 +334,7 @@ def create_app(
             and request.method in ("GET", "HEAD")
             and headers.get("sec-fetch-mode") == "navigate"
             and headers.get("sec-fetch-dest") == "document"
-            and (path in ("/", "/login", INSTALL_PATH) or path.startswith("/ui/"))
+            and (path in opened_from_outside or path.startswith("/ui/"))
         )
 
     @app.middleware("http")
@@ -330,7 +347,9 @@ def create_app(
         not JSON (a form or no-cors post is a simple request; JSON forces a preflight,
         which fails because no CORS is offered). Refusals say nothing about the request.
         A console form post is the one other write: it must come from our own origin
-        (the route then checks its CSRF token against the session).
+        (the route then checks its CSRF token against the session). An assistant's token
+        request is a form too, sent by a program that names no origin: it reads no cookie, so
+        a browser has nothing to lend it, and one that names a foreign origin is refused.
 
         A cross-site request is one exception besides the Slack callback: a top-level
         page navigation to a console page (the redirect after Slack sign-in, a link from
@@ -364,15 +383,25 @@ def create_app(
             return _error(403, "cross-site requests are not allowed")
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             media_type = headers.get("content-type", "").split(";")[0].strip().lower()
+            is_form_type = media_type == "application/x-www-form-urlencoded"
+            is_token_request = (
+                own_assistant is not None and is_form_type and request.url.path == TOKEN_PATH
+            )
+            # An assistant ending a session has no body. There is none: the route answers 405.
+            ends_session = (
+                own_assistant is not None
+                and request.method == "DELETE"
+                and request.url.path == ENDPOINT_PATH
+            )
             is_form = (
                 console is not None
-                and media_type == "application/x-www-form-urlencoded"
+                and is_form_type
                 and request.url.path.startswith(CONSOLE_FORM_PREFIXES)
             )
             if is_form:
                 if not form_origin_ok(headers):
                     return _error(403, "origin not allowed")
-            elif media_type != "application/json":
+            elif media_type != "application/json" and not is_token_request and not ends_session:
                 return _error(415, "writes must be sent as application/json")
         return await call_next(request)
 
@@ -748,7 +777,7 @@ def create_app(
         return out({"events": events, "next_before": next_before})
 
     if console is not None:
-        install_web_ui(app)
+        install_web_ui(app, own_assistant)
 
     return app
 
@@ -841,6 +870,17 @@ async def _real_lifespan(app: FastAPI):
         app.state.deps.sessions = PostgresSessionStore(pool)
         app.state.deps.plane = built.plane
         app.state.deps.setup = built.setup
+        if app.state.deps.console is not None:
+            app.state.deps.assistants = OwnAssistants(
+                access=built.setup_access,
+                chat=built.setup,
+                store=built.assistants,
+                uow=PostgresUnitOfWork(pool),
+                audit=PostgresAuditStore(pool),
+                tenants=directory,
+                console_url=app.state.deps.console.sign_in.console_url,
+                slack_for=built.slack_for,
+            )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:
             try:
@@ -891,12 +931,15 @@ def build_process_app(
     try:
         blocked_teams_from_settings(settings)
         open_installs_from_settings(settings)  # on without its limits: no console
+        own_assistant = own_assistant_from_settings(settings)
         sign_in = sign_in_from_settings(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err
     check_bind_host(host, sign_in_configured=sign_in is not None)
     check_database_for_bind(host, settings.database_url)
     if sign_in is None:
+        if own_assistant is not None:
+            log.warning("AGENTOS_OWN_ASSISTANT is on but does nothing: Slack sign-in is not set up")
         operator = operator_from_environment(environ)
         return create_app(None, None, operator, lifespan=_real_lifespan, port=port)
     slack = HttpSlackOidc(sign_in.client_id, sign_in.client_secret)
@@ -934,6 +977,7 @@ def build_process_app(
         console=Console(sign_in, slack),
         picker=picker,
         google_signin=google_signin,
+        own_assistant=own_assistant,
     )
 
 

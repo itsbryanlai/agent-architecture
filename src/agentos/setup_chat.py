@@ -53,7 +53,7 @@ from agentos.setup_store import (
     SetupThread,
     SetupTurnRef,
 )
-from agentos.switches import ALL_AGENTS, SwitchStore, read_state
+from agentos.switches import ALL_AGENTS, SwitchState, SwitchStore, read_state
 from agentos.usage import UsageStore, month_bounds, utcnow
 
 log = logging.getLogger("agentos.setup_chat")
@@ -112,6 +112,14 @@ class SetupAccess:
         """An admin, or the agent's creator, while agents are on."""
         await self.plane.require_agent_editor(tenant_id, member_id, agent_id)
         await self.require_builder(tenant_id, member_id)
+
+    async def require_in(self, conn: Any, tenant_id: str, member_id: str, agent_id: str) -> None:
+        """``require`` inside a unit of work. A change of role and a switch take its lock too,
+        so neither can come between this and the write."""
+        await self.plane.require_agent_editor_in(conn, tenant_id, member_id, agent_id)
+        off = SwitchState(tenant_id, tuple(await self._switches.list(tenant_id, conn=conn)))
+        if off.of(ALL_AGENTS) is not None:
+            raise SetupRefused(ALL_OFF_TEXT)
 
 
 class SetupLimits:

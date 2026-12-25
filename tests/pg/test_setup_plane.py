@@ -5,19 +5,24 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from contextlib import nullcontext
 from datetime import UTC, datetime
 
 import pytest
+from psycopg_pool import AsyncConnectionPool
 
 from agentos.agent_store import PostgresAgentStore
 from agentos.config import Settings, TenantsConfig, parse_agents_config
+from agentos.control import Forbidden
 from agentos.credentials import PostgresCredentialStore, TenantCredentials
+from agentos.members import PostgresMemberStore
 from agentos.plane_factory import build_plane
 from agentos.setup_assistant import ToolCallContext, run_tool
-from agentos.setup_errors import TurnMoved
+from agentos.setup_errors import SetupRefused, TurnMoved
 from agentos.setup_store import SetupThread
+from agentos.tenant_store import PostgresTenantStore
 from tests.conftest import agents_dict
-from tests.helpers.agents import make_published
+from tests.helpers.agents import helper_block, make_published
 from tests.helpers.keys import RefreshableKeyStore
 
 ROOT = "U_ROOT"
@@ -25,7 +30,18 @@ ROOT = "U_ROOT"
 
 @pytest.fixture
 def built(pool, tenant):
-    raw = agents_dict() | {"tenant_id": tenant, "admins": [ROOT]}
+    return _built(pool, tenant)
+
+
+def _config(tenant):
+    return parse_agents_config(
+        agents_dict()
+        | {"tenant_id": tenant, "admins": [ROOT]}
+        | {"slack_team_id": f"T{tenant}", "notion_workspace_id": f"ws-{tenant}"}
+    )
+
+
+def _built(pool, tenant):
     keys = RefreshableKeyStore({(tenant, 1): secrets.token_bytes(32)})
 
     async def temporal_is_down():
@@ -35,7 +51,7 @@ def built(pool, tenant):
         Settings(),
         pool,
         keys,
-        TenantsConfig.of(parse_agents_config(raw)),
+        TenantsConfig.of(_config(tenant)),
         TenantCredentials(PostgresCredentialStore(pool), keys),
         None,
         temporal_is_down,
@@ -105,3 +121,37 @@ async def test_a_turn_that_ends_as_its_tool_opens_a_draft_leaves_none(
         await run_tool(ctx, "set_basics", {"name": "Too late"})
 
     assert [v.version for v in await built.plane.versions(tenant, ROOT, "live-one")] == [1]
+
+
+@pytest.mark.parametrize(
+    ("lost", "refusal"), [(None, None), ("role", Forbidden), ("all-off", SetupRefused)]
+)
+async def test_what_a_person_may_do_is_read_again_inside_the_change(db, tenant, lost, refusal):
+    """Fails if a change is written after its person's role was lowered or all agents were
+    turned off, or reading that again asks the pool for a second connection."""
+    second = "U_SECOND"
+    async with AsyncConnectionPool(
+        db.app_url, min_size=1, max_size=1, timeout=2, open=False
+    ) as pool:
+        built = _built(pool, tenant)
+        await PostgresTenantStore(pool).insert(_config(tenant))
+        await built.plane.add_agent(tenant, ROOT, "it-helper", helper_block())
+        await PostgresMemberStore(pool).add_member(tenant, second, "admin", ROOT)
+        if lost == "role":
+            await built.plane.change_role(tenant, ROOT, second, "creator")
+        if lost == "all-off":
+            await built.plane.turn_off(tenant, ROOT, "all_agents")
+        draft = await built.setup.current(tenant, ROOT, "it-helper")
+        changed = {**draft.definition, "name": "Mine", "actions": []}
+
+        async def fence(conn):
+            await built.setup_access.require_in(conn, tenant, second, "it-helper")
+
+        # ROOT may do it, so only what is read inside the change refuses it.
+        with pytest.raises(refusal) if refusal else nullcontext():
+            await built.plane.edit_draft(
+                tenant, ROOT, "it-helper", 1, changed, base_sha256=draft.base_sha256, within=fence
+            )
+
+        now = await built.setup.current(tenant, ROOT, "it-helper")
+    assert now.definition["name"] == (draft.definition["name"] if refusal else "Mine")

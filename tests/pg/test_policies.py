@@ -44,6 +44,14 @@ SEEDS = {
     "key_version, at) VALUES (%(t)s, 'aa', 'u', 'talk', 1, 1, 'person', 'r', 'x', 1, now())",
     "setup_spend": "INSERT INTO setup_spend (tenant_id, usage_key, member_id, at) "
     "VALUES (%(t)s, 'k', 'u', now())",
+    "assistant_connections": "INSERT INTO assistant_connections "
+    "(tenant_id, connection_id, user_id, client_name, created_at, expires_at) "
+    "VALUES (%(t)s, 'c', 'u', 'n', now(), now() + interval '1 hour')",
+    "assistant_tokens": "INSERT INTO assistant_tokens "
+    "(tenant_id, token_hash, connection_id, kind, client_sha256, expires_at) "
+    "VALUES (%(t)s, 'h', 'c', 'access', 's', now())",
+    "assistant_calls": "INSERT INTO assistant_calls (tenant_id, user_id, minute, calls) "
+    "VALUES (%(t)s, 'u', now(), 1)",
     "knowledge_scope_health": "INSERT INTO knowledge_scope_health "
     "(tenant_id, scope, consecutive_gone, last_run) VALUES (%(t)s, 's', 1, 'r')",
     "audit_events": "INSERT INTO audit_events (tenant_id, event_key, kind, agent_id, "
@@ -146,6 +154,9 @@ PRIVILEGES = {
     "setup_conversations": "SELECT INSERT UPDATE DELETE",
     "setup_messages": "SELECT INSERT UPDATE DELETE",
     "setup_spend": "SELECT INSERT DELETE",
+    "assistant_connections": "SELECT INSERT UPDATE DELETE",
+    "assistant_tokens": "SELECT INSERT UPDATE DELETE",
+    "assistant_calls": "SELECT INSERT UPDATE DELETE",
     "knowledge_scope_health": "SELECT INSERT UPDATE DELETE",
     "audit_events": "SELECT INSERT",
     "agents": "SELECT INSERT",

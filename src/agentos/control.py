@@ -131,6 +131,7 @@ decide a change (the count of admins before a demotion) are made inside the unit
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import uuid
@@ -301,6 +302,7 @@ from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
+from agentos.own_assistant_store import AssistantStore, InMemoryAssistantStore
 from agentos.request_lists import (
     Answers,
     ListPlan,
@@ -700,7 +702,12 @@ class ControlPlane:
         slack_directory: SlackDirectoryStore | None = None,
         request_lists: RequestLists | None = None,
         console_url: str | None = None,
+        assistants: AssistantStore | None = None,
     ):
+        # How a change came in, when not from this process's own pages (see ``through``).
+        self._way_in: str | None = None
+        # The connections of people's own AI assistants, which end with their role.
+        self._assistants = InMemoryAssistantStore() if assistants is None else assistants
         self._knowledge = InMemoryKnowledgeStore() if knowledge is None else knowledge
         self._reads = InMemoryKnowledgeReadStore() if knowledge_reads is None else knowledge_reads
         self._picks = InMemoryGrantPickStore() if grant_picks is None else grant_picks
@@ -765,11 +772,18 @@ class ControlPlane:
                 self._picks,
                 self._policies,
                 self._test_sets,
+                self._assistants,
                 *settings_stores,
             )
             if unit_of_work is None
             else unit_of_work
         )
+
+    def through(self, way_in: str) -> ControlPlane:
+        """The same plane, whose events name ``way_in`` as the tool where they name none."""
+        plane = copy.copy(self)
+        plane._way_in = way_in
+        return plane
 
     def page_names(self, tenant_id: str) -> PageNames:
         """Slack names for one page of the console. Display only: it grants nothing, and
@@ -849,17 +863,33 @@ class ControlPlane:
     async def _require_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> str:
         """An admin, or the creator of this agent. Returns the actor's role."""
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
-        agent = await self._agents.get_agent(tenant_id, agent_id)
+        assert who.role is not None
+        await self._require_theirs(tenant_id, who.user_id, who.role, agent_id)
+        return who.role
+
+    async def _require_theirs(
+        self, tenant_id: str, user_id: str, role: str, agent_id: str, conn: Any = None
+    ) -> None:
+        agent = await self._agents.get_agent(tenant_id, agent_id, conn=conn)
         if agent is None:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        if who.role != ADMIN and agent.created_by != who.user_id:
-            raise Forbidden(f"'{who.user_id}' did not create agent '{agent_id}'")
-        assert who.role is not None
-        return who.role
+        if role != ADMIN and agent.created_by != user_id:
+            raise Forbidden(f"'{user_id}' did not create agent '{agent_id}'")
 
     async def require_agent_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> None:
         """Raise ``Forbidden`` unless the actor is an admin or created this agent."""
         await self._require_editor(tenant_id, actor, agent_id)
+
+    async def require_agent_editor_in(
+        self, conn: Any, tenant_id: str, user_id: str, agent_id: str
+    ) -> None:
+        """``require_agent_editor`` inside a unit of work: read again on its connection, under
+        the lock a change of role takes too."""
+        config = await self._fresh_config(tenant_id, conn=conn)
+        role = None if config is None else await self._role(tenant_id, user_id, config.admins, conn)
+        if role not in (ADMIN, CREATOR):
+            raise RoleForbidden(f"'{user_id}' may not do this in tenant '{tenant_id}'")
+        await self._require_theirs(tenant_id, user_id, role, agent_id, conn)
 
     async def _admin_count(
         self, tenant_id: str, config_admins: tuple[str, ...], conn: Any = None
@@ -905,7 +935,7 @@ class ControlPlane:
                 agent_version=None if version is None else version.version,
                 requester_user_id=requester or actor,
                 identity=f"user:{actor}",
-                tool=tool,
+                tool=tool or self._way_in,
                 target=target,
                 input_sha256=digest,
                 approver_user_id=approver,
@@ -1396,9 +1426,11 @@ class ControlPlane:
         replaces: Replaces | None = None,
         *,
         within: Within | None = None,
+        live_sha256: str | None = None,
     ) -> tuple[AgentVersionRecord, bool]:
         """The version to work on, and whether this request made it. ``within`` is
-        ``edit_draft``'s.
+        ``edit_draft``'s. ``live_sha256`` is the hash of the published version the caller was
+        shown: ``DraftChanged`` instead of a new draft when another one is on by now.
 
         When the agent has an open version (draft or pending) that one is returned, nothing
         is made and nothing is audited. Otherwise it is a new draft copied from
@@ -1440,6 +1472,10 @@ class ControlPlane:
             if source is None:
                 published = await self._agents.published(tenant_id, agent_id, conn=conn)
                 source = None if published is None else published.version
+            if source is not None and live_sha256 is not None:
+                live = await self._agents.get_version(tenant_id, agent_id, source, conn=conn)
+                if live is not None and live.base_sha256 != live_sha256:
+                    raise draft_changed(live)
             if source is not None:
                 await self._test_sets.copy_cases(
                     tenant_id, agent_id, source, record.version, conn=conn
@@ -3988,6 +4024,7 @@ class ControlPlane:
             )
             if not stays:
                 await self._revoke_creator_signin(tenant_id, actor, user_id, conn, request_id)
+                await self._assistants.end_person(tenant_id, user_id, conn=conn)
 
     async def _protected_member(
         self, tenant_id: str, user_id: str, configured: tuple[str, ...], conn: Any = None

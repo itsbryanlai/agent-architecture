@@ -82,6 +82,10 @@ One line per module under `src/agentos`: its purpose, the invariant it owns, and
 | `setup_assistant.py` | The setup assistant's instructions and its tools. Each acts as the signed-in person and reads, changes the draft or shows a card; none turns an agent on | `console/test_setup_chat.py` |
 | `setup_activities.py` | One model step, one tool call and the end of a setup turn, and the same for a question put to the draft (Try). What is written is stored before it is used | `console/test_setup_chat.py` |
 | `setup_store.py` | Setup conversations, their encrypted messages and what each person's setup cost. A write of a turn that ended is refused | `pg/test_setup_store.py` |
+| `own_assistant.py` | A person's own AI assistant (Claude, Codex and others): the tools it is offered and what one call does. The setup assistant's functions, as the person the token names; none turns an agent on | `console/test_own_assistant.py` |
+| `own_assistant_auth.py` | How such an assistant is let in: signed registrations that are not stored, allowed callbacks, the checks of a sign-in request, the two metadata documents | `console/test_own_assistant.py` |
+| `own_assistant_store.py` | Connections, their hashed codes and tokens (single use, rotated; one seen twice ends the connection) and the calls each person made in a minute | `pg/test_own_assistant_store.py` |
+| `own_assistant_web.py` | The endpoint assistants call (MCP over HTTP), registration, sign-in and tokens, and the console's pages to connect and disconnect. No route exists while `AGENTOS_OWN_ASSISTANT` is off | `console/test_own_assistant.py` |
 | `setup_errors.py` | Why a setup message or turn is refused, as sentences for the page | `console/test_setup_chat.py` |
 | `plane_factory.py` | Builds `ControlPlane` and the setup conversation over the real stores, once for the console and the worker | `pg/test_setup_plane.py` |
 | `setup_tools.py` | The setup calls an assistant may be given, over `ControlPlane` for the signed-in person; none publishes, widens, changes a role or deletes | `console/test_request_lists.py` |

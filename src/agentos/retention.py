@@ -22,6 +22,7 @@ object means the defaults below. What is purged:
   listing has returned for 30 days;
 * conversations about setting an agent up, 30 days after their last message, and what each
   person's setup cost (``setup_spend``) once its month is over;
+* connections of people's own AI assistants whose access ran out, with their tokens;
 * idempotency records older than the limit;
 * sessions, a number of days after they expired (a session is purged at login too).
 
@@ -212,6 +213,7 @@ class PurgeCounts:
     setup_conversations: int = 0
     setup_messages: int = 0
     setup_spend: int = 0
+    assistant_connections: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -229,6 +231,7 @@ class PurgeCounts:
         self.setup_conversations += other.setup_conversations
         self.setup_messages += other.setup_messages
         self.setup_spend += other.setup_spend
+        self.assistant_connections += other.assistant_connections
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -408,6 +411,17 @@ class PostgresRetentionStore:
                 },
             )
             counts.setup_spend = cur.rowcount
+            # A person's own AI assistant whose access ran out; its tokens go with it.
+            cur = await conn.execute(
+                """
+                DELETE FROM assistant_connections
+                WHERE (tenant_id, connection_id) IN (
+                  SELECT tenant_id, connection_id FROM assistant_connections
+                  WHERE tenant_id = %(t)s AND expires_at < %(now)s LIMIT %(limit)s)
+                """,
+                {"t": tenant_id, "now": now, "limit": limit},
+            )
+            counts.assistant_connections = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM conversation_messages

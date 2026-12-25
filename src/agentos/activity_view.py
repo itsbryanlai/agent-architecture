@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
-from agentos.models import AuditEvent
+from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
 
 CONNECTOR_NAMES = {"notion": "Notion", "drive": "Google Drive"}
@@ -41,6 +41,8 @@ _CONNECTOR_DID = {
     "disconnect": "disconnected Notion",
     "drive_connect": "connected Google Drive",
     "drive_disconnect": "disconnected Google Drive",
+    "assistant_connect": "connected their own AI assistant",
+    "assistant_disconnect": "disconnected their own AI assistant",
     "creator_consent": "let the nightly check use their Notion sign-in",
     "creator_consent_revoked": "stopped the nightly check using a Notion sign-in",
 }
@@ -180,7 +182,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
     agent = names.agent(event.agent_id) if event.agent_id else "all agents"
     tool, target = event.tool or "", event.target or ""
     if event.kind in _AGENT_DID:
-        return f"{_AGENT_DID[event.kind]} {agent}", ""
+        with_what = "With their own AI assistant" if tool == OWN_ASSISTANT else ""
+        return f"{_AGENT_DID[event.kind]} {agent}", with_what
     role = tool.removeprefix("role:").capitalize()
     where = names.channel(target.split(" ")[0])
     system = CONNECTOR_NAMES.get(target, target)

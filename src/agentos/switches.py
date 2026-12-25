@@ -56,7 +56,7 @@ from agentos.audit import AuditStore
 from agentos.config import TENANT_ID_PATTERN
 from agentos.models import AuditEvent
 from agentos.slack_format import escape_slack
-from agentos.stores import joined_transaction, tenant_transaction
+from agentos.stores import joined_transaction
 from agentos.unit_of_work import InMemoryUnitOfWork, PostgresUnitOfWork, UnitOfWork
 from agentos.usage import utcnow
 
@@ -223,7 +223,7 @@ class SwitchState:
 
 
 class SwitchStore(Protocol):
-    async def list(self, tenant_id: str) -> list[Switch]:
+    async def list(self, tenant_id: str, conn: Any = None) -> list[Switch]:
         """Every switch of the tenant that is off."""
         ...
 
@@ -252,7 +252,7 @@ class InMemorySwitchStore:
     def restore(self, state: dict[tuple[str, str, str], Switch]) -> None:
         self._rows = dict(state)
 
-    async def list(self, tenant_id: str) -> list[Switch]:
+    async def list(self, tenant_id: str, conn: Any = None) -> list[Switch]:
         return sorted(
             (s for (t, _, _), s in self._rows.items() if t == tenant_id),
             key=lambda s: (SCOPES.index(s.scope), s.target),
@@ -278,9 +278,9 @@ class PostgresSwitchStore:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
-    async def list(self, tenant_id: str) -> list[Switch]:
-        async with tenant_transaction(self._pool, tenant_id) as conn:
-            cur = await conn.execute(
+    async def list(self, tenant_id: str, conn: Any = None) -> list[Switch]:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
                 f"SELECT {_COLUMNS} FROM kill_switches WHERE tenant_id = %s ORDER BY scope, target",
                 (tenant_id,),
             )

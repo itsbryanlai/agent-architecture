@@ -456,7 +456,7 @@ class TalkPages:
         return False
 
     async def _turned_on(self, request: Request, ctx: Any, agent_id: str, version: int) -> Response:
-        if self.setup is None:
+        if self.setup is None or not self.ui.carried(ctx, request):
             return _redirect(self.ui.version_url(ctx, agent_id, version, "published"))
         ref = card_ref(request, ctx)
         return await self.finish(ctx.tenant_id, ctx.user_id, agent_id, ref, "turn_on", [TURNED_ON])

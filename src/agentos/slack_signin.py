@@ -70,6 +70,8 @@ RETURN_COOKIE = "agentos_return"
 LOGIN_COOKIE_PATH = "/auth/slack"
 LOGIN_COOKIE_SECONDS = 600
 CALLBACK_PATH = "/auth/slack/callback"
+# Where a sign-in begun by a person's own AI assistant goes on (``own_assistant_web``).
+ASSISTANT_CONTINUE_PATH = "/connect/continue"
 
 _LOOPBACK_NAMES = ("127.0.0.1", "localhost")
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
@@ -375,16 +377,21 @@ def _console_page(page: str) -> bool:
     )
 
 
-def return_cookie_value(state: str, page: str) -> str | None:
+def return_cookie_value(state: str, page: str, own_assistant: bool = False) -> str | None:
     """Remembers the page a sign-in came from, for that sign-in only; None for an address that
-    is not a page of the console."""
-    return f"{state}.{quote(page, safe='')}" if _console_page(page) else None
+    is not a page of the console. ``own_assistant``: people's own AI assistants are let in."""
+    known = (own_assistant and page == ASSISTANT_CONTINUE_PATH) or _console_page(page)
+    return f"{state}.{quote(page, safe='')}" if known else None
 
 
-def read_return_cookie(value: str | None, state: str, tenant_id: str) -> str | None:
+def read_return_cookie(
+    value: str | None, state: str, tenant_id: str, own_assistant: bool = False
+) -> str | None:
     """The page to go back to, when this sign-in came from it and it is this tenant's."""
     begun, _, page = (value or "").partition(".")
     page = unquote(page)
+    if own_assistant and begun == state and page == ASSISTANT_CONTINUE_PATH:
+        return page  # it names no tenant, and goes on in that of the new session
     if begun != state or not _console_page(page):
         return None
     return page if page.startswith(f"/ui/{quote(tenant_id, safe='')}/") else None

@@ -8,7 +8,9 @@
 {% set approving = ctx.is_admin and is_pending %}
 {# Opened from a setup conversation it speaks as that does, and an admin turns on in one step
    what is shown, a draft too. #}
-{% set turning_on = carried and (approving or (ctx.is_admin and is_draft and can_submit and not newer)) %}
+{# What the forms hand on, so the page they lead to is the same kind. #}
+{% set along = carried | merge(one_step) %}
+{% set turning_on = along and (approving or (ctx.is_admin and is_draft and can_submit and not newer)) %}
 {% set diff = review.diff if review else none %}
 {% set where = {"q": listing.query, "page": listing.page} if listing.query or listing.page > 1 else {} %}
 {# Beside a grant whose name another one shares: only the ID tells them apart. #}
@@ -24,7 +26,7 @@
     "definition_sha256": record.definition_sha256 or "",
     "reviewed_published": diff.published if diff else "unknown",
     "reviewed_access": diff.access_sha256 if diff else "unknown",
-  } | merge({"base_sha256": page_base} | merge(carried) if turning_on else {}) | merge({"total": seen.total, "guests": seen.guests, "external": seen.external} if seen else {})) }}
+  } | merge({"base_sha256": page_base} | merge(along) if turning_on else {}) | merge({"total": seen.total, "guests": seen.guests, "external": seen.external} if seen else {})) }}
   {% if widens %}
   {% set count = diff.changes | selectattr("widens") | list | length %}
   <label class="opt"><input type="checkbox" name="widening" value="yes"><span>I have seen what this version adds and approve it<span class="d">It lets the agent reach or do more than before: {{ "the change" if count == 1 else "the " ~ count ~ " changes" }} marked “more access” above.</span></span></label>
@@ -57,7 +59,7 @@
 
 {% if diff and diff.changes %}
 <section class="card part" id="changes"><h2>What changes</h2>
-  <p class="muted">{% if diff.baseline %}Compared with the version that is on now.{% else %}Nothing is {{ "on" if carried else "published" }} yet, so all of it is new.{% endif %}</p>
+  <p class="muted">{% if diff.baseline %}Compared with the version that is on now.{% else %}Nothing is {{ "on" if along else "published" }} yet, so all of it is new.{% endif %}</p>
   <ul class="rows changes">
   {% for c in diff.changes | sort(attribute="widens", reverse=true) %}
     <li><span class="kind">{{ c.kind | capitalize }}</span><span class="grow">{{ change_what(c) }}</span>{% if c.widens %}{{ state("More access", "warn") }}{% endif %}</li>
@@ -76,7 +78,7 @@
   {% set live_known = review and review.reports %}
   <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.label | reveal }} <span class="small muted">{{ "list" if g.kind == "database" else "page and all under it" }}</span>
     {{ twin_line(g.twin, g.id | notion_id) }}{% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
-    {% if editing %}{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()} | merge(carried), "quiet", g.label) }}{% endif %}</div>
+    {% if editing %}{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()} | merge(along), "quiet", g.label) }}{% endif %}</div>
     {% if live_known %}
     {% if g.live and g.live.live_title is not none %}{% if g.live.label_differs %}<p class="error gap">In Notion this is called “{{ (g.live.live_title or "(untitled)") | reveal }}”. The label does not match the live title: check this is the object you mean to give the agent.</p>{% endif %}
     <p class="small muted">In Notion: {{ (g.live.live_title or "(untitled)") | reveal }}{% if g.live.parent %}, inside {{ g.live.parent | reveal }}{% endif %}</p>
@@ -116,7 +118,7 @@
     {% elif g.kind == "template" %}{% set goes = drive_folders.get(g.folder_id) %}<p class="small">New Docs go in {% if goes %}“{{ goes[0].name | reveal }}”{% if goes[1] %} (ID <code>{{ g.folder_id }}</code>){% endif %}{% else %}the folder with the ID <code>{{ g.folder_id }}</code>{% endif %}</p>
     {% if g.blanks %}<p class="small muted">It fills in {{ g.blanks | listed | reveal }}</p>{% endif %}
     {% elif g.kind == "section" %}<p class="small muted">Under the heading “{{ g.heading | reveal }}”</p>{% endif %}</div>
-    {% if editing %}{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()} | merge(carried), "quiet", g.name) }}{% endif %}</div>
+    {% if editing %}{{ post_button(version_url ~ "/drive/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()} | merge(along), "quiet", g.name) }}{% endif %}</div>
     <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.name | reveal }}</span></summary><dl class="facts"><dt>Drive ID</dt><dd><code>{{ g.id }}</code></dd>{% if g.kind == "template" %}<dt>New Docs go in folder</dt><dd><code>{{ g.folder_id }}</code></dd>{% endif %}</dl></details></li>
   {% else %}<li class="muted">Nothing from Google Drive.</li>{% endfor %}
   </ul>
@@ -137,7 +139,7 @@
   {% if editing %}
   <p class="muted">Nothing is on until it is ticked here. An action also needs the page, list or file it works on. An admin approves this list with the rest.</p>
   <form method="post" action="{{ version_url }}/actions">
-    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": actions_base} | merge(carried)) }}
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": actions_base} | merge(along)) }}
     {% for s in action_sections %}
     <fieldset class="gap"><legend>{{ s.service }}</legend>
       {% for a in s.rows %}<label class="opt"><input type="checkbox" name="action" value="{{ a.name }}"{% if a.on %} checked{% endif %}><span>{{ a.label }}</span></label>{% endfor %}
@@ -243,22 +245,22 @@
 {% if editor and not approving and not turning_on %}
 <section class="card part" id="next"><h2>{% if is_draft %}When it's ready{% elif is_pending %}Take it back or start again{% else %}Change it{% endif %}</h2>
   <div class="actions gap">
-  {% if is_draft and can_submit and not newer %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Ask an admin to turn it on" if carried else "Submit for approval", {"request_id": new_token(), "base_sha256": page_base} | merge(carried), "primary") }}{% endif %}
+  {% if is_draft and can_submit and not newer %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Ask an admin to turn it on" if carried else "Submit for approval", {"request_id": new_token(), "base_sha256": page_base} | merge(along), "primary") }}{% endif %}
   {% if is_draft and not can_submit %}<p class="muted">Save or drop what you typed first. <a href="{{ version_url }}">Show the latest</a></p>{% endif %}
-  {% if is_pending %}{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()} | merge(carried)) }}{% endif %}
+  {% if is_pending %}{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()} | merge(along)) }}{% endif %}
   {% if newer or not is_draft %}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}) }}{% endif %}
   {% if is_draft and can_submit and newer and can_go_live %}{{ post_button(version_url ~ "/submit", ctx.csrf, "Submit this older change anyway", {"request_id": new_token(), "base_sha256": page_base}, "quiet") }}{% endif %}
   </div></section>
 {% endif %}
 {% if editor and approving %}
-<div class="actions gap">{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()} | merge(carried), "quiet") }}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}, "quiet") }}</div>
+<div class="actions gap">{{ post_button(version_url ~ "/withdraw", ctx.csrf, "Withdraw", {"request_id": new_token()} | merge(along), "quiet") }}{{ post_button(agent_url ~ "/drafts", ctx.csrf, "Copy into a new draft", {"from_version": record.version, "request_id": new_token()}, "quiet") }}</div>
 {% endif %}
 
 <ul class="list part">
   <li><details class="fold"{% if typed is not none %} open{% endif %}><summary class="line"><b class="grow">Advanced</b><span class="small muted">{% if editing %}Change its name, what it is told to do and where it answers{% else %}The full definition{% endif %}</span></summary><div id="definition">
     {% if editing %}
     <form method="post" action="{{ version_url }}/edit">
-      {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": definition_base} | merge(carried)) }}
+      {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": definition_base} | merge(along)) }}
       <label for="definition-text" class="small">The full definition (YAML)</label>
       <textarea id="definition-text" name="definition" spellcheck="false">{{ definition if typed is none else typed }}</textarea>
       <div class="actions gap">{{ button("Save draft") }}</div>

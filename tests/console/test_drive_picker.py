@@ -585,9 +585,12 @@ async def test_two_people_adding_different_items_both_succeed():
     assert {g.id for g in record.agent().grants.drive} == {DRIVE_FOLDER, DRIVE_DOC}
 
 
-async def test_a_tab_picked_after_someone_granted_another_tab_is_refused():
+@pytest.mark.parametrize(
+    ("emptied", "why"), [(False, "Your changes were not saved."), (True, "out of date")]
+)
+async def test_a_tab_picked_after_someone_granted_another_tab_is_refused(emptied, why):
     """Fails if a pick that lost to another person's pick of the same Sheet is dropped while
-    the page says it was added."""
+    the page says it was added, or a form that names no draft is not compared at all."""
     h, _ = await picker_harness()
     c = await h.signed_in(ROOT)
     async with using(c):
@@ -600,13 +603,13 @@ async def test_a_tab_picked_after_someone_granted_another_tab_is_refused():
                 csrf_in(page),
                 sheet_id_0=DRIVE_SHEET,
                 tab_0=tab,
-                base_sha256=base,
+                base_sha256=known,
             )
-            for tab in ("0", "1")
+            for tab, known in (("0", base), ("1", "" if emptied else base))
         ]
 
     assert [r.status_code for r in sent] == [303, 409]
-    assert "Your changes were not saved." in sent[1].text and "Show the latest" in sent[1].text
+    assert why in sent[1].text
     record = await h.agents.get_version(TENANT, "it-helper", 1)
     assert [g.tab for g in record.agent().grants.drive] == ["Q1"]
 

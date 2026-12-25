@@ -1031,6 +1031,7 @@ class AgentActivities:
         issued: bool = False,
         look_first: bool = True,
         on_claim: Callable[[WriteClaim], None] | None = None,
+        refused: Callable[[Exception], bool] | None = None,
     ) -> T:
         """Make one external write happen once, however many attempts run it.
 
@@ -1057,7 +1058,9 @@ class AgentActivities:
         ``find`` that raises ``_StopLooking`` has no way to look: the write is made at once. A fresh claim looks once
         before writing unless ``look_first`` is False (a write the target is known not to hold,
         where a look is a wasted call). ``on_claim`` is given the claim this attempt takes, so a
-        caller's refusal handling reads ``issued`` from the claim that writes.
+        caller's refusal handling reads ``issued`` from the claim that writes. ``refused``
+        says whether ``write``'s error means the target turned it down, so nothing was
+        written: the mark is then taken back, unless an earlier attempt's send may stand.
         """
         claim = await self.writes.claim(tenant_id, idem_key, lease_seconds)
         if on_claim is not None:
@@ -1085,7 +1088,12 @@ class AgentActivities:
                     tenant_id, idem_key, claim.token, lease_seconds
                 ):
                     raise self._in_progress()
-                made = await write()
+                try:
+                    made = await write()
+                except Exception as err:
+                    if refused and not (claim.issued or issued) and refused(err):
+                        await self.writes.release(tenant_id, idem_key, claim.token, unsent=True)
+                    raise
             _beat()
             stored = await self.writes.complete(tenant_id, idem_key, claim.token, to_ref(made))
             if stored is None:
@@ -1255,6 +1263,7 @@ class AgentActivities:
             issued=sent_before,
             look_first=False,
             on_claim=on_claim,
+            refused=_slack_refused,
         )
         stored = await self.idem.put_if_absent(tenant_id, idem_key, {"channel": channel, "ts": ts})
         return stored["ts"]
@@ -3574,8 +3583,8 @@ class AgentActivities:
             if stored is not None:
                 item = _item_from_ref(stored)
                 subject, url = item.title, item.url
-        if kind == task_notices.NUDGE_NO_DM and await self._dm_may_be_sent(spec, task_id):
-            kind = task_notices.NUDGE_DM_NOT_CONFIRMED
+        if kind == task_notices.NUDGE_NO_DM:
+            kind = await self._failed_dm_notice(spec, task_id, payload)
         text = task_notices.notice_text(
             kind,
             subject=subject,
@@ -3589,14 +3598,26 @@ class AgentActivities:
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
 
-    async def _dm_may_be_sent(self, spec: TaskSpec, task_id: str) -> bool:
-        """Whether a nudge's DM that did not end as sent may be there all the same. The task
-        has no look for a DM, so its line says it here. A refusal for good was audited."""
+    async def _failed_dm_notice(self, spec: TaskSpec, task_id: str, payload: dict) -> str:
+        """The line for a nudge whose DM did not end as sent. The task has no look for a DM,
+        so it is settled here: sent when the store holds it (its ``ok`` row is written, once
+        by its key), not confirmed when a send may have landed, else not sent."""
         tenant_id, idem_key = spec.ctx.tenant_id, f"{task_id}:dm"
+        write_key = ids.slack_post_write_key(idem_key)
+        ts = await self.writes.result(tenant_id, write_key)
+        if ts is not None:
+            assignee = payload["assignee_slack_id"]
+            await self._record_write(
+                spec, payload, task_id, idem_key, assignee, "ok", {"ts": ts}, tool="nudge_dm"
+            )
+            return task_notices.NUDGE_COMMENTED
         nonce = spec.approval_nonce if spec.reoffered else ""
+        # A refusal for good was audited.
         if await self.audit.get(tenant_id, ids.audit_write_key(idem_key, "error", nonce)):
-            return False
-        return await self.writes.may_be_sent(tenant_id, ids.slack_post_write_key(idem_key))
+            return task_notices.NUDGE_NO_DM
+        if await self.writes.may_be_sent(tenant_id, write_key):
+            return task_notices.NUDGE_DM_NOT_CONFIRMED
+        return task_notices.NUDGE_NO_DM
 
     @activity.defn(name="add_notion_comment")
     async def add_notion_comment(self, spec: TaskSpec, task_id: str) -> str:
@@ -4814,6 +4835,24 @@ def _card_text(spec: TaskSpec, payload: dict, db_name: str) -> str:
     if spec.tool_name == "nudge":
         return escape_slack(f"Approve nudge on {payload['item_title']}")
     return escape_slack(f"Approve new item in {db_name}: {payload['title']}")
+
+
+# Errors Slack answers with when it cannot say whether the request took effect.
+_SLACK_UNSURE = frozenset(
+    {"internal_error", "fatal_error", "service_unavailable", "request_timeout"}
+)
+
+
+def _slack_refused(err: Exception) -> bool:
+    """Whether Slack read the request and turned it down. A timeout, a lost connection, a
+    5xx or an unreadable answer leaves it unknown."""
+    if not isinstance(err, SlackApiError):
+        return False
+    status = getattr(err.response, "status_code", None)
+    data = getattr(err.response, "data", None)
+    if status is None or status >= 500 or not isinstance(data, dict):
+        return False
+    return data.get("ok") is False and data.get("error") not in _SLACK_UNSURE
 
 
 def _nudge_dm_text(payload: dict) -> str:

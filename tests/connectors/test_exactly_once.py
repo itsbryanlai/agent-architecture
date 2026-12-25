@@ -1282,3 +1282,72 @@ async def test_an_agent_stopped_after_its_write_was_sent_is_not_confirmed(
     assert last_line(h).startswith(line or unsure)
     assert APPROVED_WRITES["item"].held(h, page_id) == int(sent)
     assert write_errors(h) == (("create_item",) if (stop, sent) == ("grant lost", False) else ())
+
+
+async def nudge_line(h, spec: TaskSpec, task_id: str) -> str:
+    """The thread line the task posts after the nudge's DM activity gave up."""
+    await ActivityEnvironment().run(
+        h.acts.post_task_notice, spec, task_id, "nudge_no_dm", f"{task_id}:nudge-no-dm"
+    )
+    return last_line(h)
+
+
+@pytest.mark.parametrize(
+    ("answers", "line"),
+    [
+        ((slack_error("restricted_action"),), "I couldn't DM the assignee."),
+        (
+            (TimeoutError(), slack_error("restricted_action")),
+            "I couldn't confirm whether the DM was sent.",
+        ),
+        ((slack_error("internal_error"),), "I couldn't confirm whether the DM was sent."),
+        (
+            (slack_error("unavailable", status_code=503),),
+            "I couldn't confirm whether the DM was sent.",
+        ),
+    ],
+    ids=["refused", "lost, then refused", "Slack unsure", "server error"],
+)
+async def test_the_nudge_line_says_a_dm_is_unsent_only_when_slack_refused_it(
+    harness, answers, line
+):
+    """Fails if a DM Slack turned down reads as possibly sent, or one whose answer was lost or
+    unsure reads as not sent."""
+    h = harness
+    spec = nudge_spec(h.notion.add_page(DB_ID, {"Name": title_prop("Broken VPN")})["id"])
+    task_id = ids.task_id(TENANT, "nudge-dm-answers")
+    await h.acts.content.put_draft(TENANT, task_id, 1, spec.payload)
+    for answer in answers:
+        h.slack.fail_next_post(answer, channel=f"D-{BOB}")
+        with pytest.raises(type(answer)):
+            await run(h.acts.nudge_dm, spec, task_id)
+
+    assert await nudge_line(h, spec, task_id) == f"Commented on 'Broken VPN', but {line}"
+
+
+@pytest.mark.parametrize("row_lost", [True, False], ids=["audit row lost", "audit row written"])
+async def test_a_dm_the_store_holds_as_sent_is_reported_sent_and_audited_once(harness, row_lost):
+    """Fails if a DM stored as sent, whose activity still failed, is reported as not sent or
+    unsure, or does not end with exactly one ok row."""
+    h = harness
+    spec = nudge_spec(h.notion.add_page(DB_ID, {"Name": title_prop("Broken VPN")})["id"])
+    task_id = ids.task_id(TENANT, "nudge-dm-done")
+    await h.acts.content.put_draft(TENANT, task_id, 1, spec.payload)
+    real, failed = h.audit.record, []
+
+    async def record(event):
+        if row_lost and event.kind == "write" and not failed:
+            failed.append(True)
+            raise ConnectionError("audit store down")
+        await real(event)
+
+    h.audit.record = record
+    try:
+        await run(h.acts.nudge_dm, spec, task_id)
+    except ConnectionError:
+        pass
+
+    assert await nudge_line(h, spec, task_id) == "Commented on 'Broken VPN' as a nudge."
+    assert len(dm_posts(h)) == 1
+    writes = [(e.tool, e.outcome) for e in h.audit.events if e.kind == "write"]
+    assert writes == [("nudge_dm", "ok")]

@@ -302,8 +302,14 @@ class ExternalWriteStore(Protocol):
         """
         ...
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
-        """End the lease now if ``token`` still holds it, keeping what is known."""
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
+        """End the lease now if ``token`` still holds it, keeping what is known.
+
+        ``unsent`` says the holder knows that nothing was written, though it marked the
+        write issued (the target refused it): the mark is taken back.
+        """
         ...
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
@@ -385,14 +391,18 @@ class PostgresExternalWriteStore:
             row = await cur.fetchone()
             return row[0] if row else None
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             await conn.execute(
                 """
-                UPDATE external_writes SET lease_until = now(), updated_at = now()
+                UPDATE external_writes
+                SET state = CASE WHEN %s THEN 'claimed' ELSE state END,
+                    lease_until = now(), updated_at = now()
                 WHERE tenant_id = %s AND idem_key = %s AND lease_token = %s AND state <> 'done'
                 """,
-                (tenant_id, idem_key, token),
+                (unsent, tenant_id, idem_key, token),
             )
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
@@ -607,10 +617,14 @@ class InMemoryExternalWriteStore:
         stored = self.rows.get((tenant_id, idem_key))
         return stored["result_ref"] if stored else None
 
-    async def release(self, tenant_id: str, idem_key: str, token: str) -> None:
+    async def release(
+        self, tenant_id: str, idem_key: str, token: str, unsent: bool = False
+    ) -> None:
         row = self._holds(tenant_id, idem_key, token)
         if row is not None:
             row["lease_until"] = self._clock()
+            if unsent:
+                row["state"] = "claimed"
 
     async def result(self, tenant_id: str, idem_key: str) -> str | None:
         row = self.rows.get((tenant_id, idem_key))

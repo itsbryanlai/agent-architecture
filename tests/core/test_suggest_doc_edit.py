@@ -577,12 +577,24 @@ async def test_the_card_shows_each_change_in_place_and_approval_suggests_it(dhar
             "Before\nHotels cost up to 150 euros a[U+3000]night.",
             "After\nHotels cost up to 150 euros a night.",
         ),
+        (
+            edit("The end.", "The e\u00adnd."),
+            "Before\nThe end.",
+            "After\nThe e[soft hyphen]nd.",
+        ),
+        (
+            edit("The end.", "The end. "),
+            "Before\nThe end.",
+            "After\nThe end.[space]",
+        ),
     ],
     ids=[
         "line break at the end",
         "line break between lines",
         "no-break space put in",
         "wide space taken out",
+        "soft hyphen put in",
+        "space put at the end of a line",
     ],
 )
 async def test_the_card_shows_a_change_of_spaces_or_line_breaks_only(

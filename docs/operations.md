@@ -2059,7 +2059,9 @@ approval, and what was approved is what runs.
 On approval the comment posts first, then the DM, each exactly once (the comment through the
 reference-marker-and-lease path, the DM through the Slack post path with its metadata marker and
 history lookup in the DM channel). A DM that fails after the comment is reported in the thread
-("Commented on '<item>', but I couldn't DM the assignee."); the comment is never retried. Both
+("Commented on '<item>', but I couldn't DM the assignee." when Slack refused it or nothing was
+sent; "..., but I couldn't confirm whether the DM was sent." when an answer was lost or
+unreadable); the comment is never retried. Both
 effects pass the agent-effect gate: an agent turned off, unavailable, a paused channel or a lost
 audience before the write cancels both, as for other writes. A nudge that ran restarts the stale
 clock from the nudge, so a later stale period can offer again. One offer per stale period; a

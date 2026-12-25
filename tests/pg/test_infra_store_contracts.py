@@ -367,9 +367,10 @@ async def test_external_writes_lease_busy_takeover_and_first_result_wins(
         (("claim",), True),
         (("claim", "release"), False),
         (("claim", "mark", "release"), True),
+        (("claim", "mark", "refused"), False),
         (("claim", "mark", "complete"), True),
     ],
-    ids=["no attempt", "a live lease", "ended unsent", "sent, no result", "done"],
+    ids=["no attempt", "a live lease", "ended unsent", "sent, no result", "refused", "done"],
 )
 async def test_external_writes_tell_whether_an_attempt_may_have_sent(
     external_writes, tenant: str, other_tenant: str, steps, may_be_sent
@@ -385,7 +386,7 @@ async def test_external_writes_tell_whether_an_attempt_may_have_sent(
         elif step == "complete":
             assert await external_writes.complete(tenant, "k", token, "ref") == "ref"
         else:
-            await external_writes.release(tenant, "k", token)
+            await external_writes.release(tenant, "k", token, unsent=step == "refused")
 
     assert await external_writes.may_be_sent(tenant, "k") is may_be_sent
     assert await external_writes.may_be_sent(other_tenant, "k") is False

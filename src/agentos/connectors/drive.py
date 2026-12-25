@@ -924,10 +924,12 @@ def _breaks_last_line(edit: dict) -> bool:
     )
 
 
-# Spaces ``mark_hidden`` takes as ordinary writing, which look like a plain one on the card.
+# Characters ``mark_hidden`` takes as ordinary writing, which look like a plain space or like
+# nothing on the card.
 _LOOKALIKE_SPACES = str.maketrans(
     {
         "\t": "[tab]",
+        "\u00ad": "[soft hyphen]",
         "\u00a0": "[no-break space]",
         "\u202f": "[narrow no-break space]",
         "\u3000": "[U+3000]",
@@ -937,8 +939,10 @@ _LOOKALIKE_SPACES = str.maketrans(
 
 def _show_blanks(changed: str, tail: str) -> str:
     """The changed words with what a card would not show named: a space that is not a plain
-    one, and line breaks that are the whole change or have nothing after them."""
-    shown = changed.translate(_LOOKALIKE_SPACES)
+    one or that ends a line, a soft hyphen, and line breaks that are the whole change or have
+    nothing after them. ``tail`` is the rest of the line after the change."""
+    line_end = r" (?= *\n)" if tail else r" (?= *(?:\n|\Z))"
+    shown = re.sub(line_end, "[space]", changed.translate(_LOOKALIKE_SPACES))
     text = shown.rstrip("\n")
     breaks = "[line break]" * (len(shown) - len(text))
     if not breaks or (text and tail):

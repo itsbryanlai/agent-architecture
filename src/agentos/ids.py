@@ -345,3 +345,41 @@ def list_columns_nonce(database_id: str, columns: list[str]) -> str:
     """Names the adding of these columns to a list, so its audit event is kept once."""
     digest = hashlib.sha256("\n".join(sorted(columns)).encode()).hexdigest()[:16]
     return f"list-columns:{database_id}:{digest}"
+
+
+# Setup by conversation. A turn's workflow ID names the conversation it belongs to by when it
+# began (``started``), so a conversation made again after retention deleted the first never
+# meets an ID Temporal still remembers.
+
+
+def setup_agent_id(tenant: str, member: str, request_id: str) -> str:
+    """The agent a person's first message creates: the same request always names the same one."""
+    digest = hashlib.sha256(f"{tenant}:{member}:{request_id}".encode()).hexdigest()
+    return f"agent-{digest[:16]}"
+
+
+def setup_turn_workflow_id(
+    tenant: str, agent_id: str, member: str, thread: str, started: int, turn_no: int
+) -> str:
+    """The one workflow of one turn."""
+    return f"{tenant}:setup:{agent_id}:{member}:{thread}:{started}:{turn_no}"
+
+
+def setup_request_key(request_id: str) -> str:
+    """The message one POST stored."""
+    return f"request:{request_id}"
+
+
+def setup_step_key(turn_no: int, step: int) -> str:
+    """The reply of one model step of one turn."""
+    return f"turn:{turn_no}:step:{step}"
+
+
+def setup_call_key(turn_no: int, call_id: str) -> str:
+    """The result of one tool call of one turn."""
+    return f"turn:{turn_no}:call:{call_id}"
+
+
+def setup_change_nonce(workflow_id: str, call_id: str) -> str:
+    """Names the draft change one tool call made, so its audit event is kept once."""
+    return f"{workflow_id}:{call_id}"

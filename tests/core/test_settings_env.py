@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from agentos.config import DEFAULT_TEMPORAL_ADDRESS, ConfigError, load_settings
@@ -75,3 +77,18 @@ def test_drive_is_configured_only_with_both_google_settings(project, key, outcom
         with pytest.raises(GoogleError) as err:
             accounts_from_settings(project, key)
         assert err.value.code == "invalid_key"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"), [("7.50", Decimal("7.50")), ("0", Decimal(0)), ("-1", None), ("ten", None)]
+)
+def test_the_setup_limits_are_read_and_a_bad_amount_is_refused(monkeypatch, raw, expected):
+    """Fails if a setup limit is not read, or an amount that is no limit is accepted."""
+    for name in ("AGENTOS_SETUP_ORG_LIMIT_USD", "AGENTOS_SETUP_PERSON_LIMIT_USD"):
+        monkeypatch.setenv(name, raw)
+    if expected is None:
+        with pytest.raises(ConfigError, match="AGENTOS_SETUP_ORG_LIMIT_USD"):
+            load_settings()
+    else:
+        settings = load_settings()
+        assert (settings.setup_org_limit_usd, settings.setup_person_limit_usd) == (expected,) * 2

@@ -634,6 +634,10 @@ class DriveLocation:
         return "" if self.shared_drive or not self.file.parents else self.file.parents[0]
 
 
+# More work for one unit of work: it is given the unit's connection.
+Within = Callable[[Any], Awaitable[None]]
+
+
 class ControlPlane:
     def __init__(
         self,
@@ -1259,11 +1263,14 @@ class ControlPlane:
         agent_id: str,
         definition: dict[str, Any],
         request_id: str | None = None,
+        *,
+        within: Within | None = None,
     ) -> AgentVersionRecord:
         """Create an agent as version 1, a draft, with the actor as its creator.
 
         A definition with no ``actions``, or a null one, starts with none: nothing is on until
-        the creator chooses it (D-52).
+        the creator chooses it (D-52). ``within`` joins the unit of work, so what it stores is
+        kept with the agent or not at all.
         """
         await self._require_role(tenant_id, actor, ADMIN, CREATOR)
         if definition.get("actions") is None:
@@ -1275,6 +1282,8 @@ class ControlPlane:
             await self._record(
                 "agent_create", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
+            if within is not None:
+                await within(conn)
         return record
 
     async def new_draft(
@@ -1377,9 +1386,11 @@ class ControlPlane:
         request_id: str | None = None,
         *,
         base_sha256: str,
+        within: Within | None = None,
     ) -> AgentVersionRecord:
         """Replace a draft's definition. ``base_sha256`` is the hash of the definition the
-        actor was looking at; ``DraftChanged`` when the draft holds another."""
+        actor was looking at; ``DraftChanged`` when the draft holds another.
+        ``within`` runs first in the unit of work, and stops the edit by raising."""
         await self._require_editor(tenant_id, actor, agent_id)
         if definition.get("actions") is None:
             # Only the YAML tenant file and stored versions may leave it out (D-52): an edit
@@ -1388,7 +1399,14 @@ class ControlPlane:
                 "Keep the actions line: list what this agent may do, or [] for nothing."
             )
         return await self._change_draft(
-            tenant_id, actor, agent_id, version, lambda _: definition, request_id, base_sha256
+            tenant_id,
+            actor,
+            agent_id,
+            version,
+            lambda _: definition,
+            request_id,
+            base_sha256,
+            within,
         )
 
     async def set_draft_actions(
@@ -1426,9 +1444,12 @@ class ControlPlane:
         change: Callable[[AgentVersionRecord], dict[str, Any]],
         request_id: str | None,
         base_sha256: str | None = None,
+        within: Within | None = None,
     ) -> AgentVersionRecord:
         """``_change_draft_in`` as a unit of work of its own."""
         async with self._uow.begin(tenant_id) as conn:
+            if within is not None:
+                await within(conn)
             return await self._change_draft_in(
                 conn, tenant_id, actor, agent_id, version, change, request_id, base_sha256
             )
@@ -1945,13 +1966,17 @@ class ControlPlane:
         request_id: str | None = None,
         actions: Sequence[str] = (),
         made: bool = False,
+        *,
+        within: Within | None = None,
+        base_sha256: str | None = None,
     ) -> ListPlan:
         """Let the draft use a chosen list, when its columns are clear, and add ``actions``
         (only ones that work on a list) to those it has, in the same change. Otherwise nothing
         is written and the plan says what is missing or has to be asked.
 
         A list the draft already uses keeps its columns: someone set it so. Without
-        ``answers`` it only gets the actions; answers that say otherwise are refused."""
+        ``answers`` it only gets the actions; answers that say otherwise are refused.
+        ``within`` and ``base_sha256`` are ``edit_draft``'s."""
         lists = self._request_lists()
         _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
@@ -1969,7 +1994,9 @@ class ControlPlane:
                     )
                 return _with_actions(agent, actions)
 
-            await self._change_draft(tenant_id, actor, agent_id, version, with_actions, nonce)
+            await self._change_draft(
+                tenant_id, actor, agent_id, version, with_actions, nonce, base_sha256, within
+            )
             return ListPlan(database, in_use, in_use=True)
         plan, grant = await lists.plan(tenant_id, database, answers, made)
         if grant is None:
@@ -1989,7 +2016,9 @@ class ControlPlane:
                 agent.grants.notion_databases.append(grant)
             return _with_actions(agent, actions)
 
-        await self._change_draft(tenant_id, actor, agent_id, version, with_list, nonce)
+        await self._change_draft(
+            tenant_id, actor, agent_id, version, with_list, nonce, base_sha256, within
+        )
         return replace(plan, in_use=True)
 
     async def add_list_columns(
@@ -2499,6 +2528,19 @@ class ControlPlane:
             tenant_id, actor, agent_id, draft.version, question, request_id=request_id
         )
         return draft
+
+    async def version_to_try(
+        self, tenant_id: str, actor: str, agent_id: str, version: int
+    ) -> AgentVersionRecord:
+        """The version a person puts a question to from the console. The agent's creator or an
+        admin, and every grant new since the published version must have been picked, as for a
+        test run: the question reads with this version's grants."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        await self._require_picked(tenant_id, agent_id, version, "ask again")
+        return record
 
     async def _draft_for_cases(
         self, tenant_id: str, agent_id: str, version: int
@@ -3352,6 +3394,14 @@ class ControlPlane:
             return definition
 
         return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
+
+    async def notion_connected(self, tenant_id: str, actor: Actor) -> bool:
+        """Whether the organisation's Notion is connected, for anyone who may build an agent."""
+        await self._require(tenant_id, actor, ADMIN, CREATOR)
+        if self._credentials is not None and await self._credentials.notion_connected(tenant_id):
+            return True
+        config = await self._tenants.get(tenant_id)
+        return config is not None and bool(read_secret(config.secrets.notion_token_env))
 
     async def creator_consent(self, tenant_id: str, actor: Actor) -> bool:
         """Whether the actor's Notion sign-in is kept for the nightly check. Reads no token."""

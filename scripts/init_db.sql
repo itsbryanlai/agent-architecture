@@ -1371,6 +1371,75 @@ CREATE POLICY tenant_isolation ON slack_directory
 ALTER TABLE grant_picks
   ADD COLUMN IF NOT EXISTS earlier_pickers text[] NOT NULL DEFAULT '{}';
 
+-- Setting an agent up by conversation. Same as migration 050.
+CREATE TABLE IF NOT EXISTS setup_conversations (
+  tenant_id   text        NOT NULL,
+  agent_id    text        NOT NULL,
+  member_id   text        NOT NULL,
+  thread      text        NOT NULL CHECK (thread IN ('talk', 'try')),
+  state       text        NOT NULL CHECK (state IN ('waiting', 'working', 'failed')),
+  turn_no     integer     NOT NULL,   -- a write of an earlier turn is refused
+  last_seq    integer     NOT NULL DEFAULT 0,
+  created_at  timestamptz NOT NULL,
+  turn_at     timestamptz NOT NULL,   -- when the current turn began
+  last_at     timestamptz NOT NULL,   -- retention counts from here
+  PRIMARY KEY (tenant_id, agent_id, member_id, thread)
+);
+
+CREATE TABLE IF NOT EXISTS setup_messages (
+  tenant_id       text        NOT NULL,
+  agent_id        text        NOT NULL,
+  member_id       text        NOT NULL,
+  thread          text        NOT NULL CHECK (thread IN ('talk', 'try')),
+  seq             integer     NOT NULL,
+  turn_no         integer     NOT NULL,
+  role            text        NOT NULL CHECK (role IN ('person', 'assistant', 'tool')),
+  step_key        text        NOT NULL,   -- names the request, the model step or the tool call
+  body_encrypted  bytea       NOT NULL,   -- nonce || AES-GCM ciphertext under the tenant's key
+  key_version     integer     NOT NULL,
+  tool            text,
+  tool_ref        text,
+  at              timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, agent_id, member_id, thread, seq),
+  UNIQUE (tenant_id, agent_id, member_id, thread, step_key)
+);
+
+CREATE TABLE IF NOT EXISTS setup_spend (
+  tenant_id  text           NOT NULL,
+  usage_key  text           NOT NULL,   -- the usage row of the same call
+  member_id  text           NOT NULL,
+  cost_usd   numeric(20, 8) CHECK (cost_usd >= 0),   -- null: the call had no known price
+  at         timestamptz    NOT NULL,
+  PRIMARY KEY (tenant_id, usage_key)
+);
+CREATE INDEX IF NOT EXISTS setup_spend_by_member ON setup_spend (tenant_id, member_id, at);
+
+GRANT USAGE ON SCHEMA public TO agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON setup_conversations TO agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON setup_messages TO agentos_app;
+GRANT SELECT, INSERT, DELETE ON setup_spend TO agentos_app;
+
+ALTER TABLE setup_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE setup_conversations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON setup_conversations;
+CREATE POLICY tenant_isolation ON setup_conversations
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE setup_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE setup_messages FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON setup_messages;
+CREATE POLICY tenant_isolation ON setup_messages
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE setup_spend ENABLE ROW LEVEL SECURITY;
+ALTER TABLE setup_spend FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON setup_spend;
+CREATE POLICY tenant_isolation ON setup_spend
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1382,5 +1451,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050')
 ON CONFLICT DO NOTHING;

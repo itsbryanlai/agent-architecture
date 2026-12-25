@@ -377,7 +377,8 @@ workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
 user, its `google_user` credential, revoked at Google best effort) and the
-stored Slack names (`slack_directory`), and
+stored Slack names (`slack_directory`) and conversations about setting agents up
+(`setup_conversations`, `setup_messages`, `setup_spend`), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1194,9 +1195,37 @@ wait for a lost connection and the card offered again the floor is 82 days. `set
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
-days in which no complete listing returned it. Audit and usage rows are kept (append-only by
+days in which no complete listing returned it. A conversation about setting an agent up is purged
+30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
+
+## Setup by conversation
+
+Migration `050_setup_conversations.sql` adds the conversations about setting an agent up, their
+encrypted messages and what each person's setup cost (D-61). Apply it as the owner role before
+starting the new worker, gateway and console; the previous release keeps working beside it. The
+turns have their own task queue (`agentos-setup`), polled by the same worker process, eight
+activities at a time.
+
+Two settings limit what setup may cost in a calendar month (UTC), in US dollars. They are read
+whether or not the organisation has a budget, and `0` turns setup by conversation off:
+
+| Variable | Default | Limit |
+|---|---|---|
+| `AGENTOS_SETUP_ORG_LIMIT_USD` | 5 | One organisation, everybody together |
+| `AGENTOS_SETUP_PERSON_LIMIT_USD` | 2 | One person in an organisation |
+
+**Give the worker and the console the same values** of these two and of
+`AGENTOS_REQUIRE_GRANT_PICKER`: both processes check them. At a limit the person reads until when
+setup is paused, and the agent's page keeps working. A model call without a known price pauses
+setup for the organisation, because what was spent is then not known: add the price and
+[price the month again](#usage-and-cost). Setup's rows on the usage records carry the agent ID
+`builtin-setup`.
+
+The logs name the tenant, the agent, the turn's workflow and the tool, never what was written:
+`setup turn failed` (the workflow's error type), `setup turn did not start` (Temporal was not
+reached; the page offers to try again) and `setup paused` (which limit).
 
 ## Slack directory
 

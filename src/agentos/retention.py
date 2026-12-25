@@ -20,6 +20,8 @@ object means the defaults below. What is purged:
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
   listing has returned for 30 days;
+* conversations about setting an agent up, 30 days after their last message, and what each
+  person's setup cost (``setup_spend``) once its month is over;
 * idempotency records older than the limit;
 * sessions, a number of days after they expired (a session is purged at login too).
 
@@ -100,6 +102,10 @@ DEFAULT_DAYS = {
 OWNER_PING_DAYS = 2
 # Stored Slack names no complete listing has returned for this long: the listing keeps failing.
 SLACK_DIRECTORY_DAYS = 30
+# A conversation about setting an agent up is kept this long after its last message.
+SETUP_CONVERSATION_DAYS = 30
+# The per-person limit reads the current calendar month, so a row is needed for 31 days.
+SETUP_SPEND_DAYS = 32
 # Kinds a live task may still need are held to the tenant's longest task life.
 TASK_BOUND = ("messages_days", "tool_outputs_days", "idempotency_days")
 # The longest a task can live: three of the largest approval window a definition may hold (the
@@ -203,6 +209,9 @@ class PurgeCounts:
     owner_pings: int = 0
     answer_feedback: int = 0
     slack_directory: int = 0
+    setup_conversations: int = 0
+    setup_messages: int = 0
+    setup_spend: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -217,6 +226,9 @@ class PurgeCounts:
         self.owner_pings += other.owner_pings
         self.answer_feedback += other.answer_feedback
         self.slack_directory += other.slack_directory
+        self.setup_conversations += other.setup_conversations
+        self.setup_messages += other.setup_messages
+        self.setup_spend += other.setup_spend
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -362,6 +374,40 @@ class PostgresRetentionStore:
                 },
             )
             counts.slack_directory = cur.rowcount
+            # The rows are locked, so a message that arrives now waits and starts afresh.
+            cur = await conn.execute(
+                """
+                SELECT agent_id, member_id, thread FROM setup_conversations
+                WHERE tenant_id = %(t)s AND last_at < %(cutoff)s LIMIT %(limit)s FOR UPDATE
+                """,
+                {
+                    "t": tenant_id,
+                    "cutoff": now - timedelta(days=SETUP_CONVERSATION_DAYS),
+                    "limit": limit,
+                },
+            )
+            for key in await cur.fetchall():
+                for table in ("setup_messages", "setup_conversations"):
+                    cur = await conn.execute(
+                        f"DELETE FROM {table} WHERE tenant_id = %s AND agent_id = %s "
+                        "AND member_id = %s AND thread = %s",
+                        (tenant_id, *key),
+                    )
+                    setattr(counts, table, getattr(counts, table) + cur.rowcount)
+            cur = await conn.execute(
+                """
+                DELETE FROM setup_spend
+                WHERE (tenant_id, usage_key) IN (
+                  SELECT tenant_id, usage_key FROM setup_spend
+                  WHERE tenant_id = %(t)s AND at < %(cutoff)s LIMIT %(limit)s)
+                """,
+                {
+                    "t": tenant_id,
+                    "cutoff": now - timedelta(days=SETUP_SPEND_DAYS),
+                    "limit": limit,
+                },
+            )
+            counts.setup_spend = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM conversation_messages

@@ -668,7 +668,7 @@ class UsageRecorder:
         tenant_id: str,
         agent_id: str,
         agent_version: int,
-        conversation_id: str,
+        conversation_id: str | None,
         key: str,
         usage: Usage,
         fallback_model: str,

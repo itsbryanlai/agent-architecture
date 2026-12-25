@@ -1,0 +1,439 @@
+"""Setting an agent up by conversation: what the console's page calls, and the rules the
+worker shares with it.
+
+``SetupChat`` holds no text of its own and calls no model: it stores the person's message,
+starts the turn that answers it, and reads what was written. Who may do that is decided by
+``SetupAccess`` through ``ControlPlane``, on every call here and again in the worker before
+each model step and inside each tool. ``SetupLimits`` reads what setup has cost this month,
+whether or not the organisation has a budget.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, Literal
+
+from agentos import ids
+from agentos.agent_store import AgentStoreError, AgentVersionRecord, live_version, open_version
+from agentos.budgets import BudgetGuard
+from agentos.config import SETUP_ID
+from agentos.control import ADMIN, CREATOR, ControlPlane, RoleForbidden
+from agentos.setup_errors import SetupPaused, SetupRefused
+from agentos.setup_store import (
+    ASSISTANT,
+    FAILED,
+    PERSON,
+    TALK,
+    TOOL,
+    TRY,
+    WAITING,
+    WORKING,
+    Conversation,
+    SetupMessage,
+    SetupStore,
+    SetupThread,
+    SetupTurnRef,
+)
+from agentos.switches import ALL_AGENTS, SwitchStore, read_state
+from agentos.usage import UsageStore, month_bounds, utcnow
+
+log = logging.getLogger("agentos.setup_chat")
+
+MAX_TEXT = 4000
+MAX_CARD_ITEMS = 25
+# A turn whose workflow never began is started again after this long, and one that never
+# ended is closed after the longer time. A turn ends itself after three minutes.
+START_AGAIN_AFTER = timedelta(seconds=15)
+GIVE_UP_AFTER = timedelta(minutes=5)
+
+FAILED_TEXT = "That didn't work. Try again."
+ALL_OFF_TEXT = "An admin has turned all agents off, so setup is paused until they are back on."
+
+PLACEHOLDER_NAME = "New agent"
+DEFAULT_MAX_STEPS = 8
+
+
+def instructions(name: str, helps_with: str) -> str:
+    """The instructions of an agent set up by conversation, which its approver reads."""
+    about = f" You help people in this organisation with: {helps_with}" if helps_with else ""
+    return (
+        f"You are {name}.{about}\n\n"
+        "Answer from the documents you were given. When they don't answer the question, say "
+        "so and don't guess. Keep answers short and plain."
+    )
+
+
+def first_definition() -> dict[str, Any]:
+    """What an agent is before its creator has said anything about it. Who may use it is a
+    proposal: the creator and the approver see it before it is turned on."""
+    return {
+        "name": PLACEHOLDER_NAME,
+        "description": "",
+        "system_prompt": instructions(PLACEHOLDER_NAME, ""),
+        "max_steps": DEFAULT_MAX_STEPS,
+        "actions": [],
+        "audience": {"channels": [], "dm": "everyone", "guests": False},
+    }
+
+
+class SetupAccess:
+    """Whether a person may set this agent up now. Nothing is remembered between calls."""
+
+    def __init__(self, plane: ControlPlane, switches: SwitchStore):
+        self.plane = plane
+        self._switches = switches
+
+    async def require_builder(self, tenant_id: str, member_id: str) -> None:
+        if await self.plane.role_of(tenant_id, member_id) not in (ADMIN, CREATOR):
+            raise RoleForbidden(f"'{member_id}' may not do this in tenant '{tenant_id}'")
+        if (await read_state(self._switches, tenant_id)).of(ALL_AGENTS) is not None:
+            raise SetupRefused(ALL_OFF_TEXT)
+
+    async def require(self, tenant_id: str, member_id: str, agent_id: str) -> None:
+        """An admin, or the agent's creator, while agents are on."""
+        await self.plane.require_agent_editor(tenant_id, member_id, agent_id)
+        await self.require_builder(tenant_id, member_id)
+
+
+class SetupLimits:
+    """The month's spend on setup, against the organisation's and the person's limit."""
+
+    def __init__(
+        self,
+        usage: UsageStore,
+        store: SetupStore,
+        budgets: BudgetGuard,
+        org_limit: Decimal,
+        person_limit: Decimal,
+        clock: Callable[[], datetime] = utcnow,
+    ):
+        self._usage = usage
+        self._store = store
+        self._budgets = budgets
+        self._org_limit = org_limit
+        self._person_limit = person_limit
+        self._clock = clock
+
+    async def check(self, tenant_id: str, member_id: str) -> None:
+        """``SetupPaused`` when a limit is reached, or when what was spent is not known."""
+        start, end, _ = month_bounds(None, self._clock())
+        spent, unpriced = Decimal(0), 0
+        for group in await self._usage.month_totals(tenant_id, start):
+            if group.agent_id == SETUP_ID:
+                spent += group.cost
+                unpriced += group.unpriced_calls
+        mine, mine_unpriced = await self._store.member_spend(tenant_id, member_id, start)
+        reached = (
+            "unpriced"
+            if unpriced or mine_unpriced
+            else "organisation"
+            if spent >= self._org_limit
+            else "person"
+            if mine >= self._person_limit
+            else "budget"
+            if await self._budgets.tenant_stopped(tenant_id)
+            else None
+        )
+        if reached is not None:
+            log.info("setup paused tenant_id=%s limit=%s", tenant_id, reached)
+            raise SetupPaused(f"{end.day} {end:%B}")
+
+
+@dataclass(frozen=True)
+class CardItem:
+    """One thing a person chose on a card."""
+
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class SetupLine:
+    """One thing the page shows: words, a card, or an answer with its sources."""
+
+    seq: int
+    who: str
+    text: str = ""
+    card: dict[str, Any] | None = None
+    card_ref: str | None = None
+    outcome: dict[str, Any] | None = None
+    sources: list[dict[str, str]] = field(default_factory=list)
+    at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SetupView:
+    """What the page shows of one thread. ``last_seq`` is what to read after next."""
+
+    agent_id: str | None
+    state: str
+    lines: list[SetupLine]
+    last_seq: int
+    # Said when the turn failed; ``resend`` answers the same message.
+    problem: str | None = None
+
+
+def reply_text(message: SetupMessage) -> str:
+    blocks = message.body.get("content", [])
+    return "\n\n".join(b["text"] for b in blocks if b.get("type") == "text" and b["text"].strip())
+
+
+def _line(message: SetupMessage) -> SetupLine | None:
+    body = message.body
+    if message.role == PERSON:
+        return SetupLine(message.seq, PERSON, body["text"], at=message.at)
+    if message.role == ASSISTANT:
+        text = reply_text(message)
+        if not text:
+            return None
+        return SetupLine(
+            message.seq, ASSISTANT, text, sources=body.get("sources", []), at=message.at
+        )
+    if not body.get("card"):
+        return None
+    return SetupLine(
+        message.seq,
+        TOOL,
+        card=body["card"],
+        card_ref=message.tool_ref,
+        outcome=body.get("outcome"),
+        at=message.at,
+    )
+
+
+class SetupChat:
+    """The page's functions. ``member_id`` is the signed-in person, from their session."""
+
+    def __init__(
+        self,
+        access: SetupAccess,
+        store: SetupStore,
+        limits: SetupLimits,
+        start_turn: Callable[[SetupTurnRef], Awaitable[None]],
+        clock: Callable[[], datetime] = utcnow,
+    ):
+        self._access = access
+        self._store = store
+        self._limits = limits
+        # Starts one turn's workflow; a turn already started, or already over, is left alone.
+        self._start_turn = start_turn
+        self._clock = clock
+        self._retried: dict[str, datetime] = {}
+
+    async def open(
+        self, tenant_id: str, member_id: str, agent_id: str | None = None, thread: str = TALK
+    ) -> SetupView:
+        """The person's conversation about an agent, or the empty one a new agent starts
+        with. Opening creates nothing."""
+        if agent_id is None:
+            await self._access.require_builder(tenant_id, member_id)
+            return SetupView(None, WAITING, [], 0)
+        return await self.read(tenant_id, member_id, agent_id, thread=thread)
+
+    async def send(
+        self,
+        tenant_id: str,
+        member_id: str,
+        text: str,
+        request_id: str,
+        agent_id: str | None = None,
+        after: int = 0,
+    ) -> SetupView:
+        """Say something to the setup assistant. With no ``agent_id`` the agent is created as
+        a draft with this first message, once per ``request_id``. ``SetupBusy`` while the
+        last message is being answered, ``SetupPaused`` over a limit: nothing is stored."""
+        text = self._checked(text)
+        if agent_id is not None:
+            thread = SetupThread(tenant_id, agent_id, member_id)
+            await self._access.require(tenant_id, member_id, agent_id)
+            return await self._say(thread, text, request_id, after)
+        await self._access.require_builder(tenant_id, member_id)
+        thread = SetupThread(
+            tenant_id, ids.setup_agent_id(tenant_id, member_id, request_id), member_id
+        )
+        if await self._store.get(thread) is None:
+            await self._limits.check(tenant_id, member_id)
+            begun: list[Conversation] = []
+
+            async def first_message(conn: Any) -> None:
+                row, _ = await self._store.begin(
+                    thread, ids.setup_request_key(request_id), {"text": text}, self._clock(), conn
+                )
+                begun.append(row)
+
+            try:
+                await self._access.plane.add_agent(
+                    tenant_id,
+                    member_id,
+                    thread.agent_id,
+                    first_definition(),
+                    request_id,
+                    within=first_message,
+                )
+            except AgentStoreError:
+                # The same request arrived twice at once, and the other one made the agent.
+                if await self._store.get(thread) is None:
+                    raise
+            else:
+                await self._start(thread, begun[0])
+                return await self._view(thread, after)
+        return await self._say(thread, text, request_id, after)
+
+    async def ask_draft(
+        self,
+        tenant_id: str,
+        member_id: str,
+        agent_id: str,
+        question: str,
+        request_id: str,
+        after: int = 0,
+    ) -> SetupView:
+        """Put one question to the draft itself, or to the published version when there is no
+        draft. It answers with that version's access, and writes and posts nothing."""
+        question = self._checked(question)
+        await self._access.require(tenant_id, member_id, agent_id)
+        record = await self.current(tenant_id, member_id, agent_id)
+        await self._access.plane.version_to_try(tenant_id, member_id, agent_id, record.version)
+        thread = SetupThread(tenant_id, agent_id, member_id, TRY)
+        return await self._say(thread, question, request_id, after, version=record.version)
+
+    async def read(
+        self, tenant_id: str, member_id: str, agent_id: str, after: int = 0, thread: str = TALK
+    ) -> SetupView:
+        """What was written after ``after``. A turn whose workflow is missing is started
+        again, and one that never ended is closed, so no page waits for ever."""
+        await self._access.plane.require_agent_editor(tenant_id, member_id, agent_id)
+        where = SetupThread(tenant_id, agent_id, member_id, thread)
+        row = await self._store.get(where)
+        if row is not None and row.state == WORKING:
+            now = self._clock()
+            if now - row.turn_at >= GIVE_UP_AFTER:
+                await self._store.finish(where, row.turn_no, FAILED, now)
+            elif now - row.turn_at >= START_AGAIN_AFTER:
+                await self._start_again(where, row, now)
+        return await self._view(where, after)
+
+    async def resend(
+        self, tenant_id: str, member_id: str, agent_id: str, after: int = 0, thread: str = TALK
+    ) -> SetupView:
+        """Answer the message a failed turn left unanswered. Does nothing when none did."""
+        await self._access.require(tenant_id, member_id, agent_id)
+        await self._limits.check(tenant_id, member_id)
+        where = SetupThread(tenant_id, agent_id, member_id, thread)
+        row = await self._store.begin_again(where, self._clock())
+        if row is not None:
+            await self._start(where, row)
+        return await self._view(where, after)
+
+    async def start_again(self, tenant_id: str, member_id: str, agent_id: str) -> SetupView:
+        """Delete this person's conversation and their questions to the draft. The draft
+        stays as it is, and a turn that is still running changes nothing more."""
+        await self._access.plane.require_agent_editor(tenant_id, member_id, agent_id)
+        for name in (TRY, TALK):
+            await self._store.clear(
+                SetupThread(tenant_id, agent_id, member_id, name), self._clock()
+            )
+        return await self._view(SetupThread(tenant_id, agent_id, member_id), 0)
+
+    async def record_card(
+        self,
+        tenant_id: str,
+        member_id: str,
+        agent_id: str,
+        card_ref: str,
+        choice: Literal["chosen", "declined"],
+        items: Sequence[CardItem] = (),
+    ) -> SetupLine | None:
+        """Remember what the person did with a card, after the route behind it did its work.
+        The assistant reads it with the next message. The first record of a card stands; None
+        when this person was shown no such card."""
+        if choice not in ("chosen", "declined"):
+            raise SetupRefused("A card is chosen or declined.")
+        await self._access.plane.require_agent_editor(tenant_id, member_id, agent_id)
+        kept = [{"id": i.id[:200], "name": i.name[:200]} for i in items[:MAX_CARD_ITEMS]]
+        message = await self._store.settle_card(
+            SetupThread(tenant_id, agent_id, member_id),
+            card_ref,
+            {"choice": choice, "items": kept},
+        )
+        return None if message is None else _line(message)
+
+    async def current(self, tenant_id: str, member_id: str, agent_id: str) -> AgentVersionRecord:
+        """The version a conversation is about: the open one, else the published one."""
+        rows = await self._access.plane.versions(tenant_id, member_id, agent_id)
+        record = open_version(rows) or live_version(rows)
+        if record is None:
+            raise AgentStoreError("This agent has no version to work on.")
+        return record
+
+    # --- turns -----------------------------------------------------------------------
+
+    @staticmethod
+    def _checked(text: str) -> str:
+        text = text.strip()
+        if not text:
+            raise SetupRefused("Write a message first.")
+        if len(text) > MAX_TEXT:
+            raise SetupRefused(f"A message can be at most {MAX_TEXT} characters.")
+        return text
+
+    async def _say(
+        self, thread: SetupThread, text: str, request_id: str, after: int, **more: Any
+    ) -> SetupView:
+        key = ids.setup_request_key(request_id)
+        if await self._store.find(thread, key) is None:
+            await self._limits.check(thread.tenant_id, thread.member_id)
+            row, began = await self._store.begin(thread, key, {"text": text, **more}, self._clock())
+            if began:
+                await self._start(thread, row)
+        return await self._view(thread, after)
+
+    @staticmethod
+    def _ref(thread: SetupThread, row: Conversation) -> SetupTurnRef:
+        return SetupTurnRef(*thread.key, started=row.started, turn_no=row.turn_no)
+
+    async def _start(self, thread: SetupThread, row: Conversation) -> None:
+        try:
+            await self._start_turn(self._ref(thread, row))
+        except Exception as err:  # noqa: BLE001 - the page offers to try again
+            log.warning(
+                "setup turn did not start tenant_id=%s agent_id=%s error_type=%s",
+                thread.tenant_id,
+                thread.agent_id,
+                type(err).__name__,
+            )
+            await self._store.finish(thread, row.turn_no, FAILED, self._clock())
+
+    async def _start_again(self, thread: SetupThread, row: Conversation, now: datetime) -> None:
+        """Ask Temporal for the turn's workflow, at most once in 15 seconds from this process.
+        The ID is the turn's own, so one that is running, or has run, is never run twice."""
+        ref = self._ref(thread, row)
+        self._retried = {k: at for k, at in self._retried.items() if now - at < START_AGAIN_AFTER}
+        if ref.workflow_id in self._retried:
+            return
+        self._retried[ref.workflow_id] = now
+        try:
+            await self._start_turn(ref)
+        except Exception as err:  # noqa: BLE001 - a later read tries again
+            log.warning(
+                "setup turn not started again tenant_id=%s agent_id=%s error_type=%s",
+                thread.tenant_id,
+                thread.agent_id,
+                type(err).__name__,
+            )
+
+    async def _view(self, thread: SetupThread, after: int) -> SetupView:
+        # The state is read first: news written in between is shown now or on the next read.
+        row = await self._store.get(thread)
+        messages = await self._store.messages(thread, after)
+        view = SetupView(
+            thread.agent_id,
+            WAITING if row is None else row.state,
+            [line for m in messages if (line := _line(m)) is not None],
+            messages[-1].seq if messages else after,
+        )
+        return replace(view, problem=FAILED_TEXT) if view.state == FAILED else view

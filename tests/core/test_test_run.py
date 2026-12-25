@@ -12,7 +12,7 @@ from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.agent_health import agent_unavailable_text
-from agentos.budgets import STOP_REASON, stop_text
+from agentos.budgets import PLATFORM_STOP_TEXT, STOP_REASON, stop_text
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import StoredStep
 from agentos.knowledge.store import PageSync
@@ -35,6 +35,7 @@ from agentos.test_sets import (
     REFUSE,
     SOURCE_NOT_CITED,
     STOPPED_BY_BUDGET,
+    STOPPED_BY_PLATFORM,
     WRITE,
     WRONG_ACTION,
     WRONG_HAND_OFF,
@@ -290,6 +291,14 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
             ERROR,
             STOPPED_BY_BUDGET,
             id="budget-stop-is-an-error-not-a-refusal",
+        ),
+        pytest.param(
+            REFUSE,
+            "",
+            [LLMResponse(text=PLATFORM_STOP_TEXT, tool_calls=[], stop_reason=STOP_REASON)],
+            ERROR,
+            STOPPED_BY_PLATFORM,
+            id="platform-limit-is-an-error-not-a-refusal",
         ),
         pytest.param(
             REFUSE,

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set section, look = "settings", "narrow" %}
-{% from "macros.html" import budget_alerts, button, error_box, hidden, kind_split, pager, post_button, search_field %}
+{% from "macros.html" import budget_alerts, button, error_box, hidden, kind_split, pager, platform_alerts, post_button, search_field %}
 {% block title %}Usage and budgets{% endblock %}
 {% macro cost(t) -%}
   {%- if t.unpriced_calls and not t.cost %}no price
@@ -38,13 +38,15 @@
 {% if ctx.is_admin %}<p class="crumb"><a href="{{ base }}/settings">Settings</a> · Usage and budgets</p>{% endif %}
 <div class="head"><h1>Usage and budgets</h1><p>What agents cost, in US dollars.{% if not ctx.is_admin %} You see the agents you created.{% endif %} Never shown by person.</p></div>
 {{ error_box(error) }}
+{{ platform_alerts(budgets.platform) }}
 {{ budget_alerts(budgets.tenant, "The organisation") }}
 {% for line in budgets.agents %}{{ budget_alerts(line, ctx.agent(line.agent_id)) }}{% endfor %}
 
 {% if budgets.tenant %}
 <div class="card" id="all">
   <h2>This month, for all agents</h2>
-  <p class="gap"><strong>{{ spent(budgets.tenant) }}</strong>{% if budgets.tenant.amount is none %} <span class="muted">No limit set.</span>{% endif %}</p>
+  <p class="gap"><strong>{{ spent(budgets.tenant) }}</strong>{% if budgets.tenant.amount is none %} <span class="muted">{% if budgets.platform %}No limit of your own set.{% else %}No limit set.{% endif %}</span>{% endif %}</p>
+  {% if budgets.platform %}<p class="gap">This workspace can spend up to <strong>{{ budgets.platform.amount | usd2 }}</strong> a month. A limit you set below it stops agents sooner; one above it changes nothing. Contact us if you need more.</p>{% endif %}
   <p class="small muted">{{ kind_split(budgets.tenant) }}</p>
   {% if ctx.is_admin %}{{ budget_form(budgets.tenant, "Whole organisation", "") }}{% endif %}
   <p class="small muted gap">You're warned at 80%. At the limit, agents stop answering and new content isn't read.</p>

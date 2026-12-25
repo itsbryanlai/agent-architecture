@@ -1,12 +1,12 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "mid" %}
-{% from "macros.html" import pager, person, search_field, state %}
+{% from "macros.html" import pager, person, search_field, state, why_all_stopped %}
 {% block title %}Agents{% endblock %}
 {% block body %}
 <div class="head line"><h1>Agents</h1><a class="btn{% if not listing.rows or not listing.rows[0].needs_you %} primary{% endif %}" href="{{ base }}{{ new_url }}">New agent</a></div>
 {% if stopped %}<p class="warn">All agents are turned off, so none is answering.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>
 {% elif writes_off %}<p class="warn">Changes to other systems are turned off. Agents still answer.{% if ctx.is_admin %} <a href="{{ base }}/switches">Turn things off</a>{% endif %}</p>{% endif %}
-{% if budget_stop and not stopped %}<p class="error">{% if budget_stop == "budget_reached" %}The organisation has used up its budget for this month{% else %}Some of the organisation's cost this month is not known, so its budget can't be checked{% endif %}. No agent is answering.{% if ctx.is_admin %} <a href="{{ base }}/usage">See the budget</a>{% endif %}</p>{% endif %}
+{% if budget_stop and not stopped %}<p class="error">{{ why_all_stopped(budget_stop) }} No agent is answering.{% if ctx.is_admin %} <a href="{{ base }}/usage">See {{ "this month's use" if budget_stop.startswith("platform") else "the budget" }}</a>{% endif %}</p>{% endif %}
 {% if total > page_size or listing.query %}{{ search_field(base ~ "/agents", "Search agents", listing) }}{% endif %}
 {% macro row(r) %}
 {% set a = r.agent %}

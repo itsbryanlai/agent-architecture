@@ -254,7 +254,7 @@ class ScopeReading:
                 if summary.root_gone:
                     error = "root_gone"
                 elif summary.deferred:
-                    error = "budget"  # the nightly run takes up what the budget left
+                    error = "budget"  # or the content limit: left for the nightly run
                 else:
                     state, failed_items, error = DONE, summary.failed, None
         await self.reads.put(

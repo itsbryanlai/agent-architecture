@@ -22,7 +22,7 @@ from agentos.config import ASSISTANT_ID, SETUP_ID, parse_agent
 from agentos.control import Forbidden
 from agentos.feedback import AnswerFeedback
 from agentos.grant_picks import PickedObject
-from agentos.knowledge.reads import KnowledgeRead
+from agentos.knowledge.reads import CONTENT_FULL_TEXT, KnowledgeRead
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER, AuditEvent
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
@@ -2102,6 +2102,7 @@ def unused_picker() -> Picker:
         (True, True, "done", 22, 1, 0, "Read: 22 pages, 1 could not be read"),
         (True, True, "failed", 0, 0, 0, "Couldn't be read. It will be tried again tonight."),
         (False, False, "done", 2, 0, 0, "Read once an admin publishes it"),
+        (True, True, "full", 22, 0, 0, f"22 pages read. {CONTENT_FULL_TEXT}"),
     ],
     ids=[
         "typed-not-chosen",
@@ -2112,6 +2113,7 @@ def unused_picker() -> Picker:
         "partly",
         "failed",
         "no-picker",
+        "content-limit",
     ],
 )
 async def test_a_version_page_says_how_far_each_granted_page_is_read(
@@ -2127,7 +2129,9 @@ async def test_a_version_page_says_how_far_each_granted_page_is_read(
         await h.plane.record_grant_picks(
             TENANT, OWNER, "it-helper", 1, [PickedObject(ROOT_A, "page")]
         )
-    if state:
+    if state == "full":
+        await h.knowledge_reads.mark_full(TENANT, scope, "notion", h.clock())
+    elif state:
         await h.knowledge_reads.put(
             KnowledgeRead(TENANT, scope, "notion", state, h.clock(), failed_items=failed)
         )

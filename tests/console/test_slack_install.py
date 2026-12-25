@@ -9,6 +9,7 @@ import html
 import re
 import secrets as token_source
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import parse_qs
 
@@ -20,10 +21,10 @@ from agentos import ids
 from agentos.agent_store import InMemoryAgentStore
 from agentos.audit import InMemoryAuditStore
 from agentos.budgets import BudgetGuard, InMemoryBudgetStore
-from agentos.config import AgentsConfig, ConfigError
+from agentos.config import AgentsConfig, ConfigError, Settings
 from agentos.connectors.notion import FakeNotionAPI
 from agentos.control import ControlPlane
-from agentos.control_api import create_app
+from agentos.control_api import build_process_app, create_app
 from agentos.credentials import SLACK_BOT, InMemoryCredentialStore, TenantCredentials
 from agentos.grant_checker import NotionGrantChecker
 from agentos.members import InMemoryMemberStore
@@ -39,6 +40,7 @@ from agentos.slack_install import (
     HttpSlackOAuth,
     InstallConfig,
     Installer,
+    OpenInstalls,
     SlackInstallError,
     app_name_from_manifest,
     bot_scopes_from_manifest,
@@ -58,6 +60,8 @@ INSTALLER = "U_INSTALLER"
 BOT_TOKEN = "xoxb-made-up-bot-token"
 REPLACEMENT_TOKEN = "xoxb-made-up-replacement"
 SCOPES = ("chat:write", "im:history")
+CAP = Decimal("20.00")
+OPEN = OpenInstalls(cap_usd=CAP, per_day=1, max_chunks=700)
 
 
 class FakeOAuth:
@@ -81,7 +85,7 @@ class FakeOAuth:
 class InstallHarness:
     """A console with the install flow on in-memory stores and a fake Slack."""
 
-    def __init__(self, allowed=(NEW_TEAM,)):
+    def __init__(self, allowed=(NEW_TEAM,), opening=None, blocked=()):
         self.tenant_id = ids.tenant_for_slack_team(NEW_TEAM)
         self.key = token_source.token_bytes(32)
         self.keys = RefreshableKeyStore({(self.tenant_id, 1): self.key})
@@ -97,6 +101,8 @@ class InstallHarness:
             console_url=CONSOLE_URL,
             allowed_teams=frozenset(allowed),
             scopes=SCOPES,
+            blocked_teams=frozenset(blocked),
+            open=opening,
         )
         uow = InMemoryUnitOfWork(self.tenants, self.credential_store, self.audit)
 
@@ -164,11 +170,17 @@ async def callback(client, state, code="made-up-code"):
 # --- the page ---------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("enabled", [True, False], ids=["allowlist set", "allowlist unset"])
-async def test_the_install_page_binds_state_and_offers_the_configured_scopes(enabled):
+@pytest.mark.parametrize(
+    ("allowed", "opening", "enabled"),
+    [((NEW_TEAM,), None, True), ((), None, False), ((), OPEN, True)],
+    ids=["allowlist set", "allowlist unset", "open to any workspace"],
+)
+async def test_the_install_page_binds_state_and_offers_the_configured_scopes(
+    allowed, opening, enabled
+):
     """Fails if the button requests other scopes, the state is not bound to the browser cookie,
-    or an unset allowlist still offers the button."""
-    harness = InstallHarness(allowed=(NEW_TEAM,) if enabled else ())
+    an unset allowlist still offers the button, or open installs do not."""
+    harness = InstallHarness(allowed, opening)
     async with harness.client() as c:
         page = await c.get(INSTALL_PATH)
     assert page.status_code == 200
@@ -403,6 +415,132 @@ async def test_the_install_callback(h, case):
         )
         assert event.agent_id is None
         assert BOT_TOKEN not in repr(event)
+
+
+@pytest.mark.parametrize(
+    ("allowed", "opening", "blocked", "status", "cap"),
+    [
+        ((NEW_TEAM,), None, (), 200, None),
+        (("T_OTHER",), None, (), 403, None),
+        (("T_OTHER",), OPEN, (), 200, CAP),
+        ((NEW_TEAM,), OPEN, (), 200, None),
+        ((NEW_TEAM,), None, (NEW_TEAM,), 403, None),
+        ((), OPEN, (NEW_TEAM,), 403, None),
+    ],
+    ids=[
+        "off, allowlisted",
+        "off, not listed",
+        "open, not listed",
+        "open, allowlisted",
+        "off, allowlisted and blocked",
+        "open and blocked",
+    ],
+)
+async def test_who_may_install_and_who_gets_the_platform_cap(
+    allowed, opening, blocked, status, cap
+):
+    """Fails if a workspace off the allowlist installs while open installs are off or without
+    the platform's limit, an allowlisted one gets the limit, or a blocked one gets in."""
+    h = InstallHarness(allowed, opening, blocked)
+    await h.keys.refresh()
+    async with h.client() as c:
+        response = await callback(c, await start_install(c))
+
+    assert response.status_code == status
+    row = await h.tenants.load(h.tenant_id)
+    if status == 200:
+        assert (row.platform_cap, row.max_chunks) == (cap, None if cap is None else 700)
+        assert [(e.kind, e.tool, e.target) for e in h.audit.events] == [
+            ("install", "install", NEW_TEAM)
+        ]
+    else:
+        assert row is None and h.audit.events == []
+
+
+@pytest.mark.parametrize(
+    ("cap", "blocked", "status"),
+    [(None, (), 403), (Decimal("5.00"), (), 200), (Decimal("5.00"), (NEW_TEAM,), 403)],
+    ids=["had no cap", "had a cap", "blocked"],
+)
+async def test_a_reinstall_on_a_full_day_keeps_the_cap_it_had(cap, blocked, status):
+    """Fails if a returning workspace is refused for the day's number or loses its cap, one
+    stored without a cap is let back in, or a blocked one undoes an operator's stop."""
+    h = InstallHarness((), OPEN, blocked)
+    await h.keys.refresh()
+    await h.tenants.insert(stored_tenant(h.tenant_id, NEW_TEAM), platform_cap=cap)
+    await h.tenants.set_enabled(h.tenant_id, False)
+    h.tenants.today += timedelta(days=1)
+    await h.tenants.insert(stored_tenant("t-today", "T0TODAY"), platform_cap=CAP)
+    async with h.client() as c:
+        response = await callback(c, await start_install(c))
+
+    assert response.status_code == status
+    row = await h.tenants.load(h.tenant_id)
+    assert (row.enabled, row.platform_cap) == (status == 200, cap)
+
+
+async def test_over_the_days_number_the_page_says_try_tomorrow_and_nothing_is_created():
+    """Fails if a new workspace over the day's number is created, keeps its token, or is not
+    told when to try again."""
+    h = InstallHarness((), OPEN)
+    await h.tenants.insert(stored_tenant("t-today", "T0TODAY"), platform_cap=CAP)
+    async with h.client() as c:
+        response = await callback(c, await start_install(c))
+
+    assert response.status_code == 429
+    assert "Too many new workspaces were added today" in response.text
+    assert "Try again tomorrow." in response.text
+    assert await h.tenants.load(h.tenant_id) is None and h.audit.events == []
+    assert await h.credential_store.get(h.tenant_id, SLACK_BOT) is None
+
+
+LIMITS = {
+    "open_install_cap_usd": "20",
+    "open_installs_per_day": "5",
+    "open_install_max_chunks": "700",
+}
+
+
+@pytest.mark.parametrize(
+    ("values", "names"),
+    [
+        ({}, None),
+        ({"open_installs": "0", "open_install_cap_usd": "x"}, None),
+        ({"open_installs": "1", **LIMITS}, None),
+        ({"open_installs": "true", **LIMITS}, "AGENTOS_OPEN_INSTALLS "),
+        ({"open_installs": "1", **LIMITS, "open_install_cap_usd": None}, "INSTALL_CAP_USD"),
+        ({"open_installs": "1", **LIMITS, "open_install_cap_usd": "0"}, "INSTALL_CAP_USD"),
+        ({"open_installs": "1", **LIMITS, "open_installs_per_day": None}, "INSTALLS_PER_DAY"),
+        ({"open_installs": "1", **LIMITS, "open_installs_per_day": "0"}, "INSTALLS_PER_DAY"),
+        ({"open_installs": "1", **LIMITS, "open_installs_per_day": "-1"}, "INSTALLS_PER_DAY"),
+        ({"open_installs": "1", **LIMITS, "open_install_max_chunks": None}, "MAX_CHUNKS"),
+        ({"install_blocked_teams": ("T0A T0B",)}, "AGENTOS_INSTALL_BLOCKED_TEAMS"),
+    ],
+    ids=[
+        "unset",
+        "off",
+        "on with every limit",
+        "another value",
+        "no cap",
+        "cap of zero",
+        "no daily number",
+        "daily number of zero",
+        "negative daily number",
+        "no content limit",
+        "blocked list that names no team",
+    ],
+)
+def test_the_console_starts_with_open_installs_only_with_every_limit(values, names):
+    """Fails if the console starts with open installs on and without one of its limits, reads
+    a wrong value as off or on, or will not start while they are off."""
+    settings = Settings(
+        slack_client_id=CLIENT_ID, slack_client_secret="made-up", console_url=CONSOLE_URL, **values
+    )
+    if names is None:
+        assert build_process_app("127.0.0.1", 8100, settings, {}).state.deps.console is not None
+    else:
+        with pytest.raises(SystemExit, match=names):
+            build_process_app("127.0.0.1", 8100, settings, {})
 
 
 @pytest.mark.parametrize(

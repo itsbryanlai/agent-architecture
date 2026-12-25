@@ -1452,6 +1452,52 @@ CREATE POLICY tenant_isolation ON setup_spend
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- The platform's own limits on a workspace (dollars a month, stored content), which only the
+-- owner role changes, and the day's count of open installs. Same as migration 051.
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS platform_cap_usd numeric(12, 2);
+ALTER TABLE tenants DROP CONSTRAINT IF EXISTS tenants_platform_cap_positive;
+ALTER TABLE tenants ADD CONSTRAINT tenants_platform_cap_positive CHECK (platform_cap_usd > 0);
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS platform_max_chunks integer;
+ALTER TABLE tenants DROP CONSTRAINT IF EXISTS tenants_platform_max_chunks_positive;
+ALTER TABLE tenants ADD CONSTRAINT tenants_platform_max_chunks_positive
+  CHECK (platform_max_chunks > 0);
+-- When a page of the scope was last left out because the workspace's content limit is reached.
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS full_at timestamptz;
+
+CREATE OR REPLACE FUNCTION tenants_platform_cap_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = public, pg_temp AS $$
+BEGIN
+  IF (NEW.platform_cap_usd, NEW.platform_max_chunks)
+       IS DISTINCT FROM (OLD.platform_cap_usd, OLD.platform_max_chunks)
+     AND NOT pg_has_role(
+       current_user, (SELECT c.relowner FROM pg_class c WHERE c.oid = TG_RELID), 'MEMBER'
+     ) THEN
+    RAISE EXCEPTION 'tenants: only the owner role changes the platform''s limits'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END
+$$;
+DROP TRIGGER IF EXISTS tenants_platform_cap_guard ON tenants;
+CREATE TRIGGER tenants_platform_cap_guard BEFORE UPDATE ON tenants
+  FOR EACH ROW EXECUTE FUNCTION tenants_platform_cap_guard();
+
+CREATE OR REPLACE FUNCTION open_installs_today() RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('agentos:open_installs', 0));
+  RETURN (
+    SELECT count(*) FROM tenants t
+    WHERE t.platform_cap_usd IS NOT NULL
+      AND t.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+  );
+END
+$$;
+
+ALTER FUNCTION open_installs_today() OWNER TO agentos_directory;
+REVOKE ALL ON FUNCTION open_installs_today() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION open_installs_today() TO agentos_app;
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1463,5 +1509,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051')
 ON CONFLICT DO NOTHING;

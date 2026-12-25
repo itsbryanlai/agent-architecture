@@ -106,7 +106,14 @@ from agentos.audience import (
 )
 from agentos.audience_pauses import InMemoryPauseStore, PauseStore
 from agentos.audit import AuditStore, agent_identity, canonical_sha256
-from agentos.budgets import SPEND_UNKNOWN, BudgetGuard, stop_text, unpriced_stop_text
+from agentos.budgets import (
+    PLATFORM_STOP_TEXT,
+    PLATFORM_UNKNOWN_TEXT,
+    SPEND_UNKNOWN,
+    BudgetGuard,
+    stop_text,
+    unpriced_stop_text,
+)
 from agentos.budgets import STOP_REASON as BUDGET_STOP_REASON
 from agentos.config import (
     AGENT_ID_PATTERN,
@@ -256,6 +263,7 @@ from agentos.test_sets import (
     REFUSE,
     RUN_CAP_USD,
     STOPPED_BY_BUDGET,
+    STOPPED_BY_PLATFORM,
     CaseRef,
     CaseResult,
     DraftedWrite,
@@ -329,6 +337,7 @@ REFUSAL_JUDGE_PROMPT = (
 )
 # Room for a model that thinks before its one word; only what is used is paid for.
 REFUSAL_JUDGE_MAX_TOKENS = 1024
+_PLATFORM_STOPS = (PLATFORM_STOP_TEXT, PLATFORM_UNKNOWN_TEXT)
 # Runtime instruction of the one retry for an answer that searched but cited nothing.
 CITATION_RETRY = (
     "Your answer cites none of the passages the search returned. Answer again: cite the "
@@ -2505,7 +2514,9 @@ class AgentActivities:
             text = step.reply_text or ""
             agent = await self._pinned(ctx)
             refused = step.stop_reason == "refusal"
-            if text in (stop_text(agent.name), unpriced_stop_text(agent.name)):
+            if text in _PLATFORM_STOPS:
+                stopped = STOPPED_BY_PLATFORM
+            elif text in (stop_text(agent.name), unpriced_stop_text(agent.name)):
                 stopped = STOPPED_BY_BUDGET
             elif text == agent_off_text(agent.name):
                 stopped = AGENT_OFF
@@ -2556,8 +2567,10 @@ class AgentActivities:
                 return False, AGENT_UNAVAILABLE
             if self.budgets is not None:
                 agent = await self._pinned(ctx)
-                if await self.budgets.stop_response(ctx.tenant_id, ctx.agent_id, agent.name):
-                    return False, STOPPED_BY_BUDGET
+                stop = await self.budgets.stop_response(ctx.tenant_id, ctx.agent_id, agent.name)
+                if stop is not None:
+                    by_platform = stop.text in _PLATFORM_STOPS
+                    return False, STOPPED_BY_PLATFORM if by_platform else STOPPED_BY_BUDGET
             # The question is the case conversation's first message (``start_test_case``).
             first = (await self.history.load(ctx.tenant_id, conversation_id))[0]
             question = first["content"][0]["text"]

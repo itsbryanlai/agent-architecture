@@ -1854,12 +1854,17 @@ The `pg` tier in `tests/pg/` runs the SQL (policies, grants, triggers, every sto
 `init_db.sql` against the migrations, `scripts/migrate.py`) against the Postgres that
 Compose publishes on 127.0.0.1:55432. It builds throwaway databases named
 `agentos_test_<pid>_<n>`, drops them at the end, touches no other database and no
-password, and skips itself when the server is down. The owner connection is
+password, and skips itself when the server is down (`AGENTOS_PG_TESTS_REQUIRED=1` makes that
+a failure). The owner connection is
 `AGENTOS_PG_TEST_OWNER_URL` (default `postgresql://agentos:agentos@127.0.0.1:55432/postgres`).
 
 ```bash
 uv run pytest tests/pg -v -m pg
 ```
+
+Every pull request runs the same checks on GitHub (`.github/workflows/ci.yml`): lint, the
+suite in six shares (`scripts/run_test_shard.py`), the `pg` tier and the replay fixtures. No job
+uses a secret. **CI passed** is the one result to require on `main`.
 
 ## Knowledge: indexing and search
 

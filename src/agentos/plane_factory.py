@@ -140,7 +140,7 @@ def build_plane(
         uow=PostgresUnitOfWork(pool),
     )
 
-    async def start_test_run(tenant_id: str, run_id: str) -> None:
+    async def start_test_run(tenant_id: str, run_id: str, page_url: str) -> None:
         # Test runs start on Temporal's own queue. A run started with Temporal down fails
         # with a message, and its row is closed as failed.
         from agentos.workflows.test_run import TestRunWorkflow
@@ -149,7 +149,7 @@ def build_plane(
         try:
             await client.start_workflow(
                 TestRunWorkflow.run,
-                args=[tenant_id, run_id],
+                args=[tenant_id, run_id, page_url],
                 id=run_id,
                 task_queue=TEST_TASK_QUEUE,
                 execution_timeout=RUN_LIMIT,

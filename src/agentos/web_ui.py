@@ -124,6 +124,7 @@ from agentos.members import (
     MemberError,
     MemberNotFound,
     MemberRecord,
+    may_edit_agent,
 )
 from agentos.notion_picker import (
     NOTION_CALLBACK_PATH,
@@ -274,7 +275,8 @@ TEST_NOTICES = {
     "case-unset": "Question added. Now choose what the agent should do with it.",
     "case-expect": "Saved what the agent should do.",
     "case-removed": "Question removed.",
-    "test-run": "Test run started. Its results appear on this page when it finishes.",
+    "test-run": "The tests are running. Results appear here, and you get a Slack message when "
+    "they finish.",
 }
 
 # What the version page shows after a refused publish. Like NOTICES, the redirect
@@ -645,6 +647,10 @@ class CaseRow:
     case: TestCase | None
     result: CaseResult | None
 
+    @property
+    def case_id(self) -> str:
+        return (self.case or self.result).case_id
+
 
 def case_rows(cases: list[TestCase], run: TestRun | None) -> list[CaseRow]:
     """The questions with their results: those that did not pass first, then as added."""
@@ -677,6 +683,10 @@ def case_choices(
         for expect, names in named.items()
         if names and (expect != WRITE or drafts)
     ]
+
+
+# Stands for a question in ``CaseRefusal.case_id``: what was refused is "Run tests".
+RUN_REFUSED = "run"
 
 
 @dataclass(frozen=True)
@@ -773,6 +783,11 @@ def _page(template: str, status: int = 200, **values: Any) -> HTMLResponse:
     return HTMLResponse(_env.get_template(template).render(**values), status_code=status)
 
 
+def wants_fragment(request: Request) -> bool:
+    """Whether the page's script asks, for the changed parts of the page only."""
+    return request.headers.get("x-fragment") == "yes"
+
+
 def _message(title: str, text: str, status: int, ctx: Ctx | None = None, back: str | None = None):
     tone = "error" if status >= 400 else "notice"
     return _page("message.html", status, title=title, text=text, tone=tone, back=back, ctx=ctx)
@@ -839,6 +854,7 @@ class WebUI:
         self.route("POST", version + "/test-cases", self.add_test_case)
         self.route("POST", version + "/test-cases/{case_id}/expect", self.set_case_expect)
         self.route("POST", version + "/test-cases/{case_id}/remove", self.remove_test_case)
+        self.route("GET", version + "/test-run", self.test_run)
         self.route("POST", version + "/test-run", self.run_tests)
         self.route("POST", agent + "/test-cases", self.case_from_feedback)
         app.add_route(NOTION_CALLBACK_PATH, self.notion_callback, methods=["GET"])
@@ -1540,7 +1556,7 @@ class WebUI:
         """Whether to show editing controls: an admin, or the creator of this agent.
 
         This only decides what is shown; ``ControlPlane`` decides what is allowed."""
-        return ctx.role == ADMIN or (ctx.role == CREATOR and owner == ctx.user_id)
+        return may_edit_agent(ctx.role, ctx.user_id, owner)
 
     async def new_draft(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
         """Go to the agent's open version, or to a new draft. Copying a named version while
@@ -1699,9 +1715,9 @@ class WebUI:
         agent = record.agent()
         # A grant that reads like another one, in this version or in the one it would replace.
         twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
-        named = case_names(
-            agent, await ctx.plane.specialist_names(ctx.tenant_id, ctx.principal, agent)
-        )
+        named = await self.case_names_of(ctx, agent)
+        if not (run and run.status == RUNNING) and tests_notice == TEST_NOTICES["test-run"]:
+            tests_notice = None
         listing = Listing.of(
             request,
             ctx,
@@ -1709,7 +1725,7 @@ class WebUI:
             lambda row: row.case.question if row.case else "",
         )
         if case_refusal is not None:
-            shown = {"", *(row.case.case_id for row in listing.rows if row.case)}
+            shown = {"", RUN_REFUSED, *(row.case.case_id for row in listing.rows if row.case)}
             if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
                 error, case_refusal = case_refusal.text, None
         sections = action_sections(agent)
@@ -1784,6 +1800,7 @@ class WebUI:
             case_choices=case_choices(agent, named),
             case_reason=CASE_REASON_TEXT,
             case_refusal=case_refusal,
+            run_refused=RUN_REFUSED,
             tests_notice=tests_notice,
             base=self.base(ctx),
             carried=self.carried(ctx, request),
@@ -1946,12 +1963,37 @@ class WebUI:
                 request_id=_form_request_id(ctx),
             )
         except REFUSALS as err:
-
-            async def again(status: int, message: str) -> Response:
-                return await self.version_page(request, ctx, agent_id, version, status, message)
-
-            return await self.failure(request, ctx, err, rerender=again)
+            pressed = CaseRefusal(RUN_REFUSED, "")
+            return await self.case_refused(request, ctx, agent_id, version, err, pressed)
         return _redirect(self.version_url(ctx, agent_id, version, "test-run"))
+
+    async def case_names_of(self, ctx: Ctx, agent: AgentVersion) -> dict[str, dict[str, str]]:
+        return case_names(
+            agent, await ctx.plane.specialist_names(ctx.tenant_id, ctx.principal, agent)
+        )
+
+    async def test_run(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """How far the latest test run is, for the script of the version's page. Someone who
+        follows the link there without script gets the page itself, loaded again."""
+        if not wants_fragment(request):
+            query = f"?{request.url.query}" if request.url.query else ""
+            return _redirect(f"{self.version_url(ctx, agent_id, version)}{query}#tests")
+        review = await ctx.plane.test_run_review(ctx.tenant_id, ctx.principal, agent_id, version)
+        cases = await ctx.plane.test_cases(ctx.tenant_id, ctx.principal, agent_id, version)
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        if review.run is not None:
+            await ctx.names.resolve(users=[review.run.started_by])
+        return _page(
+            "_test_run.html",
+            ctx=ctx,
+            run_review=review,
+            rows=case_rows(cases, review.run),
+            # Only an admin and the agent's creator get this far.
+            editing=record.status == DRAFT,
+            expect_labels=EXPECT_LABELS,
+            case_names=await self.case_names_of(ctx, record.agent()),
+            case_reason=CASE_REASON_TEXT,
+        )
 
     async def case_from_feedback(self, request: Request, ctx: Ctx, agent_id: str):
         """The feedback page's "Make a test case": the row's question onto the next draft."""

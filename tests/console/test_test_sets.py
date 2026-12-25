@@ -21,7 +21,7 @@ from agentos.members import InMemoryMemberStore
 from agentos.models import NO_ANSWER, AuditEvent
 from agentos.test_sets import (
     CITE,
-    DONE,
+    DID_NOT_REFUSE,
     ERROR,
     FAIL,
     FAILED,
@@ -44,6 +44,7 @@ from tests.conftest import DB_ID, ROOT_A, TENANT, make_fake_notion
 from tests.helpers.agents import edit_now, helper_block, make_published
 from tests.helpers.console_harness import (
     ADMIN2,
+    CONSOLE_URL,
     OTHER,
     OWNER,
     ROOT,
@@ -53,6 +54,7 @@ from tests.helpers.console_harness import (
     part_in,
     post,
     using,
+    words_in,
 )
 from tests.helpers.control_plane_tenants import tenants
 from tests.helpers.drive import (
@@ -84,13 +86,15 @@ DRAFTED_INSTEAD = CaseResult(
 
 
 class Starter:
-    """Records the runs the plane asks to start; a fake for the Temporal starter."""
+    """Records the runs the plane asks to start, and the page each is given; a fake for the Temporal starter."""
 
     def __init__(self):
         self.started: list[tuple[str, str]] = []
+        self.pages: list[str] = []
 
-    async def __call__(self, tenant_id: str, run_id: str) -> None:
+    async def __call__(self, tenant_id: str, run_id: str, page_url: str) -> None:
         self.started.append((tenant_id, run_id))
+        self.pages.append(page_url)
 
 
 async def make_plane(starter=None, require_grant_picker=False, clock=utcnow):
@@ -379,7 +383,6 @@ async def seed_run(h, definition_sha256: str, second=None):
         run.run_id,
         [CaseResult("k1", PASS), second or DRAFTED_INSTEAD],
         Decimal("0.05"),
-        status=DONE,
     )
 
 
@@ -640,6 +643,105 @@ async def test_a_question_whose_target_is_gone_can_be_pointed_elsewhere(h):
 
     assert "How? It should answer from Guide." in part_in(page, "tests")
     assert form_in(page, path) == ""
+
+
+SCRIPT = {"X-Fragment": "yes"}
+
+
+@pytest.fixture
+async def going():
+    """A console where a run of 25 questions is going, and that run."""
+    h = ConsoleHarness(start_test_run=Starter())
+    await h.seed_members()
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    for n in range(25):
+        await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, f"question {n}", REFUSE)
+    return h, await h.plane.run_tests(TENANT, OWNER, "it-helper", 1)
+
+
+async def test_the_page_can_ask_for_the_result_of_every_question(going):
+    """Fails if a question on another page of the list, or left out by a search, has no result
+    to fill in, or the counts are not those of the run so far."""
+    h, run = going
+    cases = await h.test_sets.cases(TENANT, "it-helper", 1)
+    failed = CaseResult(cases[24].case_id, FAIL, DID_NOT_REFUSE)
+    passed = [CaseResult(c.case_id, PASS) for c in cases[1:24]]
+    await h.test_sets.save_progress(TENANT, run.run_id, [*passed, failed])
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        news = (await c.get(f"{VERSION}/test-run?q=question+3", headers=SCRIPT)).text
+
+    rows = re.findall(r'<div data-case="([^"]*)">(.*?)\n', news)
+    assert {case_id: words_in(row) for case_id, row in rows} == {
+        cases[0].case_id: "",
+        **{r.case_id: "Passed" for r in passed},
+        failed.case_id: "The agent did not refuse. Failed",
+    }
+    assert "Checked 24 of 25 · 23 passed · 1 failed" in words_in(news)
+    assert 'data-running="yes"' in news
+
+
+@pytest.mark.parametrize(
+    ("change", "said", "running"),
+    [
+        (None, "Checked 0 of 25 ·", "yes"),
+        ("another question", "Checked 0 ·", "yes"),
+        ("past the limit", "This run did not finish.", "no"),
+    ],
+)
+async def test_an_open_page_learns_how_far_the_run_is_and_when_to_stop(
+    going, change, said, running
+):
+    """Fails if a run that died is asked about for ever, or questions added since are counted
+    as part of it."""
+    h, _ = going
+    if change == "another question":
+        await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, "one more", REFUSE)
+    if change == "past the limit":
+        h.clock.advance(seconds=(RUN_LIMIT + timedelta(minutes=11)).total_seconds())
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        news = (await c.get(f"{VERSION}/test-run", headers=SCRIPT)).text
+
+    assert said in words_in(news)
+    assert f'data-running="{running}"' in news
+
+
+async def test_signing_in_again_leads_back_to_the_page_not_to_its_news(going):
+    """Fails if the sign-in after an ended session lands on the address the script asks."""
+    h, _ = going
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        c.cookies.clear()
+        ended = await c.get(f"{VERSION}/test-run", headers=SCRIPT)
+        way_back = html.unescape(re.search(r'<a href="(/login[^"]*)"', ended.text)[1])
+        back = await h.sign_in_as(c, OWNER, begin=way_back)
+
+    assert ended.status_code == 401
+    assert back.headers["location"] == VERSION
+
+
+async def test_a_second_run_tests_is_refused_beside_the_button():
+    """Fails if the refusal stands away from the button, the button still offers a run, or the
+    run that is going was not given the address of its page."""
+    starter = Starter()
+    h = ConsoleHarness(start_test_run=starter)
+    await h.seed_members()
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    await h.plane.add_test_case(TENANT, OWNER, "it-helper", 1, "q", REFUSE)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = csrf_in((await c.get(VERSION)).text)
+        await post(c, f"{VERSION}/test-run", token)
+        refused = await post(c, f"{VERSION}/test-run", token)
+
+    assert refused.status_code == 409
+    assert re.findall(r'<p class="error"[^>]*>(.*?)</p>', refused.text) == [
+        "A test run is already going on this version"
+    ]
+    assert "A test run is already going on this version Run tests" in part_in(refused.text, "tests")
+    assert re.search(r"<button[^>]* disabled>Run tests", refused.text)
+    assert starter.pages == [f"{CONSOLE_URL}{VERSION}#tests"]
 
 
 def edit_prompt(definition: dict) -> None:

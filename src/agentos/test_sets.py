@@ -8,8 +8,9 @@ The question's text lives here, in Postgres; a run's workflow carries only the
 case's reference and its expectation (kind and target ID), never the text.
 
 A run executes each case as a turn against the draft definition on its own task
-queue (``workflows/test_run.py``). Writes never run: a drafted write is recorded
-(tool and target database) and stops the case. The run's spend counts in the
+queue (``workflows/test_run.py``). Its row is the one record of it: results are added
+while it runs, and it moves once, from running to done or failed. Writes never run: a
+drafted write is recorded (tool and target database) and stops the case. The run's spend counts in the
 tenant's usage and is capped at ``RUN_CAP_USD``; a run that reaches the cap stops
 and reports the cases it did not run. Results are pass/fail per case with a fixed
 reason code, references only — the version page words them with ``REASON_TEXT``.
@@ -26,7 +27,7 @@ the case ends as an error with its own fixed code.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
@@ -199,6 +200,11 @@ class TestRun:
     def count(self, outcome: str) -> int:
         return sum(r.outcome == outcome for r in self.results)
 
+    @property
+    def checked(self) -> int:
+        """How many questions the run got to."""
+        return len(self.results) - self.count(NOT_RUN)
+
 
 def case_set_sha256(cases: list[TestCase] | list[CaseRef]) -> str:
     """The hash of a version's case set: ids and expectations, never the questions.
@@ -366,16 +372,20 @@ class TestSetStore(Protocol):
         """Record a run as running, before its workflow starts."""
         ...
 
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
+        """Store the results so far. Changes nothing once the run is closed."""
+        ...
+
     async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
     ) -> None:
-        """Store a run's results and spend, and close it."""
+        """Store a run's results and spend, and close it as done. Changes nothing when it is
+        closed already: a retried write whose answer was lost is no error."""
+        ...
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
+        """Close a run as failed and keep the results saved so far. Changes nothing when it is
+        closed already."""
         ...
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None: ...
@@ -519,29 +529,37 @@ class PostgresTestSetStore:
                 ),
             )
 
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                UPDATE test_runs SET results = %s
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
+                """,
+                (Jsonb([r.__dict__ for r in results]), tenant_id, run_id),
+            )
+
     async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
     ) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                UPDATE test_runs
+                SET status = 'done', results = %s, spend_usd = %s, finished_at = now()
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
+                """,
+                (Jsonb([r.__dict__ for r in results]), spend, tenant_id, run_id),
+            )
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await db.execute(
                 """
-                UPDATE test_runs
-                SET status = %s, results = %s, spend_usd = %s, finished_at = now()
-                WHERE tenant_id = %s AND run_id = %s
+                UPDATE test_runs SET status = 'failed', finished_at = now()
+                WHERE tenant_id = %s AND run_id = %s AND status = 'running'
                 """,
-                (
-                    status,
-                    Jsonb([r.__dict__ for r in results]),
-                    spend,
-                    tenant_id,
-                    run_id,
-                ),
+                (tenant_id, run_id),
             )
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None:
@@ -687,32 +705,28 @@ class InMemoryTestSetStore:
             started_at=self._clock(),
         )
 
-    async def finish_run(
-        self,
-        tenant_id: str,
-        run_id: str,
-        results: list[CaseResult],
-        spend: Decimal,
-        status: str = DONE,
-        conn: Any = None,
-    ) -> None:
+    def _change_running(self, tenant_id: str, run_id: str, **changes: Any) -> None:
         run = self._runs.get((tenant_id, run_id))
-        if run is None:
-            return
-        self._runs[(tenant_id, run_id)] = TestRun(
-            run.tenant_id,
-            run.run_id,
-            run.agent_id,
-            run.version,
-            status,
-            run.started_by,
-            run.definition_sha256,
-            run.cases_sha256,
-            started_at=run.started_at,
-            finished_at=self._clock(),
-            spend_usd=spend,
+        if run is not None and run.status == RUNNING:
+            self._runs[(tenant_id, run_id)] = replace(run, **changes)
+
+    async def save_progress(self, tenant_id: str, run_id: str, results: list[CaseResult]) -> None:
+        self._change_running(tenant_id, run_id, results=list(results))
+
+    async def finish_run(
+        self, tenant_id: str, run_id: str, results: list[CaseResult], spend: Decimal
+    ) -> None:
+        self._change_running(
+            tenant_id,
+            run_id,
+            status=DONE,
             results=list(results),
+            spend_usd=spend,
+            finished_at=self._clock(),
         )
+
+    async def fail_run(self, tenant_id: str, run_id: str, conn: Any = None) -> None:
+        self._change_running(tenant_id, run_id, status=FAILED, finished_at=self._clock())
 
     async def get_run(self, tenant_id: str, run_id: str) -> TestRun | None:
         return self._runs.get((tenant_id, run_id))

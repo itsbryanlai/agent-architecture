@@ -56,6 +56,7 @@ from agentos.web_ui import (
     _redirect,
     _reveal,
     reviewed,
+    wants_fragment,
 )
 
 log = logging.getLogger("agentos.web_talk")
@@ -180,13 +181,17 @@ class TalkPages:
     def signed_out(self, request: Request) -> Response | None:
         """What the script gets when the session has ended: why, and the way back here. None
         for a request that is not the script's."""
-        if not self._wants_fragment(request):
+        if not wants_fragment(request):
             return None
-        page = re.sub(r"/talk/.*", "/talk", request.scope.get("raw_path", b"").decode("ascii"))
+        path = request.scope.get("raw_path", b"").decode("ascii")
+        page = re.sub(r"/talk/.*", "/talk", path.removesuffix("/test-run"))
+        sign_in = f"/login?{urlencode({'next': page})}"
+        if path.endswith("/test-run"):
+            return _page("_test_run_ended.html", 401, sign_in=sign_in)
         return _page(
             "_talk_ended.html",
             401,
-            sign_in=f"/login?{urlencode({'next': page})}",
+            sign_in=sign_in,
             sending=request.method == "POST",
         )
 
@@ -215,7 +220,7 @@ class TalkPages:
         self, request: Request, ctx: Any, status: int = 200, problem: str = ""
     ) -> Response:
         view = await self.setup.open(ctx.tenant_id, ctx.user_id)
-        if self._wants_fragment(request):
+        if wants_fragment(request):
             return _page("_talk_refused.html", status, problem=problem)
         return _page(
             "talk.html",
@@ -497,10 +502,6 @@ class TalkPages:
     # --- plumbing ---------------------------------------------------------------------
 
     @staticmethod
-    def _wants_fragment(request: Request) -> bool:
-        return request.headers.get("x-fragment") == "yes"
-
-    @staticmethod
     def _request_id(ctx: Any) -> str:
         """The form's one-time token: it makes a double click one message."""
         found = _form_request_id(ctx)
@@ -526,7 +527,7 @@ class TalkPages:
         gets the refusal alone: reading it refuses too."""
         status, text = await self._refusal(ctx, err, message)
         said_where = {"try_problem": text} if trying else {"problem": text}
-        if self._wants_fragment(request):
+        if wants_fragment(request):
             return await self._news(request, ctx, agent_id, status, **said_where)
         typed = {"tried": ctx.get("text")} if trying else {"typed": ctx.get("text")}
         return await self._show(request, ctx, agent_id, status, **said_where, **typed)
@@ -536,7 +537,7 @@ class TalkPages:
     ) -> Response:
         """After a change: what is new for the script, the page again without it. ``also`` is a
         card the page has and that changed."""
-        if self._wants_fragment(request):
+        if wants_fragment(request):
             return await self._news(request, ctx, agent_id, also=also)
         return _redirect(self.url(ctx.tenant_id, agent_id) + place)
 

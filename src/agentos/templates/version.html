@@ -2,6 +2,7 @@
 {% set section, look = "agents", "narrow" %}
 {% from "macros.html" import button, channel, error_box, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
 {% from "_agent.html" import may_do, where_it_answers %}
+{% from "_tests.html" import did, outcome, run_parts with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
 {% set editing = editor and is_draft %}
@@ -196,29 +197,25 @@
 </section>
 
 <section class="card part" id="tests"><h2>Test questions</h2>
-  {{ notice_box(tests_notice) }}
+  <div data-part="tests-notice">{{ notice_box(tests_notice) }}</div>
   {% set run = run_review.run %}
+  {% set running = run and run.status == "running" %}
   {% if run %}
-  <p>{{ run.count("pass") }} passed · {{ run.count("fail") }} failed
-    {%- if run.count("not_run") %} · {{ run.count("not_run") }} not run{% endif %}
-    {%- if run.count("error") %} · {{ run.count("error") }} errored{% endif %}
-    <span class="small muted">Run by {{ person(run.started_by, ctx.names) }}, {{ run.started_at | stamp }}, cost {{ run.spend_usd | usd }}</span></p>
-  {% if run.status == "running" %}<p class="muted">The run is still going; reload this page to see its results.</p>{% endif %}
-  {% if run.status == "failed" %}<p class="error gap">This run could not start.</p>{% endif %}
-  {% if run_review.stale %}<p class="warn gap">The draft or its test cases changed after this run, so these results are older than what runs now.{% if editing %} Run the tests again.{% endif %}</p>{% endif %}
+  {{ run_parts(run_review, ctx.names, editing) }}
+  {% if running %}<div data-part="run-latest" id="run-latest" data-url="{{ version_url }}/test-run"><p class="small"><a href="{{ version_url }}/test-run{{ "?" ~ where | merge(along) | urlencode if where or along }}">Show the latest</a></p></div>{% endif %}
   {% elif approving %}<p class="warn gap">This version has no test run yet. Its creator can run the draft's test cases before you {{ "turn it on" if turning_on else "publish" }}.</p>
-  {% elif is_draft %}<p class="muted">Questions this draft should handle the right way. A run uses this draft, writes nothing and posts nothing to Slack.</p>{% endif %}
+  {% elif is_draft %}<p class="muted">Questions this draft should handle the right way. A run uses this draft and writes nothing. The questions post nothing to Slack; whoever starts the run gets one message there when it ends.</p>{% endif %}
   {% if case_total > page_size or listing.query %}<div class="gap">{{ search_field(version_url, "Search test questions", listing, at="#tests") }}</div>{% endif %}
   <ul class="rows cases">
   {% for row in listing.rows %}
   {% set c, r = row.case, row.result %}
-  <li><div class="line"><div class="grow"><p>{{ (c.question if c else "A question that was removed since") | truncate(200, True) | reveal }}</p>
+  <li data-case="{{ row.case_id }}"><div class="line"><div class="grow"><p>{{ (c.question if c else "A question that was removed since") | truncate(200, True) | reveal }}</p>
     {% set goal = case_names.get(c.expect, {}).get(c.target) if c else none %}
     {% set gone = c and c.target and not goal %}
     {% if c and c.expect %}<p class="small muted">It should {{ expect_labels[c.expect] | lower }}{% if gone %} something this draft no longer has{% elif goal %} {{ goal | reveal }}{% endif %}.</p>
     {% elif c and not editing %}<p class="small muted">Nobody chose what it should do.</p>{% endif %}
-    {% if r and (r.reason or r.tool or r.target) %}<p class="small{% if r.outcome == "pass" %} muted{% endif %}">{{ case_reason.get(r.reason, "") }}{% if r.tool %} What it did: {{ r.tool | action_words }}{% if r.target %} ({{ case_names["write"].get(r.target, "something else") | reveal }}){% endif %}.{% elif r.target %} What it did: {{ expect_labels["hand_off"] | lower }} {{ case_names["hand_off"].get(r.target, "something else") | reveal }}.{% endif %}</p>{% endif %}</div>
-    {% if r %}{{ state(*{"pass": ("Passed", "ok"), "fail": ("Failed", "bad"), "not_run": ("Not run", ""), "error": ("Did not finish", "warn")}[r.outcome]) }}{% endif %}
+    {{ did(r) }}</div>
+    {{ outcome(r) }}
     {% if c and editing %}{{ post_button(version_url ~ "/test-cases/" ~ c.case_id ~ "/remove", ctx.csrf, "Remove", {"request_id": new_token()} | merge(where), "quiet", c.question | truncate(60, True)) }}{% endif %}</div>
     {% set refused = case_refusal if c and case_refusal and case_refusal.case_id == c.case_id else none %}
     {% if c and editing and (not c.expect or gone or refused) %}
@@ -239,7 +236,9 @@
     <div class="filters gap">{{ expect_field("case-expect", "Choose later", refused, "case") }}
       {{ button("Add question") }}</div>
   </form>
-  <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}) }}<span class="small muted">First choose what the agent should do with each question. One run spends at most $0.20, counted in this organisation's usage.</span></div>
+  {% set refused = case_refusal if case_refusal and case_refusal.case_id == run_refused else none %}
+  {% if refused %}<p class="error" id="run-refused" tabindex="-1" autofocus>{{ refused.text }}</p>{% endif %}
+  <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}, off=running) }}<span class="small muted">First choose what the agent should do with each question. One run spends at most $0.20, counted in this organisation's usage.</span></div>
   {% endif %}
 </section>
 

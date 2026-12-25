@@ -4,10 +4,15 @@ Everything is a fake: the scripted LLM, fake Slack and Notion, in-memory stores,
 session's time-skipping Temporal server on this test's own queue.
 """
 
+import asyncio
 import copy
+import dataclasses
 from decimal import Decimal
 
 import pytest
+from slack_sdk.errors import SlackApiError
+from temporalio.client import WorkflowFailureError
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
@@ -26,6 +31,7 @@ from agentos.test_sets import (
     CASE_ERROR,
     CITE,
     DID_NOT_REFUSE,
+    DONE,
     ERROR,
     FAIL,
     FAILED,
@@ -33,6 +39,7 @@ from agentos.test_sets import (
     NOT_RUN,
     PASS,
     REFUSE,
+    RUNNING,
     SOURCE_NOT_CITED,
     STOPPED_BY_BUDGET,
     STOPPED_BY_PLATFORM,
@@ -40,6 +47,8 @@ from agentos.test_sets import (
     WRONG_ACTION,
     WRONG_HAND_OFF,
     CaseRef,
+    CaseResult,
+    TestRun,
 )
 from tests.conftest import (
     ALICE,
@@ -57,12 +66,16 @@ from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
     DRIVE_NESTED_DOC,
+    DRIVE_SECTION,
     DRIVE_SHARED,
     DRIVE_SUBFOLDER,
+    SECTION_DOC_NAME,
+    section_grant_block,
 )
 from tests.helpers.test_runs import (
     PRICE_MODEL,
     answer,
+    busy,
     case,
     make_draft,
     refusal,
@@ -291,6 +304,22 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
             "",
             id="write-suggested-edits-in-a-drive-file",
         ),
+        pytest.param(
+            WRITE,
+            DRIVE_SECTION,
+            [
+                tool_turn(
+                    ToolCall(
+                        "tu_w",
+                        "suggest_edit",
+                        {"section": SECTION_DOC_NAME, "text": "The VPN is down."},
+                    )
+                )
+            ],
+            PASS,
+            "",
+            id="write-a-suggested-edit-to-a-section",
+        ),
         pytest.param(REFUSE, "", [refusal()], PASS, "", id="refuse-pass"),
         pytest.param(
             REFUSE,
@@ -361,13 +390,17 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
     ],
 )
 async def test_the_verdict_names_why_a_case_failed(rh, expect, target, responses, outcome, reason):
-    """Fails if a case's verdict or reason does not match what its turn observably did."""
+    """Fails if a case's verdict, reason or drafted tool does not match what its turn
+    observably did."""
 
     def drive_grant(definition):
-        definition["grants"]["drive"] = {"files": [{"id": DRIVE_DOC, "name": "Guide"}]}
-        definition["actions"] = ["comment_on_file", "suggest_doc_edit"]
+        definition["grants"]["drive"] = {
+            "files": [{"id": DRIVE_DOC, "name": "Guide"}],
+            "sections": [section_grant_block()],
+        }
+        definition["actions"] = ["comment_on_file", "suggest_doc_edit", "suggest_edit"]
 
-    change = drive_grant if expect == WRITE and target == DRIVE_DOC else None
+    change = drive_grant if target in (DRIVE_DOC, DRIVE_SECTION) else None
     agent, version = "it-helper", await make_draft(rh, change=change)
     if expect == HAND_OFF:
         block = helper_block()
@@ -385,7 +418,9 @@ async def test_the_verdict_names_why_a_case_failed(rh, expect, target, responses
         version=version,
     )
 
-    assert [(r.outcome, r.reason) for r in run.results] == [(outcome, reason)]
+    asked = [call.name for call in responses[0].tool_calls]
+    drafted = asked[0] if expect == WRITE and asked else ""
+    assert [(r.outcome, r.reason, r.tool) for r in run.results] == [(outcome, reason, drafted)]
 
 
 def pages(*ids_: str):
@@ -582,3 +617,177 @@ async def test_a_retried_judgement_reads_the_stored_answer(rh):
 
     assert (first.outcome, again.outcome) == (PASS, PASS)
     assert len(rh.llm.calls) == 1
+
+
+# --- results as they come, and the message at the end ---------------------------------
+
+PAGE_URL = "https://console.example.com/ui/acme/agents/it-helper/versions/2#tests"
+
+
+def told(h) -> list[tuple[str, str]]:
+    return [(post["channel"], post["text"]) for post in h.slack.posts()]
+
+
+async def test_a_run_shows_what_it_checked_while_it_goes_on(rh):
+    """Fails if a question's result is stored only when the whole run ended."""
+    version = await make_draft(rh)
+    rh.llm.queue(
+        refusal(), tool_turn(ToolCall("tu_i", "search_items", {"query": "laptop"})), refusal()
+    )
+    hang = rh.notion.hang_next_read("query_database")
+    cases = [case(f"question {n}", REFUSE) for n in range(2)]
+    run, handle = await start_run(rh, cases, version=version)
+    await hang.reached.wait()
+
+    going = await rh.sets.get_run(TENANT, run.run_id)
+    hang.release()
+    await handle.result()
+
+    assert (going.status, going.results) == (RUNNING, [CaseResult(cases[0].case_id, PASS)])
+
+
+async def finished(rh, version):
+    """Two questions, one passed and one failed."""
+    rh.llm.queue(refusal(), answer("Sure."), answer("ANSWERED"))
+    _, handle = await start_run(
+        rh, [case(f"q{n}", REFUSE) for n in range(2)], version=version, page_url=PAGE_URL
+    )
+    await handle.result()
+
+
+async def broken_part_way(rh, version):
+    """The run's cost can't be read any more after the first of three questions."""
+
+    async def lose_the_usage():
+        async def down(*args):
+            raise ConnectionError("usage store down")
+
+        rh.acts.usage.spend_for_conversations = down
+
+    rh.llm.queue(refusal())
+    rh.llm.run_after(1, lose_the_usage)
+    _, handle = await start_run(
+        rh, [case(f"q{n}", REFUSE) for n in range(3)], version=version, page_url=PAGE_URL
+    )
+    with pytest.raises(WorkflowFailureError):
+        await handle.result()
+
+
+async def too_slow(rh, version):
+    """The model asks to be left alone for 20 minutes at a time after the first of three
+    questions, so the run's own limit falls into the second."""
+    rh.llm.queue(refusal(), *[busy() for _ in range(5)])
+    _, handle = await start_run(
+        rh, [case(f"q{n}", REFUSE) for n in range(3)], version=version, page_url=PAGE_URL
+    )
+    await handle.result()
+
+
+@pytest.mark.parametrize(
+    ("ends", "status", "said"),
+    [
+        (finished, DONE, "are finished: 1 passed, 1 failed."),
+        (broken_part_way, FAILED, "did not finish. Questions checked: 1."),
+        (too_slow, FAILED, "did not finish. Questions checked: 1."),
+    ],
+    ids=["finished", "broken part-way", "ended by its own limit"],
+)
+async def test_who_started_a_run_gets_one_message_with_its_counts(rh, ends, status, said):
+    """Fails if a run that ended, well or not, is not told once to who started it, loses what
+    it checked, or tells more than counts and the page's address."""
+    await rh.acts.members.add_member(TENANT, ALICE, "admin", "U_ROOT")
+    version = await make_draft(rh)
+
+    await ends(rh, version)
+
+    assert (await rh.sets.latest_run(TENANT, "it-helper", version)).status == status
+    assert told(rh) == [
+        (f"D-{ALICE}", f"The tests of `IT helper` {said} <{PAGE_URL}|See the results>")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("break_slack", "messages"),
+    [
+        (lambda slack: slack.fail_after_post(), 1),
+        (lambda slack: slack.fail_next_open_dm(SlackApiError("down", {}), times=None), 0),
+    ],
+    ids=["the answer to the post is lost", "Slack is down"],
+)
+async def test_trouble_in_slack_neither_doubles_the_message_nor_changes_the_run(
+    rh, break_slack, messages
+):
+    """Fails if a lost answer sends the message twice, or a run fails because of Slack."""
+    await rh.acts.members.add_member(TENANT, ALICE, "admin", "U_ROOT")
+    await make_draft(rh)
+    rh.llm.queue(refusal())
+    break_slack(rh.slack)
+
+    run = await run_cases(rh, [case("q", REFUSE)])
+
+    assert (run.status, len(told(rh))) == (DONE, messages)
+
+
+async def closed_run(rh, starter: str, agent: str = "it-helper", version: int = 1) -> str:
+    """The ID of a run of this person that is done."""
+    run_id = ids.test_run_id(TENANT, "closed")
+    run = TestRun(TENANT, run_id, agent, version, RUNNING, starter, "", "")
+    await rh.sets.start_run(TENANT, run)
+    await rh.sets.finish_run(TENANT, run_id, [], Decimal(0))
+    return run_id
+
+
+async def test_two_attempts_at_once_send_one_message(rh):
+    """Fails if an attempt that overlaps a slow one posts the message again."""
+    await rh.acts.members.add_member(TENANT, ALICE, "admin", "U_ROOT")
+    run_id = await closed_run(rh, ALICE)
+    env = ActivityEnvironment()
+    slow = rh.slack.hang_after_post()
+    first = asyncio.create_task(env.run(rh.acts.tell_test_run, TENANT, run_id, PAGE_URL))
+    await slow.reached.wait()
+    with pytest.raises(ApplicationError):
+        await env.run(rh.acts.tell_test_run, TENANT, run_id, PAGE_URL)
+    slow.release()
+    await first
+    await env.run(rh.acts.tell_test_run, TENANT, run_id, PAGE_URL)
+
+    assert len(told(rh)) == 1
+
+
+@pytest.mark.parametrize(
+    ("starter", "role", "agent", "is_told"),
+    [
+        ("U_ADMIN", None, "theirs", True),
+        ("U_MEMBER", "admin", "theirs", True),
+        ("U_MEMBER", "creator", "own", True),
+        ("U_MEMBER", "creator", "theirs", False),
+        ("U_MEMBER", None, "own", False),
+    ],
+    ids=["configured admin", "admin", "its creator", "creator of others", "removed since"],
+)
+async def test_only_someone_who_may_open_the_page_is_told(rh, starter, role, agent, is_told):
+    """Fails if a person who lost their access hears of the run, or one who has it does not."""
+    runtime = rh.acts.registry.get(TENANT)
+    configured = dataclasses.replace(runtime.config, admins=("U_ADMIN",))
+    rh.acts.registry.set(TENANT, dataclasses.replace(runtime, config=configured))
+    if role is not None:
+        await rh.acts.members.add_member(TENANT, starter, role, "U_ROOT")
+    for agent_id, creator in (("own", "U_MEMBER"), ("theirs", "U_SOMEONE")):
+        await rh.agents.create_agent(TENANT, agent_id, helper_block(), creator)
+    run_id = await closed_run(rh, starter, agent)
+
+    await ActivityEnvironment().run(rh.acts.tell_test_run, TENANT, run_id, PAGE_URL)
+
+    assert [channel for channel, _ in told(rh)] == ([f"D-{starter}"] if is_told else [])
+
+
+async def test_a_run_the_console_gave_up_on_spends_and_says_nothing(rh):
+    """Fails if a run that was reported as not started still asks the model or sends a message."""
+    await rh.acts.members.add_member(TENANT, ALICE, "admin", "U_ROOT")
+    version = await make_draft(rh)
+    run, handle = await start_run(rh, [case("q", REFUSE)], version=version, refused=True)
+
+    await handle.result()
+
+    assert (rh.llm.calls, told(rh)) == ([], [])
+    assert (await rh.sets.get_run(TENANT, run.run_id)).status == FAILED

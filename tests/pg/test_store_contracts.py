@@ -95,6 +95,7 @@ from agentos.switches import InMemorySwitchStore, PostgresSwitchStore
 from agentos.tasks import InMemoryTaskStore, PostgresTaskStore, TaskRecord
 from agentos.test_sets import (
     DONE,
+    FAIL,
     PASS,
     RUNNING,
     CaseResult,
@@ -103,6 +104,7 @@ from agentos.test_sets import (
     TestCase,
     TestRun,
 )
+from agentos.test_sets import FAILED as RUN_FAILED
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import InMemoryUsageStore, PostgresUsageStore, UsageEvent
 from tests.conftest import TEAM, agents_dict
@@ -1018,6 +1020,38 @@ async def test_a_run_is_started_finished_and_the_newest_is_read_back(test_sets, 
     assert (await test_sets.latest_run(tenant, "aa", 1)).run_id == "r2"
     assert await test_sets.latest_run(tenant, "aa", 2) is None
     assert await test_sets.get_run(tenant, "gone") is None
+
+
+@pytest.mark.parametrize("closed_as", [DONE, RUN_FAILED])
+async def test_a_run_closes_once_and_a_failed_one_keeps_what_it_checked(
+    test_sets, tenant: str, other_tenant: str, closed_as
+):
+    """Fails if progress is lost when a run fails, a closed run is changed again, or another
+    tenant's run of the same ID is touched."""
+    for t in (tenant, other_tenant):
+        await test_sets.start_run(t, TestRun(t, "r1", "aa", 1, RUNNING, "u", "a" * 64, "c" * 64))
+    first, second = CaseResult("k1", PASS), CaseResult("k2", FAIL, "did_not_refuse")
+    await test_sets.save_progress(tenant, "r1", [first])
+    going = await test_sets.get_run(tenant, "r1")
+    assert (going.status, going.results, going.finished_at) == (RUNNING, [first], None)
+
+    async def close(status: str) -> None:
+        if status == DONE:
+            await test_sets.finish_run(tenant, "r1", [first, second], Decimal("0.12"))
+        else:
+            await test_sets.fail_run(tenant, "r1")
+
+    await close(closed_as)
+    closed = await test_sets.get_run(tenant, "r1")
+    kept = [first, second] if closed_as == DONE else [first]
+    assert (closed.status, closed.results) == (closed_as, kept)
+
+    await test_sets.save_progress(tenant, "r1", [])
+    await close(DONE)
+    await close(RUN_FAILED)
+    assert await test_sets.get_run(tenant, "r1") == closed
+    other = await test_sets.get_run(other_tenant, "r1")
+    assert (other.status, other.results) == (RUNNING, [])
 
 
 # --- knowledge reads and the versions read for ---------------------------------------

@@ -1087,11 +1087,12 @@ async def test_another_creator_cannot_submit_or_edit_an_agent_they_do_not_own(h)
         submit = await post(c, f"{VERSION}/submit", token, base_sha256=await base_now(h))
         case = await post(c, f"{VERSION}/test-cases", token, question="q", expect="refuse")
         run = await post(c, f"{VERSION}/test-run", token)
+        results = await c.get(f"{VERSION}/test-run", headers={"X-Fragment": "yes"})
         listed_answer = await post(c, f"{VERSION}/pick/list", token, database=DB_ID)
         from_feedback = await post(
             c, f"{UI}/agents/it-helper/test-cases", token, conversation_id="c1", question_seq="1"
         )
-    for refused in (edit, submit, case, run, listed_answer, from_feedback):
+    for refused in (edit, submit, case, run, results, listed_answer, from_feedback):
         assert refused.status_code == 404
         assert "agent &#39;it-helper&#39; does not exist" in refused.text
     assert await status_of_version(h) == "draft"

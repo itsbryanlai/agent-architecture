@@ -192,6 +192,7 @@ from agentos.knowledge.search import (
 )
 from agentos.knowledge.store import ChunkHit, KnowledgeStore
 from agentos.llm import LLMClient
+from agentos.members import InMemoryMemberStore, MemberStore, may_edit_agent, role_in
 from agentos.models import (
     APPROVAL_CARD,
     APPROVAL_NO_CARD,
@@ -230,6 +231,7 @@ from agentos.slack_client import (
 from agentos.slack_format import (
     escape_slack,
     mentioned_user_ids,
+    name_as_code,
     render_mentions,
     to_slack_mrkdwn,
 )
@@ -269,8 +271,15 @@ from agentos.test_sets import (
     AGENT_OFF,
     AGENT_UNAVAILABLE,
     CITE,
+    DONE,
+    ERROR,
+    FAIL,
+    FAILED,
+    NOT_RUN,
+    PASS,
     REFUSE,
     RUN_CAP_USD,
+    RUNNING,
     STOPPED_BY_BUDGET,
     STOPPED_BY_PLATFORM,
     CaseRef,
@@ -278,6 +287,7 @@ from agentos.test_sets import (
     DraftedWrite,
     InMemoryTestSetStore,
     RunSpend,
+    TestRun,
     TestRunRef,
     TestSetStore,
     judge_case,
@@ -343,6 +353,8 @@ REQUESTER_NAME_MAX = 80
 # Stop reasons whose reply is a fixed runtime text (agent off or unavailable, budget
 # reached, spend unknown), not a model answer: it carries no feedback buttons.
 FIXED_STOP_REASONS = frozenset({SWITCHED_OFF, BUDGET_STOP_REASON, SPEND_UNKNOWN, NO_AGENT})
+# The error type of a test run whose row was closed before its workflow began.
+TEST_RUN_CLOSED = "TestRunClosed"
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.
 REFUSAL_JUDGE_PROMPT = (
     "You check one reply an assistant gave to a question. The question is between <question> "
@@ -540,6 +552,7 @@ class AgentActivities:
         drive_connections: DriveConnectionStore | None = None,
         connector_health: ConnectorHealthStore | None = None,
         connector_checker: ConnectorHealthChecker | None = None,
+        members: MemberStore | None = None,
     ):
         self.settings = settings
         self.google = google
@@ -549,6 +562,7 @@ class AgentActivities:
         self.connector_health = connector_health or InMemoryConnectorHealthStore()
         self._connector_checker = connector_checker
         self.test_sets = test_sets or InMemoryTestSetStore()
+        self.members = members or InMemoryMemberStore()
         self.content = content or InMemoryContentStore()
         self.threads = threads or InMemoryThreadStore()
         self.owner_pings = owner_pings or InMemoryOwnerPingStore()
@@ -662,7 +676,9 @@ class AgentActivities:
             self.record_test_write,
             self.judge_test_case,
             self.test_run_spend,
+            self.save_test_progress,
             self.finish_test_run,
+            self.tell_test_run,
         ]
 
     # --- helpers ---------------------------------------------------------------
@@ -2505,13 +2521,18 @@ class AgentActivities:
     async def load_test_run(self, tenant_id: str, run_id: str) -> TestRunRef:
         """The run's draft identity and its cases' references, snapshotted once at the start.
 
-        Cases added or changed after this read run next time, not in this run.
+        Cases added or changed after this read run next time, not in this run. A run whose
+        row is closed is refused: its start was reported as failed, so it must not spend.
         """
         self._log("load_test_run", tenant_id, "-")
         self._runtime(tenant_id)
         run = await self.test_sets.get_run(tenant_id, run_id)
         if run is None:
             raise ApplicationError("the test run is missing", type="ValueError", non_retryable=True)
+        if run.status != RUNNING:
+            raise ApplicationError(
+                "the test run is closed", type=TEST_RUN_CLOSED, non_retryable=True
+            )
         record = await self.agents.get_version(tenant_id, run.agent_id, run.version)
         if record is None:
             raise ApplicationError(
@@ -2842,6 +2863,14 @@ class AgentActivities:
         cost, unpriced = await self.usage.spend_for_conversations(tenant_id, conversation_ids)
         return RunSpend(format(cost, "f"), unpriced, unpriced > 0 or cost >= RUN_CAP_USD)
 
+    @activity.defn(name="save_test_progress")
+    async def save_test_progress(
+        self, tenant_id: str, run_id: str, results: list[CaseResult]
+    ) -> None:
+        """Store the results so far, for the page to show while the run goes on."""
+        self._log("save_test_progress", tenant_id, "-")
+        await self.test_sets.save_progress(tenant_id, run_id, results)
+
     @activity.defn(name="finish_test_run")
     async def finish_test_run(
         self,
@@ -2851,7 +2880,8 @@ class AgentActivities:
         spend: str,
         status: str,
     ) -> None:
-        """Store the run's results and spend, and close it.
+        """Store the run's results and spend, and close it. A failed run keeps the results
+        saved while it went on; those passed here are not used.
 
         No runtime check here: a run that failed because its tenant was disabled must
         still be able to close its row. ``status`` has no default: an activity that
@@ -2859,7 +2889,40 @@ class AgentActivities:
         (the results would arrive as plain dicts), so the workflow always names it.
         """
         self._log("finish_test_run", tenant_id, "-")
-        await self.test_sets.finish_run(tenant_id, run_id, results, Decimal(spend), status=status)
+        if status == FAILED:
+            await self.test_sets.fail_run(tenant_id, run_id)
+        else:
+            await self.test_sets.finish_run(tenant_id, run_id, results, Decimal(spend))
+
+    @activity.defn(name="tell_test_run")
+    async def tell_test_run(self, tenant_id: str, run_id: str, page_url: str) -> None:
+        """Tell who started the run that it ended, in one direct message with the counts.
+
+        Only someone who may still open the version's page is told. What it says comes from
+        the run's row; no question, answer or reason is in it.
+        """
+        self._log("tell_test_run", tenant_id, "-")
+        runtime = self._runtime(tenant_id)
+        run = await self.test_sets.get_run(tenant_id, run_id)
+        if run is None or run.status == RUNNING:
+            log.warning(
+                "test run not closed, nobody told tenant_id=%s run_id=%s", tenant_id, run_id
+            )
+            return
+        starter = run.started_by
+        agent = await self.agents.get_agent(tenant_id, run.agent_id)
+        record = await self.agents.get_version(tenant_id, run.agent_id, run.version)
+        member = await self.members.get_member(tenant_id, starter)
+        role = role_in(starter, runtime.config.admins, member)
+        if agent is None or record is None or not may_edit_agent(role, starter, agent.created_by):
+            return
+        await self._post_once(
+            tenant_id,
+            ids.test_run_notice_key(run_id),
+            await runtime.slack.open_dm(starter),
+            _test_run_text(run, record.agent().name, page_url),
+            None,
+        )
 
     # --- task ------------------------------------------------------------------------
 
@@ -4769,6 +4832,19 @@ class AgentActivities:
             input_sha256=canonical_sha256(payload),
             approver_user_id=ctx.requester_user_id if tool == "declined" else None,
         )
+
+
+def _test_run_text(run: TestRun, agent_name: str, page_url: str) -> str:
+    """What the person who started a test run is told when it ended."""
+    name = name_as_code(agent_name)
+    if run.status == DONE:
+        more = [(run.count(ERROR), "did not finish"), (run.count(NOT_RUN), "not run")]
+        counts = [f"{run.count(PASS)} passed", f"{run.count(FAIL)} failed"]
+        counts += [f"{n} {words}" for n, words in more if n]
+        text = f"The tests of {name} are finished: {', '.join(counts)}."
+    else:
+        text = f"The tests of {name} did not finish. Questions checked: {run.checked}."
+    return f"{text} <{page_url}|See the results>" if page_url else text
 
 
 def _asked(stored: list[dict]) -> str:

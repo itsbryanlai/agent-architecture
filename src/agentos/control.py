@@ -140,7 +140,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from decimal import Decimal
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -297,6 +296,8 @@ from agentos.members import (
     MemberNotFound,
     MemberRecord,
     MemberStore,
+    may_edit_agent,
+    role_in,
 )
 from agentos.models import AuditEvent
 from agentos.notion_picker import WorkspaceGrant
@@ -591,10 +592,12 @@ class TestRunReview:
     ``stale`` compares the two hashes the run recorded with the version now: its
     definition and its case set (ids and expectations). An edit of either after the
     run makes the results old; a withdraw and resubmit alone changes neither.
+    ``total`` is how many questions the run has, None when the case set changed since.
     """
 
     run: TestRun | None
     stale: bool = False
+    total: int | None = None
 
 
 def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
@@ -692,7 +695,7 @@ class ControlPlane:
         feedback_reads: AgentFeedbackStore | None = None,
         policies: ApprovalPolicyStore | None = None,
         test_sets: TestSetStore | None = None,
-        start_test_run: Callable[[str, str], Awaitable[None]] | None = None,
+        start_test_run: Callable[[str, str, str], Awaitable[None]] | None = None,
         drive: DriveConnectionStore | None = None,
         google: GoogleAccounts | None = None,
         connector_health: ConnectorHealthChecker | None = None,
@@ -828,7 +831,7 @@ class ControlPlane:
         if user_id in config_admins:
             return ADMIN
         row = await self._members.get_member(tenant_id, user_id, conn=conn)
-        return None if row is None else row.role
+        return role_in(user_id, config_admins, row)
 
     async def principal(self, tenant_id: str, user_id: str) -> Principal:
         """The caller's role and, for a creator, their agents: the lookups a request needs, once."""
@@ -873,7 +876,7 @@ class ControlPlane:
         agent = await self._agents.get_agent(tenant_id, agent_id, conn=conn)
         if agent is None:
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        if role != ADMIN and agent.created_by != user_id:
+        if not may_edit_agent(role, user_id, agent.created_by):
             raise Forbidden(f"'{user_id}' did not create agent '{agent_id}'")
 
     async def require_agent_editor(self, tenant_id: str, actor: Actor, agent_id: str) -> None:
@@ -2592,15 +2595,8 @@ class ControlPlane:
                 if not self._run_outlived_limit(latest):
                     raise TestSetError("A test run is already going on this version")
                 # The run outlived its limit and can never finish on its own; close it as
-                # failed (its results and spend kept) so this version can run again.
-                await self._test_sets.finish_run(
-                    tenant_id,
-                    latest.run_id,
-                    latest.results,
-                    latest.spend_usd,
-                    status=FAILED,
-                    conn=conn,
-                )
+                # failed so this version can run again.
+                await self._test_sets.fail_run(tenant_id, latest.run_id, conn=conn)
             run = TestRun(
                 tenant_id,
                 ids.test_run_id(tenant_id, uuid.uuid4().hex),
@@ -2622,9 +2618,10 @@ class ControlPlane:
                 conn=conn,
             )
         try:
-            await self._start_test_run(tenant_id, run.run_id)
+            page = self.review_notices.page_url(record)
+            await self._start_test_run(tenant_id, run.run_id, page and f"{page}#tests")
         except Exception as err:  # any start failure closes the row and is shown
-            await self._test_sets.finish_run(tenant_id, run.run_id, [], Decimal(0), status=FAILED)
+            await self._test_sets.fail_run(tenant_id, run.run_id)
             log.warning(
                 "tenant_id=%s test run did not start error_type=%s", tenant_id, type(err).__name__
             )
@@ -2646,12 +2643,14 @@ class ControlPlane:
         if run is not None and run.status == RUNNING and self._run_outlived_limit(run):
             # Shown as failed; the page only reads, the next run start closes the row.
             run = replace(run, status=FAILED)
-        stale = run is not None and (
-            run.definition_sha256 != run_definition_sha256(record.agent())
-            or run.cases_sha256
-            != case_set_sha256(await self._test_sets.cases(tenant_id, agent_id, version))
+        if run is None:
+            return TestRunReview(None)
+        cases = await self._test_sets.cases(tenant_id, agent_id, version)
+        same_cases = run.cases_sha256 == case_set_sha256(cases)
+        same_definition = run.definition_sha256 == run_definition_sha256(record.agent())
+        return TestRunReview(
+            run, not (same_cases and same_definition), len(cases) if same_cases else None
         )
-        return TestRunReview(run, stale)
 
     def _run_outlived_limit(self, run: TestRun) -> bool:
         """Whether a running row is too old to ever finish on its own.

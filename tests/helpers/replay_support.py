@@ -149,6 +149,7 @@ from tests.helpers.health import FlipsAfterReads
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
 from tests.helpers.setup_chat import says, setup_harness, uses
+from tests.helpers.test_runs import busy
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "replay"
 CONVERTER = "tenant payload codec (encrypting), fixed test key"
@@ -2176,11 +2177,9 @@ async def setup_turn(r: Rig) -> list[Recorded]:
         ]
 
 
-async def test_run(r: Rig) -> list[Recorded]:
-    """One run of a draft's three cases: a cited answer, a drafted write that stops its
-    case, and a refusal. Nothing is posted to Slack and nothing is written."""
-    # The cap check reads the run's spend: price the rig's model at zero, so the run's
-    # calls are priced (not unknown spend) without depending on the shipped prices file.
+def free_model(r: Rig) -> None:
+    """Price the rig's model at zero: the cap check reads the run's spend, so its calls are
+    priced (not unknown spend) without depending on the shipped prices file."""
     r.acts.usage = UsageRecorder(
         r.usage,
         Prices(
@@ -2196,6 +2195,48 @@ async def test_run(r: Rig) -> list[Recorded]:
             ]
         ),
     )
+
+
+async def test_run_told(r: Rig) -> list[Recorded]:
+    """The same run, given its page's address: its starter gets one message when it ended."""
+    await r.acts.members.add_member(TENANT, ADMIN, "admin", "U_ROOT")
+    page = "https://console.example.com/ui/acme/agents/it-helper/versions/2#tests"
+    recorded = await test_run(r, page)
+    [message] = r.slack.posts()
+    assert message["text"].endswith(f"are finished: 3 passed, 0 failed. <{page}|See the results>")
+    return recorded
+
+
+async def test_run_ended_itself(r: Rig) -> list[Recorded]:
+    """A run whose model stops answering after the first of its two cases: the run's own limit
+    falls between two attempts, it closes its row as failed and its starter is told."""
+    free_model(r)
+    await r.acts.members.add_member(TENANT, ADMIN, "admin", "U_ROOT")
+    draft = await r.acts.agents.create_draft(TENANT, "it-helper", ADMIN)
+    run_id = ids.test_run_id(TENANT, "replay-ended-itself")
+    for n in (1, 2):
+        case_id = f"{TENANT}:test-case:e{n}"
+        await r.acts.test_sets.add_case(
+            TENANT, TestCase(TENANT, "it-helper", draft.version, case_id, "why?", REFUSE)
+        )
+    run = TestRun(TENANT, run_id, "it-helper", draft.version, RUNNING, ADMIN, "", "")
+    await r.acts.test_sets.start_run(TENANT, run)
+    no = LLMResponse(text="I cannot help with that.", tool_calls=[], stop_reason="refusal")
+    r.llm.queue(no, *[busy() for _ in range(5)])
+    await r.client.execute_workflow(
+        TestRunWorkflow.run, args=[TENANT, run_id, ""], id=run_id, task_queue=TASK_QUEUE
+    )
+    row = await r.acts.test_sets.get_run(TENANT, run_id)
+    assert (row.status, [x.outcome for x in row.results]) == (FAILED, ["pass"])
+    [message] = r.slack.posts()
+    assert message["text"].endswith("did not finish. Questions checked: 1.")
+    return [await current(r, "", run_id)]
+
+
+async def test_run(r: Rig, page_url: str | None = None) -> list[Recorded]:
+    """One run of a draft's three cases: a cited answer, a drafted write that stops its
+    case, and a refusal. The cases post nothing to Slack and nothing is written."""
+    free_model(r)
     scope = ids.knowledge_scope(ROOT_A)
     await r.client.execute_workflow(
         IndexingWorkflow.run,
@@ -2261,7 +2302,7 @@ async def test_run(r: Rig) -> list[Recorded]:
     )
     await r.client.execute_workflow(
         TestRunWorkflow.run,
-        args=[TENANT, run_id],
+        args=[TENANT, run_id] if page_url is None else [TENANT, run_id, page_url],
         id=run_id,
         task_queue=TASK_QUEUE,
     )
@@ -2269,7 +2310,8 @@ async def test_run(r: Rig) -> list[Recorded]:
     assert [(x.outcome, x.reason) for x in run.results] == [("pass", "")] * 3, run.results
     assert run.results[1].tool == "create_item"
     assert run.results[1].target == normalize_id(DB_ID)
-    assert r.slack.posts() == [] and r.slack.updates() == []
+    assert r.slack.updates() == []
+    assert page_url or r.slack.posts() == []
     assert [n for n, _ in r.notion.calls if n in ("create_page", "create_comment")] == []
     return [await current(r, "", run_id)]
 
@@ -2277,21 +2319,7 @@ async def test_run(r: Rig) -> list[Recorded]:
 async def test_run_tenant_disabled(r: Rig) -> list[Recorded]:
     """A run whose tenant is uninstalled mid-case: the read finishes, the next model step
     is refused, and the run's row closes as failed with nothing posted."""
-    r.acts.usage = UsageRecorder(
-        r.usage,
-        Prices(
-            [
-                PriceEntry(
-                    Settings().model,
-                    date(2026, 1, 1),
-                    Decimal(0),
-                    Decimal(0),
-                    Decimal(0),
-                    Decimal(0),
-                )
-            ]
-        ),
-    )
+    free_model(r)
     draft = await r.acts.agents.create_draft(TENANT, "it-helper", ADMIN)
     case = TestCase(
         TENANT,
@@ -2434,6 +2462,9 @@ SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
 SCENARIOS["test_run"] = test_run
 SCENARIOS["test_run_tenant_disabled"] = test_run_tenant_disabled
+# The run that keeps its progress and tells its starter, and the one that reached its own limit.
+SCENARIOS["test_run_told"] = test_run_told
+SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 # The Drive walk carries references only: one shape, no message or task payload rides in it.
 SCENARIOS["drive_indexing"] = drive_indexing
 # A Drive comment task is new: one shape (the stored draft), no legacy inline history exists.

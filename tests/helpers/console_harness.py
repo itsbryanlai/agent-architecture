@@ -156,9 +156,9 @@ class ConsoleHarness:
         self.health = InMemoryAgentHealthStore()
         self.policies = InMemoryApprovalPolicyStore()
         self.sessions = InMemorySessionStore()
-        self.test_sets = InMemoryTestSetStore()
         self.notion = make_fake_notion()
         self.clock = Clock()
+        self.test_sets = InMemoryTestSetStore(self.clock)
         self.slack = FakeSlack(self.clock)
         acme, globex = two_tenant_dicts()
         acme["admins"] = globex["admins"] = [ROOT]

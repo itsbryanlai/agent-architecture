@@ -166,6 +166,7 @@ from agentos.agent_store import (
     AgentRecord,
     AgentStore,
     AgentStoreError,
+    AgentSummary,
     AgentVersionRecord,
     Replaces,
     WaitingForApproval,
@@ -861,6 +862,11 @@ class ControlPlane:
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         return [a for a in await self._agents.list_agents(tenant_id) if who.sees(a.agent_id)]
 
+    async def agent_summaries(self, tenant_id: str, actor: Actor) -> list[AgentSummary]:
+        """The agents of ``list_agents`` with what is on and what waits, for a list."""
+        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
+        return [a for a in await self._agents.summaries(tenant_id) if who.sees(a.agent_id)]
+
     async def agent_names(self, tenant_id: str, actor: Actor) -> dict[str, str]:
         """The name of each published agent this person may see, by agent ID.
 
@@ -868,8 +874,11 @@ class ControlPlane:
         look like the other.
         """
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
-        published = await self._agents.published_all(tenant_id)
-        names = {i: a.name for i, a in published.items() if who.sees(i)}
+        names = {
+            a.agent_id: a.name
+            for a in await self._agents.summaries(tenant_id)
+            if a.live_version is not None and who.sees(a.agent_id)
+        }
         shared = Counter(names.values())
         return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}
 

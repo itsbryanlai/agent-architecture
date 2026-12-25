@@ -181,7 +181,7 @@
     <ul class="rows">
       {% for id, agent_id in listing.rows %}
       {% set name = "#" ~ slack[id] if id in slack else id %}
-      <li class="line" data-channel="{{ id }}"><div class="grow"><span title="{{ id }}">{{ name }}</span><p class="small muted">{{ ctx.agent(agent_id) }}</p></div>
+      <li class="line" data-channel="{{ id }}"><div class="grow"><span title="{{ id }}">{{ name }}</span><p class="small muted">{{ ctx.agent(agent_id) | reveal }}</p></div>
         <div class="actions"><a class="link" href="{{ base }}/settings?{{ {"channel": id, "q": listing.query, "page": listing.page} | urlencode }}#fix">Change<span class="sr"> the agent of {{ name }}</span></a>
         <form class="inline" method="post" action="{{ base }}/settings/channels">{{ hidden(ctx.csrf, where | merge({"channel": id, "remove": "yes"})) }}<button type="submit" class="btn quiet">Remove<span class="sr"> the fixed agent of {{ name }}</span></button></form></div></li>
       {% else %}

@@ -597,7 +597,7 @@ async def at_the_listing(client) -> str:
 
 def visible(page: httpx.Response) -> str:
     """The page's words, without its tags."""
-    body = page.text.split("<main>")[1]
+    body = re.split(r"<main[^>]*>", page.text)[1]
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", body)).split())
 
 
@@ -702,5 +702,5 @@ async def test_a_list_made_from_the_console_is_in_the_draft(h):
         assert made.headers["location"] == f"{VERSION}?done=list-created"
         page = visible(await client.get(VERSION))
 
-    assert "IT requests Status: finished when Done Who asked: Requested by" in page
+    assert "IT requests list Status: finished when Done Who asked: Requested by" in page
     assert (await draft(h)).agent().actions == {"create_item", "add_comment", "my_items"}

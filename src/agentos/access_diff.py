@@ -43,6 +43,8 @@ class AccessChange:
     what: str
     widens: bool
     channel: str | None = None  # the channel a line is about, for showing it by name
+    # What was added or removed as a person says it. The ID stays in ``what``.
+    plain: str = ""
 
     def text(self) -> str:
         return f"{self.kind}: {self.what}"
@@ -90,6 +92,22 @@ _DRIVE_KIND_LABELS = {
     "template": "drive template",
     "section": "drive section",
 }
+
+
+_SAID = {
+    "database": "Notion list",
+    "page": "Notion page and all under it",
+    "drive folder": "Google Drive folder and all in it",
+    "drive file": "Google Drive file",
+    "drive shared drive": "Google shared drive and all in it",
+    "drive sheet": "Google Sheet",
+    "drive template": "Google Doc template",
+    "drive section": "section of a Google Doc",
+}
+
+
+def _said(kind: str, label: str) -> str:
+    return f"{_SAID[kind]} '{label}'"
 
 
 # What a grant is pointed at: what an approver calls each part -> (what identifies it, its name).
@@ -317,7 +335,11 @@ def diff_access(
     for key, (label, mapping) in after.items():
         kind, nid = key
         if key not in before:
-            changes.append(AccessChange("added", f"{kind} grant '{label}' ({nid})", True))
+            changes.append(
+                AccessChange(
+                    "added", f"{kind} grant '{label}' ({nid})", True, plain=_said(kind, label)
+                )
+            )
             continue
         old_label, old_mapping = before[key]
         if moved := _mapping_changes(old_mapping, mapping):
@@ -334,7 +356,11 @@ def diff_access(
             )
     for (kind, nid), (label, _) in before.items():
         if (kind, nid) not in after:
-            changes.append(AccessChange("removed", f"{kind} grant '{label}' ({nid})", False))
+            changes.append(
+                AccessChange(
+                    "removed", f"{kind} grant '{label}' ({nid})", False, plain=_said(kind, label)
+                )
+            )
 
     # Compared as effective actions, so a legacy version and an explicit list equal to what
     # it offered show no change (D-52).
@@ -342,9 +368,23 @@ def diff_access(
     for service, specs in selectable_actions().items():
         for spec in specs:
             if spec.name in new_actions and spec.name not in old_actions:
-                changes.append(AccessChange("added", f"action {service}: {spec.label}", True))
+                changes.append(
+                    AccessChange(
+                        "added",
+                        f"action {service}: {spec.label}",
+                        True,
+                        plain=f"action '{spec.label}'",
+                    )
+                )
             elif spec.name in old_actions and spec.name not in new_actions:
-                changes.append(AccessChange("removed", f"action {service}: {spec.label}", False))
+                changes.append(
+                    AccessChange(
+                        "removed",
+                        f"action {service}: {spec.label}",
+                        False,
+                        plain=f"action '{spec.label}'",
+                    )
+                )
 
     for channel in sorted(set(new_audience.channels) - set(old_audience.channels)):
         changes.append(AccessChange("added", f"channel {channel}", True, channel))

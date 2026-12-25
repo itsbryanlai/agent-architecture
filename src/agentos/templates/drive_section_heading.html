@@ -1,28 +1,18 @@
 {% extends "base.html" %}
+{% set section, look = "agents", "narrow" %}
+{% from "macros.html" import button, filter_field, hidden %}
+{% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
 {% block title %}Choose the section's heading{% endblock %}
 {% block body %}
-<p><a href="{{ version_url }}">{{ agent_id }} version {{ version }}</a></p>
-<h1>Choose the section's heading in {{ doc.name }}</h1>
-<p>Pick the line that marks the section the agent may replace, or type its text: a heading, or a line that is wholly bold or underlined. The section is everything under it up to the next heading of the same or higher level (for a bold or underlined line, the next heading or the next line in its style); it may hold text, horizontal lines and tables, but not an image. The line is checked when the version is submitted.</p>
-<form method="post" action="{{ version_url }}/drive/pick/section">
-  <input type="hidden" name="csrf" value="{{ ctx.csrf }}">
-  <input type="hidden" name="request_id" value="{{ new_token() }}">
-  <input type="hidden" name="doc" value="{{ doc.id }}">
-  <input type="hidden" name="folder" value="{{ folder }}">
-  <input type="hidden" name="base_sha256" value="{{ base_sha256 }}">
+{{ crumb(ctx, base, version_url, agent_id, version, "Choose the heading") }}
+<div class="head"><h1>Choose the section's heading in {{ doc.name }}</h1><p>Pick the line that marks the section the agent may replace, or type its text: a heading, or a line that is wholly bold or underlined. The section is everything under it up to the next heading of the same or higher level (for a bold or underlined line, the next heading or the next line in its style); it may hold text, horizontal lines and tables, but not an image. The line is checked when the version is submitted.</p></div>
+<form method="post" action="{{ version_url }}/drive/pick/section" class="card">
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "doc": doc.id, "folder": folder, "base_sha256": base_sha256}) }}
   {% if headings %}
-  <p>
-    {% for h in headings %}
-    <label><input type="radio" name="heading_pos" value="{{ loop.index0 }}"> {{ h }}</label><br>
-    {% endfor %}
-  </p>
-  {% else %}
-  <p class="muted">This Doc has no headings yet; type the heading's name.</p>
-  {% endif %}
-  <p>
-    <label for="heading_text">Or type the heading's name</label>
-    <input type="text" name="heading_text" id="heading_text">
-  </p>
-  <p><button type="submit">Add to this agent</button></p>
+  {% if headings | length > 10 %}{{ filter_field("choices", "Find a heading") }}{% endif %}
+  <ul class="rows picks" id="choices">{% for h in headings %}<li><label class="opt"><input type="radio" name="heading_pos" value="{{ loop.index0 }}"><span>{{ h }}</span></label></li>{% endfor %}</ul>
+  {% else %}<p class="muted">This Doc has no headings yet; type the heading's name.</p>{% endif %}
+  <div class="field"><label for="heading_text">Or type the heading's name</label><input type="text" name="heading_text" id="heading_text"></div>
+  <div class="actions gap">{{ button("Add to this agent", "primary") }}</div>
 </form>
 {% endblock %}

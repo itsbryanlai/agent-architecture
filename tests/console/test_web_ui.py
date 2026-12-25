@@ -37,7 +37,7 @@ from tests.conftest import (
     default_schema,
     knowledge_agents_dict,
 )
-from tests.helpers.agents import edit_now, helper_block
+from tests.helpers.agents import edit_now, helper_block, make_published
 from tests.helpers.budgets import usage_row
 from tests.helpers.console_harness import (
     ADMIN2,
@@ -46,11 +46,13 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    changes_in,
     csrf_in,
     csrf_token,
     fake_slack_for,
     post,
     using,
+    without_folds,
 )
 
 UI = f"/ui/{TENANT}"
@@ -117,31 +119,36 @@ async def admin_page(h, path):
 
 
 async def test_the_agents_page_links_the_admin_pages_and_offers_a_new_agent(h):
-    """Fails if an admin's agent list leaves out the agent, a menu entry, or New agent, or the new-agent form carries no request token."""
-    page = await admin_page(h, f"{UI}/agents")
+    """Fails if an admin's agent list leaves out the agent, a menu entry, or the way to the new-agent form, or that form carries no request token."""
+    await make_pending(h)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = await c.get(f"{UI}/agents")
+        form = await c.get(f"{UI}/new-agent")
     assert page.status_code == 200 and "it-helper" in page.text
     for entry in ("agents", "people", "activity", "settings"):
         assert f'<a class="item" href="{UI}/{entry}"' in page.text, entry
-    assert "New agent" in page.text
-    assert 'name="request_id"' in page.text
+    assert f'href="{UI}/new-agent"' in page.text
+    assert 'name="request_id"' in form.text and 'name="definition"' in form.text
 
 
 @pytest.mark.parametrize("status", [UNAVAILABLE, AVAILABLE], ids=["unavailable", "available"])
 async def test_the_agents_list_badges_an_unavailable_agent(h, status):
-    """Fails if the agents list does not badge an unavailable agent, or badges an available one."""
-    await make_pending(h)
+    """Fails if the agents list does not say that an agent that is on cannot work, or says it
+    of one that can."""
+    await make_published(h.agents)
     await h.health.record(AgentHealth(TENANT, "it-helper", 1, status, None, h.clock()))
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(f"{UI}/agents")).text
-    assert ('<span class="status">unavailable</span>' in page) is (status == UNAVAILABLE)
+    assert ("Not working" in page) is (status == UNAVAILABLE)
 
 
 async def test_the_agent_page_lists_its_pending_version_and_its_creator(h):
     """Fails if the agent page does not list version 1 as pending with its creator."""
     page = await admin_page(h, f"{UI}/agents/it-helper")
-    assert page.status_code == 200 and ">1</a>" in page.text
-    assert "pending" in page.text and OWNER in page.text
+    assert page.status_code == 200 and ">Version 1</a>" in page.text
+    assert "Waiting for approval" in page.text and OWNER in page.text
 
 
 async def test_the_version_page_offers_an_admin_the_controls_of_a_pending_version(h):
@@ -306,7 +313,7 @@ async def test_an_unexpected_failure_is_a_plain_page_without_details(h):
     async def broken(*args, **kwargs):
         raise RuntimeError("secret-detail-from-the-database")
 
-    h.plane.list_agents = broken
+    h.plane.agent_summaries = broken
     c = await h.signed_in(ROOT)
     async with using(c):
         response = await c.get(f"{UI}/agents")
@@ -863,7 +870,7 @@ async def test_notion_being_unreachable_is_a_503_page_with_a_message(h, path):
     assert response.status_code == 503
     assert NOTION_DOWN in html.unescape(response.text)
     assert "token" not in response.text and "boom" not in response.text
-    assert "<h1>it-helper version 1" in response.text  # the version page, not a bare message
+    assert 'id="publish"' in response.text  # the version page, not a bare message
     assert await status_of_version(h) == "pending"
     assert "agent_publish" not in kinds(h)
 
@@ -1378,8 +1385,7 @@ async def test_security_headers_are_on_pages_redirects_json_and_refusals(h):
     assert [r.status_code for r in responses] == [200, 303, 200, 200, 421, 403]
     for response in responses:
         assert response.headers["content-security-policy"] == (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
-            "frame-ancestors 'none'"
+            "default-src 'self'; form-action 'self'; frame-ancestors 'none'"
         )
         assert response.headers["x-content-type-options"] == "nosniff"
         assert response.headers["x-frame-options"] == "DENY"
@@ -1723,7 +1729,12 @@ async def test_a_question_older_than_retention_shows_the_count_not_the_text(h):
                 ("up", None, "3.3", None),
                 ("down", "old reason", "4.4", timedelta(days=40)),
             ],
-            ['<span class="muted">(2)</span>', "wrong source", "no reason given", "👍 1 · 👎 2"],
+            [
+                '<span class="muted">(2)</span>',
+                "wrong source",
+                "No reason given",
+                "1 helpful, 2 not helpful",
+            ],
             ["old reason"],
             id="votes",
         ),
@@ -1927,7 +1938,7 @@ async def test_a_channel_the_app_can_list_shows_by_name_and_another_keeps_its_id
 
 
 async def test_an_admin_reads_a_channel_change_by_name():
-    """Fails if either list of changes an admin reviews names a listed channel by its ID."""
+    """Fails if the changes an admin reviews name a listed channel by its ID."""
     slack = directory()
     slack.channels = {"C_OPS": "ops"}
     h = await named_harness(slack)
@@ -1937,9 +1948,7 @@ async def test_an_admin_reads_a_channel_change_by_name():
     c = await h.signed_in(ADMIN2)
     async with using(c):
         page = (await c.get(VERSION)).text
-    shown_as = 'channel <code title="C_OPS">#ops</code>'
-    assert f"<li>{shown_as} (added)</li>" in page  # what the approver ticks
-    assert f"<li>added: {shown_as} <strong>" in page  # the list of changes
+    assert ("added", "channel #ops", True) in changes_in(page)
 
 
 # --- how far each granted page has been read ----------------------------------------
@@ -2011,8 +2020,7 @@ async def test_a_version_page_says_how_far_each_granted_page_is_read(
     async with using(c):
         page = html.unescape((await c.get(VERSION)).text)
 
-    reading = page.split("<h2>Reading</h2>")[1].split("</table>")[0]
-    assert f"<th>IT wiki</th><td>{line}</td>" in reading
+    assert f"<dt>IT wiki</dt><dd>{line}</dd>" in page
     assert scope not in page
 
 
@@ -2022,3 +2030,56 @@ async def test_read_progress_is_refused_to_a_creator_of_another_agent(h):
 
     with pytest.raises(Forbidden):
         await h.plane.read_progress(TENANT, OTHER, "it-helper", 1)
+
+
+# --- a long list of agents, and one page to approve from -----------------------------
+
+
+async def test_a_long_list_of_agents_is_paged_searched_and_led_by_what_waits(h):
+    """Fails if a change that waits for the admin is not first, a page shows every agent, an
+    agent is on no page, or the search does not find one by what it does."""
+    for n in range(45):
+        block = helper_block() | {"name": f"Agent {n:02}", "description": f"Does job {n:02}."}
+        await make_published(h.agents, f"a{n:02}", block)
+    await h.plane.new_draft(TENANT, ROOT, "a44")
+    await h.plane.submit_version(TENANT, ROOT, "a44", 2)
+
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        pages = [(await c.get(f"{UI}/agents?page={n}")).text for n in (1, 2, 3)]
+        found = (await c.get(f"{UI}/agents?q=job+31")).text
+
+    shown = [re.findall(r'data-agent="(\w+)"', page) for page in pages]
+    assert shown[0][0] == "a44" and f'href="{UI}/agents/a44/versions/2"' in pages[0]
+    assert [len(ids) for ids in shown] == [20, 20, 5]
+    assert sorted(agent for page in shown for agent in page) == [f"a{n:02}" for n in range(45)]
+    assert re.findall(r'data-agent="(\w+)"', found) == ["a31"]
+
+
+async def test_an_approver_sees_every_widening_line_and_warning_before_the_button(h):
+    """Fails if a line that gives more access, a warning or the count of people is folded
+    away, comes after the publish button, or is missing."""
+    await make_published(h.agents)
+    await h.plane.new_draft(TENANT, ROOT, "it-helper")
+    block = helper_block() | {"system_prompt": "Help.\u200b", "audience": {"channels": ["C_OPS"]}}
+    block["actions"] = ["create_item"]
+    block["grants"]["notion"]["pages"] = [
+        {"id": f"{n:032x}", "name": f"Page {n}"} for n in range(1, 51)
+    ]
+    await edit_now(h.plane, ROOT, 2, block)
+    await h.plane.submit_version(TENANT, ROOT, "it-helper", 2)
+    review = await h.plane.version_review(TENANT, ROOT, "it-helper", 2)
+    expected = sum(change.widens for change in review.diff.changes)
+
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(f"{UI}/agents/it-helper/versions/2")).text
+
+    before = without_folds(page).split(">Publish</button>")[0]
+    widening = [words for _, words, widens in changes_in(before) if widens]
+    assert len(widening) == expected
+    assert {f"Notion page and all under it 'Page {n}'" for n in range(1, 51)} <= set(widening)
+    assert 'name="widening"' in before
+    assert "contains hidden characters" in before
+    assert "This version has no test run yet." in before
+    assert "Nobody can use it by direct message." in before

@@ -42,3 +42,37 @@ document.addEventListener("click", function (event) {
   });
   update();
 })();
+
+// A link to a part of the page that is folded away opens it.
+(function () {
+  function show() {
+    var id = window.location.hash.slice(1);
+    var part = id && document.getElementById(id);
+    var fold = part && part.closest("details:not([open])");
+    if (fold) { fold.open = true; part.scrollIntoView(); }
+  }
+  window.addEventListener("hashchange", show);
+  show();
+})();
+
+// Long lists of choices: a field that shows only the rows with the words typed. What was
+// ticked stays ticked and stays in view.
+document.querySelectorAll("[data-filter]").forEach(function (box) {
+  var field = box.querySelector("input");
+  var none = box.querySelector("[role=status]");
+  var rows = document.getElementById(box.dataset.filter).children;
+  box.hidden = false;
+  field.addEventListener("input", function () {
+    var words = field.value.trim().toLowerCase();
+    var shown = 0;
+    Array.prototype.forEach.call(rows, function (row) {
+      var keep = row.textContent.toLowerCase().includes(words) || row.querySelector("input:checked");
+      row.hidden = !keep;
+      if (keep) { shown += 1; }
+    });
+    none.hidden = shown > 0;
+  });
+  field.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") { event.preventDefault(); }
+  });
+});

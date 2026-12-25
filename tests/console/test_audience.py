@@ -877,8 +877,8 @@ async def test_the_version_page_shows_the_audience_and_the_people_it_reaches():
     c = await h.signed_in(CONSOLE_ADMIN)
     async with using(c):
         page = (await c.get(VERSION_URL)).text
-    assert "Audience" in page and CHAN in page
-    assert "default (no audience set)" not in page
+    assert "Where it answers" in page and CHAN in page
+    assert "Nobody chose who can use it" not in page
     assert "4 people" in page and "1 guest" in page and "1 from another workspace" in page
     assert 'name="confirm"' in page
     for field in ("guests", "external"):
@@ -892,7 +892,7 @@ async def test_a_definition_without_audience_is_marked_as_the_default():
     c = await h.signed_in(CONSOLE_ADMIN)
     async with using(c):
         page = (await c.get(VERSION_URL)).text
-    assert "default (no audience set)" in page
+    assert "Nobody chose who can use it" in page
     assert "C0MAPPED1" in page
     assert "Everyone" in page
 

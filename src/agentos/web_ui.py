@@ -22,6 +22,7 @@ import hmac
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -54,8 +55,11 @@ from agentos.agent_health import UNAVAILABLE
 from agentos.agent_store import (
     DRAFT,
     PENDING,
+    PUBLISHED,
+    SUPERSEDED,
     AgentNotFound,
     AgentStoreError,
+    AgentSummary,
     AgentVersionRecord,
     DraftChanged,
     Replaces,
@@ -149,7 +153,7 @@ from agentos.slack_signin import (
     read_session_cookie,
     session_cookie_value,
 )
-from agentos.test_sets import EXPECT_KINDS, EXPECT_LABELS
+from agentos.test_sets import EXPECT_KINDS, EXPECT_LABELS, PASS, CaseResult, TestCase, TestRun
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
 from agentos.usage import NO_TEAM
 
@@ -303,6 +307,7 @@ _env.filters["day"] = lambda value: _day(value)
 _env.filters["initials"] = lambda name: "".join(word[0] for word in name.split()[:2]).upper()
 _env.filters["usd"] = _usd
 _env.filters["usd2"] = _usd2
+_env.filters["state_words"] = lambda status: STATE_WORDS[status]
 
 
 def recent_months(now: datetime, count: int = 12) -> list[str]:
@@ -514,6 +519,47 @@ class Listing:
         return cls(found[start : start + LIST_PAGE], query, page, len(found))
 
 
+# What a version's status is called on the pages, and the tone of its mark.
+STATE_WORDS = {
+    DRAFT: ("Not on yet", ""),
+    PENDING: ("Waiting for approval", "warn"),
+    PUBLISHED: ("On", "ok"),
+    SUPERSEDED: ("Was on before", ""),
+}
+
+# The parts of a version's page a link may lead to.
+PARTS = ("access", "actions", "instructions", "audience", "tests", "definition")
+
+
+@dataclass(frozen=True)
+class AgentRow:
+    """An agent in the list: its state in words and what, if anything, someone has to do."""
+
+    agent: AgentSummary
+    name: str
+    state: str
+    tone: str = ""
+    need: str = ""  # what is wrong or waiting, for the person who can act on it
+    review: bool = False  # whether what waits is the approval of its open version
+
+
+@dataclass(frozen=True)
+class CaseRow:
+    """A test question with its result in the latest run. Either may be missing: a new
+    question has no result, and a result outlives a question that was removed."""
+
+    case: TestCase | None
+    result: CaseResult | None
+
+
+def case_rows(cases: list[TestCase], run: TestRun | None) -> list[CaseRow]:
+    """The questions with their results: those that did not pass first, then as added."""
+    results = {} if run is None else {r.case_id: r for r in run.results}
+    rows = [CaseRow(c, results.pop(c.case_id, None)) for c in cases]
+    rows += [CaseRow(None, result) for result in results.values()]
+    return sorted(rows, key=lambda row: row.result is None or row.result.outcome == PASS)
+
+
 @dataclass(frozen=True)
 class Person:
     """Someone with access: a stored role, an admin set outside the console, or both."""
@@ -627,6 +673,7 @@ class WebUI:
         self.route("GET", base, self.tenant_home)
         self.route("GET", base + "/agents", self.agents)
         self.route("POST", base + "/agents", self.add_agent)
+        self.route("GET", base + "/new-agent", self.new_agent)
         self.route("GET", agent, self.agent)
         self.route("GET", agent + "/feedback", self.feedback)
         self.route("POST", agent + "/channels/{channel}/resume", self.resume_channel)
@@ -1040,24 +1087,68 @@ class WebUI:
     async def agents(self, request: Request, ctx: Ctx) -> Response:
         return await self.agents_page(request, ctx, notice=self.notice(request))
 
-    async def agents_page(
-        self,
-        request: Request,
-        ctx: Ctx,
-        status: int = 200,
-        error: str | None = None,
-        notice: str | None = None,
-    ) -> Response:
-        agents = await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)
-        await ctx.names.resolve(users=[a.created_by for a in agents])
+    async def agents_page(self, request: Request, ctx: Ctx, notice: str | None = None) -> Response:
+        """The agents this person may see: first those that need them, then by name."""
+        found = await ctx.plane.agent_summaries(ctx.tenant_id, ctx.principal)
+        health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
+        switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        paused = Counter(
+            p.pause.agent_id
+            for p in await ctx.plane.paused_channels(ctx.tenant_id, ctx.principal, count=False)
+        )
+        if _asked(request, ctx, "q"):
+            await ctx.names.resolve(users=[a.created_by for a in found])
+        shared = Counter(a.name for a in found)
+        rows = []
+        for agent in found:
+            row = health.get(agent.agent_id)
+            rows.append(
+                _agent_row(
+                    ctx,
+                    agent,
+                    # Two agents may share a name; those carry their ID too.
+                    agent.name if shared[agent.name] == 1 else f"{agent.name} ({agent.agent_id})",
+                    off=agent.agent_id in switches.stopped_by,
+                    broken=row is not None and row.status == UNAVAILABLE,
+                    paused=paused[agent.agent_id],
+                )
+            )
+        rows.sort(key=lambda r: (not r.need, search_key(r.name), r.agent.agent_id))
+        listing = Listing.of(
+            request,
+            ctx,
+            rows,
+            lambda r: (
+                f"{r.name} {r.agent.agent_id} {r.agent.description} "
+                f"{ctx.person(r.agent.created_by)}"
+            ),
+        )
+        await ctx.names.resolve(
+            users=[u for r in listing.rows for u in (r.agent.created_by, r.agent.open_by)]
+        )
         return _page(
             "agents.html",
+            ctx=ctx,
+            listing=listing,
+            need_total=sum(bool(r.need) for r in rows),
+            total=len(rows),
+            stopped=switches.all_agents.off,
+            writes_off=switches.writes.off,
+            notice=notice,
+            base=self.base(ctx),
+        )
+
+    async def new_agent(self, request: Request, ctx: Ctx) -> Response:
+        return await self.new_agent_page(ctx)
+
+    async def new_agent_page(
+        self, ctx: Ctx, status: int = 200, error: str | None = None
+    ) -> Response:
+        return _page(
+            "new_agent.html",
             status,
             ctx=ctx,
-            agents=agents,
-            health=await ctx.plane.agent_health(ctx.tenant_id, ctx.principal),
             error=error,
-            notice=notice,
             new_id=ctx.get("agent_id"),
             new_text=ctx.get("definition") or SKELETON,
             base=self.base(ctx),
@@ -1076,7 +1167,7 @@ class WebUI:
         except REFUSALS as err:
 
             async def again(status: int, message: str) -> Response:
-                return await self.agents_page(request, ctx, status, message)
+                return await self.new_agent_page(ctx, status, message)
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, record.agent_id, record.version, "created"))
@@ -1103,27 +1194,54 @@ class WebUI:
         owner = await self.owner_of(ctx, agent_id)
         budgets = await ctx.plane.budgets(ctx.tenant_id, ctx.principal)
         switches = await ctx.plane.switches(ctx.tenant_id, ctx.principal)
+        health = await ctx.plane.agent_health(ctx.tenant_id, ctx.principal)
         can_edit = self.can_edit(ctx, owner)
         paused = await self.paused_of(ctx, agent_id) if can_edit else []
-        await ctx.names.resolve(
-            users=[u for v in versions for u in (v.created_by, v.submitted_by, v.approved_by)],
-            channels=[v.pause.channel for v in paused],
+        live, change = live_version(versions), open_version(versions)
+        shown = live or change or versions[0]
+        definition = shown.agent()
+        audience = await ctx.plane.audience_view(
+            ctx.tenant_id, ctx.principal, agent_id, shown.version, count=False
         )
+        cases = await ctx.plane.test_cases(ctx.tenant_id, ctx.principal, agent_id, shown.version)
+        listing = Listing.of(request, ctx, versions, lambda v: f"version {v.version}")
+        await ctx.names.resolve(
+            users=[owner]
+            + [
+                u
+                for v in [*listing.rows, *([change] if change else [])]
+                for u in (v.created_by, v.submitted_by, v.approved_by)
+            ],
+            channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
+        )
+        row = health.get(agent_id)
         return _page(
             "agent.html",
             status,
             ctx=ctx,
             agent_id=agent_id,
+            agent=definition,
+            owner=owner,
             budget=budgets.line_of(agent_id),
             stopped_by=switches.stopped_by.get(agent_id),
             writes_off=switches.writes.off,
-            versions=versions,
+            broken=live is not None and row is not None and row.status == UNAVAILABLE,
+            live=live,
+            change=change,
+            shown=shown,
+            audience=audience,
+            action_sections=action_sections(definition),
+            cases=cases,
+            listing=listing,
+            versions_open=bool(_asked(request, ctx, "page")),
             can_edit=can_edit,
             paused=paused,
             error=error,
             notice=notice,
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
+            shown_url=self.version_url(ctx, agent_id, shown.version),
+            change_url=self.version_url(ctx, agent_id, change.version) if change else "",
         )
 
     @staticmethod
@@ -1133,6 +1251,7 @@ class WebUI:
     async def feedback(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
         """The agent's feedback page: its creator and admins, never who asked or voted."""
         days = _feedback_days(request.query_params.get("days", ""))
+        await ctx.name_agents()
         view = await ctx.plane.agent_feedback(ctx.tenant_id, ctx.principal, agent_id, days)
         return _page(
             "feedback.html",
@@ -1216,7 +1335,8 @@ class WebUI:
         if not created and from_version not in (None, record.version):
             return await self.start_again_page(ctx, agent_id, from_version, record)
         done = "draft" if created else ALREADY_OPEN
-        return _redirect(self.version_url(ctx, agent_id, record.version, done))
+        part = f"#{ctx.get('part')}" if ctx.get("part") in PARTS else ""
+        return _redirect(self.version_url(ctx, agent_id, record.version, done) + part)
 
     async def start_again_page(
         self, ctx: Ctx, agent_id: str, from_version: int, current: AgentVersionRecord
@@ -1225,6 +1345,7 @@ class WebUI:
         if source is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {from_version}")
         await ctx.names.resolve(users=[current.created_by])
+        await ctx.name_agents()
         return _page(
             "start_again.html",
             ctx=ctx,
@@ -1367,6 +1488,8 @@ class WebUI:
             drive_grants=record.agent().grants.drive,
             action_sections=sections,
             ticked=ticked,
+            agent=record.agent(),
+            owner=await self.owner_of(ctx, agent_id),
             page_base=record.base_sha256,
             newer=newer,
             newer_url=self.version_url(ctx, agent_id, newer.version) if newer else "",
@@ -1400,7 +1523,13 @@ class WebUI:
             notice=notice,
             reports=reports,
             grants_ok=None if reports is None else all(r.ok for r in reports),
-            cases=cases,
+            listing=Listing.of(
+                request,
+                ctx,
+                case_rows(cases, run),
+                lambda row: row.case.question if row.case else "",
+            ),
+            case_total=len(cases),
             run_review=run_review,
             expect_kinds=EXPECT_KINDS,
             expect_labels=EXPECT_LABELS,
@@ -1743,6 +1872,7 @@ class WebUI:
         draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         ticked = _list_actions(request, ctx)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
+        await ctx.name_agents()
         return _page(
             "pick.html",
             status,
@@ -1977,6 +2107,7 @@ class WebUI:
             listing, location = await self._drive_browse(ctx, folder)
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
+        await ctx.name_agents()
         return _page(
             "drive_pick.html",
             ctx=ctx,
@@ -2053,6 +2184,7 @@ class WebUI:
                 ctx,
                 back=back,
             )
+        await ctx.name_agents()
         return _page(
             "drive_tabs.html",
             ctx=ctx,
@@ -2149,6 +2281,7 @@ class WebUI:
             return self._drive_unavailable(ctx, err, back)
         if template is not None and (template.mime_type != MIME_DOC or template.trashed):
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
+        await ctx.name_agents()
         return _page(
             "drive_template.html",
             ctx=ctx,
@@ -2247,6 +2380,7 @@ class WebUI:
             listing, location = await self._drive_browse(ctx, folder)
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
+        await ctx.name_agents()
         return _page(
             "drive_section.html",
             ctx=ctx,
@@ -2307,6 +2441,7 @@ class WebUI:
             heading = headings[int(position)]
         if not heading:
             # No heading chosen yet: show the Doc's headings (one read) and a type-it field.
+            await ctx.name_agents()
             return _page(
                 "drive_section_heading.html",
                 ctx=ctx,
@@ -3148,6 +3283,29 @@ def _form_request_id(ctx: Ctx) -> str | None:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _agent_row(
+    ctx: Ctx, agent: AgentSummary, name: str, *, off: bool, broken: bool, paused: int
+) -> AgentRow:
+    waiting = agent.open_status == PENDING
+    if waiting and ctx.is_admin:
+        stays = " The version that is on stays until then." if agent.live_version else ""
+        need = f"A change is waiting for you to check it.{stays}"
+        return AgentRow(agent, name, "Waiting for approval", "warn", need, review=True)
+    if agent.live_version is None:
+        words = "Waiting for an admin" if waiting else "Not on yet"
+        return AgentRow(agent, name, words, "warn" if waiting else "")
+    if off:
+        return AgentRow(agent, name, "Turned off")
+    if broken:
+        need = "It can't read something it was given, so it isn't answering."
+        return AgentRow(agent, name, "Not working", "bad", need)
+    if paused:
+        where = "one channel" if paused == 1 else f"{paused} channels"
+        need = f"It stopped answering in {where} until someone confirms who can see it there."
+        return AgentRow(agent, name, f"Paused in {where}", "warn", need)
+    return AgentRow(agent, name, "On", "ok")
 
 
 def _open_section(request: Request, ctx: Ctx) -> str | None:

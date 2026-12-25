@@ -688,7 +688,7 @@ async def test_the_agent_page_shows_its_budget_warning_to_its_creator(h):
 
     text = text_of(await page(h, OWNER, f"{UI}/agents/mine"))
 
-    assert "mine has used 80% of its monthly budget" in text
+    assert "IT helper has used 80% of its monthly budget" in text
     assert "$8.00 of $10.00" in text and "Model $8.00" in text
 
 

@@ -917,7 +917,7 @@ async def test_the_agent_page_shows_its_state_read_only_to_its_creator(hs):
     other = text_of(await page(hs, OTHER, f"{UI}/agents/theirs"))
 
     assert "This agent is turned off by an admin and is not answering." in creator
-    assert "Writes are turned off by an admin" in creator
+    assert "Changes to other systems are turned off by an admin" in creator
     assert "Turn off" not in creator and "Turn on" not in creator
     assert "turned off by an admin and is not answering" not in other
 

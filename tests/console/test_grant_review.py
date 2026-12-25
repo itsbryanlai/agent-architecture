@@ -33,6 +33,7 @@ from tests.helpers.console_harness import (
     OWNER,
     ROOT,
     ConsoleHarness,
+    changes_in,
     csrf_token,
     forwarded_to,
     post,
@@ -414,7 +415,8 @@ async def test_a_first_publish_needs_the_acknowledgement(h):
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(VERSION)).text
-    assert "This version widens access" in page and "added: database grant" in page
+    assert 'name="widening"' in page
+    assert ("added", "Notion list 'IT requests'", True) in changes_in(page)
     await h.plane.publish_version(
         TENANT, ROOT, "it-helper", 1, reviewed_sha256=sha, acknowledge_widening=True
     )
@@ -440,7 +442,7 @@ async def test_a_widening_publish_needs_the_acknowledgement(h):
     async with using(c):
         path = f"/ui/{TENANT}/agents/it-helper/versions/{version}"
         page = (await c.get(path)).text
-        assert "This version widens access" in page
+        assert 'name="widening"' in page
         assert 'name="reviewed_published" value="1"' in page
         csrf = await csrf_token(c)
         assert (await post(c, f"{path}/publish", csrf, **bound)).status_code == 409
@@ -487,7 +489,8 @@ async def test_a_narrowing_version_shows_no_banner_and_publishes_freely(h):
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/{version}")).text
-    assert "widens access" not in page and "removed: database grant" in page
+    assert 'name="widening"' not in page
+    assert changes_in(page) == [("removed", "Notion list 'IT requests'", False)]
     await h.plane.publish_version(
         TENANT, ROOT, "it-helper", version, reviewed_sha256=await hash_of(h, version)
     )
@@ -510,10 +513,10 @@ async def test_a_draft_closing_direct_messages_warns_plainly(h, audience, warns)
     c = await h.signed_in(ROOT)
     async with using(c):
         page = (await c.get(f"/ui/{TENANT}/agents/it-helper/versions/{version}")).text
-    warning = "Direct messages: nobody (add <code>dm: everyone</code> to keep them open)"
+    warning = "Nobody can use it by direct message."
     assert (warning in page) is warns
-    diff_line = "changed: direct messages: nobody (add dm: everyone to keep them open)"
-    assert (diff_line in page) is warns
+    line = "direct messages: nobody (add dm: everyone to keep them open)"
+    assert (("changed", line, False) in changes_in(page)) is warns
 
 
 # --- check-grants detail -------------------------------------------------------------
@@ -677,10 +680,10 @@ async def test_a_grant_not_picked_cannot_be_submitted_when_the_picker_is_require
 @pytest.mark.parametrize(
     ("status", "cell"),
     [
-        (VERIFIED, "verified 2026-11-14 12:00 UTC"),
-        (LOST, '<span class="error">lost</span>'),
+        (VERIFIED, "yes, verified 2026-11-14 12:00 UTC"),
+        (LOST, "can no longer see it in Notion (access lost)"),
         (CANNOT_VERIFY, "cannot verify (no consent)"),
-        (None, '<span class="muted">not checked yet</span>'),
+        (None, "<dd>not checked yet</dd>"),
     ],
     ids=["verified", "lost", "cannot-verify", "not-checked"],
 )

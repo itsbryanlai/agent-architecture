@@ -88,10 +88,7 @@ DEFAULT_PORT = 8100
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 ACTOR_VARIABLE = "AGENTOS_CONTROL_ACTOR"
 MAX_AUDIT_LIMIT = 200
-CONTENT_SECURITY_POLICY = (
-    "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
-    "frame-ancestors 'none'"
-)
+CONTENT_SECURITY_POLICY = "default-src 'self'; form-action 'self'; frame-ancestors 'none'"
 _SLACK_USER_ID = re.compile(r"[UW][A-Z0-9]{2,}")
 
 

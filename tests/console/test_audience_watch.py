@@ -585,7 +585,7 @@ async def test_the_version_page_shows_the_paused_channels_too():
     c = await h.signed_in(CONSOLE_ADMIN)
     async with using(c):
         page = (await c.get(f"{AGENT_URL}/versions/1")).text
-    rows = re.findall(r"<tr>.*?</tr>", page, re.DOTALL)
+    rows = re.findall(r"<li>.*?</li>", page, re.DOTALL)
     (paused_row,) = [r for r in rows if "shared with another organisation" in r]
     assert f"<code>{CHAN}</code>" in paused_row
 

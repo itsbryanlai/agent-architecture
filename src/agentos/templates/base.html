@@ -43,7 +43,7 @@
 {% if ctx %}
 <div class="mtop"><a class="menu" href="#menu" aria-label="Open the menu"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></a><a class="brand" href="/">Agent console</a></div>
 {% endif %}
-<main id="main" tabindex="-1" class="{{ look | default("plain") }}">
+<main id="main" tabindex="-1" class="{{ look | default("narrow") }}">
 {{ notice_box(notice) }}
 {% block body %}{% endblock %}
 </main>

@@ -421,33 +421,17 @@ async def test_routing_is_validated_like_the_yaml_import_and_audited(case, statu
             assert "will answer everyone by direct message" in response.text
 
 
-@pytest.mark.parametrize(
-    ("routes", "padding", "status"),
-    [(300, 0, 303), (1, 20_000, 400)],
-    ids=["many channels", "abusive"],
-)
-async def test_a_large_routing_form_is_saved_whole_and_an_abusive_one_refused(
-    routes, padding, status
-):
-    """Fails if a routing form with hundreds of fixed channels is refused or loses some,
-    or a form within the size limit but with tens of thousands of fields is read."""
+async def test_a_form_with_tens_of_thousands_of_fields_is_refused():
+    """Fails if a form within the size limit but with tens of thousands of fields is read."""
     h = await build_harness({})
     await publish_helper(h, audience=None)
-    await h.store.set_routing(TENANT, "it-helper", {})
-    channels = {f"C{i:010d}": "it-helper" for i in range(routes)}
+    await h.store.set_routing(TENANT, None, {})
     async with using(await h.signed_in(ROOT)) as c:
-        response = await post(
-            c,
-            f"{SETTINGS}/routing",
-            await csrf_token(c),
-            default_agent="it-helper",
-            **{f"route_{channel}": agent for channel, agent in channels.items()},
-            **{f"x{i}": "" for i in range(padding)},
-        )
+        form = {"channel": CHANNEL, "agent_id": "it-helper", **{f"x{i}": "" for i in range(20_000)}}
+        response = await post(c, f"{SETTINGS}/channels", await csrf_token(c), **form)
 
-    assert response.status_code == status
-    assert ("That form could not be read." in response.text) == (status == 400)
-    assert (await h.store.load(TENANT)).config.channels == (channels if status == 303 else {})
+    assert response.status_code == 400 and "That form could not be read." in response.text
+    assert (await h.store.load(TENANT)).config.channels == {}
 
 
 @pytest.mark.parametrize(

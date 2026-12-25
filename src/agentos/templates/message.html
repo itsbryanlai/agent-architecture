@@ -1,8 +1,9 @@
 {% extends "base.html" %}
+{% set look = "narrow" %}
 {% block title %}{{ title }}{% endblock %}
 {% block body %}
-<h1>{{ title }}</h1>
+<div class="head"><h1>{{ title }}</h1></div>
 <p class="{{ tone }}">{{ text }}</p>
-{% if back %}<p><a href="{{ back }}">{% if back == "/login" %}Sign in with Slack{% else %}Back{% endif %}</a></p>
-{% elif ctx %}<p><a href="/ui/{{ ctx.tenant_id | urlencode }}/agents">Back to agents</a></p>{% endif %}
+{% if back %}<a class="btn" href="{{ back }}">{% if back == "/login" %}Sign in with Slack{% else %}Back{% endif %}</a>
+{% elif ctx %}<a class="btn" href="/ui/{{ ctx.tenant_id | urlencode }}/agents">Back to agents</a>{% endif %}
 {% endblock %}

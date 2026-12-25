@@ -157,11 +157,21 @@ _NOUNS = {
 }
 
 
-def _said(key: GrantKey, label: str, twins: dict[GrantKey, str]) -> str:
+def _system(kind: str) -> str:
+    """The system a kind of grant belongs to: all of Google Drive's kinds are one."""
+    return "drive" if kind.startswith("drive ") else "notion"
+
+
+def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[GrantKey]) -> str:
+    """An added or removed grant in words. ``swapped`` are the added and removed grants of a
+    system that has both: a name alone can look like the other one's, so each shows its ID."""
     said = f"{_SAID[key[0]]} '{label}'"
-    if key not in twins:
-        return said
-    return f"{said}, a different {twins[key]} with the same name (ID {key[1]})"
+    other = {nid for kind, nid in swapped - {key} if _system(kind) == _system(key[0])}
+    if key in swapped and key[1] in other:
+        return f"{said}, the same item, given in another way (ID {key[1]})"
+    if key in twins:
+        return f"{said}, a different {twins[key]} with the same name (ID {key[1]})"
+    return f"{said} (ID {key[1]})" if key in swapped else said
 
 
 def read_as(label: str) -> str:
@@ -174,13 +184,20 @@ def drive_key(grant: DriveGrant) -> GrantKey:
 
 
 def same_name(*agents: AgentVersion) -> dict[GrantKey, str]:
-    """The grants of these versions that read the same as another one of the same kind, each
-    with what to call it. Only their IDs tell them apart."""
+    """The grants of these versions that read the same as a different item of the same system,
+    each with what to call it: its kind's noun, or "item" across kinds. Only their IDs tell
+    them apart."""
     named: dict[tuple[str, str], set[GrantKey]] = {}
     for agent in agents:
         for key, (label, _) in _grants(agent).items():
-            named.setdefault((key[0], read_as(label)), set()).add(key)
-    return {key: _NOUNS[key[0]] for keys in named.values() if len(keys) > 1 for key in keys}
+            named.setdefault((_system(key[0]), read_as(label)), set()).add(key)
+    twins = {}
+    for keys in named.values():
+        for key in keys:
+            others = {kind for kind, nid in keys if nid != key[1]}
+            if others:
+                twins[key] = _NOUNS[key[0]] if others == {key[0]} else "item"
+    return twins
 
 
 # What a grant is pointed at: what an approver calls each part -> (what identifies it, its name).
@@ -222,18 +239,67 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
     return found
 
 
-def _mapping_changes(old: _Mapping, new: _Mapping) -> str:
-    """The parts that are pointed elsewhere, in words; empty when there are none."""
+def _moved(old: _Mapping, new: _Mapping) -> list[tuple[str, tuple[str, str], tuple[str, str]]]:
+    """The parts that are pointed elsewhere: (part, what it was, what it is)."""
+    return [(part, old[part], now) for part, now in new.items() if old[part][0] != now[0]]
+
+
+def _mapping_changes(moved: list[tuple[str, tuple[str, str], tuple[str, str]]]) -> str:
     changes = []
-    for part, (key, name) in new.items():
-        old_key, old_name = old[part]
-        if key == old_key:
-            continue
+    for part, (old_key, old_name), (key, name) in moved:
         if name == old_name:
             changes.append(f"{part} is another '{name}' (ID {key}, was {old_key})")
         else:
             changes.append(f"{part} is '{name or 'none'}' (was '{old_name or 'none'}')")
     return ", ".join(changes)
+
+
+def _place(noun: str, nid: str, names: dict[str, str]) -> str:
+    """A folder or shared drive, by the name it is granted under when there is one."""
+    if not nid:
+        return f"no {noun}"
+    if nid in names:
+        return f"'{names[nid]}' (ID {nid})"
+    return f"the {noun} with the ID {nid}"
+
+
+def _column(key: str, name: str) -> str:
+    if not name:
+        return "none"
+    return f"'{name}'" if key == name else f"'{name}' (ID {key})"
+
+
+def _pointed_words(
+    kind: str,
+    grant: str,
+    moved: list[tuple[str, tuple[str, str], tuple[str, str]]],
+    names: dict[str, str],
+) -> str:
+    """``_mapping_changes`` as a person says it. ``grant`` is the quoted name of the grant and
+    ``names`` the granted folders and shared drives."""
+    said = []
+    for part, (old_key, old_name), (key, name) in moved:
+        if part == "folder":
+            now, was = _place("folder", key, names), _place("folder", old_key, names)
+            said.append(f"New Docs from {grant} go in {now}, before in {was}")
+        elif part == "shared drive":
+            now = _place("shared drive", key, names)
+            was = _place("shared drive", old_key, names)
+            said.append(f"New Docs from {grant} are in {now}, before in {was}")
+        elif part == "blanks":
+            said.append(f"In {grant} it fills in '{name}', before '{old_name}'")
+        elif part == "tab":
+            said.append(f"New rows in {grant} go in the tab '{name}', before in '{old_name}'")
+        elif part == "columns" and kind == "drive sheet":
+            said.append(f"New rows in {grant} fill the columns '{name}', before '{old_name}'")
+        elif part == "heading":
+            said.append(
+                f"In {grant} it may replace the section under '{name}', before under '{old_name}'"
+            )
+        else:
+            now, was = _column(key, name), _column(old_key, old_name)
+            said.append(f"In the list {grant}, the {part} is {now}, before {was}")
+    return "; ".join(said)
 
 
 # About how many steps one comparison may take: 0.1 s at most, so a page never waits on it.
@@ -414,19 +480,36 @@ def diff_access(
     changes: list[AccessChange] = []
     before, after = _grants(old), _grants(new)
     twins = same_name(old, new)
+
+    def quoted(key: GrantKey, label: str) -> str:
+        return f"'{label}' (ID {key[1]})" if key in twins else f"'{label}'"
+
+    folders = {
+        g.id: g.name
+        for agent in (old, new)
+        for g in agent.grants.drive
+        if g.kind in ("folder", "shared_drive")
+    }
+    added, removed = after.keys() - before.keys(), before.keys() - after.keys()
+    both = {_system(k) for k, _ in added} & {_system(k) for k, _ in removed}
+    swapped = {key for key in added | removed if _system(key[0]) in both}
     for key, (label, mapping) in after.items():
         kind, nid = key
         if key not in before:
+            plain = _said(key, label, twins, swapped)
             changes.append(
-                AccessChange(
-                    "added", f"{kind} grant '{label}' ({nid})", True, plain=_said(key, label, twins)
-                )
+                AccessChange("added", f"{kind} grant '{label}' ({nid})", True, plain=plain)
             )
             continue
         old_label, old_mapping = before[key]
-        if moved := _mapping_changes(old_mapping, mapping):
+        if moved := _moved(old_mapping, mapping):
             changes.append(
-                AccessChange("changed", f"{kind} grant '{label}' ({nid}): {moved}", True)
+                AccessChange(
+                    "changed",
+                    f"{kind} grant '{label}' ({nid}): {_mapping_changes(moved)}",
+                    True,
+                    plain=_pointed_words(kind, quoted(key, label), moved, folders),
+                )
             )
         if old_label != label:
             changes.append(
@@ -439,7 +522,8 @@ def diff_access(
     for key, (label, _) in before.items():
         if key not in after:
             what = f"{key[0]} grant '{label}' ({key[1]})"
-            changes.append(AccessChange("removed", what, False, plain=_said(key, label, twins)))
+            plain = _said(key, label, twins, swapped)
+            changes.append(AccessChange("removed", what, False, plain=plain))
 
     # Compared as effective actions, so a legacy version and an explicit list equal to what
     # it offered show no change (D-52).

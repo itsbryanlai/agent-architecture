@@ -4,12 +4,12 @@
 {%- for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
 {%- endmacro %}
 {# ``look`` is "", "primary" (one per page) or "quiet". #}
-{% macro button(label, look="") -%}
-<button type="submit" class="btn{{ " " ~ look if look }}">{{ label }}</button>
+{% macro button(label, look="", about="") -%}
+<button type="submit" class="btn{{ " " ~ look if look }}">{{ label }}{% if about %}<span class="sr">: {{ about | reveal }}</span>{% endif %}</button>
 {%- endmacro %}
 {# ``about`` tells the button from others of the same name to someone who hears the page. #}
 {% macro post_button(action, csrf, label, fields={}, look="", about="") -%}
-<form class="inline" method="post" action="{{ action }}">{{ hidden(csrf, fields) }}<button type="submit" class="btn{{ " " ~ look if look }}">{{ label }}{% if about %}<span class="sr">: {{ about | reveal }}</span>{% endif %}</button></form>
+<form class="inline" method="post" action="{{ action }}">{{ hidden(csrf, fields) }}{{ button(label, look, about) }}</form>
 {%- endmacro %}
 {# A button that asks first. The caller's block is the question and what follows from yes.
    ``tick`` is the sentence of a box the server also insists on. #}
@@ -18,7 +18,7 @@
 <form method="post" action="{{ action }}">{{ hidden(csrf, fields) }}
 <div>{{ caller() }}</div>
 {% if tick %}<label class="opt gap"><input type="checkbox" name="confirm" value="yes"><span>{{ tick }}</span></label>{% endif %}
-<div class="actions">{{ button(yes) }}</div>
+<div class="actions">{{ button(yes, about=about) }}</div>
 </form></details>
 {%- endmacro %}
 {# ``tone`` is "ok", "warn", "bad" or "" for neither good nor bad. #}

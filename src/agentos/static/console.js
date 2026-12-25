@@ -43,6 +43,18 @@ document.addEventListener("click", function (event) {
   update();
 })();
 
+// Escape closes the question a button opened and goes back to that button. Some browsers
+// don't focus what is clicked, so with nothing focused it closes the open one.
+document.addEventListener("keydown", function (event) {
+  if (event.key !== "Escape") { return; }
+  var question = event.target === document.body
+    ? document.querySelector("details.confirm[open]")
+    : event.target.closest("details.confirm[open]");
+  if (!question) { return; }
+  question.open = false;
+  question.querySelector("summary").focus();
+});
+
 // A link to a part of the page that is folded away opens it.
 (function () {
   function show() {

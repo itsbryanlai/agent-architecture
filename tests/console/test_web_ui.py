@@ -317,6 +317,11 @@ async def test_a_creator_cannot_open_an_agent_another_creator_made_and_it_is_not
             VERSION,
             f"{UI}/agents/it-helper",
             f"{UI}/agents/it-helper/feedback",
+            f"{VERSION}/pick",
+            f"{VERSION}/drive/pick",
+            f"{VERSION}/drive/pick/tabs",
+            f"{VERSION}/drive/pick/template",
+            f"{VERSION}/drive/pick/section",
             f"{UI}/agents/nobody",
         ):
             page = await c.get(path)

@@ -299,6 +299,60 @@ def _set(name, value):
     return lambda agent: setattr(agent, name, value)
 
 
+def _template(folder_id):
+    folders = [
+        DriveGrant(DRIVE_FOLDER, "Old folder", "folder"),
+        DriveGrant(TEMPLATE_FOLDER, "Team folder", "folder"),
+    ]
+    template = DriveGrant(DRIVE_TEMPLATE, "Offer template", "template", folder_id=folder_id)
+    return lambda agent: setattr(agent.grants, "drive", [*folders, template])
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "line"),
+    [
+        (
+            _template(DRIVE_FOLDER),
+            _template(TEMPLATE_FOLDER),
+            (
+                f"New Docs from 'Offer template' go in 'Team folder' (ID {TEMPLATE_FOLDER}), "
+                f"before in 'Old folder' (ID {DRIVE_FOLDER})"
+            ),
+        ),
+        (
+            _template(DRIVE_FOLDER),
+            _template(TEMPLATE_PLAIN_FOLDER),
+            (
+                f"New Docs from 'Offer template' go in the folder with the ID {TEMPLATE_PLAIN_FOLDER}, "
+                f"before in 'Old folder' (ID {DRIVE_FOLDER})"
+            ),
+        ),
+        (
+            _set_database(status_prop="Status", status_prop_id="ab"),
+            _set_database(status_prop="State", status_prop_id="cd"),
+            (
+                "In the list 'IT requests', the status column is 'State' (ID cd), "
+                "before 'Status' (ID ab)"
+            ),
+        ),
+        (
+            _with_drive("section"),
+            _with_drive("section", heading="Overview"),
+            "In 'Roster' it may replace the section under 'Overview', before under 'Status'",
+        ),
+    ],
+    ids=["a granted folder", "a folder it was not granted", "a list column", "a heading"],
+)
+def test_what_a_grant_is_pointed_at_changes_in_plain_words(before, after, line):
+    """Fails if an approver is shown raw part names and bare IDs for where a grant now points,
+    or is not shown the IDs of a changed target."""
+    old = parse_agents_config(agents_dict()).agents["it-helper"]
+    before(old)
+    new = copy.deepcopy(old)
+    after(new)
+    assert [c.plain for c in diff_access(old, new, BASE, BASE).changes] == [line]
+
+
 GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))
 
 
@@ -564,6 +618,13 @@ def notion_pages(*pages):
 
 FOLDER = "Google Drive folder and all in it"
 PAGES = "Notion page and all under it"
+FILE = "Google Drive file"
+SECTION = "section of a Google Doc"
+MARKER = "style that marks the heading of section"
+
+
+def section_block(doc_id, name):
+    return {"id": doc_id, "doc_id": doc_id, "name": name, "heading": "Setup", "marker": "HEADING_2"}
 
 
 @pytest.mark.parametrize(
@@ -593,18 +654,76 @@ PAGES = "Notion page and all under it"
         (
             drive_folders(("folder-0001", "Team folder")),
             drive_folders(("folder-0002", "Other folder")),
-            [("added", f"{FOLDER} 'Other folder'"), ("removed", f"{FOLDER} 'Team folder'")],
+            [
+                ("added", f"{FOLDER} 'Other folder' (ID folder-0002)"),
+                ("removed", f"{FOLDER} 'Team folder' (ID folder-0001)"),
+            ],
+            [],
+        ),
+        (
+            drive_folders(("folder-0001", "Team folder")),
+            drive_folders(("folder-0002", "Te\u0430m folder")),
+            [
+                ("added", f"{FOLDER} 'Te\u0430m folder' (ID folder-0002)"),
+                ("removed", f"{FOLDER} 'Team folder' (ID folder-0001)"),
+            ],
+            [],
+        ),
+        (
+            {"drive": {"files": [{"id": "file-000001", "name": "Guide"}]}},
+            {"drive": {"sections": [section_block("doc-0000002", "Guide")]}},
+            [
+                (
+                    "added",
+                    f"{SECTION} 'Guide', a different item with the same name (ID doc-0000002)",
+                ),
+                (
+                    "removed",
+                    f"{FILE} 'Guide', a different item with the same name (ID file-000001)",
+                ),
+                ("added", f"{MARKER} 'Guide' (ID doc-0000002): HEADING_2"),
+            ],
+            ["doc-0000002"],
+        ),
+        (
+            {"drive": {"files": [{"id": "doc-0000001", "name": "Guide"}]}},
+            {"drive": {"sections": [section_block("doc-0000001", "Guide")]}},
+            [
+                (
+                    "added",
+                    f"{SECTION} 'Guide', the same item, given in another way (ID doc-0000001)",
+                ),
+                (
+                    "removed",
+                    f"{FILE} 'Guide', the same item, given in another way (ID doc-0000001)",
+                ),
+                ("added", f"{MARKER} 'Guide': HEADING_2"),
+            ],
+            [],
+        ),
+        (
+            notion_pages(("a1", "Handbook")),
+            notion_pages(("a1", "Handbook"), ("b2", "Rules")),
+            [("added", f"{PAGES} 'Rules'")],
             [],
         ),
     ],
-    ids=["folder swapped for its namesake", "two pages of one name", "names differ"],
+    ids=[
+        "folder swapped for its namesake",
+        "two pages of one name",
+        "swapped",
+        "look-alike name",
+        "same name, another kind",
+        "same item, another kind",
+        "only added",
+    ],
 )
 async def test_grants_that_read_the_same_are_told_apart_in_plain_sight(
     h, before, after, changes, in_view
 ):
-    """Fails if an approver can't see, without opening anything, that a grant was swapped for
-    another one of the same name or that two share a name, or if IDs are shown when the names
-    already tell them apart."""
+    """Fails if an approver can't see, without opening anything, which item was swapped for
+    which, however alike their names, or that two share a name, or if IDs are shown on a
+    version that only adds names that differ."""
     await make_published(h.agents, definition=helper_block() | {"grants": before, "actions": []})
     draft = await h.agents.create_draft(TENANT, "it-helper", OWNER)
     await h.agents.replace_draft(

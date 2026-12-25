@@ -71,7 +71,7 @@
   {% for g in grant_rows %}
   {% set live_known = review and review.reports %}
   <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.label | reveal }} <span class="small muted">{{ "list" if g.kind == "database" else "page and all under it" }}</span>
-    {{ twin_line(g.twin, g.id) }}{% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
+    {{ twin_line(g.twin, g.id | notion_id) }}{% for line in g.words %}<p class="small muted">{{ line | reveal }}</p>{% endfor %}</div>
     {% if editing %}{{ post_button(version_url ~ "/notion/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()}, "quiet", g.label) }}{% endif %}</div>
     {% if live_known %}
     {% if g.live and g.live.live_title is not none %}{% if g.live.label_differs %}<p class="error gap">In Notion this is called “{{ (g.live.live_title or "(untitled)") | reveal }}”. The label does not match the live title: check this is the object you mean to give the agent.</p>{% endif %}
@@ -80,7 +80,7 @@
     {% endif %}
     {% if g.access and g.access.status == "lost" %}<p class="error gap">The person who chose it can no longer see it in Notion (access lost).</p>{% endif %}
     <details class="small"><summary class="muted">Details<span class="sr"> of {{ g.label | reveal }}</span></summary><dl class="facts">
-      <dt>Notion ID</dt><dd><code>{{ g.id }}</code></dd>
+      <dt>Notion ID</dt><dd><code>{{ g.id | notion_id }}</code></dd>
       {% if picker_enabled %}<dt>Chosen from Notion</dt><dd>{% if g.pick %}{{ person(g.pick.picked_by, ctx.names) }}, {{ g.pick.picked_at | stamp }}{% else %}no{% endif %}</dd>
       <dt>Can the chooser still see it</dt><dd>{% if g.access %}{% if g.access.status == "lost" %}no, access lost{% elif g.access.status == "cannot_verify" %}cannot verify (no consent){% else %}yes, verified {{ g.access.checked_at | stamp }}{% endif %}{% else %}not checked yet{% endif %}</dd>{% endif %}
     </dl></details></li>
@@ -98,7 +98,7 @@
   {% if reports is not none %}
   <div class="result gap" id="check"><h3>Notion access: {% if grants_ok %}no problems{% else %}problems found{% endif %}</h3>
   <ul class="rows">{% for r in reports %}
-    <li>{{ r.grant | reveal }} <span class="small muted">{{ "list" if r.kind == "database" else r.kind }}</span> <code class="muted">{{ r.database_id }}</code>
+    <li>{{ r.grant | reveal }} <span class="small muted">{{ "list" if r.kind == "database" else r.kind }}</span> <code class="muted">{{ r.database_id | notion_id }}</code>
       {% if r.detail %}{% for p in r.problems %}<p class="error gap">{{ p }}</p>{% else %}<p class="small muted">No problems.</p>{% endfor %}{% elif r.reason %}<p class="error gap">{{ r.reason }}</p>{% else %}<p class="small muted">No problems.</p>{% endif %}
       {% for n in r.notes %}<p class="small muted">{{ n }}</p>{% endfor %}</li>
   {% else %}<li class="muted">This version has nothing from Notion.</li>{% endfor %}</ul></div>
@@ -205,7 +205,7 @@
     <form method="post" action="{{ version_url }}/test-cases/{{ c.case_id }}/expect" class="filters gap">{{ hidden(ctx.csrf, {"request_id": new_token()} | merge(where)) }}
       <div class="field"><label for="expect-{{ c.case_id }}">It should</label><select name="expect" id="expect-{{ c.case_id }}"><option value="">Choose</option>{% for k in expect_kinds %}<option value="{{ k }}">{{ expect_labels[k] }}</option>{% endfor %}</select></div>
       <div class="field"><label for="target-{{ c.case_id }}">ID it should use, if any</label><input type="text" name="target" id="target-{{ c.case_id }}"></div>
-      {{ button("Save") }}</form>
+      {{ button("Save", about=c.question | truncate(60, True)) }}</form>
     {% endif %}</li>
   {% else %}<li class="muted">{% if listing.query %}No test question with those words.{% else %}No test questions yet.{% endif %}</li>{% endfor %}
   </ul>

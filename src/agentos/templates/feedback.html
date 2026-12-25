@@ -22,7 +22,7 @@
   <li class="line"{% if r.question %} data-conversation="{{ r.conversation_id }}" data-question-seq="{{ r.question_seq }}" data-agent-version="{{ r.agent_version }}"{% endif %}>
     <div class="grow"><p>{% if r.question %}{{ r.question | truncate(200, True) | reveal }}{% else %}<span class="muted">The question is not stored any more.</span>{% endif %}</p>
     <p class="small muted">{{ r.detail }}{% if r.detail %}, {% endif %}{{ r.at | stamp }}{% if r.agent_version is not none %}, version {{ r.agent_version }}{% endif %}</p></div>
-    {% if r.question %}{{ post_button(agent_url ~ "/test-cases", ctx.csrf, "Make a test case", {"request_id": new_token(), "conversation_id": r.conversation_id, "question_seq": r.question_seq}) }}{% endif %}</li>
+    {% if r.question %}{{ post_button(agent_url ~ "/test-cases", ctx.csrf, "Make a test case", {"request_id": new_token(), "conversation_id": r.conversation_id, "question_seq": r.question_seq}, about=r.question | truncate(60, True)) }}{% endif %}</li>
   {% endif %}
   {% else %}<li class="muted">None in this time.</li>{% endfor %}
 </ul>

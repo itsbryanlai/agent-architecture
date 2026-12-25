@@ -229,6 +229,9 @@ class Publish(BaseModel):
     # The published version number the approver's diff was computed against, or "none"
     # (``published`` in the review). A publish without it is refused.
     reviewed_published: str
+    # The ``access_sha256`` of the review the approver read. Left out, a version whose
+    # widening or reach also depends on other agents or the workspace's channels is refused.
+    reviewed_access: str = ""
 
 
 class BudgetAmount(_Body):
@@ -555,6 +558,7 @@ def create_app(
                 reviewed_sha256=body.definition_sha256,
                 acknowledge_widening=body.acknowledge_widening is True,
                 reviewed_published=body.reviewed_published,
+                reviewed_access=body.reviewed_access,
             )
         )
 
@@ -577,6 +581,8 @@ def create_app(
                 "grants": None if found.reports is None else [r.as_dict() for r in found.reports],
                 "live_problem": found.live_problem,
                 "widens": None if found.diff is None else found.diff.widens,
+                "access_sha256": None if found.diff is None else found.diff.access_sha256,
+                "reach": None if found.diff is None else found.diff.reach_shown(),
                 "published": None if found.diff is None else found.diff.published,
                 "changes": None
                 if found.diff is None

@@ -39,7 +39,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
-from agentos.access_diff import WideningNotAcknowledged
+from agentos.access_diff import AccessChanged, WideningNotAcknowledged
 from agentos.actions_view import action_hints, action_sections, list_action_rows
 from agentos.activity_view import (
     CONNECTOR_NAMES,
@@ -1400,17 +1400,18 @@ class WebUI:
             can_go_live = live is None or version > live.version
             if current is None or current.version != version:
                 newer = current or live
+        review = (
+            await ctx.plane.version_review(ctx.tenant_id, ctx.principal, agent_id, version)
+            if editor or ctx.is_admin
+            else None
+        )
         audience = await ctx.plane.audience_view(
             ctx.tenant_id,
             ctx.principal,
             agent_id,
             version,
             count=(editor or ctx.is_admin) and record.status in ("draft", PENDING),
-        )
-        review = (
-            await ctx.plane.version_review(ctx.tenant_id, ctx.principal, agent_id, version)
-            if editor or ctx.is_admin
-            else None
+            reach=review.diff.reach if review and review.diff else None,
         )
         picker = self.deps.picker
         may_see_access = picker is not None and (editor or ctx.is_admin)
@@ -2501,6 +2502,7 @@ class WebUI:
             extra["reviewed_sha256"] = ctx.get("definition_sha256").strip() or "none"
             extra["acknowledge_widening"] = ctx.get("widening") == "yes"
             extra["reviewed_published"] = ctx.get("reviewed_published").strip() or "unknown"
+            extra["reviewed_access"] = ctx.get("reviewed_access").strip() or "unknown"
         try:
             await call(
                 ctx.tenant_id,
@@ -3224,8 +3226,8 @@ _TITLES = {
 
 
 def _console_refusal(err: Exception) -> str | None:
-    """The console's own sentence for a missing role or a refused audience confirmation,
-    or None.
+    """The console's own sentence for a missing role, a refused audience confirmation or a
+    changed reach, or None.
 
     Chosen by the refusal's type and structured counts, never by rewriting the API's
     message; every other refusal keeps the control plane's text.
@@ -3236,6 +3238,8 @@ def _console_refusal(err: Exception) -> str | None:
         return "Enter an amount in dollars, above zero, such as 50 or 12.50."
     if isinstance(err, BudgetNotFound):
         return "There is no limit to remove."
+    if isinstance(err, AccessChanged):
+        return "What this agent can reach changed since you opened this page. Look again."
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None
     c = err.counts

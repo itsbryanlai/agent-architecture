@@ -5,7 +5,9 @@
   <dt>Channels</dt><dd>
     {%- for c in eff.channels %}{{ channel(c, names) }}{% if not loop.last %}, {% endif %}{% endfor %}
     {%- if not eff.channels and not eff.any_unmapped_channel %}None{% endif %}
-    {%- if eff.any_unmapped_channel %}{% if eff.channels %}, and {% endif %}any channel without a fixed agent (this one answers first){% endif %}</dd>
+    {%- if eff.any_unmapped_channel %}{% if eff.channels %}, and {% endif %}any channel without a fixed agent (this one answers first){% endif %}
+    {%- set elsewhere = eff.mapped | reject("in", eff.channels) | list if eff.any_unmapped_channel else [] %}
+    {%- if elsewhere %}<details><summary class="small muted">Not in {{ elsewhere | length }} fixed to other agents</summary>{% for c in elsewhere %}{{ channel(c, names) }}{% if not loop.last %}, {% endif %}{% endfor %}</details>{% endif %}</dd>
   <dt>Direct messages</dt><dd>
     {%- if eff.dm_everyone %}Everyone (full members of the workspace)
     {%- elif eff.dm_user_groups %}Members of {% for g in eff.dm_user_groups %}<code>{{ g }}</code>{% if not loop.last %}, {% endif %}{% endfor %}

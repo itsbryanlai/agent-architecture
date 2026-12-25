@@ -621,7 +621,7 @@ async def test_another_creator_cannot_resume_from_the_console():
             guests="1",
             external="0",
         )
-        assert refused.status_code == 403
+        assert refused.status_code == 404
     assert len(await h.pauses.list_active(TENANT)) == 1
 
 

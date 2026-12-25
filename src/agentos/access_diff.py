@@ -19,6 +19,7 @@ line by line.
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -201,7 +202,17 @@ def same_name(*agents: AgentVersion) -> dict[GrantKey, str]:
 
 
 # What a grant is pointed at: what an approver calls each part -> (what identifies it, its name).
-_Mapping = dict[str, tuple[str, str]]
+# A part that is a list is identified by the values themselves, not by the text that shows them.
+_Mapping = dict[str, tuple[Any, str]]
+_Moved = list[tuple[str, tuple[Any, str], tuple[Any, str]]]
+
+
+def _listed(values: tuple[str, ...]) -> str:
+    """``values`` as text. One that could read as two, or as none, is quoted."""
+    return ", ".join(
+        json.dumps(v, ensure_ascii=False) if v != v.strip() or not v or set(v) & set(',"') else v
+        for v in values
+    )
 
 
 def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
@@ -223,28 +234,31 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
     for grant in agent.grants.drive:
         # Pointing a write elsewhere (another tab, folder, blank or heading) is a widening
         # the approver sees (D-50).
-        parts: dict[str, str] = {}
+        parts: dict[str, Any] = {}
         if grant.kind == "sheet":
-            parts = {"tab": grant.tab, "columns": ", ".join(grant.columns)}
+            parts = {"tab": grant.tab, "columns": tuple(grant.columns)}
         elif grant.kind == "template":
             parts = {
                 "folder": grant.folder_id,
                 "shared drive": grant.drive_id,
-                "blanks": ", ".join(grant.blanks),
+                "blanks": tuple(grant.blanks),
             }
         elif grant.kind == "section":
             parts = {"heading": grant.heading}
-        mapping = {part: (value, value) for part, value in parts.items()}
+        mapping = {
+            part: (value, _listed(value) if isinstance(value, tuple) else value)
+            for part, value in parts.items()
+        }
         found[drive_key(grant)] = (grant.name, mapping)
     return found
 
 
-def _moved(old: _Mapping, new: _Mapping) -> list[tuple[str, tuple[str, str], tuple[str, str]]]:
+def _moved(old: _Mapping, new: _Mapping) -> _Moved:
     """The parts that are pointed elsewhere: (part, what it was, what it is)."""
     return [(part, old[part], now) for part, now in new.items() if old[part][0] != now[0]]
 
 
-def _mapping_changes(moved: list[tuple[str, tuple[str, str], tuple[str, str]]]) -> str:
+def _mapping_changes(moved: _Moved) -> str:
     changes = []
     for part, (old_key, old_name), (key, name) in moved:
         if name == old_name:
@@ -263,16 +277,20 @@ def _place(noun: str, nid: str, names: dict[str, str]) -> str:
     return f"the {noun} with the ID {nid}"
 
 
+def _value(name: str) -> str:
+    return f"'{name}'" if name else "nothing"
+
+
 def _column(key: str, name: str) -> str:
     if not name:
-        return "none"
+        return "nothing"
     return f"'{name}'" if key == name else f"'{name}' (ID {key})"
 
 
 def _pointed_words(
     kind: str,
     grant: str,
-    moved: list[tuple[str, tuple[str, str], tuple[str, str]]],
+    moved: _Moved,
     names: dict[str, str],
 ) -> str:
     """``_mapping_changes`` as a person says it. ``grant`` is the quoted name of the grant and
@@ -283,19 +301,24 @@ def _pointed_words(
             now, was = _place("folder", key, names), _place("folder", old_key, names)
             said.append(f"New Docs from {grant} go in {now}, before in {was}")
         elif part == "shared drive":
-            now = _place("shared drive", key, names)
-            was = _place("shared drive", old_key, names)
+            now, was = (
+                _place("shared drive", nid, names) if nid else "a shared drive not read yet"
+                for nid in (key, old_key)
+            )
             said.append(f"New Docs from {grant} are in {now}, before in {was}")
         elif part == "blanks":
-            said.append(f"In {grant} it fills in '{name}', before '{old_name}'")
+            said.append(f"In {grant} it fills in {_value(name)}, before {_value(old_name)}")
         elif part == "tab":
-            said.append(f"New rows in {grant} go in the tab '{name}', before in '{old_name}'")
+            now, was = _value(name), _value(old_name)
+            said.append(f"New rows in {grant} go in the tab {now}, before in {was}")
         elif part == "columns" and kind == "drive sheet":
-            said.append(f"New rows in {grant} fill the columns '{name}', before '{old_name}'")
-        elif part == "heading":
-            said.append(
-                f"In {grant} it may replace the section under '{name}', before under '{old_name}'"
+            now, was = (
+                f"the columns '{n}'" if n else "columns not read yet" for n in (name, old_name)
             )
+            said.append(f"New rows in {grant} fill {now}, before {was}")
+        elif part == "heading":
+            now, was = _value(name), _value(old_name)
+            said.append(f"In {grant} it may replace the section under {now}, before under {was}")
         else:
             now, was = _column(key, name), _column(old_key, old_name)
             said.append(f"In the list {grant}, the {part} is {now}, before {was}")
@@ -399,7 +422,7 @@ def _settings(agent: AgentVersion, twins: dict[GrantKey, str]) -> dict[Any, tupl
     for db in agent.grants.notion_databases:
         which = named(("database", normalize_id(db.id)), db.name)
         label = f"statuses that count as done in {which}"
-        settings["done", normalize_id(db.id)] = (label, ", ".join(db.done_values))
+        settings["done", normalize_id(db.id)] = (label, tuple(db.done_values))
     for grant in agent.grants.drive:
         if grant.kind == "sheet":
             # A grant from before the place was recorded means row 1, column A.
@@ -426,8 +449,8 @@ def _setting_changes(
     before = {} if old is None else _settings(old, twins)
     for key, (label, now) in _settings(new, twins).items():
         if key not in before:
-            if now not in ("", None):
-                changes.append(AccessChange("added", f"{label}: {now}", False))
+            if now not in ("", None, ()):
+                changes.append(AccessChange("added", f"{label}: {_or_none(now)}", False))
         elif before[key][1] != now:
             was = before[key][1]
             text = f"{label}: now {_or_none(now)} (was {_or_none(was)})"
@@ -436,6 +459,8 @@ def _setting_changes(
 
 
 def _or_none(value: Any) -> Any:
+    if isinstance(value, tuple):
+        value = _listed(value)
     return "none" if value == "" else value
 
 
@@ -481,9 +506,6 @@ def diff_access(
     before, after = _grants(old), _grants(new)
     twins = same_name(old, new)
 
-    def quoted(key: GrantKey, label: str) -> str:
-        return f"'{label}' (ID {key[1]})" if key in twins else f"'{label}'"
-
     folders = {
         g.id: g.name
         for agent in (old, new)
@@ -508,7 +530,7 @@ def diff_access(
                     "changed",
                     f"{kind} grant '{label}' ({nid}): {_mapping_changes(moved)}",
                     True,
-                    plain=_pointed_words(kind, quoted(key, label), moved, folders),
+                    plain=_pointed_words(kind, f"'{label}' (ID {nid})", moved, folders),
                 )
             )
         if old_label != label:
@@ -517,6 +539,7 @@ def diff_access(
                     "changed",
                     f"{kind} grant ({nid}) is now labelled '{label}' (was '{old_label}')",
                     False,
+                    plain=f"'{old_label}' is now called '{label}' here (ID {nid})",
                 )
             )
     for key, (label, _) in before.items():

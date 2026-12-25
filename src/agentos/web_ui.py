@@ -818,6 +818,11 @@ class WebUI:
             if isinstance(auth, Response):
                 return auth
             try:
+                # For this person another creator's agent does not exist, whatever the route.
+                # ``ControlPlane`` still decides what may be done.
+                agent_id = params.get("agent_id")
+                if agent_id is not None and not auth.principal.sees(agent_id):
+                    raise AgentNotFound(f"agent '{agent_id}' does not exist")
                 return await handler(request, auth, **params)
             except Exception as err:  # noqa: BLE001 - shown as a page; unknown ones say nothing
                 return await self.failure(request, auth, err)
@@ -1828,7 +1833,7 @@ class WebUI:
         picker = self.deps.picker
         if picker is None:
             return _message("Not available", "Choosing from Notion is not set up.", 404, ctx)
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         flow = replace(
             self.picker_flow(request, ctx, agent_id, version),
             consent=ctx.get("consent") == "yes",
@@ -1931,7 +1936,7 @@ class WebUI:
         )
 
     async def pick_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         waiting = _ids(request.query_params.get("list", ""))
         if waiting:
             return await self.lists_page(request, ctx, agent_id, version, waiting)
@@ -2036,7 +2041,7 @@ class WebUI:
         # Only a position in the listing the creator's own token produced can be chosen.
         chosen = [obj for i, obj in enumerate(objects) if ctx.get(f"pick_{i}") == "yes"]
         if not chosen:
-            await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+            await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
             return await self.choose_page(
                 request, ctx, agent_id, version, 422, "Tick at least one page or list."
             )
@@ -2097,7 +2102,7 @@ class WebUI:
 
     async def pick_create(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """Create a request list for me: a new Notion list under a page of the person's own."""
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         objects = self.picked_listing(request, ctx, agent_id, version)
         if objects is None:
             return self.listing_gone(ctx, agent_id, version)
@@ -2189,7 +2194,7 @@ class WebUI:
         return "" if record is None else record.base_sha256
 
     async def drive_pick_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2217,7 +2222,7 @@ class WebUI:
         )
 
     async def drive_pick_choose(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2249,7 +2254,7 @@ class WebUI:
 
     async def drive_tab_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """The tab step: each chosen Sheet with its live tab titles, one pick per Sheet."""
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2290,7 +2295,7 @@ class WebUI:
         )
 
     async def drive_tab_choose(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2353,7 +2358,7 @@ class WebUI:
         to its destination folder. A destination is a folder inside a shared drive, picked
         from a folder list or as the folder being browsed; a shared drive's root is not one
         and a folder outside a shared drive cannot hold a new Doc."""
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2395,7 +2400,7 @@ class WebUI:
         )
 
     async def drive_template_choose(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2462,7 +2467,7 @@ class WebUI:
     async def drive_section_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """The section step's first page: browse to a Doc to replace a section of (D-50).
         Only Docs the account sees are offered; the next step reads the chosen Doc's headings."""
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)
@@ -2493,7 +2498,7 @@ class WebUI:
         """The section step: read the chosen Doc's headings once and offer them (or a typed
         name); the chosen heading creates the section grant. A Doc already granted to the
         agent (a read file) shows a plain message: a Doc is granted once across kinds (D-50)."""
-        await ctx.plane.require_agent_chooser(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.plane.require_agent_editor(ctx.tenant_id, ctx.principal, agent_id)
         back = self.version_url(ctx, agent_id, version)
         folder = self._folder(request, ctx)
         base = await self._picked_from(request, ctx, agent_id, version)

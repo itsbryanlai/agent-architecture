@@ -315,7 +315,7 @@ def _template(folder_id):
             _template(DRIVE_FOLDER),
             _template(TEMPLATE_FOLDER),
             (
-                f"New Docs from 'Offer template' go in 'Team folder' (ID {TEMPLATE_FOLDER}), "
+                f"New Docs from 'Offer template' (ID {DRIVE_TEMPLATE}) go in 'Team folder' (ID {TEMPLATE_FOLDER}), "
                 f"before in 'Old folder' (ID {DRIVE_FOLDER})"
             ),
         ),
@@ -323,7 +323,7 @@ def _template(folder_id):
             _template(DRIVE_FOLDER),
             _template(TEMPLATE_PLAIN_FOLDER),
             (
-                f"New Docs from 'Offer template' go in the folder with the ID {TEMPLATE_PLAIN_FOLDER}, "
+                f"New Docs from 'Offer template' (ID {DRIVE_TEMPLATE}) go in the folder with the ID {TEMPLATE_PLAIN_FOLDER}, "
                 f"before in 'Old folder' (ID {DRIVE_FOLDER})"
             ),
         ),
@@ -331,17 +331,52 @@ def _template(folder_id):
             _set_database(status_prop="Status", status_prop_id="ab"),
             _set_database(status_prop="State", status_prop_id="cd"),
             (
-                "In the list 'IT requests', the status column is 'State' (ID cd), "
+                f"In the list 'IT requests' (ID {normalize_id(DB_ID)}), the status column is 'State' (ID cd), "
                 "before 'Status' (ID ab)"
             ),
         ),
         (
             _with_drive("section"),
             _with_drive("section", heading="Overview"),
-            "In 'Roster' it may replace the section under 'Overview', before under 'Status'",
+            f"In 'Roster' (ID {DRIVE_SECTION}) it may replace the section under 'Overview', before under 'Status'",
+        ),
+        (
+            _with_drive("sheet", columns=("Name, Email",)),
+            _with_drive("sheet", columns=("Name", "Email")),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Name, Email', "
+                "before the columns '\"Name, Email\"'"
+            ),
+        ),
+        (
+            _with_drive("sheet"),
+            _with_drive("sheet", columns=("Name",)),
+            (
+                f"New rows in 'Roster' (ID {DRIVE_SHEET}) fill the columns 'Name', "
+                "before columns not read yet"
+            ),
+        ),
+        (
+            _set_database(done_values=["Done, Closed"]),
+            _set_database(done_values=["Done", "Closed"]),
+            "statuses that count as done in 'IT requests': now Done, Closed (was \"Done, Closed\")",
+        ),
+        (
+            _set_database(),
+            _set_database(name="Tickets"),
+            f"'IT requests' is now called 'Tickets' here (ID {normalize_id(DB_ID)})",
         ),
     ],
-    ids=["a granted folder", "a folder it was not granted", "a list column", "a heading"],
+    ids=[
+        "a granted folder",
+        "a folder it was not granted",
+        "a list column",
+        "a heading",
+        "one column that reads as two",
+        "columns not read yet",
+        "one done status that reads as two",
+        "a new name",
+    ],
 )
 def test_what_a_grant_is_pointed_at_changes_in_plain_words(before, after, line):
     """Fails if an approver is shown raw part names and bare IDs for where a grant now points,
@@ -350,7 +385,7 @@ def test_what_a_grant_is_pointed_at_changes_in_plain_words(before, after, line):
     before(old)
     new = copy.deepcopy(old)
     after(new)
-    assert [c.plain for c in diff_access(old, new, BASE, BASE).changes] == [line]
+    assert [c.plain or c.what for c in diff_access(old, new, BASE, BASE).changes] == [line]
 
 
 GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))

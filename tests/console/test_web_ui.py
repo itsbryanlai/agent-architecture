@@ -910,7 +910,7 @@ async def test_the_grant_check_is_refused_to_a_stranger(h):
     c = await h.signed_in(OTHER)
     async with using(c):
         response = await post(c, f"{VERSION}/check-grants", await csrf_token(c))
-    assert response.status_code == 403
+    assert response.status_code == 404
 
 
 async def test_a_refused_publish_shows_the_grant_problems_and_changes_nothing(h):
@@ -1084,11 +1084,13 @@ async def test_another_creator_cannot_submit_or_edit_an_agent_they_do_not_own(h)
         submit = await post(c, f"{VERSION}/submit", token, base_sha256=await base_now(h))
         case = await post(c, f"{VERSION}/test-cases", token, question="q", expect="refuse")
         run = await post(c, f"{VERSION}/test-run", token)
+        listed_answer = await post(c, f"{VERSION}/pick/list", token, database=DB_ID)
         from_feedback = await post(
             c, f"{UI}/agents/it-helper/test-cases", token, conversation_id="c1", question_seq="1"
         )
-    assert edit.status_code == 403 and submit.status_code == 403
-    assert case.status_code == 403 and run.status_code == 403 and from_feedback.status_code == 403
+    for refused in (edit, submit, case, run, listed_answer, from_feedback):
+        assert refused.status_code == 404
+        assert "agent &#39;it-helper&#39; does not exist" in refused.text
     assert await status_of_version(h) == "draft"
 
 

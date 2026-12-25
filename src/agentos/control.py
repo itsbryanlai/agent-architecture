@@ -824,14 +824,6 @@ class ControlPlane:
         """Raise ``Forbidden`` unless the actor is an admin or created this agent."""
         await self._require_editor(tenant_id, actor, agent_id)
 
-    async def require_agent_chooser(self, tenant_id: str, actor: Actor, agent_id: str) -> None:
-        """``require_agent_editor`` for the choosing pages: a creator is told that another
-        creator's agent does not exist, as on its own page."""
-        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
-        if not who.sees(agent_id):
-            raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        await self._require_editor(tenant_id, who, agent_id)
-
     async def _admin_count(
         self, tenant_id: str, config_admins: tuple[str, ...], conn: Any = None
     ) -> int:

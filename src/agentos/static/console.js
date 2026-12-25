@@ -43,12 +43,20 @@ document.addEventListener("click", function (event) {
   update();
 })();
 
+// The questions that are open, the one opened last at the end.
+var questions = [];
+document.addEventListener("toggle", function (event) {
+  if (!event.target.matches("details.confirm")) { return; }
+  questions = questions.filter(function (one) { return one !== event.target; });
+  if (event.target.open) { questions.push(event.target); }
+}, true);
+
 // Escape closes the question a button opened and goes back to that button. Some browsers
-// don't focus what is clicked, so with nothing focused it closes the open one.
+// don't focus what is clicked, so with nothing focused it closes the one opened last.
 document.addEventListener("keydown", function (event) {
   if (event.key !== "Escape") { return; }
   var question = event.target === document.body
-    ? document.querySelector("details.confirm[open]")
+    ? questions[questions.length - 1]
     : event.target.closest("details.confirm[open]");
   if (!question) { return; }
   question.open = false;

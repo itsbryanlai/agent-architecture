@@ -79,6 +79,7 @@ from agentos.connectors.google_iam import (
 )
 from agentos.connectors.manifest import MANIFEST_DIR, Manifest, ToolSpec, load_manifest
 from agentos.connectors.notion import carries_comment_ref, comment_ref
+from agentos.hidden_text import has_hidden
 from agentos.models import (
     DOC_EDIT_TEXT_MAX,
     DOC_EDITS_MAX,
@@ -200,9 +201,12 @@ SECTION_CONTROL_CHAR_TEXT = (
 )
 # The refusals of suggested edits anywhere in a Doc (D-62), worded for the model. They name an
 # edit by its number and never quote the Doc or the draft: a refusal can reach workflow history.
-NOT_A_DOC_TEXT = "That file isn't a Google Doc, so I can't suggest edits in it."
+NOT_A_DOC_TEXT = (
+    "That file isn't a Google Doc, so I can't suggest edits in it. "
+    "Pick a Google Doc, or share one with the agent."
+)
 SEVERAL_TABS_TEXT = (
-    "This Doc has {count} tabs, and I can only read and edit a Doc with one tab. "
+    "This Doc has {count} tabs, so I can't suggest edits there. Search can still read it. "
     "Ask its owner to move the text to a Doc of its own, or to make the change."
 )
 EDITS_COUNT_TEXT = f"Give 1 to {DOC_EDITS_MAX} edits, each with 'find' and 'replace' text."
@@ -218,6 +222,10 @@ EDITS_TOO_LONG_TEXT = (
 EDIT_NO_CHANGE_TEXT = "Edit {n} changes nothing: 'find' and 'replace' are the same."
 EDIT_STRIPPED_TEXT = (
     "Edit {n} puts in a character Google Docs removes or uses for an image. Leave it out."
+)
+EDIT_HIDDEN_TEXT = (
+    "Edit {n} puts in a character that does not show, or that changes the direction of the "
+    "text. Leave it out."
 )
 EDIT_NOT_FOUND_TEXT = (
     "Edit {n}: the Doc doesn't have the text in 'find'. Call read_doc and copy it exactly."
@@ -918,7 +926,8 @@ def _breaks_last_line(edit: dict) -> bool:
 
 def doc_edit_preview(edit: dict) -> tuple[str, str]:
     """A change as the card shows it: before and after, each with a few of the words around
-    it on the same line."""
+    it on the same line. A table cell is named by the row's first cell, or by the column
+    header when the change is in the first cell."""
     old, new, p, q = _shared_ends(edit)
     head, tail = old[:p].rpartition("\n")[2], old[len(old) - q :].partition("\n")[0]
     if len(head) > CARD_CONTEXT:
@@ -927,7 +936,10 @@ def doc_edit_preview(edit: dict) -> tuple[str, str]:
     if len(tail) > CARD_CONTEXT:
         tail = tail[:CARD_CONTEXT]
         tail = (tail.rpartition(" ")[0] or tail) + "…"
-    return head + old[p : len(old) - q] + tail, head + new[p : len(new) - q] + tail
+    before, after = head + old[p : len(old) - q] + tail, head + new[p : len(new) - q] + tail
+    if where := edit.get("where"):
+        before, after = f"{where}: {before}", f"{where}: {after}" if after else after
+    return before, after
 
 
 def doc_edits_error(edits: object) -> str | None:
@@ -951,10 +963,38 @@ def doc_edits_error(edits: object) -> str | None:
             return EDIT_OBJECT_TEXT.format(n=n)
         if _STRIPPED_CHAR.search(replace) or OBJECT_MARK in replace:
             return EDIT_STRIPPED_TEXT.format(n=n)
+        if has_hidden(replace):
+            return EDIT_HIDDEN_TEXT.format(n=n)
         if _breaks_last_line(edit):
             return EDIT_LAST_BREAK_TEXT.format(n=n)
         total += len(find) + len(replace)
     return EDITS_TOO_LONG_TEXT if total > DOC_EDITS_TOTAL_MAX else None
+
+
+def doc_edits_form_error(edits: object) -> tuple[str, str] | None:
+    """Why a saved Edit form cannot be kept: the field the error sits under, and words for
+    a person. The model keeps its own refusals from ``doc_edits_error``."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= DOC_EDITS_MAX:
+        return "New text 1", f"Give 1 to {DOC_EDITS_MAX} changes."
+    total = 0
+    for n, edit in enumerate(edits, 1):
+        field = f"New text {n}"
+        find = edit.get("find") if isinstance(edit, dict) else None
+        replace = edit.get("replace") if isinstance(edit, dict) else None
+        if not isinstance(find, str) or not isinstance(replace, str):
+            return "New text 1", f"Give 1 to {DOC_EDITS_MAX} changes."
+        if max(len(find), len(replace)) > DOC_EDIT_TEXT_MAX:
+            return field, f"{field} is too long."
+        if find == replace:
+            return field, f"{field} is the same as the current text."
+        if _STRIPPED_CHAR.search(replace) or OBJECT_MARK in replace or has_hidden(replace):
+            return field, f"{field} has a character that cannot be used. Leave it out."
+        if _breaks_last_line(edit):
+            return field, f"{field} needs to keep the line break at the end."
+        total += len(find) + len(replace)
+    if total > DOC_EDITS_TOTAL_MAX:
+        return "New text 1", "The changes are too long together."
+    return None
 
 
 def _places(text: str, wanted: str) -> list[int]:
@@ -990,6 +1030,26 @@ def _find_edit(doc: DocRead, n: int, find: str) -> tuple[DocSegment, int]:
     raise ConnectorError(EDIT_NOT_FOUND_TEXT.format(n=n))
 
 
+def _cut_label(text: str) -> str:
+    """A cell label as the card shows it: one line, cut when it is long."""
+    shown = " ".join(text.split())
+    return shown[:CARD_CONTEXT] + "…" if len(shown) > CARD_CONTEXT else shown
+
+
+def _cell_where(doc: DocRead, segment: DocSegment) -> str:
+    """Where a table-cell change sits: the row's first cell, or the column header when the
+    change is in the first cell. Empty when the stretch is not a cell of a top-level table."""
+    if not segment.cell:
+        return ""
+    for table in doc.tables:
+        for row in table.rows:
+            for column, cell in enumerate(row):
+                if cell.start_index == segment.start_index:
+                    label = table.rows[0][column].text if column == 0 else row[0].text
+                    return _cut_label(label)
+    return ""
+
+
 def _plan_edit(doc: DocRead, n: int, draft: dict) -> PlannedEdit:
     find = draft["find"]
     segment, at = _find_edit(doc, n, find)
@@ -999,7 +1059,11 @@ def _plan_edit(doc: DocRead, n: int, draft: dict) -> PlannedEdit:
         "replace": draft["replace"],
         "lead": text[max(0, at - EDIT_CONTEXT) : at],
         "trail": text[after : after + EDIT_CONTEXT],
+        "at": at,
+        "seg": segment.start_index,
     }
+    if where := _cell_where(doc, segment):
+        edit["where"] = where
     if _breaks_last_line(edit):
         raise ConnectorError(EDIT_LAST_BREAK_TEXT.format(n=n))
     old, new, p, q = _shared_ends(edit)
@@ -1011,6 +1075,11 @@ def _plan_edit(doc: DocRead, n: int, draft: dict) -> PlannedEdit:
         # itself: the same result is the line break before the change moving instead.
         first, last = first - 1, last - 1
         put = "\n" + put[:-1] if put else put
+    if put.endswith("\n") and first > 0 and first == last and text[first - 1] == "\n":
+        # Inserted after a line break, the new paragraph would take the next paragraph's
+        # style. Inserting before that break keeps this paragraph's style.
+        first, last = first - 1, last - 1
+        put = "\n" + put[:-1]
 
     def index(position: int) -> int:
         return segment.start_index + utf16_len(text[:position])
@@ -1067,12 +1136,57 @@ def inline_edits(doc: DocRead, planned: list[PlannedEdit]) -> list[DocEdit]:
     ]
 
 
-def _reads_as_approved(doc: DocRead, edit: dict) -> bool:
+def _apply_other_edits(text: str, text_at: int, edits: list[dict], current: dict) -> str:
+    """``text``, which starts at ``text_at`` in its segment, with every other approved edit
+    in that segment applied, last in the text first."""
+    if "at" not in current or "seg" not in current:
+        hits: list[tuple[int, dict]] = []
+        for other in edits:
+            if other is current:
+                continue
+            found = _places(text, other["find"])
+            if len(found) == 1:
+                hits.append((found[0], other))
+        for at, other in sorted(hits, key=lambda one: -one[0]):
+            text = text[:at] + other["replace"] + text[at + len(other["find"]) :]
+        return text
+    spans: list[tuple[int, int, dict]] = []
+    t0, t1 = text_at, text_at + len(text)
+    for other in edits:
+        if other is current or other.get("seg") != current["seg"] or "at" not in other:
+            continue
+        o0, o1 = other["at"], other["at"] + len(other["find"])
+        a, b = max(o0, t0), min(o1, t1)
+        if a < b:
+            spans.append((a, b, other))
+    for a, b, other in sorted(spans, key=lambda one: -one[0]):
+        find, replace = other["find"], other["replace"]
+        local_a, local_b = a - text_at, b - text_at
+        if a == other["at"] and b == other["at"] + len(find):
+            text = text[:local_a] + replace + text[local_b:]
+        elif not replace:
+            text = text[:local_a] + text[local_b:]
+        elif len(replace) == len(find):
+            piece = replace[a - other["at"] : b - other["at"]]
+            text = text[:local_a] + piece + text[local_b:]
+        elif a == other["at"] or b == other["at"] + len(find):
+            text = text[:local_a] + replace + text[local_b:]
+    return text
+
+
+def _reads_as_approved(doc: DocRead, edit: dict, edits: list[dict]) -> bool:
     """Whether the Doc's own text already is what the edit makes of it: the approved text with
-    the words around it occurs once, and the old text nowhere outside it."""
+    the words around it occurs once, and the old text nowhere outside it. Nearby edits are
+    applied to that context first, so one accepted change does not hide another."""
+    # Other edits land in the stored context, never in this edit's own new text: a
+    # replacement can hold the same letters another edit finds elsewhere.
+    lead_at = edit.get("at", 0) - len(edit["lead"])
+    trail_at = edit.get("at", 0) + len(edit["find"])
+    lead = _apply_other_edits(edit["lead"], lead_at, edits, edit)
+    trail = _apply_other_edits(edit["trail"], trail_at, edits, edit)
     # The marks tie a short context to the start and end of its stretch of text.
-    lead = ("\x02" if len(edit["lead"]) < EDIT_CONTEXT else "") + edit["lead"]
-    trail = edit["trail"] + ("\x03" if len(edit["trail"]) < EDIT_CONTEXT else "")
+    lead = ("\x02" if len(edit["lead"]) < EDIT_CONTEXT else "") + lead
+    trail = trail + ("\x03" if len(edit["trail"]) < EDIT_CONTEXT else "")
     before, after = lead + edit["find"] + trail, lead + edit["replace"] + trail
     texts = [f"\x02{segment.text}\x03" for segment in doc.segments]
     return sum(len(_places(text, after)) for text in texts) == 1 and sum(
@@ -1094,22 +1208,25 @@ def settled_doc_edits(doc: DocRead, edits: list[dict]) -> str | None:
             found = None
         if found:
             ids += [i for i in found if i not in ids]
-        elif not _reads_as_approved(doc, edit):
+        elif not _reads_as_approved(doc, edit, edits):
             return None
     return ",".join(ids)
 
 
-def doc_window(doc: DocRead, near: str = "") -> tuple[str, list[str]]:
+def doc_window(doc: DocRead, near: str = "", start_at: int | None = None) -> tuple[str, list[str]]:
     """The Doc's text around some words, or from the start, at most ``READ_DOC_MAX``
     characters, and what the model should know about it. Table cells stand in ``<cell>`` tags;
-    the rest is the Doc's text exactly."""
+    the rest is the Doc's text exactly. ``start_at`` is a position a previous read named, so
+    a repeated line does not send the next read back to the first match."""
     text = "".join(
         f"<cell>{segment.text.removesuffix(chr(10))}</cell>\n" if segment.cell else segment.text
         for segment in doc.segments
     )
     notes: list[str] = []
     at = 0
-    if near := near.strip():
+    if start_at is not None:
+        at = max(0, min(start_at, len(text)))
+    elif near := near.strip():
         whole = [m.start() for m in re.finditer(re.escape(near), text, re.IGNORECASE)]
         if whole:
             at = whole[0]
@@ -1138,7 +1255,8 @@ def doc_window(doc: DocRead, near: str = "") -> tuple[str, list[str]]:
         where = [w for w, more in (("before", start > 0), ("after", end < len(text))) if more]
         notes.append(
             f"The Doc has more text {' and '.join(where)} this. To read on, call read_doc again "
-            "with 'near' set to a line at that end, or to words of the part you need."
+            f"with 'from' set to {end if end < len(text) else start}, or with 'near' set to "
+            "words of the part you need."
         )
     shown = text[start:end]
     if OBJECT_MARK in shown:

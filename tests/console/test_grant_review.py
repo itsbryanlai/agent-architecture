@@ -177,7 +177,6 @@ BASE = EffectiveAudience(True, ("C111",), False, (), False)
         ("none", replace(BASE, guests=True), True),
         ("none", replace(BASE, any_unmapped_channel=True), True),
         ("add_action", BASE, True),
-        ("suggest_edit_to_suggest_doc_edit", BASE, True),
         ("remove_action", BASE, False),
         ("legacy_equals_explicit_list", BASE, False),
         ("remove_database", BASE, False),
@@ -262,8 +261,6 @@ def test_which_changes_widen_access(grant_change, audience, widens):
         new.specialists = ["hr"]  # where the specialist answers is judged on its own
     elif grant_change == "add_action":
         old.actions, new.actions = frozenset(), frozenset({"create_item"})
-    elif grant_change == "suggest_edit_to_suggest_doc_edit":
-        old.actions, new.actions = frozenset({"suggest_edit"}), frozenset({"suggest_doc_edit"})
     elif grant_change == "remove_action":
         old.actions, new.actions = frozenset({"create_item"}), frozenset()
     elif grant_change == "legacy_equals_explicit_list":

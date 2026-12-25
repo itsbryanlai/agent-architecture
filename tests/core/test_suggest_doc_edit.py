@@ -13,6 +13,7 @@ from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.config import TASK_QUEUE
+from agentos.connectors.base import UnknownItem
 from agentos.connectors.drive import DOC_MOVED_TEXT
 from agentos.connectors.google_iam import MIME_DOC, DocEdit, DriveSection, GoogleError
 from agentos.models import (
@@ -159,7 +160,7 @@ def changed(at: int, *new) -> list:
         ),
         pytest.param(
             [edit("a night.\n", "a night.\nBreakfast is extra.\n")],
-            ["Breakfast is extra.\n"],
+            ["\nBreakfast is extra."],
             [],
             changed(1, "Hotels cost up to 150 euros a night.\n", "Breakfast is extra.\n"),
             id="a new paragraph",
@@ -186,7 +187,7 @@ def changed(at: int, *new) -> list:
             id="repeated text told apart by the words around it",
         ),
         pytest.param(
-            [edit("since May", "since June"), edit("150 euros", "about 175 euros")],
+            [edit("150 euros", "about 175 euros"), edit("since May", "since June")],
             ["about 175", "June"],
             ["150", "May"],
             [
@@ -225,27 +226,113 @@ LONG = "x" * 1700
 
 
 @pytest.mark.parametrize(
-    ("edits", "setup", "needle"),
+    ("edits", "setup", "refusal"),
     [
-        ([], "", "Give 1 to 10 edits"),
-        ([edit("The end.", str(n)) for n in range(11)], "", "Give 1 to 10 edits"),
-        ([edit("  ", "x")], "", "Edit 1 needs the text to change"),
-        ([edit("The end.", "x" * 2001)], "", "Edit 1 is too long"),
-        ([edit("The end.", LONG), edit("Sam", LONG), edit("May", LONG)], "", "over 5000"),
-        ([edit("The end.", "The end.")], "", "Edit 1 changes nothing"),
-        ([edit("The end.", "bad\x00char")], "", "character Google Docs removes"),
-        ([edit("The end.", "Fin."), edit("Bus fares", "x")], "", "Edit 2: the Doc doesn't have"),
-        ([edit("Ask Sam before", "Ask Ada before")], "", "in the Doc 2 times"),
-        ([edit("Owner:  since", "Owner: Ada since")], "", "has an image, chip"),
-        ([edit("Paris\n180", "Rome\n150")], "", "edge of a table cell"),
+        ([], "", "Give 1 to 10 edits, each with 'find' and 'replace' text."),
+        (
+            [edit("The end.", str(n)) for n in range(11)],
+            "",
+            "Give 1 to 10 edits, each with 'find' and 'replace' text.",
+        ),
+        ([edit("  ", "x")], "", "Edit 1 needs the text to change in 'find'."),
+        (
+            [edit("The end.", "x" * 2001)],
+            "",
+            (
+                "Edit 1 is too long: 'find' and 'replace' take up to 2000 characters each. "
+                "Change only the words that need it."
+            ),
+        ),
+        (
+            [edit("The end.", LONG), edit("Sam", LONG), edit("May", LONG)],
+            "",
+            (
+                "The edits are over 5000 characters together. Change only the words that "
+                "need it, or make them in several calls."
+            ),
+        ),
+        (
+            [edit("The end.", "The end.")],
+            "",
+            "Edit 1 changes nothing: 'find' and 'replace' are the same.",
+        ),
+        (
+            [edit("The end.", "bad\x00char")],
+            "",
+            "Edit 1 puts in a character Google Docs removes or uses for an image. Leave it out.",
+        ),
+        (
+            [edit("The end.", "Fin."), edit("Bus fares", "x")],
+            "",
+            "Edit 2: the Doc doesn't have the text in 'find'. Call read_doc and copy it exactly.",
+        ),
+        (
+            [edit("Ask Sam before", "Ask Ada before")],
+            "",
+            (
+                "Edit 1: the text in 'find' is in the Doc 2 times. Add more of the words around it, "
+                "so it occurs once."
+            ),
+        ),
+        (
+            [edit("Owner:  since", "Owner: Ada since")],
+            "",
+            (
+                "Edit 1: the text in 'find' has an image, chip, equation or footnote mark in it. "
+                "Edit the text before and after it separately."
+            ),
+        ),
+        (
+            [edit("Paris\n180", "Rome\n150")],
+            "",
+            (
+                "Edit 1: the text in 'find' runs over the edge of a table cell, a table or a section "
+                "break. Make one edit for each part."
+            ),
+        ),
         (
             [edit("Hotels cost up", "Rooms cost up"), edit("cost up to", "cost at most")],
             "",
-            "Edits 1 and 2 change the same text",
+            "Edits 1 and 2 change the same text or text right beside it. Join them into one edit.",
         ),
-        ([edit("150 euros", "175 euros")], "pending", "already has a suggestion waiting"),
-        ([edit("The end.", "Fin.")], "tabs", "This Doc has 3 tabs"),
+        (
+            [edit("150 euros", "175 euros")],
+            "pending",
+            (
+                "Edit 1: that text already has a suggestion waiting for the Doc's owner. "
+                "Ask them to accept or reject it first."
+            ),
+        ),
+        (
+            [edit("The end.", "Fin.")],
+            "tabs",
+            (
+                "This Doc has 3 tabs, so I can't suggest edits there. Search can still read it. "
+                "Ask its owner to move the text to a Doc of its own, or to make the change."
+            ),
+        ),
         ([edit("The end.", "Fin.")], "viewer", "as Commenter or Editor"),
+        (
+            [edit("The end.\n", "Fin.")],
+            "",
+            (
+                "Edit 1 takes away a line break Google Docs keeps, at the end of the Doc, of a table cell "
+                "or before a table. End 'replace' with the line break too."
+            ),
+        ),
+        (
+            [edit("The end.", "Fin.\u200b")],
+            "",
+            (
+                "Edit 1 puts in a character that does not show, or that changes the direction of the "
+                "text. Leave it out."
+            ),
+        ),
+        (
+            [edit("The ", "A"), edit("end.", "start.")],
+            "",
+            "Edits 1 and 2 change the same text or text right beside it. Join them into one edit.",
+        ),
     ],
     ids=[
         "none",
@@ -263,10 +350,13 @@ LONG = "x" * 1700
         "pending suggestion there",
         "several tabs",
         "view-only",
+        "last line break",
+        "hidden character",
+        "changes that meet",
     ],
 )
 async def test_an_edit_that_cannot_be_made_is_refused_in_plain_words_before_a_card(
-    dharness, edits, setup, needle
+    dharness, edits, setup, refusal
 ):
     """Fails if an edit that cannot be made as asked is drafted, or the model is not told why."""
     h = dharness
@@ -282,7 +372,11 @@ async def test_an_edit_that_cannot_be_made_is_refused_in_plain_words_before_a_ca
 
     outcome, _ = await draft(h, ctx, edits)
 
-    assert needle in (outcome.error or "")
+    if setup == "viewer":
+        assert "as Commenter or Editor" in outcome.error
+        assert "isn't a Google Doc" not in outcome.error
+    else:
+        assert outcome.error == refusal
 
 
 @pytest.mark.parametrize(
@@ -382,11 +476,14 @@ async def test_a_doc_that_changed_since_the_card_gets_nothing(dharness, since):
     else:
         h.google.doc_tabs[DOC] = 2
 
-    with pytest.raises((ApplicationError, GoogleError)) as refused:
+    with pytest.raises(ApplicationError) as refused:
         await write(h, spec)
 
     h.google.viewer_only.clear()
-    if "changed" in since:
+    if since == "text moved":
+        assert DOC_MOVED_TEXT in str(refused.value)
+        assert "Not the end." in h.google.docs[DOC]["paragraphs"][-1]["text"]
+    elif since == "changed elsewhere":
         assert DOC_MOVED_TEXT in str(refused.value)
     assert await pending(h) == ([], [])
 
@@ -420,7 +517,10 @@ async def test_the_card_shows_each_change_in_place_and_approval_suggests_it(dhar
     call = ToolCall(
         "tu_1",
         TOOL,
-        {"file": DOC, "edits": [edit("150", "<175>"), edit("Paris", "")]},
+        {
+            "file": DOC,
+            "edits": [edit("150", "~*175*:100:"), edit("Paris", ""), edit("The end.", "(deleted)")],
+        },
     )
     h.llm.queue(
         LLMResponse(text=None, tool_calls=[call], stop_reason="tool_use"),
@@ -431,11 +531,13 @@ async def test_the_card_shows_each_change_in_place_and_approval_suggests_it(dhar
 
     texts = [b["text"]["text"] for b in card["blocks"] if b["type"] == "section"]
     assert texts == [
-        f"*IT helper* wants to suggest 2 edits in *<{DOC_LINK}|Travel policy>*.",
-        "*Before 1*\nHotels cost up to 150 euros a night.",
-        "*After 1*\nHotels cost up to &lt;175&gt; euros a night.",
-        "*Before 2*\nParis",
-        "*After 2*\n(deleted)",
+        f"*IT helper* wants to suggest 3 edits in *<{DOC_LINK}|Travel policy>*.",
+        "Before 1\nHotels cost up to 150 euros a night.",
+        "After 1\nHotels cost up to ~*175*:100: euros a night.",
+        "Before 2\nCity: Paris",
+        "After 2 (removed)\n—",
+        "Before 3\nThe end.",
+        "After 3\n(deleted)",
     ]
     await eventually(lambda: len(h.llm.calls) == 2, timeout=20)
     assert "suggested until" in json.dumps(h.llm.calls[1]["messages"])
@@ -443,9 +545,9 @@ async def test_the_card_shows_each_change_in_place_and_approval_suggests_it(dhar
     task_id, nonce = card_nonce(card["blocks"])
     assert await approve_and_wait(h.client.get_workflow_handle(task_id), nonce) == "done"
 
-    assert await pending(h) == (["<175>"], ["150", "Paris"])
-    assert [p["text"] for p in h.slack.posts() if p["text"].startswith("Suggested in")] == [
-        f"Suggested in Travel policy. Its owner accepts or rejects it in the Doc ({DOC_LINK})."
+    assert await pending(h) == (["~*175*:100:", "(deleted)"], ["150", "Paris", "The end."])
+    assert [p["text"] for p in h.slack.posts() if p["text"].startswith("Suggested your")] == [
+        f"Suggested your edits in Travel policy. Its owner accepts or rejects them in the Doc ({DOC_LINK})."
     ]
     [done] = [e for e in h.audit.events if e.task_id == task_id and e.kind == "write"]
     assert (done.tool, done.outcome) == (TOOL, "ok")
@@ -487,7 +589,10 @@ async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(dharnes
     h = dharness
     ctx = await publish(h)
     serve(h)
-    edits = [edit("150 euros", "175 euros"), edit("The end.", "The end.\nMore soon.")]
+    edits = [
+        edit("150 euros", "175 euros"),
+        edit("Ask Sam before booking", "Ask Ada before booking"),
+    ]
     spec = await prepared(h, ctx, edits)
     h.google.fail_after_write("suggest")
     with pytest.raises(GoogleError):
@@ -498,7 +603,7 @@ async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(dharnes
     ref = await write(h, spec)
 
     assert bool(ref) is not accepted
-    assert await pending(h) == (([], []) if accepted else (["175", "\nMore soon."], ["150"]))
+    assert await pending(h) == (([], []) if accepted else (["175", "Ada"], ["150", "Sam"]))
     assert len(h.google.doc_suggest_calls) == 1
 
 
@@ -572,3 +677,65 @@ async def test_a_view_only_doc_names_the_role_to_ask_for(dharness):
         "I can't suggest an edit there. The agent can only view this document. Ask its owner to "
         f"share it with {drive_account_email(h.google)} as Commenter or Editor."
     )
+
+
+async def test_a_new_paragraph_keeps_the_style_of_the_line_it_follows(dharness):
+    """Fails if a new paragraph takes the next paragraph's style."""
+    h = dharness
+    ctx = await publish(h)
+    serve(
+        h,
+        [
+            {"text": "Hotels.\n", "style": "HEADING_1"},
+            para("Meals"),
+        ],
+    )
+
+    await write(h, await prepared(h, ctx, [edit("Hotels.\n", "Hotels.\nBreakfast is extra.\n")]))
+    h.google.accept_suggestions(DOC)
+
+    styles = [(p["text"], p.get("style", "NORMAL_TEXT")) for p in h.google.docs[DOC]["paragraphs"]]
+    assert styles == [
+        ("Hotels.\n", "HEADING_1"),
+        ("Breakfast is extra.\n", "HEADING_1"),
+        ("Meals\n", "NORMAL_TEXT"),
+    ]
+
+
+async def test_read_doc_goes_on_from_the_position_it_named(dharness):
+    """Fails if a later read of repeated lines returns the same window as the first."""
+    h = dharness
+    ctx = await publish(h)
+    serve(h, [para("Same line of words here.") for _ in range(400)] + [para("UNIQUE")])
+    first = ToolCall("tu_r1", "read_doc", {"file": DOC})
+    await ActivityEnvironment().run(h.acts.run_read_tool, ctx, CONV, first, 1)
+    text, _ = (await h.tool_outputs.get_many(TENANT, CONV, ["tu_r1"]))["tu_r1"]
+    marker = "'from' set to "
+    start = int(text.split(marker, 1)[1].split(",", 1)[0])
+
+    second = ToolCall("tu_r2", "read_doc", {"file": DOC, "from": start})
+    await ActivityEnvironment().run(h.acts.run_read_tool, ctx, CONV, second, 2)
+    later, _ = (await h.tool_outputs.get_many(TENANT, CONV, ["tu_r2"]))["tu_r2"]
+
+    assert "UNIQUE" in later
+    assert later != text
+
+
+async def test_a_moved_doc_after_an_issued_write_is_not_reported_as_failed(dharness):
+    """Fails if a Doc moved out after a lost response is treated as a permanent failure."""
+    h = dharness
+    ctx = await publish(h)
+    serve(h)
+    spec = await prepared(h, ctx, [edit("The end.", "Fin.")])
+    h.google.fail_after_write("suggest")
+    with pytest.raises(GoogleError):
+        await write(h, spec)
+    h.google.add_drive_folder("elsewhere-0001", "Elsewhere")
+    h.google.add_drive_file(
+        DOC, "Travel policy", MIME_DOC, "elsewhere-0001", [DriveSection("", "x")]
+    )
+
+    with pytest.raises(UnknownItem):
+        await write(h, spec)
+
+    assert await pending(h) == (["Fin"], ["The end"])

@@ -157,6 +157,7 @@ from agentos.connectors.registry import connector_for, error_classes
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
+from agentos.hidden_text import mark_hidden
 from agentos.history_view import last_turn, prepare_for_model
 from agentos.knowledge.drive_search import (
     DriveChecker,
@@ -1004,6 +1005,14 @@ class AgentActivities:
         return ApplicationError(
             "another attempt is writing this; trying again shortly", type=WRITE_IN_PROGRESS
         )
+
+    async def _write_was_issued(self, tenant_id: str, idem_key: str) -> bool:
+        """Whether an earlier attempt marked this write as about to be sent."""
+        claim = await self.writes.claim(tenant_id, idem_key, WRITE_LEASE_SECONDS)
+        issued = claim.issued or claim.status == "done"
+        if claim.status == "claimed":
+            await self.writes.release(tenant_id, idem_key, claim.token)
+        return issued
 
     async def _record(
         self,
@@ -2251,8 +2260,13 @@ class AgentActivities:
         if SUGGEST_DOC_EDIT_TOOL not in effective_actions(agent):
             return action_not_chosen_text(SUGGEST_DOC_EDIT_TOOL), True
         ref, near = call.input.get("file"), call.input.get("near") or ""
+        start_at = call.input.get("from")
         if not isinstance(ref, str) or not ref.strip():
             return f"{call.name} needs a non-empty 'file'.", True
+        if start_at is not None and (
+            not isinstance(start_at, int) or isinstance(start_at, bool) or start_at < 0
+        ):
+            return f"{call.name} needs 'from' as a position a previous read named.", True
         connector = self._connector_for(ctx.tenant_id, agent, DRIVE)
         try:
             file, doc = await connector.open_doc(await self._doc_ref(ctx.tenant_id, agent, ref))
@@ -2264,7 +2278,11 @@ class AgentActivities:
             if entry is not None:
                 return entry.text, True
             _reraise(err)
-        text, notes = doc_window(doc, near if isinstance(near, str) else "")
+        text, notes = doc_window(
+            doc,
+            near if isinstance(near, str) else "",
+            start_at if isinstance(start_at, int) else None,
+        )
         return format_doc_view(file.name, text, notes), False
 
     async def _doc_ref(self, tenant_id: str, agent: AgentVersion, ref: str) -> str:
@@ -3476,6 +3494,7 @@ class AgentActivities:
             requester=ctx.requester_user_id,
             days=days,
             write_started=spec.no_edit,
+            count=len(payload.get("edits") or []),
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
 
@@ -3685,6 +3704,9 @@ class AgentActivities:
         connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
         if not spec.under_policy:
             await self._record_approval(spec, payload, task_id, page_id)
+        issued_before = tool == SUGGEST_DOC_EDIT_TOOL and await self._write_was_issued(
+            ctx.tenant_id, idem_key
+        )
         try:
             ref = cast(
                 str,
@@ -3714,6 +3736,10 @@ class AgentActivities:
             ):
                 # An earlier attempt may have written before the share was lowered: retried and
                 # then not confirmed, never reported as nothing written.
+                raise
+            if issued_before and (isinstance(err, ConnectorError) or _is_client_error(err)):
+                # An earlier attempt was issued: a later permanent refusal (the Doc moved out,
+                # a new tab, the grant lost) is not confirmed, never reported as nothing written.
                 raise
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._record_write(spec, payload, task_id, idem_key, page_id, "error")
@@ -4791,6 +4817,26 @@ def stale_notice_blocks(task_id: str, nudge_nonce: str, text: str) -> list[dict]
     ]
 
 
+def _literal_blocks(text: str, title: str) -> list[dict]:
+    """Doc text as the card shows it: marked hidden characters, and Slack's own formatting
+    left off so ~, * and :100: stay as they are."""
+    shown = mark_hidden(text) or " "
+    label = f"{title}\n"
+    room = 3000 - len(label)
+    chunks = [shown[i : i + room] for i in range(0, len(shown), room)] or [" "]
+    blocks = [
+        {
+            "type": "section",
+            "text": {"type": "plain_text", "text": label + chunks[0], "emoji": False},
+        }
+    ]
+    blocks += [
+        {"type": "section", "text": {"type": "plain_text", "text": chunk, "emoji": False}}
+        for chunk in chunks[1:]
+    ]
+    return blocks
+
+
 def _section_before_blocks(before: str, title: str = "Before") -> list[dict]:
     """The section's current text as Slack section blocks: the whole before text, escaped,
     spread over blocks that each fit Slack's 3000-character section text, never silently cut.
@@ -4995,8 +5041,11 @@ def approval_card_blocks(
         for n, edit in enumerate(edits, 1):
             number = "" if len(edits) == 1 else f" {n}"
             before, after = doc_edit_preview(edit)
-            body += _section_before_blocks(before, f"Before{number}")
-            body += _section_before_blocks(after or "(deleted)", f"After{number}")
+            body += _literal_blocks(before, f"Before{number}")
+            if edit["replace"]:
+                body += _literal_blocks(after, f"After{number}")
+            else:
+                body += _literal_blocks("—", f"After{number} (removed)")
         note = "Nothing is suggested until you click Submit. The Doc's owner accepts or rejects it."
     else:
         head = {

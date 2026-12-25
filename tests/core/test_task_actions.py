@@ -384,6 +384,35 @@ def test_a_suggested_change_keeps_its_spaces_and_may_be_empty(agents):
     assert request.fields == {"New text 1": " July\n", "New text 2": ""}
 
 
+async def test_an_invalid_suggested_change_is_refused_under_its_own_field(agents):
+    """Fails if an invalid Edit-form save is kept, or the error is not under New text 2."""
+    draft = DraftView(
+        tool_name="suggest_doc_edit",
+        fields={},
+        nonce="n-current",
+        requester_user_id=ALICE,
+        editable=True,
+        revision=1,
+    )
+    client, sec, temporal, _ = gateway(agents, draft)
+    await client.app.state.deps.content.put_draft(
+        TENANT,
+        TASK_ID,
+        1,
+        {"edits": [{"find": "May", "replace": "June"}, {"find": "Sam", "replace": "Ada"}]},
+    )
+
+    resp = post_interaction(
+        client, sec, submission({"New text 1": "June", "New text 2": "Ada\u200b"})
+    )
+
+    assert resp.json() == {
+        "response_action": "errors",
+        "errors": {"New text 2": "New text 2 has a character that cannot be used. Leave it out."},
+    }
+    assert temporal.signals == []
+
+
 def test_valid_edit_submission_signals_and_closes_modal(agents):
     client, sec, temporal, _ = gateway(agents, an_edit_draft())
 

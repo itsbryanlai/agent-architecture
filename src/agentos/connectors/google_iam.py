@@ -1892,7 +1892,9 @@ class RealGoogleAccounts:
                 # (``_is_revision_mismatch``) and nothing is written. A suggestion (D-54) sends the
                 # same requests with ``writeMode: SUGGEST``.
                 requests: list[dict] = []
-                for edit in edits:
+                for edit in sorted(
+                    edits, key=lambda one: (one.insert_index, one.delete_start), reverse=True
+                ):
                     if edit.insert_text:
                         requests.append(
                             {

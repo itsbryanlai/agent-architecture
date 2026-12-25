@@ -241,6 +241,9 @@ class Flow:
     # The creator ticked "keep my Notion sign-in" before signing in. Not part of the
     # flow's identity: the listing is found again on the pick page either way.
     consent: bool = field(default=False, compare=False)
+    # The card of a setup conversation this was opened from, to go back to; "" for none. Not
+    # part of the identity either.
+    card: str = field(default="", compare=False)
 
 
 @dataclass

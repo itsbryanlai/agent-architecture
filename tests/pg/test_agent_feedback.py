@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from psycopg.types.json import Jsonb
 
-from agentos.agent_feedback import NO_ANSWER_SHA256, PostgresAgentFeedbackStore
+from agentos.agent_feedback import NO_ANSWER_SHA256, NO_MATCH_SHA256, PostgresAgentFeedbackStore
 from agentos.audit import canonical_sha256
 from agentos.retention import PostgresRetentionStore, RetentionPolicy
 from agentos.stores import tenant_transaction
@@ -17,7 +17,8 @@ from agentos.stores import tenant_transaction
 async def seed_agent_rows(pool, tenant: str, agent: str, question: str) -> None:
     """One row per section for this tenant and agent, a stored question, and two votes.
 
-    The answer that is a real answer and the tool call that succeeded match no section.
+    The answer that is a real answer, the tool call that succeeded and the reads of a question
+    put to the agent from the console (no conversation) match no section.
     """
     conv = f"conv-{agent}"
     async with tenant_transaction(pool, tenant) as conn:
@@ -32,6 +33,8 @@ async def seed_agent_rows(pool, tenant: str, agent: str, question: str) -> None:
             ("notice", "failure", "ok", None, conv),
             ("tool_call", "search_items", "error", None, conv),
             ("tool_call", "search_items", "ok", None, conv),
+            ("tool_call", "search_items", "error", None, None),
+            ("tool_call", "search_knowledge", "ok", NO_MATCH_SHA256, None),
             ("audience_refused", "health", "ok", None, conv),
             ("approval_closed", "declined", "ok", None, None),
             ("write", "add_comment", "error", None, None),

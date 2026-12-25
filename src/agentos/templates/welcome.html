@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% set section, look = "agents", "narrow" %}
+{% block title %}Welcome{% endblock %}
+{% block body %}
+<div class="head"><h1>Welcome{% if first_name %}, {{ first_name | reveal }}{% endif %}</h1>
+<p>Slack is connected, so the next thing is a short conversation to set up your first agent.</p></div>
+<a class="btn primary" href="{{ base }}/agents/new">Start the conversation</a>
+{% endblock %}

@@ -188,6 +188,7 @@ class ConsoleHarness:
             pauses=self.pauses,
             switches=self.switches,
             require_grant_picker=require_grant_picker,
+            can_choose_from_notion=picker is not None,
             credentials=credentials,
             tenant_store=tenant_store,
             webhook_tokens=webhook_tokens,
@@ -240,9 +241,11 @@ class ConsoleHarness:
         transport = httpx.ASGITransport(app=self.app)
         return httpx.AsyncClient(transport=transport, base_url=self.base_url)
 
-    async def sign_in_as(self, client: httpx.AsyncClient, user: str, team: str = TEAM):
-        """Run the whole sign-in; the client keeps the session cookie. Returns the callback."""
-        login = await client.get("/login")
+    async def sign_in_as(
+        self, client: httpx.AsyncClient, user: str, team: str = TEAM, begin="/login"
+    ):
+        """Run the whole sign-in from ``begin``; the client keeps the session cookie. Returns the callback."""
+        login = await client.get(begin)
         query = parse_qs(urlsplit(login.headers["location"]).query)
         self.slack.user, self.slack.team = user, team
         self.slack.nonce = query["nonce"][0]

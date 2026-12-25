@@ -10,7 +10,8 @@ is told twice. The sending runs in the background, a few people at a time, with 
 a time limit per person, so a slow or failing Slack neither delays nor fails the change. A wait
 Slack asks for (``Retry-After``) does not count against the person's limit; a second limit
 bounds the whole notice. It lives in this process only: a console that is killed right after
-the commit loses the message, and the version still shows as pending. ``drain`` lets an orderly
+the commit loses the message, and the version still shows as pending. The person who installs
+the app is sent one message the same way, with a link to the welcome page. ``drain`` lets an orderly
 stop finish what is being sent and drops what is left when its time is up.
 """
 
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from urllib.parse import quote
 
 from agentos.agent_store import AgentVersionRecord
@@ -90,6 +91,39 @@ class ReviewNotices:
         )
         self._start(record, people, text)
 
+    def installed(
+        self,
+        tenant_id: str,
+        installer: str,
+        slack: SlackPoster,
+        offered: Callable[[], Awaitable[bool]],
+    ) -> None:
+        """Tell the person who installed the app where to begin, when setup by conversation is
+        ``offered`` to them. ``slack`` is a client on the token that install brought: the
+        tenant's stored one may not be readable yet."""
+        if self._console_url is None:
+            return
+        url = f"{self._console_url}/ui/{quote(tenant_id, safe='')}/welcome"
+
+        async def send() -> None:
+            try:
+                async with asyncio.timeout(self._person_seconds) as limit:
+                    on_rate_limit_wait.set(lambda s: limit.reschedule(limit.when() + s))
+                    if not await offered():
+                        return
+                    channel = await slack.open_dm(installer)
+                    await slack.post_message(
+                        channel, f"Slack is connected. <{url}|Set up your first agent>"
+                    )
+            except Exception as err:  # noqa: BLE001 - the install stands whatever happens here
+                log.warning(
+                    "welcome message not sent tenant_id=%s error_type=%s",
+                    tenant_id,
+                    type(err).__name__,
+                )
+
+        self._run(send())
+
     async def drain(self, seconds: float = DRAIN_SECONDS) -> None:
         """Wait for the messages being sent, at most ``seconds``, then stop sending."""
         if not self._sending:
@@ -108,7 +142,10 @@ class ReviewNotices:
     ) -> None:
         if self._slack_for is None:
             return
-        task = asyncio.create_task(self._send(record, people, text), name="review-notice")
+        self._run(self._send(record, people, text))
+
+    def _run(self, sending: Coroutine[None, None, None]) -> None:
+        task = asyncio.create_task(sending, name="review-notice")
         # The loop keeps only a weak reference to a task.
         self._sending.add(task)
         task.add_done_callback(self._sending.discard)

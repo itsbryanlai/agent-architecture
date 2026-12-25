@@ -445,13 +445,15 @@ async def test_a_stale_publish_is_409(h):
 
 
 @pytest.mark.parametrize(
-    "bad_id", ["a/b", "a:b", "it-hеlper", "It-helper", "it_helper", "a", "a" * 41, "1ab"], ids=repr
+    "bad_id",
+    ["a/b", "a:b", "it-hеlper", "It-helper", "it_helper", "a", "a" * 41, "1ab", "new"],
+    ids=repr,
 )
 async def test_creating_an_agent_with_an_id_outside_the_pattern_is_refused_and_stores_nothing(
     h, bad_id
 ):
     """Fails if the API accepts an agent ID with a slash, a colon, a Cyrillic look-alike or any
-    other character the pattern excludes."""
+    other character the pattern excludes, or the one the console's page for a new agent has."""
     async with h.client() as c:
         h.as_user(OWNER)
         response = await c.post(

@@ -20,7 +20,7 @@ from temporalio.service import RPCError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
-from agentos.config import TASK_QUEUE
+from agentos.config import SETUP_TASK_QUEUE, TASK_QUEUE
 from tests.helpers.child_starts import ChildStarts
 
 
@@ -41,7 +41,7 @@ class TemporalScope:
 
         class Outbound(OutboundInterceptor):
             async def start_workflow(self, input: StartWorkflowInput):
-                if input.task_queue == TASK_QUEUE:
+                if input.task_queue in (TASK_QUEUE, SETUP_TASK_QUEUE):
                     input.task_queue = scope.task_queue
                 scope.started.append(input.id)
                 return await super().start_workflow(input)

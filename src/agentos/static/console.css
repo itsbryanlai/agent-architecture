@@ -260,3 +260,83 @@ mark { padding: 0 2px; border-radius: 4px; background: color-mix(in oklab, var(-
 form.join + .list, form.join + .muted { margin-top: var(--space-4); }
 .actions + .list.part, .card.part + .list.part { margin-top: var(--space-4); }
 @media (max-width: 560px) { .changes .state { flex-basis: 100%; padding-left: calc(5rem + var(--space-4)); } }
+
+/* --- setting an agent up by conversation: a view as high as the window --- */
+
+body:has(main.talk) { background: var(--card); }
+body:has(main.talk) .stage { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+main.talk { flex: 1; min-height: 0; width: 100%; max-width: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.talk > .notice { margin: var(--space-3) var(--space-4); }
+.chat { flex: 1; min-height: 0; position: relative; display: flex; }
+.conv { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.top { flex: none; min-height: 48px; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0 var(--space-3) 0 var(--space-5); border-bottom: 1px solid var(--hair); }
+.top h1 { font-size: var(--text-base); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.changed { padding: var(--space-2) var(--space-5); border-bottom: 1px solid var(--hair); color: var(--muted); }
+.scroller:focus-visible { outline-offset: -3px; }
+.scroller { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: var(--space-8) var(--space-6); }
+.col { max-width: 720px; margin: 0 auto; }
+#log, #tried { display: flex; flex-direction: column; gap: var(--space-6); }
+#hello { margin-bottom: var(--space-6); }
+#hello h2 { margin: var(--space-8) 0 var(--space-2); font-size: var(--text-base); }
+.turn { display: flex; flex-direction: column; }
+.mine { align-self: flex-end; max-width: 82%; padding: 10px 16px; border-radius: var(--radius-md); background: var(--bubble); overflow-wrap: anywhere; white-space: pre-wrap; }
+.say { overflow-wrap: anywhere; }
+.say > * + * { margin-top: var(--space-2); }
+.say ul:not(.list) { margin-bottom: 0; padding-left: var(--space-5); }
+.offer { max-width: 34rem; padding: var(--space-4); border-radius: var(--radius-md); box-shadow: inset 0 0 0 1px var(--edge); }
+.did { font-size: var(--text-sm); color: var(--muted); overflow-wrap: anywhere; }
+.asks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+.asks .btn { text-align: left; font-weight: 400; overflow-wrap: anywhere; }
+#state:not(:empty) { margin-top: var(--space-6); }
+#try-place:not(:empty) { margin-top: var(--space-6); }
+/* a link to the end keeps the last words in view, not only what follows them */
+#end { scroll-margin-top: 60vh; }
+.busy { color: var(--muted); font-size: var(--text-sm); }
+.busy::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: var(--space-2); border-radius: var(--radius-pill); background: var(--meta); animation: busy 1.2s ease-in-out infinite; }
+@keyframes busy { 50% { opacity: 0.25; } }
+.dock { flex: none; padding: 0 var(--space-6) var(--space-4); }
+.dock .error { margin-bottom: var(--space-2); }
+.composer { display: flex; align-items: flex-end; gap: var(--space-2); padding: 6px 6px 6px var(--space-3); border: 1px solid var(--meta); border-radius: var(--radius-lg); background: var(--card); }
+.composer:focus-within { border-color: var(--fg-2); box-shadow: var(--focus); }
+.composer textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 40vh; padding: 6px 0; border: 0; background: none; font: inherit; resize: none; field-sizing: content; }
+.composer textarea:focus { outline: none; box-shadow: none; }
+.composer textarea::placeholder { color: var(--muted); opacity: 1; }
+.send { flex: none; width: 36px; height: 36px; padding: 0; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-on); box-shadow: none; }
+.send:hover { background: color-mix(in oklab, var(--accent), var(--fg) 14%); }
+
+/* the agent answers in this box, not the assistant */
+.tryzone { display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-4) var(--space-5); border-radius: var(--radius-lg); background: var(--page); box-shadow: inset 0 0 0 1px var(--line); }
+/* no gap for an empty part, which stays in the page: to be read out when filled, or scrolled to */
+.tryzone > div:empty { margin-top: calc(-1 * var(--space-4)); }
+#try-end { scroll-margin-bottom: var(--space-8); }
+.tryzone .mine { background: var(--warm); }
+.tryzone .error { margin: 0; }
+.who-says { font-size: var(--text-sm); font-weight: 600; }
+.sources { color: var(--muted); }
+
+.panel { flex: none; width: 320px; overflow-y: auto; border-left: 1px solid var(--hair); background: var(--card); font-size: var(--text-sm); }
+.panel:focus { outline: none; box-shadow: none; }
+.panelhead { min-height: 48px; padding: 0 var(--space-3) 0 var(--space-5); display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--hair); }
+.panelhead h2 { font-size: var(--text-base); }
+.part-of { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--hair); overflow-wrap: anywhere; }
+.part-of h3 { font-size: var(--text-sm); margin-bottom: 2px; }
+.part-of ul { list-style: none; margin: 0; padding: 0; }
+.part-of details { margin-top: var(--space-1); }
+.panel .foot { padding: var(--space-4) var(--space-5); color: var(--muted); display: flex; flex-direction: column; gap: var(--space-3); }
+.panel .foot details.confirm > summary { margin-left: calc(-1 * var(--space-3)); }
+.open-panel, .close-panel { display: none; }
+
+/* With less room the panel opens over the conversation, by its address (#panel). */
+@media (max-width: 899px) {
+  .open-panel, .close-panel { display: inline-flex; }
+  .panel { position: absolute; inset: 0 0 0 auto; z-index: 5; width: min(360px, 100%); visibility: hidden; box-shadow: var(--raised); }
+  .panel:target { visibility: visible; }
+}
+@media (max-width: 560px) {
+  .scroller { padding: var(--space-5) var(--space-4); }
+  .dock { padding: 0 var(--space-3) var(--space-3); }
+  .top { padding-left: var(--space-4); }
+  .mine { max-width: 90%; }
+  .tryzone { padding: var(--space-4) var(--space-3); }
+  .panel { width: 100%; }
+}

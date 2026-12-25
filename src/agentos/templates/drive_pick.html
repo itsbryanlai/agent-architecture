@@ -4,14 +4,15 @@
 {% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
 {% block title %}Choose from Google Drive{% endblock %}
 {% block body %}
-{{ crumb(ctx, base, version_url, agent_id, version, "Choose from Google Drive") }}
+{% if carried %}<p class="crumb"><a href="{{ talk_url }}#end">Back to the conversation</a></p>
+{% else %}{{ crumb(ctx, base, version_url, agent_id, version, "Choose from Google Drive") }}{% endif %}
 <div class="head"><h1>Choose from Google Drive</h1>
 {% if not listing.items and not folder %}<p>Nothing is shared with this workspace's Drive address yet. Share a folder or file with the address on the Settings page, then choose again.</p></div>
 <p><a class="btn" href="{{ base }}/settings">Open Settings</a></p>
 {% else %}<p>Tick what this agent may read, and the Sheets it may add a row to. Open a folder or shared drive to pick what is inside it. A Sheet asks for its tab next; pick up to {{ max_sheets }} Sheets at a time.</p>
 <p class="small">Anything shared with this workspace's Drive address is available to every agent creator here. An admin approves each agent before anyone can use content through it, and before it writes to them.</p></div>
 <form method="post" action="{{ version_url }}/drive/pick/choose" class="card">
-  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256}) }}
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256} | merge(carried)) }}
   {{ where(location, page_url, extra) }}
   {% if listing.items | length > 10 %}{{ filter_field("choices", "Find in this place") }}{% endif %}
   <ul class="rows picks" id="choices">

@@ -3,6 +3,7 @@
 {% from "macros.html" import button, error_box, filter_field, hidden %}
 {% block title %}Choose from Notion{% endblock %}
 {% block body %}
+{# Opened from the setup conversation, the forms carry the way back along (``carried``). #}
 {% macro actions_for_lists() %}
 {% if list_actions %}
   <fieldset class="gap"><legend>What this agent may do with a list</legend>
@@ -11,21 +12,25 @@
   </fieldset>
 {% endif %}
 {% endmacro %}
-<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ version_url }}">{{ ctx.agent(agent_id) | reveal }}, version {{ version }}</a> · {{ "Your Notion list" if setups is not none else "Choose from Notion" }}</p>
+{% if carried %}<p class="crumb"><a href="{{ talk_url }}#end">Back to the conversation</a></p>
+{% else %}<p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ version_url }}">{{ ctx.agent(agent_id) | reveal }}, version {{ version }}</a> · {{ "Your Notion list" if setups is not none else "Choose from Notion" }}</p>{% endif %}
+{# A card that asked for pages, or for lists, shows only those, when the person has any. #}
+{% set only = {"pages": "page", "list": "database"}.get(wanted, "") %}
+{% set only = only if objects and objects | selectattr("kind", "equalto", only) | list else "" %}
 {% if setups is not none %}
-<div class="head"><h1>Set up your Notion list</h1><p>The agent has to know which column is which.</p></div>
+<div class="head"><h1>Set up your Notion list</h1><p>The agent has to know which column is which. The list is added when that is clear.</p></div>
 {{ error_box(error) }}
 {% for s in setups %}
 <section class="card part"><h2>{{ s.title }}</h2>
 {% if s.error %}
 <p class="error gap">{{ s.error }}</p>
-<a class="btn" href="{{ version_url }}/pick?list={{ ([s.database] + waiting | reject("equalto", s.database) | list) | join(",") | urlencode }}">Try again</a>
+<a class="btn" href="{{ version_url }}/pick?list={{ ([s.database] + waiting | reject("equalto", s.database) | list) | join(",") | urlencode }}{{ "&" ~ carried | urlencode if carried }}">Try again</a>
 {% else %}
 {% if s.plan.in_words() %}<ul class="short">{% for line in s.plan.in_words() %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}
 {% if s.plan.in_use %}<p>This draft uses this list.</p>
 {% else %}
 <form method="post" action="{{ version_url }}/pick/list">
-  {{ hidden(ctx.csrf, {"request_id": new_token(), "database": s.database, "waiting": waiting | join(",")}) }}
+  {{ hidden(ctx.csrf, {"request_id": new_token(), "database": s.database, "waiting": waiting | join(",")} | merge(carried)) }}
   {% for field, value in s.answered %}<input type="hidden" name="{{ field }}" value="{{ value }}">{% endfor %}
   {% for q in s.plan.questions %}
   {% if q.several %}
@@ -58,40 +63,47 @@
 {% endfor %}
 {% set later = waiting | reject("in", setups | map(attribute="database") | list) | list %}
 {% if later %}<p class="muted gap">{{ later | length }} more to set up after this.</p>{% endif %}
-<p class="gap"><a href="{{ version_url }}">Back to the draft</a></p>
+{% if not carried %}<p class="gap"><a href="{{ version_url }}">Back to the draft</a></p>{% endif %}
 {% else %}
-<div class="head"><h1>Choose from Notion</h1>{% if objects %}<p>These are the lists and pages your own Notion account lets you share. Tick the ones this agent may use. It reads a page and everything under it; it files and follows requests in a list.</p>{% endif %}</div>
+{% set making = wanted == "create_list" %}
+<div class="head"><h1>{{ "Make a request list" if making else "Choose from Notion" }}</h1>{% if objects and not making %}<p>
+{%- if only == "page" %}These are the pages your own Notion account lets you share. Tick the ones this agent may read. It reads a page and everything under it.
+{%- elif only == "database" %}These are the lists your own Notion account lets you share. Tick the ones this agent may file and follow requests in.
+{%- else %}These are the lists and pages your own Notion account lets you share. Tick the ones this agent may use. It reads a page and everything under it; it files and follows requests in a list.{% endif %}</p>{% endif %}</div>
 {{ error_box(error) }}
 {% if objects is none %}
 <p>Your list from Notion is not here or has expired.</p>
-<form method="post" action="{{ version_url }}/pick/start" class="gap">{{ hidden(ctx.csrf) }}{{ button("Choose from Notion", "primary") }}</form>
+<form method="post" action="{{ version_url }}/pick/start" class="gap">{{ hidden(ctx.csrf, carried) }}{{ button("Choose from Notion", "primary") }}</form>
 {% elif not objects %}
 <p>Your Notion account has shared no lists or pages with the app. Share some with it in Notion, then choose again.</p>
 {% else %}
+{% if not making %}
 <form method="post" action="{{ version_url }}/pick/choose" class="card">
-  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
-  {% if objects | length > 10 %}{{ filter_field("choices", "Find a page or list") }}{% endif %}
+  {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(carried)) }}
+  {% if objects | length > 10 %}{{ filter_field("choices", "Find a page" if only == "page" else "Find a list" if only == "database" else "Find a page or list") }}{% endif %}
   <ul class="rows picks" id="choices">
-    {% for o in objects %}<li><label class="opt"><input type="checkbox" name="pick_{{ loop.index0 }}" value="yes"{% if error and ctx.get("pick_" ~ loop.index0) %} checked{% endif %}><span>{{ o.title or "(untitled)" }}<span class="d">{{ "List" if o.kind == "database" else "Page" }}</span></span></label></li>
+    {% for o in objects %}{% if only in ("", o.kind) %}<li><label class="opt"><input type="checkbox" name="pick_{{ loop.index0 }}" value="yes"{% if error and ctx.get("pick_" ~ loop.index0) %} checked{% endif %}><span>{{ o.title or "(untitled)" }}<span class="d">{{ "List" if o.kind == "database" else "Page" }}</span></span></label></li>{% endif %}
     {% endfor %}
   </ul>
-  {% if objects | selectattr("kind", "equalto", "database") | list %}{{ actions_for_lists() }}{% endif %}
+  {% if only != "page" and objects | selectattr("kind", "equalto", "database") | list %}{{ actions_for_lists() }}{% endif %}
   <div class="actions gap">{{ button("Add to this agent", "primary") }}</div>
 </form>
-{% if objects | selectattr("kind", "equalto", "page") | list %}
-<section class="card part"><h2>Create a request list for me</h2>
-<p class="muted">No list yet? This makes one in Notion, ready for this agent, under a page of yours. The agent is not given that page to read; if you also tick it above, the agent reads the requests in the list too.</p>
+{% endif %}
+{% if wanted != "pages" and objects | selectattr("kind", "equalto", "page") | list %}
+<section class="card part">{% if making %}<p class="muted">This makes a list in Notion, ready for this agent, under a page of yours. The agent is not given that page to read.</p>
+{% else %}<h2>Create a request list for me</h2>
+<p class="muted">No list yet? This makes one in Notion, ready for this agent, under a page of yours. The agent is not given that page to read; if you also tick it above, the agent reads the requests in the list too.</p>{% endif %}
 <form method="post" action="{{ version_url }}/pick/create">
-  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+  {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(carried)) }}
   <div class="field"><label for="list-page">Page to put it under</label>
   <select id="list-page" name="page" required>
     <option value="">Choose</option>
     {% for o in objects %}{% if o.kind == "page" %}<option value="{{ loop.index0 }}"{% if ctx.get("page") == loop.index0 | string %} selected{% endif %}>{{ o.title or "(untitled)" }}</option>{% endif %}{% endfor %}
   </select></div>
   <div class="field"><label for="list-title">Name of the list</label>
-  <input type="text" id="list-title" name="title" maxlength="{{ title_max }}" value="{{ ctx.get("title") }}" required></div>
+  <input type="text" id="list-title" name="title" maxlength="{{ title_max }}" value="{{ new_title }}" required></div>
   {{ actions_for_lists() }}
-  <div class="actions gap">{{ button("Create a request list for me") }}</div>
+  <div class="actions gap">{{ button("Create a request list for me", "primary" if making else "") }}</div>
 </form></section>
 {% endif %}
 {% endif %}

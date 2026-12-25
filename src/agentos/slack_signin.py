@@ -39,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -66,6 +66,7 @@ TEAM_CLAIM = "https://slack.com/team_id"
 
 SESSION_COOKIE = "agentos_session"
 LOGIN_COOKIE = "agentos_login"
+RETURN_COOKIE = "agentos_return"
 LOGIN_COOKIE_PATH = "/auth/slack"
 LOGIN_COOKIE_SECONDS = 600
 CALLBACK_PATH = "/auth/slack/callback"
@@ -357,6 +358,36 @@ def read_login_cookie(value: str | None) -> tuple[str, str] | None:
     if len(parts) != 2 or not all(_TOKEN.fullmatch(p) for p in parts):
         return None
     return parts[0], parts[1]
+
+
+# Where a person goes after signing in: a page of this console, and nothing else.
+_CONSOLE_PAGE = re.compile(r"/ui(?:/[A-Za-z0-9_~%-][A-Za-z0-9._~%-]*)+")
+
+
+def _console_page(page: str) -> bool:
+    """A page of this console that a browser or a proxy cannot read as another one."""
+    low = page.lower()
+    return (
+        _CONSOLE_PAGE.fullmatch(page) is not None
+        and "%2f" not in low
+        and "%5c" not in low
+        and not any(part in (".", "..") for part in low.replace("%2e", ".").split("/"))
+    )
+
+
+def return_cookie_value(state: str, page: str) -> str | None:
+    """Remembers the page a sign-in came from, for that sign-in only; None for an address that
+    is not a page of the console."""
+    return f"{state}.{quote(page, safe='')}" if _console_page(page) else None
+
+
+def read_return_cookie(value: str | None, state: str, tenant_id: str) -> str | None:
+    """The page to go back to, when this sign-in came from it and it is this tenant's."""
+    begun, _, page = (value or "").partition(".")
+    page = unquote(page)
+    if begun != state or not _console_page(page):
+        return None
+    return page if page.startswith(f"/ui/{quote(tenant_id, safe='')}/") else None
 
 
 # --- the session cookie and the identity ----------------------------------------------

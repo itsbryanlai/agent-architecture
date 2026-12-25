@@ -24,6 +24,7 @@ from agentos.credentials import (
 from agentos.drive_connections import USER, InMemoryDriveConnectionStore
 from agentos.gateway.app import MAX_WEBHOOK_BODY, create_app
 from agentos.models import ApprovalDecision, ConversationRef, InboundMessage
+from agentos.setup_store import InMemorySetupStore, SetupThread
 from agentos.slack_client import FakeSlack
 from agentos.slack_directory import DirectoryEntry, InMemorySlackDirectoryStore
 from agentos.slack_install import installed_tenant_secrets
@@ -274,6 +275,7 @@ async def test_where_a_message_starts(agents, temporal, secret, default_agent, e
 UNINSTALL_TOKEN = "xoxb-made-up-uninstall"
 REINSTALL_TOKEN = "xoxb-made-up-reinstall"
 NOTION_TOKEN = "ntn-made-up-kept"
+SETUP_THREAD = SetupThread(TENANT, "it-helper", "U1")
 
 
 @pytest_asyncio.fixture
@@ -297,6 +299,8 @@ async def uninstall_gateway(agents, temporal, secret):
     await directory.replace(
         TENANT, "person", [DirectoryEntry("U1", "Ann")], datetime(2026, 1, 1, tzinfo=UTC)
     )
+    setup = InMemorySetupStore(keys)
+    await setup.begin(SETUP_THREAD, "r1", {"text": "hello"}, datetime(2026, 1, 1, tzinfo=UTC))
     audit = InMemoryAuditStore()
     app = create_app(
         Settings(),
@@ -307,7 +311,8 @@ async def uninstall_gateway(agents, temporal, secret):
         tenant_store=store,
         credentials=credentials,
         audit=audit,
-        uow=InMemoryUnitOfWork(store, credential_store, audit, drive, directory),
+        uow=InMemoryUnitOfWork(store, credential_store, audit, drive, directory, setup),
+        setup=setup,
         drive=drive,
         google=google,
         slack_directory=directory,
@@ -315,17 +320,24 @@ async def uninstall_gateway(agents, temporal, secret):
     return TestClient(app), store, credential_store, audit, credentials, drive, google
 
 
-async def test_an_uninstall_deletes_the_workspaces_names(uninstall_gateway, secret):
-    """Fails if an uninstall leaves the names of the workspace's people stored."""
+async def test_an_uninstall_deletes_the_workspaces_names_and_setup_conversations(
+    uninstall_gateway, secret
+):
+    """Fails if an uninstall leaves the names of the workspace's people, or what they said
+    when setting an agent up, stored."""
     client, *_ = uninstall_gateway
     directory = client.app.state.deps.slack_directory
+    setup = client.app.state.deps.setup
     assert not await directory.is_empty(TENANT)
+    assert len(await setup.messages(SETUP_THREAD)) == 1
     event = {"type": "app_uninstalled"}
     payload = {"type": "event_callback", "team_id": TEAM, "event_id": "EvU1", "event": event}
 
     assert post_event(client, secret, payload).status_code == 200
 
     assert await directory.is_empty(TENANT)
+    assert await setup.get(SETUP_THREAD) is None
+    assert await setup.messages(SETUP_THREAD) == []
 
 
 @pytest.mark.parametrize(

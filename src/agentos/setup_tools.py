@@ -18,7 +18,7 @@ from typing import Literal
 
 from agentos.agent_store import AgentVersionRecord
 from agentos.connectors.google_iam import DriveItem
-from agentos.control import ControlPlane
+from agentos.control import ControlPlane, Within
 from agentos.grant_picks import PickedObject
 from agentos.request_lists import Answers, ListPlan
 from agentos.test_sets import TestRun
@@ -81,11 +81,24 @@ class SetupTools:
         answers: Answers | None = None,
         request_id: str | None = None,
         actions: Sequence[str] = (),
+        *,
+        within: Within | None = None,
+        base_sha256: str | None = None,
     ) -> ListPlan:
         """Let the draft use a chosen list, with ``actions`` added to those it has. When
-        something is missing or has to be asked, the plan says so and nothing is written."""
+        something is missing or has to be asked, the plan says so and nothing is written.
+        ``base_sha256`` is the draft the change was made from; ``within`` may stop it."""
         return await self._plane.use_request_list(
-            self._tenant, self._user, agent_id, version, database, answers, request_id, actions
+            self._tenant,
+            self._user,
+            agent_id,
+            version,
+            database,
+            answers,
+            request_id,
+            actions,
+            within=within,
+            base_sha256=base_sha256,
         )
 
     async def add_missing_columns(

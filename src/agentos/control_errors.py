@@ -17,6 +17,7 @@ from agentos.grant_picks import GrantNotPicked
 from agentos.members import InvalidMember, MemberError, MemberNotFound
 from agentos.notion_webhook import WebhookTokenError
 from agentos.request_lists import RequestListRefused
+from agentos.setup_errors import SetupRefused
 from agentos.slack_directory import InvalidSlackSearch
 from agentos.switches import InvalidSwitch, SwitchError
 from agentos.test_sets import TestSetError
@@ -48,6 +49,7 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
     GrantNotPicked: 409,
     RequestListRefused: 409,
     TestSetError: 409,
+    SetupRefused: 409,
 }
 
 REFUSALS = tuple(STATUS_BY_ERROR)

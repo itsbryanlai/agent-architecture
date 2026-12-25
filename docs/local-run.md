@@ -98,8 +98,9 @@ Read from `src/agentos/config.py`, `worker.py`, `gateway/app.py`, `control_api.p
 | `ANTHROPIC_API_KEY`, or `AGENTOS_LLM_PROVIDER=qwen` with `QWEN_API_KEY` and `QWEN_BASE_URL` | yes | no | no | no |
 | `AGENTOS_MODEL` | yes | no | no | no |
 | `AGENTOS_EMBED_BASE_URL`, `AGENTOS_EMBED_MODEL`, `EMBED_API_KEY` | yes | no | no | no |
-| `AGENTOS_KEY_DIR` (default `~/.agentos/keys`) | yes | yes | no | no |
+| `AGENTOS_KEY_DIR` (default `~/.agentos/keys`) | yes | yes | yes | no |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET`, `AGENTOS_REQUIRE_GRANT_PICKER` (optional) | no | no | yes | no |
+| `AGENTOS_SETUP_ORG_LIMIT_USD`, `AGENTOS_SETUP_PERSON_LIMIT_USD` (optional; the same in both) | yes | no | yes | no |
 | `NOTION_WEBHOOK_VERIFICATION_TOKEN` (optional; see [Notion webhook](operations.md#notion-webhook-optional)) | no | yes | no | no |
 
 The scripts do not check the optional rows. `docker compose` needs both passwords for every command, even `exec`.

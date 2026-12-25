@@ -64,6 +64,8 @@ from agentos.notion_picker import (
     picker_from_settings,
 )
 from agentos.sessions import SessionStore
+from agentos.setup_chat import SetupChat
+from agentos.slack_client import RealSlackPoster
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_PATH,
@@ -265,6 +267,7 @@ class ControlDeps:
     picker: Picker | None = None
     install: Installer | None = None
     google_signin: GoogleSignIn | None = None
+    setup: SetupChat | None = None
 
 
 def create_app(
@@ -278,6 +281,7 @@ def create_app(
     picker: Picker | None = None,
     install: Installer | None = None,
     google_signin: GoogleSignIn | None = None,
+    setup: SetupChat | None = None,
 ) -> FastAPI:
     """Build the API. Tests pass fakes; the real process fills ``deps`` on startup.
 
@@ -285,7 +289,9 @@ def create_app(
     ``SlackSession()``. The Host and Origin allowlists then include the console URL.
     """
     hide_query_strings()
-    deps = ControlDeps(plane, as_source(tenants), sessions, console, picker, install, google_signin)
+    deps = ControlDeps(
+        plane, as_source(tenants), sessions, console, picker, install, google_signin, setup
+    )
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.deps = deps
     allowed_hosts = {f"{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
@@ -755,19 +761,9 @@ async def _real_lifespan(app: FastAPI):
     """Build the real dependencies when the server starts, not at import."""
     from psycopg_pool import AsyncConnectionPool
 
-    from agentos.agent_feedback import PostgresAgentFeedbackStore
-    from agentos.agent_health import PostgresAgentHealthStore
-    from agentos.agent_store import PostgresAgentStore
-    from agentos.approval_policy import PostgresApprovalPolicyStore
-    from agentos.audience import SlackAudienceInspector
-    from agentos.audience_pauses import PostgresPauseStore
     from agentos.audit import PostgresAuditStore
-    from agentos.budgets import PostgresBudgetStore
     from agentos.config import KEY_SOURCE_DB
-    from agentos.connector_health import ConnectorHealthChecker, PostgresConnectorHealthStore
     from agentos.connectors.google_iam import GoogleError, accounts_from_settings
-    from agentos.connectors.notion import RealNotionAPI
-    from agentos.creator_access import PostgresCreatorAccessStore
     from agentos.credentials import PostgresCredentialStore, TenantCredentials
     from agentos.crypto_keys import (
         TenantKeyError,
@@ -777,25 +773,12 @@ async def _real_lifespan(app: FastAPI):
         tenant_key_material,
     )
     from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
-    from agentos.grant_checker import NotionGrantChecker
-    from agentos.grant_picks import PostgresGrantPickStore
-    from agentos.knowledge.reads import PostgresKnowledgeReadStore
-    from agentos.knowledge.store import PostgresKnowledgeStore
-    from agentos.members import PostgresMemberStore
-    from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
-    from agentos.request_lists import RequestLists
+    from agentos.plane_factory import build_plane
     from agentos.schema_version import wait_for_current_schema
     from agentos.sessions import PostgresSessionStore
-    from agentos.slack_client import RealSlackPoster
-    from agentos.slack_directory import PostgresSlackDirectoryStore
-    from agentos.stores import PostgresExternalWriteStore, PostgresIdempotencyStore
-    from agentos.switches import PostgresSwitchStore
     from agentos.temporal_client import build_temporal_client
     from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
-    from agentos.tenants import require_tenant_secret
-    from agentos.test_sets import PostgresTestSetStore
     from agentos.unit_of_work import PostgresUnitOfWork
-    from agentos.usage import PostgresUsageStore
 
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
@@ -817,7 +800,6 @@ async def _real_lifespan(app: FastAPI):
         # refresh loads it (and every other new key) without a restart, as in the gateway.
         key_refresh = start_key_refresh(keys)
         credentials = TenantCredentials(PostgresCredentialStore(pool), keys)
-        webhook_tokens = WebhookTokens(PostgresWebhookTokenStore(pool), keys)
         # Drive (D-45): configured only with both deployment settings; a malformed key
         # stops start-up with a plain message, never at the first click.
         try:
@@ -832,118 +814,33 @@ async def _real_lifespan(app: FastAPI):
         drive = None if google is None else PostgresDriveConnectionStore(pool)
         if google is not None:
             google.use_user_tokens(user_refresh_tokens(drive, credentials))
-        apis: dict[str, tuple[str, RealNotionAPI]] = {}
-
-        async def notion_for(tenant_id: str) -> RealNotionAPI:
-            # Built on first use and rebuilt when the credential changes (Connect Notion,
-            # a reconnect), as the Slack client is; a tenant with no token fails its own
-            # publish with a message naming the variable, not the whole console.
-            config = directory.latest().get(tenant_id)
-            token = await credentials.notion_token(config) or require_tenant_secret(
-                config, "notion_token_env"
-            )
-            entry = apis.get(tenant_id)
-            if entry is None or entry[0] != token:
-                entry = (token, RealNotionAPI(token))
-                apis[tenant_id] = entry
-            return entry[1]
-
-        slack_clients: dict[str, tuple[str, RealSlackPoster]] = {}
-
-        async def slack_for(tenant_id: str) -> RealSlackPoster:
-            # Built on first use and rebuilt when the credential changes, so a tenant
-            # whose Slack token is unavailable fails its own publish with a message
-            # naming the cause, not the whole console.
-            config = directory.latest().get(tenant_id)
-            token = await credentials.slack_bot_token(config)
-            entry = slack_clients.get(tenant_id)
-            if entry is None or entry[0] != token:
-                entry = (token, RealSlackPoster(token, tenant_id=tenant_id))
-                slack_clients[tenant_id] = entry
-            return entry[1]
-
-        def team_for(tenant_id: str) -> str:
-            return directory.latest().get(tenant_id).slack_team_id
-
-        async def connector_admins_for(tenant_id: str):
-            return directory.latest().get(tenant_id).admins
-
-        # Connector health (D-55): the settings page reads it; a reconnect marks a broken
-        # connector healthy and tells the admins once, like the worker's checks.
-        connector_checker = ConnectorHealthChecker(
-            PostgresConnectorHealthStore(pool),
-            PostgresAuditStore(pool),
-            PostgresIdempotencyStore(pool),
-            PostgresMemberStore(pool),
-            slack_for=slack_for,
-            admins_for=connector_admins_for,
-            uow=PostgresUnitOfWork(pool),
-        )
-
-        # Test runs start on Temporal's own queue. The client connects on the first run,
-        # so the console starts and serves every other page with Temporal down; a run
-        # started then fails with a message, and its row is closed as failed.
+        # Workflows are started on the first use, so the console starts and serves every other
+        # page with Temporal down; what is started then fails with a message.
         test_client = None
 
-        async def start_test_run(tenant_id: str, run_id: str) -> None:
+        async def temporal_client():
             nonlocal test_client
-            from temporalio.exceptions import WorkflowAlreadyStartedError
-
-            from agentos.config import TEST_TASK_QUEUE
-            from agentos.test_sets import RUN_LIMIT
-            from agentos.workflows.test_run import TestRunWorkflow
-
             if test_client is None:
                 test_client = await build_temporal_client(settings, keys)
-            try:
-                await test_client.start_workflow(
-                    TestRunWorkflow.run,
-                    args=[tenant_id, run_id],
-                    id=run_id,
-                    task_queue=TEST_TASK_QUEUE,
-                    execution_timeout=RUN_LIMIT,
-                )
-            except WorkflowAlreadyStartedError:
-                pass  # a retried start finds the run already going
+            return test_client
 
-        app.state.deps.sessions = PostgresSessionStore(pool)
-        app.state.deps.plane = ControlPlane(
-            PostgresAgentStore(pool),
-            PostgresMemberStore(pool),
-            PostgresAuditStore(pool),
+        built = build_plane(
+            settings,
+            pool,
+            keys,
             directory,
-            NotionGrantChecker(notion_for),
-            SlackAudienceInspector(slack_for, team_for),
-            usage=PostgresUsageStore(pool),
-            budgets=PostgresBudgetStore(pool),
-            pauses=PostgresPauseStore(pool),
-            switches=PostgresSwitchStore(pool),
-            unit_of_work=PostgresUnitOfWork(pool),
-            grant_picks=PostgresGrantPickStore(pool),
-            require_grant_picker=settings.require_grant_picker,
-            credentials=credentials,
-            tenant_store=tenant_store,
-            webhook_tokens=webhook_tokens,
-            slack_for=slack_for,
-            health=PostgresAgentHealthStore(pool),
-            creator_access=PostgresCreatorAccessStore(pool),
-            feedback_reads=PostgresAgentFeedbackStore(pool),
-            policies=PostgresApprovalPolicyStore(pool),
-            test_sets=PostgresTestSetStore(pool),
-            start_test_run=start_test_run,
-            drive=drive,
-            google=google,
-            connector_health=connector_checker,
-            knowledge=PostgresKnowledgeStore(pool),
-            knowledge_reads=PostgresKnowledgeReadStore(pool),
-            slack_directory=PostgresSlackDirectoryStore(pool),
-            request_lists=RequestLists(notion_for, PostgresExternalWriteStore(pool)),
+            credentials,
+            google,
+            temporal_client,
             console_url=(
                 None
                 if app.state.deps.console is None
                 else app.state.deps.console.sign_in.console_url
             ),
         )
+        app.state.deps.sessions = PostgresSessionStore(pool)
+        app.state.deps.plane = built.plane
+        app.state.deps.setup = built.setup
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:
             try:
@@ -964,6 +861,9 @@ async def _real_lifespan(app: FastAPI):
                         PostgresUnitOfWork(pool),
                         ensure_key=lambda tenant_id, conn: tenant_key_material(
                             pool, masters, tenant_id, conn=conn
+                        ),
+                        poster_for=lambda tenant_id, token: RealSlackPoster(
+                            token, tenant_id=tenant_id
                         ),
                     )
         yield

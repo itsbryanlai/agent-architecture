@@ -1,0 +1,16 @@
+{# What changed since the messages the page has. The script moves each part to its place. #}
+{% from "_talk.html" import changed_words, panel, problem_box, said_line, state_of, title_words, tried_line, try_zone with context %}
+<div id="news" data-url="{{ talk_url }}" data-last="{{ talk.last_seq }}" data-tried="{{ tries.last_seq }}" data-working="{{ "yes" if working else "no" }}"{% if refused %} data-refused="yes"{% endif %}>
+{% if new %}
+<div data-lines>{% for line in lines %}{{ said_line(line) }}{% endfor %}</div>
+{% if whole_try %}<div data-zone>{{ try_zone("", try_problem) }}</div>
+{% else %}<div data-tried-lines>{% for line in tries.lines %}{{ tried_line(line) }}{% endfor %}</div>
+<div data-part="try-state">{{ state_of(tries, "try", "#try-end") }}</div>
+<div data-part="try-problem">{{ problem_box(try_problem) }}</div>{% endif %}
+<div data-part="state">{{ state_of(talk, "talk", "#end") }}</div>
+<div data-part="problem">{{ problem_box(problem) }}</div>
+<div data-part="talk-title">{{ title_words() }}</div>
+<div data-part="changed">{{ changed_words() }}</div>
+<div data-part="about">{{ panel() }}</div>
+{% endif %}
+</div>

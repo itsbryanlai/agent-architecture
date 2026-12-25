@@ -5,7 +5,7 @@ from slack_sdk.web.slack_response import SlackResponse
 
 
 def slack_error(
-    code: str, api_url: str = "https://slack.com/api/chat.postMessage"
+    code: str, api_url: str = "https://slack.com/api/chat.postMessage", status_code: int = 200
 ) -> SlackApiError:
     return SlackApiError(
         "The request to the Slack API failed.",
@@ -16,6 +16,6 @@ def slack_error(
             req_args={},
             data={"ok": False, "error": code},
             headers={},
-            status_code=200,
+            status_code=status_code,
         ),
     )

@@ -14,7 +14,6 @@ from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.config import TASK_QUEUE
-from agentos.connectors.base import UnknownItem
 from agentos.connectors.drive import DOC_MOVED_TEXT
 from agentos.connectors.google_iam import MIME_DOC, DocEdit, DriveSection, GoogleError
 from agentos.models import (
@@ -555,6 +554,66 @@ async def test_the_card_shows_each_change_in_place_and_approval_suggests_it(dhar
     assert (done.tool, done.outcome) == (TOOL, "ok")
 
 
+@pytest.mark.parametrize(
+    ("change", "before", "after"),
+    [
+        (
+            edit("The end.", "The end.\n"),
+            "Before\nThe end.",
+            "After\nThe end.[line break]",
+        ),
+        (
+            edit("Travel policy\n", "Travel policy\n\n"),
+            "Before\nHotels cost up to 150 euros a[U+3000]night.",
+            "After\n[line break]\nHotels cost up to 150 euros a[U+3000]night.",
+        ),
+        (
+            edit("The end.", "The\u00a0end."),
+            "Before\nThe end.",
+            "After\nThe[no-break space]end.",
+        ),
+        (
+            edit("a\u3000night", "a night"),
+            "Before\nHotels cost up to 150 euros a[U+3000]night.",
+            "After\nHotels cost up to 150 euros a night.",
+        ),
+        (
+            edit("The end.", "The e\u00adnd."),
+            "Before\nThe end.",
+            "After\nThe e[soft hyphen]nd.",
+        ),
+        (
+            edit("The end.", "The end. "),
+            "Before\nThe end.",
+            "After\nThe end.[space]",
+        ),
+    ],
+    ids=[
+        "line break at the end",
+        "line break between lines",
+        "no-break space put in",
+        "wide space taken out",
+        "soft hyphen put in",
+        "space put at the end of a line",
+    ],
+)
+async def test_the_card_shows_a_change_of_spaces_or_line_breaks_only(
+    dharness, change, before, after
+):
+    """Fails if a change that is only a line break at the end or an unusual space looks the same
+    before and after on the card."""
+    h = dharness
+    ctx = await publish(h)
+    serve(h, [*POLICY[:1], para("Hotels cost up to 150 euros a\u3000night."), *POLICY[2:]])
+    spec = await prepared(h, ctx, [change])
+
+    await ActivityEnvironment().run(h.acts.post_approval_card, spec, spec.draft_ref)
+
+    [card] = [p for p in h.slack.posts() if p["blocks"]]
+    texts = [b["text"]["text"] for b in card["blocks"] if b["type"] == "section"]
+    assert texts[1:] == [before, after]
+
+
 async def test_an_edited_new_text_is_what_is_suggested_after_a_fresh_approval(dharness):
     """Fails if the Edit form's new text (an empty one deletes) is not what the redrawn card
     shows and the approval suggests."""
@@ -610,13 +669,25 @@ APART = [edit("150 euros", "175 euros"), edit("Ask Sam before booking", "Ask Ada
             ([], []),
             id="nearby and removed, accepted",
         ),
+        pytest.param(
+            [edit("Hotels", "Inns"), edit("150", "90")],
+            "Inns",
+            (["90"], ["150"]),
+            id="nearby, the first accepted",
+        ),
+        pytest.param(
+            [edit("Hotels", "Inns"), edit("150", "90")],
+            "90",
+            (["Inns"], ["Hotels"]),
+            id="nearby, the last accepted",
+        ),
     ],
 )
 async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(
     dharness, edits, accepted, left
 ):
     """Fails if the retry after a lost response suggests the edits a second time, whether they
-    are still pending or the owner has accepted them."""
+    are still pending or the owner has accepted them all or only one (``accepted``)."""
     h = dharness
     ctx = await publish(h)
     serve(h)
@@ -625,11 +696,11 @@ async def test_a_write_whose_response_was_lost_is_found_and_not_repeated(
     with pytest.raises(GoogleError):
         await write(h, spec)
     if accepted:
-        h.google.accept_suggestions(DOC)
+        h.google.accept_suggestions(DOC, None if accepted is True else accepted)
 
     ref = await write(h, spec)
 
-    assert bool(ref) is not accepted
+    assert bool(ref) is (accepted is not True)
     assert await pending(h) == left
     assert len(h.google.doc_suggest_calls) == 1
 
@@ -762,9 +833,10 @@ async def test_a_moved_doc_after_an_issued_write_is_not_reported_as_failed(dharn
         DOC, "Travel policy", MIME_DOC, "elsewhere-0001", [DriveSection("", "x")]
     )
 
-    with pytest.raises(UnknownItem):
+    with pytest.raises(ApplicationError) as refused:
         await write(h, spec)
 
+    assert not refused.value.non_retryable
     assert await pending(h) == (["Fin"], ["The end"])
 
 

@@ -2426,6 +2426,26 @@ def _fake_apply_edits(paragraphs: list[dict], edits: list[DocEdit]) -> list[dict
     return result
 
 
+def _fake_suggestion(suggestion_id: str, edits: list[DocEdit], paragraphs: list[dict]) -> dict:
+    """One pending suggestion as the fake keeps it: its edits, and what the inline view shows
+    of them."""
+    return {
+        "id": suggestion_id,
+        "edits": list(edits),
+        "insertions": [
+            DocSuggestedText((suggestion_id,), edit.insert_text, edit.insert_index)
+            for edit in reversed(edits)
+            if edit.insert_text
+        ],
+        "deletions": [
+            DocSuggestedText((suggestion_id,), text, at)
+            for edit in reversed(edits)
+            if edit.delete_end > edit.delete_start
+            for at, text in _fake_text_runs(paragraphs, *edit.old_range)
+        ],
+    }
+
+
 def _fake_segments(paragraphs: list[dict]) -> tuple[DocSegment, ...]:
     """The fake Doc's text as ``DocRead.segments`` lists it."""
     bounds, _, _, _ = _fake_doc_index(paragraphs)
@@ -3684,21 +3704,7 @@ class FakeGoogleAccounts:
         # What the inline view shows of this suggestion: the text it inserts at its index and
         # the text it deletes, each at the index it has in the Doc without suggestions.
         doc.setdefault("suggestions", []).append(
-            {
-                "id": suggestion_id,
-                "edits": list(edits),
-                "insertions": [
-                    DocSuggestedText((suggestion_id,), edit.insert_text, edit.insert_index)
-                    for edit in reversed(edits)
-                    if edit.insert_text
-                ],
-                "deletions": [
-                    DocSuggestedText((suggestion_id,), text, at)
-                    for edit in reversed(edits)
-                    if edit.delete_end > edit.delete_start
-                    for at, text in _fake_text_runs(doc["paragraphs"], *edit.old_range)
-                ],
-            }
+            _fake_suggestion(suggestion_id, edits, doc["paragraphs"])
         )
         # A suggestion moves the revision, as a direct write does.
         doc["revision_id"] = uuid.uuid4().hex
@@ -3706,13 +3712,29 @@ class FakeGoogleAccounts:
         await self._after_write("suggest")
         return (suggestion_id,)
 
-    def accept_suggestions(self, file_id: str) -> None:
-        """The Doc's owner accepting every pending suggestion: their edits become the Doc's
-        text and the revision moves (D-54)."""
+    def accept_suggestions(self, file_id: str, only: str | None = None) -> None:
+        """The Doc's owner accepting every pending suggestion, or ``only`` the changes that
+        insert this text: they become the Doc's text, the others move with it and stay
+        pending, and the revision moves (D-54)."""
         doc = self.docs[file_id]
+        pending = []
         for suggestion in doc.get("suggestions", []):
-            doc["paragraphs"] = _fake_apply_edits(doc["paragraphs"], suggestion["edits"])
-        doc["suggestions"] = []
+            taken = [e for e in suggestion["edits"] if only is None or e.insert_text == only]
+            doc["paragraphs"] = _fake_apply_edits(doc["paragraphs"], taken)
+            left = [
+                edit.moved(
+                    sum(
+                        utf16_len(t.insert_text) - (t.delete_end - t.delete_start)
+                        for t in taken
+                        if t.old_range[0] < edit.old_range[0]
+                    )
+                )
+                for edit in suggestion["edits"]
+                if edit not in taken
+            ]
+            if left:
+                pending.append(_fake_suggestion(suggestion["id"], left, doc["paragraphs"]))
+        doc["suggestions"] = pending
         doc["revision_id"] = uuid.uuid4().hex
         self.set_drive_version(file_id, doc["revision_id"])
         self.drive_content[file_id] = [

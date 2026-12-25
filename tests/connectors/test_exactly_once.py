@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import json
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -27,6 +28,7 @@ from tests.conftest import (
     BOB,
     BOB_NOTION,
     DB_ID,
+    OTHER_DB_ID,
     TEAM,
     TENANT,
     eventually,
@@ -1067,3 +1069,285 @@ async def test_a_second_suggestion_attempt_beside_a_running_one_suggests_nothing
     assert await run(h.acts.replace_doc_section, suggest_spec(), task_id) == ref
     assert pending_ids(await pending_suggestions(h)) == {ref}
     assert len(h.google.doc_suggest_calls) == 1
+
+
+# --- a write stopped after an attempt that may have sent it -----------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class Write:
+    """One of the seven approved writes: its draft, the ending of its key in the write store,
+    how many of it the target holds, and what the thread says."""
+
+    spec: Callable[[str], TaskSpec]
+    key: str
+    held: Callable[[object, str], int]
+    done: str
+    unsent: str
+    errors: tuple[str, ...]
+
+
+def section_replaced(h, _) -> int:
+    texts = [p["text"] for p in h.google.docs[DRIVE_SECTION]["paragraphs"]]
+    return texts.count("The VPN is back up.\n")
+
+
+WRITES_OFF_LINE = "Writes are turned off by your admin; nothing was changed."
+ROSTER = f"Roster (https://drive.google.com/file/d/{DRIVE_SHEET})"
+VPN_GUIDE = f"VPN guide (https://drive.google.com/file/d/{DRIVE_SECTION})"
+OFFER = f"Offer for Bob (https://drive.google.com/drive/folders/{TEMPLATE_FOLDER})"
+APPROVED_WRITES = {
+    "item": Write(
+        lambda page_id: create_spec(),
+        ":create",
+        lambda h, page_id: len(h.notion.all_pages(DB_ID)) - 1,
+        "Filed: New monitor",
+        f"I couldn't file 'New monitor': {WRITES_OFF_LINE}",
+        ("create_item",),
+    ),
+    "comment": Write(
+        comment_spec,
+        ":comment",
+        lambda h, page_id: len(h.notion.comments.get(page_id.replace("-", ""), [])),
+        "Commented on Broken VPN",
+        f"I couldn't comment on 'Broken VPN': {WRITES_OFF_LINE}",
+        ("add_comment",),
+    ),
+    "row": Write(
+        lambda page_id: append_spec(),
+        ":append",
+        lambda h, page_id: len(h.google.sheets[DRIVE_SHEET][SHEET_TAB]["rows"]) - 2,
+        f"Appended a row to {ROSTER}.",
+        f"I couldn't append a row to 'Roster': {WRITES_OFF_LINE}",
+        ("append_row",),
+    ),
+    "new doc": Write(
+        lambda page_id: create_doc_spec(),
+        ":create",
+        lambda h, page_id: len(h.google.drive_children.get(TEMPLATE_FOLDER, [])),
+        f"Created {OFFER}.",
+        f"I couldn't create 'Offer for Bob': {WRITES_OFF_LINE}",
+        ("create_doc_from_template",),
+    ),
+    "section": Write(
+        lambda page_id: replace_spec(),
+        ":replace",
+        section_replaced,
+        f"Replaced a section of {VPN_GUIDE}.",
+        f"I couldn't replace the section in 'VPN guide': {WRITES_OFF_LINE}",
+        ("replace_section",),
+    ),
+    "nudge comment": Write(
+        lambda page_id: nudge_spec(page_id),
+        ":comment",
+        lambda h, page_id: len(h.notion.comments.get(page_id.replace("-", ""), [])),
+        "Commented on 'Broken VPN' as a nudge.",
+        f"I couldn't comment on 'Broken VPN': {WRITES_OFF_LINE}",
+        ("nudge_comment",),
+    ),
+    "nudge DM": Write(
+        lambda page_id: dataclasses.replace(nudge_spec(page_id), nudge_dm=True),
+        ":dm:slack-post",
+        lambda h, page_id: len(dm_posts(h)),
+        # No later step looks for a DM, so the line says that it is not known.
+        "Commented on 'Broken VPN', but I couldn't confirm whether the DM was sent.",
+        "Commented on 'Broken VPN', but I couldn't DM the assignee.",
+        ("nudge_dm",),
+    ),
+}
+
+
+async def stop_agent(h, stop: str) -> None:
+    now = datetime.now(UTC)
+    if stop == "writes off":
+        await h.switches.switch_off(TENANT, "writes", "", "U_ADMIN", now)
+    elif stop == "agent off":
+        await h.switches.switch_off(TENANT, "agent", "it-helper", "U_ADMIN", now)
+    elif stop == "connector off":
+        await h.switches.switch_off(TENANT, "connector", "notion", "U_ADMIN", now)
+    elif stop == "not published":
+
+        async def none_published(tenant_id, agent_id):
+            return None
+
+        h.agent_store.published = none_published
+    else:
+        other = {"id": OTHER_DB_ID, "name": "Other"}
+        await republish(
+            h.agent_store,
+            "it-helper",
+            lambda d: d["grants"]["notion"]["databases"][0].update(other),
+        )
+
+
+async def run_stopped_write(h, write: Write, stop: str, sent: bool) -> str:
+    """Run the approved write as a task whose first attempt fails, with ``stop`` in force
+    from then on: after the target took the write (``sent``), or before anything was sent.
+    Returns the ID of the Notion page the comments go to."""
+    h.acts.visibility_interval = 0
+    await grant_append_sheet(h)
+    await grant_create_template(h)
+    await grant_section_doc(h)
+    await republish(
+        h.agent_store,
+        "it-helper",
+        lambda d: d.update(
+            actions=[
+                "create_item",
+                "add_comment",
+                "append_row",
+                "create_doc_from_template",
+                "replace_section",
+            ]
+        ),
+    )
+    page_id = h.notion.add_page(DB_ID, {"Name": title_prop("Broken VPN")})["id"]
+    task_id = ids.task_id(TENANT, str(uuid.uuid4()))
+    spec = write.spec(page_id)
+    payload = {**spec.payload, "item": page_id}
+    await h.acts.content.put_draft(TENANT, task_id, 1, payload)
+    store, method = h.acts.writes, "complete" if sent else "claim"
+    real, stopped = getattr(store, method), []
+
+    async def fail_once(tenant_id, idem_key, *args):
+        if idem_key.endswith(write.key) and not stopped:
+            stopped.append(True)
+            await stop_agent(h, stop)
+            raise TimeoutError("the attempt was lost")
+        return await real(tenant_id, idem_key, *args)
+
+    setattr(store, method, fail_once)
+    handle = await h.client.start_workflow(
+        TaskWorkflow.run,
+        dataclasses.replace(spec, payload={}, draft_ref=task_id, revision=1, database_id=DB_ID),
+        id=task_id,
+        task_queue=TASK_QUEUE,
+    )
+    await wait_state(handle, "awaiting_approval")
+    await approve(handle)
+    await h.wf_env.sleep(timedelta(minutes=2))  # past the retries and the looks
+
+    async def over():
+        return await handle.query(TaskWorkflow.state) in ("done", "failed", "cancelled", "watching")
+
+    await eventually(over, timeout=20)
+    return page_id
+
+
+def last_line(h) -> str:
+    return [p["text"] for p in h.slack.posts() if p["thread_ts"]][-1]
+
+
+def write_errors(h) -> tuple[str, ...]:
+    return tuple(e.tool for e in h.audit.events if (e.kind, e.outcome) == ("write", "error"))
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["sent", "never sent"])
+@pytest.mark.parametrize("name", APPROVED_WRITES)
+async def test_writes_turned_off_after_a_lost_attempt_tell_what_the_target_holds(
+    dharness, name, sent
+):
+    """Fails if a write an earlier attempt sent is reported or audited as refused, or made
+    again, once writes are off, or one that was never sent is not refused in today's words."""
+    h, write = dharness, APPROVED_WRITES[name]
+
+    page_id = await run_stopped_write(h, write, "writes off", sent)
+
+    assert last_line(h).startswith(write.done if sent else write.unsent)
+    assert write.held(h, page_id) == int(sent)
+    assert write_errors(h) == (() if sent else write.errors)
+
+
+@pytest.mark.parametrize(
+    ("stop", "sent", "line"),
+    [
+        ("agent off", True, None),
+        ("connector off", True, None),
+        ("not published", True, None),
+        ("grant lost", True, None),
+        ("not published", False, "I couldn't file 'New monitor': unknown agent 'it-helper'"),
+        ("grant lost", False, "I couldn't file 'New monitor': "),
+    ],
+)
+async def test_an_agent_stopped_after_its_write_was_sent_is_not_confirmed(
+    dharness, stop, sent, line
+):
+    """Fails if a sent write whose agent then lost what it needs to look is reported as not
+    made or audited as refused, or one that was never sent is not refused."""
+    h = dharness
+
+    page_id = await run_stopped_write(h, APPROVED_WRITES["item"], stop, sent)
+
+    unsure = "I couldn't confirm whether it was filed; please check "
+    assert last_line(h).startswith(line or unsure)
+    assert APPROVED_WRITES["item"].held(h, page_id) == int(sent)
+    assert write_errors(h) == (("create_item",) if (stop, sent) == ("grant lost", False) else ())
+
+
+async def nudge_line(h, spec: TaskSpec, task_id: str) -> str:
+    """The thread line the task posts after the nudge's DM activity gave up."""
+    await ActivityEnvironment().run(
+        h.acts.post_task_notice, spec, task_id, "nudge_no_dm", f"{task_id}:nudge-no-dm"
+    )
+    return last_line(h)
+
+
+@pytest.mark.parametrize(
+    ("answers", "line"),
+    [
+        ((slack_error("restricted_action"),), "I couldn't DM the assignee."),
+        (
+            (TimeoutError(), slack_error("restricted_action")),
+            "I couldn't confirm whether the DM was sent.",
+        ),
+        ((slack_error("internal_error"),), "I couldn't confirm whether the DM was sent."),
+        (
+            (slack_error("unavailable", status_code=503),),
+            "I couldn't confirm whether the DM was sent.",
+        ),
+    ],
+    ids=["refused", "lost, then refused", "Slack unsure", "server error"],
+)
+async def test_the_nudge_line_says_a_dm_is_unsent_only_when_slack_refused_it(
+    harness, answers, line
+):
+    """Fails if a DM Slack turned down reads as possibly sent, or one whose answer was lost or
+    unsure reads as not sent."""
+    h = harness
+    spec = nudge_spec(h.notion.add_page(DB_ID, {"Name": title_prop("Broken VPN")})["id"])
+    task_id = ids.task_id(TENANT, "nudge-dm-answers")
+    await h.acts.content.put_draft(TENANT, task_id, 1, spec.payload)
+    for answer in answers:
+        h.slack.fail_next_post(answer, channel=f"D-{BOB}")
+        with pytest.raises(type(answer)):
+            await run(h.acts.nudge_dm, spec, task_id)
+
+    assert await nudge_line(h, spec, task_id) == f"Commented on 'Broken VPN', but {line}"
+
+
+@pytest.mark.parametrize("row_lost", [True, False], ids=["audit row lost", "audit row written"])
+async def test_a_dm_the_store_holds_as_sent_is_reported_sent_and_audited_once(harness, row_lost):
+    """Fails if a DM stored as sent, whose activity still failed, is reported as not sent or
+    unsure, or does not end with exactly one ok row."""
+    h = harness
+    spec = nudge_spec(h.notion.add_page(DB_ID, {"Name": title_prop("Broken VPN")})["id"])
+    task_id = ids.task_id(TENANT, "nudge-dm-done")
+    await h.acts.content.put_draft(TENANT, task_id, 1, spec.payload)
+    real, failed = h.audit.record, []
+
+    async def record(event):
+        if row_lost and event.kind == "write" and not failed:
+            failed.append(True)
+            raise ConnectionError("audit store down")
+        await real(event)
+
+    h.audit.record = record
+    try:
+        await run(h.acts.nudge_dm, spec, task_id)
+    except ConnectionError:
+        pass
+
+    assert await nudge_line(h, spec, task_id) == "Commented on 'Broken VPN' as a nudge."
+    assert len(dm_posts(h)) == 1
+    writes = [(e.tool, e.outcome) for e in h.audit.events if e.kind == "write"]
+    assert writes == [("nudge_dm", "ok")]

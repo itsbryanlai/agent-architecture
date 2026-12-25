@@ -207,14 +207,15 @@ async def test_two_open_installs_at_once_take_one_place_of_the_day(db: TestDatab
         ("app", ["cap", "50"], (20, 700, True), None),
         ("owner", ["chunks", "9"], (20, 9, True), ("budget_set", "platform_max_chunks", "9")),
         ("owner", ["disable"], (20, 700, False), ("tenant_settings", "disable", "T-{tenant}")),
+        ("app", ["disable"], (20, 700, True), None),
     ],
-    ids=["cap", "cap as the app role", "chunks", "disable"],
+    ids=["cap", "cap as the app role", "chunks", "disable", "disable as the app role"],
 )
 async def test_the_command_changes_one_workspace_as_the_owner_and_audits_it(
     db: TestDatabase, pool, tenant: str, other_tenant: str, role, command, row, event
 ):
     """Fails if the owner's command does not make its change, changes another limit or another
-    workspace, records no audit event, or the app role can change a limit with it."""
+    workspace, records no audit event, or the app role can change anything with it."""
     async with AsyncConnectionPool(
         db.owner_url if role == "owner" else db.app_url, open=False
     ) as used:

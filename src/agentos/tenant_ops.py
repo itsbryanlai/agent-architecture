@@ -2,8 +2,9 @@
 
 A workspace that came in through open installs has two limits its own admins cannot change: the
 dollars it may spend in a month (``tenants.platform_cap_usd``) and the pieces of content it may
-have stored (``tenants.platform_max_chunks``). No console page or API route changes them: the
-database refuses the app role. A disabled workspace is served by no process; its data stays.
+have stored (``tenants.platform_max_chunks``; a page or file takes one piece, and each of its
+chunks one more). No console page or API route changes them: the database refuses the app role,
+and this command refuses it for ``disable`` and ``enable`` too. A disabled workspace is served by no process; its data stays.
 Run this as the database owner::
 
     export AGENTOS_OWNER_DATABASE_URL=postgresql://<owner>:<password>@localhost:55432/agentos
@@ -82,6 +83,9 @@ async def execute(
             changed, kind, tool, target = _wanted(args, row)
             if changed != row:
                 if changed.enabled != row.enabled:
+                    # The app role may write this column (an uninstall does), so ask here.
+                    if not await tenants.is_owner(args.tenant, conn=conn):
+                        raise InsufficientPrivilege
                     await tenants.set_enabled(args.tenant, changed.enabled, conn=conn)
                 else:
                     await tenants.set_platform_limits(
@@ -146,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     cap = commands.add_parser("cap", help="set what it may spend in a month")
     cap.add_argument("amount", help="US dollars a month, at most two decimals")
     chunks = commands.add_parser("chunks", help="set how much content it may have stored")
-    chunks.add_argument("number", type=_pieces, help="pieces of content (chunks)")
+    chunks.add_argument("number", type=_pieces, help="pieces of content (pages plus their chunks)")
     disable = commands.add_parser("disable", help="stop serving it; its data stays")
     enable = commands.add_parser("enable", help="serve it again")
     for change in (cap, chunks, disable, enable):

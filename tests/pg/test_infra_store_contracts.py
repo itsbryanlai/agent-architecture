@@ -11,6 +11,7 @@ import pytest
 
 from agentos import ids
 from agentos.content_store import InMemoryContentStore, PostgresContentStore, StoredStep
+from agentos.knowledge.notion_text import CHUNK_CHARS
 from agentos.knowledge.store import (
     InMemoryKnowledgeStore,
     PageSync,
@@ -242,7 +243,7 @@ async def test_reindexing_a_page_replaces_its_chunks_and_details(
 
 @pytest.mark.parametrize(
     ("limit", "stored"),
-    [(3, 1), (None, 0)],
+    [(5, 1), (None, 0)],
     ids=["room for one more", "a spending cap and no content limit"],
 )
 async def test_content_past_a_workspaces_limit_is_refused_whole(
@@ -278,6 +279,34 @@ async def test_content_past_a_workspaces_limit_is_refused_whole(
     await store("held", 2)
     await store("held", 1)
     assert (await knowledge.page_hashes(tenant, "s"))["held"] == "h1"
+
+
+async def test_a_page_with_no_chunks_counts_toward_a_workspaces_limit(
+    knowledge, store_pool, tenant: str
+):
+    """Fails if pages with no text are stored past the content limit, one already stored can
+    no longer be replaced, or a title of any length is kept."""
+    if store_pool is None:
+        knowledge.limits[tenant] = 1
+    else:
+        async with tenant_transaction(store_pool, tenant) as conn:
+            await conn.execute(
+                "INSERT INTO tenants (tenant_id, slack_team_id, platform_max_chunks)"
+                " VALUES (%s, %s, 1)",
+                (tenant, f"T-{tenant}"),
+            )
+
+    async def store(page: str):
+        await knowledge.replace_page(tenant, "s", page, "T" * 100_000, "u", "h", [])
+
+    await store("first")
+    with pytest.raises(StorageFull):
+        await store("second")
+    await store("first")
+
+    assert await knowledge.page_hashes(tenant, "s") == {"first": "h"}
+    title, _ = (await knowledge.page_meta(tenant, ["s"], ["first"]))["first"]
+    assert title == "T" * CHUNK_CHARS
 
 
 async def test_deleting_pages_and_scopes_leaves_the_other_tenants_alone(

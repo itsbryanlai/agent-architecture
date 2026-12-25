@@ -67,7 +67,7 @@ class KnowledgeReadStore(Protocol):
         ...
 
     async def clear_full(self, tenant_id: str, scope: str, run_started: datetime) -> None:
-        """A run that saw the whole scope ended: forget a mark from before it started."""
+        """A run ended: forget a mark from before it started."""
         ...
 
     async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:

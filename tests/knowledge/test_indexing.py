@@ -291,7 +291,7 @@ async def test_a_run_at_the_content_limit_leaves_pages_out_and_a_later_one_reads
     """Fails if a run stores past the workspace's limit, pays to embed what it leaves out or
     does not mark the scope, or the mark stays once a run found room."""
     h = kharness
-    h.knowledge.limits[TENANT] = 1
+    h.knowledge.limits[TENANT] = 2
     first = await run_index(h)
     stored = sum(len(c) for c in h.knowledge.chunks.values())
     marked = (await h.reads.all(TENANT))[SCOPE_A].full_at

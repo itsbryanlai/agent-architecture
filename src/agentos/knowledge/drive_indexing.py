@@ -433,6 +433,9 @@ class DriveIndexActivities:
             else:
                 await self._record_check(tenant_id, CONNECTED, None)
             if not walk_complete:
+                # A limit mark this run set is newer than its start, so it stays.
+                if before is not None:
+                    await self.reads.clear_full(tenant_id, scope, before)
                 log.warning(
                     "drive walk incomplete tenant_id=%s scope=%s pruned=0", tenant_id, scope
                 )

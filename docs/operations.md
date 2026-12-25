@@ -380,7 +380,7 @@ limits are set (there is no default), and refuses any value but `1`, `0` or unse
 export AGENTOS_OPEN_INSTALLS=1
 export AGENTOS_OPEN_INSTALL_CAP_USD=<dollars>      # what each new workspace may spend in a month
 export AGENTOS_OPEN_INSTALLS_PER_DAY=<number>      # new workspaces a day (UTC), all together
-export AGENTOS_OPEN_INSTALL_MAX_CHUNKS=<number>    # pieces of content each may have stored
+export AGENTOS_OPEN_INSTALL_MAX_CHUNKS=<number>    # pieces of content each may have stored (see below)
 ```
 
 On the host they are project shared variables of the same names, and a change needs a redeploy
@@ -395,11 +395,13 @@ of the console.
   budget the workspace's own admin sets or removes; the lower of the two stops first, and
   a call with no known price stops it too.
 - **The content limit** is stored beside it (`tenants.platform_max_chunks`). It bounds indexing
-  even where the embedding model costs nothing. A page or file that would take the workspace
-  past it is left out whole, before it is embedded, and the version page, the agent page and
-  Settings say so. What is stored keeps answering, and can still be deleted or replaced by
-  something no longer. Every nightly run tries again what was left out. A workspace with a
-  spending limit and no content limit can store no more than it has.
+  even where the embedding model costs nothing. Each stored page or file is one piece, and each
+  chunk (passage) of its text one more, so one with no text counts too. A page or file that
+  would take the workspace past it is left out whole, before it is embedded, and the version
+  page, the agent page and Settings say so. What is stored keeps answering, and can still be
+  deleted or replaced by something that takes no more pieces. Every nightly run tries again
+  what was left out. A workspace with a spending limit and no content limit can store no more
+  than it has.
 - The app's database role can change neither limit. The worker and the gateway need no
   setting. Allowlisted and existing workspaces have no limits.
 - **The day's number** counts new workspaces that got a spending limit, not allowlisted ones.

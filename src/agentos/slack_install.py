@@ -90,7 +90,7 @@ class OpenInstalls:
 
     cap_usd: Decimal  # what each new workspace may spend in a month
     per_day: int  # how many new workspaces a UTC day, all together
-    max_chunks: int  # how many pieces of content each new workspace may have stored
+    max_chunks: int  # pieces (pages plus chunks) each new workspace may have stored
 
 
 @dataclass(frozen=True)

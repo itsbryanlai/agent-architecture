@@ -283,6 +283,17 @@ class PostgresTenantStore:
                 (cap, max_chunks, tenant_id),
             )
 
+    async def is_owner(self, tenant_id: str, conn: Any = None) -> bool:
+        """Whether this store's role is the tenants table's owner (the operator's), by the
+        test the limits' guard makes."""
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
+                "SELECT pg_has_role(current_user, relowner, 'MEMBER') FROM pg_class"
+                " WHERE oid = 'tenants'::regclass"
+            )
+            (owner,) = await cur.fetchone()
+            return owner
+
     async def set_enabled(self, tenant_id: str, enabled: bool, conn: Any = None) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await db.execute(

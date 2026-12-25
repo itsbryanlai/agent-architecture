@@ -69,7 +69,7 @@ async def test_a_file_past_the_content_limit_is_left_out_and_marked(dharness):
     """Fails if a Drive run stores past the workspace's limit, pays to embed what it leaves
     out, or does not mark the scope."""
     h = dharness
-    h.knowledge.limits[TENANT] = 1
+    h.knowledge.limits[TENANT] = 2
 
     summary = await run_drive_index(h)
 
@@ -77,6 +77,23 @@ async def test_a_file_past_the_content_limit_is_left_out_and_marked(dharness):
     assert (summary.failed, summary.deferred > 0) == (0, True)
     assert stored == h.embedder.texts_embedded <= 1
     assert (await h.reads.all(TENANT))[DRIVE_SCOPE].full_at is not None
+
+
+async def test_an_incomplete_walk_that_left_nothing_out_clears_the_limit_mark(dharness):
+    """Fails if the scope still says content was not read after a run that had room for all it
+    saw, because a folder could not be listed."""
+    h = dharness
+    h.knowledge.limits[TENANT] = 2
+    await run_drive_index(h)
+    h.google.fail_children_for(DRIVE_SUBFOLDER, GoogleError("unavailable", status=503))
+    await run_drive_index(h, suffix=":2")
+    assert (await h.reads.all(TENANT))[DRIVE_SCOPE].full_at is not None
+
+    h.knowledge.limits[TENANT] = 1000
+    again = await run_drive_index(h, suffix=":3")
+
+    assert (again.failed, again.deferred) == (1, 0)
+    assert (await h.reads.all(TENANT))[DRIVE_SCOPE].full_at is None
 
 
 @pytest.mark.parametrize("case", ["removed", "unshared", "trashed"])

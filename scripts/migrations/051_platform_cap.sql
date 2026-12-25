@@ -1,5 +1,6 @@
 -- The platform's own limits on a workspace (open installs): US dollars a month, and how many
--- pieces of content it may have stored. NULL, what every existing tenant keeps, is no such
+-- pieces of content it may have stored (platform_max_chunks: each stored page or file is one
+-- piece, and each of its chunks one more). NULL, what every existing tenant keeps, is no such
 -- limit; a dollar limit with no content limit lets the workspace store no more than it has.
 -- The app role may give a new tenant both, since the install writes the row; a trigger
 -- refuses any later change by it, so nothing a customer can reach raises, lowers or removes

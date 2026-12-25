@@ -11,10 +11,13 @@ Rules kept here:
   conditions in the SQL are a second line of defense.
 * Page text lives only in this store, never in Temporal workflow history.
 * A workspace the platform limits (``tenants.platform_max_chunks``) stores no page that would
-  take it past that many chunks. A page is stored whole or not at all, under a lock per
-  tenant, so pages stored at the same moment do not pass the limit together. A page may
-  always be replaced by one with no more chunks, and deleted, at the limit or over it. A
-  workspace with a spending cap and no such number stores no more than it has.
+  take it past that many pieces. A stored page takes one piece, and each of its chunks one
+  more, so a page with no chunks counts too. A page is stored whole or not at all, under a
+  lock per tenant, so pages stored at the same moment do not pass the limit together. A page
+  may always be replaced by one that takes no more pieces, and deleted, at the limit or over
+  it. A workspace with a spending cap and no such number stores no more than it has.
+* A stored title is cut to the length the chunk prefix keeps, and an over-long URL is not
+  stored.
 """
 
 from __future__ import annotations
@@ -27,7 +30,16 @@ from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
+from agentos.knowledge.notion_text import CHUNK_CHARS
 from agentos.stores import tenant_transaction
+
+URL_MAX = 2048
+
+
+def _bounded(title: str, url: str) -> tuple[str, str]:
+    """The title and URL as they are stored. A cut URL would be a broken link, so a longer
+    one is stored as no URL."""
+    return title[:CHUNK_CHARS], url if len(url) <= URL_MAX else ""
 
 
 @dataclass
@@ -213,11 +225,9 @@ async def _check_room(
     """``check_room`` on an open transaction. ``lock`` holds off the tenant's other stores
     until it ends.
 
-    A tenant with no limit costs one read of its row. The count reads the front of the chunks'
-    primary key, which starts with the tenant, and stops at the limit.
+    A tenant with no limit costs one read of its row. The count reads the front of the pages'
+    and the chunks' primary keys, which start with the tenant, and stops at the limit.
     """
-    if not chunks:
-        return
     cur = await conn.execute(
         "SELECT platform_max_chunks FROM tenants WHERE tenant_id = %s"
         " AND (platform_max_chunks IS NOT NULL OR platform_cap_usd IS NOT NULL)",
@@ -230,21 +240,27 @@ async def _check_room(
         await conn.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{tenant_id}:knowledge",)
         )
+    page = (tenant_id, scope, page_id)
     cur = await conn.execute(
-        "SELECT count(*) FROM knowledge_chunks"
-        " WHERE tenant_id = %s AND scope = %s AND page_id = %s",
-        (tenant_id, scope, page_id),
+        "SELECT (SELECT count(*) FROM knowledge_pages"
+        "  WHERE tenant_id = %s AND scope = %s AND page_id = %s)"
+        " + (SELECT count(*) FROM knowledge_chunks"
+        "  WHERE tenant_id = %s AND scope = %s AND page_id = %s)",
+        (*page, *page),
     )
     (held,) = await cur.fetchone()
-    if chunks <= held:
+    takes = 1 + chunks
+    if takes <= held:
         return
     limit = row[0]
-    most = -1 if limit is None else limit + held - chunks  # stored now, for the page to fit
+    most = -1 if limit is None else limit + held - takes  # stored now, for the page to fit
     if most >= 0:
         cur = await conn.execute(
-            "SELECT count(*) FROM"
-            " (SELECT 1 FROM knowledge_chunks WHERE tenant_id = %s LIMIT %s) stored",
-            (tenant_id, most + 1),
+            "SELECT count(*) FROM (SELECT 1 FROM"
+            " (SELECT 1 FROM knowledge_pages WHERE tenant_id = %s"
+            "  UNION ALL SELECT 1 FROM knowledge_chunks WHERE tenant_id = %s) pieces"
+            " LIMIT %s) stored",
+            (tenant_id, tenant_id, most + 1),
         )
         (stored,) = await cur.fetchone()
         if stored <= most:
@@ -294,6 +310,7 @@ class PostgresKnowledgeStore:
         sync: PageSync | None = None,
     ) -> None:
         sync = sync or PageSync()
+        title, url = _bounded(title, url)
         async with tenant_transaction(self._pool, tenant_id) as conn:
             await _check_room(conn, tenant_id, scope, page_id, len(chunks), lock=True)
             await conn.execute(
@@ -503,12 +520,14 @@ class InMemoryKnowledgeStore:
         self.limits: dict[str, int | None] = {}
 
     async def check_room(self, tenant_id: str, scope: str, page_id: str, chunks: int) -> None:
-        held = len(self.chunks.get((tenant_id, scope, page_id), ()))
-        if tenant_id not in self.limits or chunks <= held:
+        key = (tenant_id, scope, page_id)
+        held = 1 + len(self.chunks[key]) if key in self.pages else 0
+        takes = 1 + chunks
+        if tenant_id not in self.limits or takes <= held:
             return
         limit = self.limits[tenant_id]
-        stored = sum(len(c) for (tenant, _, _), c in self.chunks.items() if tenant == tenant_id)
-        if limit is None or stored - held + chunks > limit:
+        stored = sum(1 + len(c) for (tenant, _, _), c in self.chunks.items() if tenant == tenant_id)
+        if limit is None or stored - held + takes > limit:
             raise StorageFull(f"tenant '{tenant_id}' has reached its content limit")
 
     async def page_hashes(self, tenant_id: str, scope: str) -> dict[str, str]:
@@ -539,7 +558,7 @@ class InMemoryKnowledgeStore:
     ) -> None:
         await self.check_room(tenant_id, scope, page_id, len(chunks))
         key = (tenant_id, scope, page_id)
-        self.pages[key] = (title, url, content_hash)
+        self.pages[key] = (*_bounded(title, url), content_hash)
         self.chunks[key] = [(text, list(vec)) for text, vec in chunks]
         self.states[key] = (self._clock(), _copy_sync(sync or PageSync()))
 

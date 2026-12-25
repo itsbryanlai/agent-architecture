@@ -36,6 +36,7 @@ from agentos.audit import AuditStore, PostgresAuditStore
 from agentos.budgets import InvalidBudget, parse_amount
 from agentos.config import load_settings
 from agentos.models import AuditEvent
+from agentos.own_assistant_store import AssistantStore, PostgresAssistantStore
 from agentos.switches import add_request_id_argument, command_request_id, operator_identity
 from agentos.tenant_store import PostgresTenantStore, TenantRow
 from agentos.unit_of_work import PostgresUnitOfWork, UnitOfWork
@@ -71,7 +72,11 @@ def _state(tenant_id: str, row: TenantRow) -> str:
 
 
 async def execute(
-    args: argparse.Namespace, tenants: PostgresTenantStore, audit: AuditStore, uow: UnitOfWork
+    args: argparse.Namespace,
+    tenants: PostgresTenantStore,
+    audit: AuditStore,
+    uow: UnitOfWork,
+    assistants: AssistantStore,
 ) -> int:
     """Run one parsed command against the given stores."""
     try:
@@ -87,6 +92,9 @@ async def execute(
                     if not await tenants.is_owner(args.tenant, conn=conn):
                         raise InsufficientPrivilege
                     await tenants.set_enabled(args.tenant, changed.enabled, conn=conn)
+                    if not changed.enabled:
+                        # People's own AI assistants ask to be let in again afterwards.
+                        await assistants.delete_tenant(args.tenant, conn=conn)
                 else:
                     await tenants.set_platform_limits(
                         args.tenant, changed.platform_cap, changed.max_chunks, conn=conn
@@ -127,7 +135,11 @@ async def run(args: argparse.Namespace) -> int:
     await pool.open()
     try:
         return await execute(
-            args, PostgresTenantStore(pool), PostgresAuditStore(pool), PostgresUnitOfWork(pool)
+            args,
+            PostgresTenantStore(pool),
+            PostgresAuditStore(pool),
+            PostgresUnitOfWork(pool),
+            PostgresAssistantStore(pool),
         )
     finally:
         await pool.close()

@@ -105,6 +105,26 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
                 "VALUES (%s, 'person', %s, 'N', 'n', %s)",
                 (tenant, person, ago(at)),
             )
+        for person, at in [("U_IDLE", 31), ("U_WRITES", 29)]:
+            # Both began long ago; only the last message counts.
+            c.execute(
+                "INSERT INTO setup_conversations (tenant_id, agent_id, member_id, thread, state, "
+                "turn_no, created_at, turn_at, last_at) "
+                "VALUES (%s, 'aa', %s, 'talk', 'waiting', 1, %s, %s, %s)",
+                (tenant, person, ago(400), ago(at), ago(at)),
+            )
+            c.execute(
+                "INSERT INTO setup_messages (tenant_id, agent_id, member_id, thread, seq, turn_no, "
+                "role, step_key, body_encrypted, key_version, at) "
+                "VALUES (%s, 'aa', %s, 'talk', 1, 1, 'person', 'r', 'x', 1, %s)",
+                (tenant, person, ago(400)),
+            )
+        for key, at in [("last-month", 33), ("this-month", 30)]:
+            c.execute(
+                "INSERT INTO setup_spend (tenant_id, usage_key, member_id, at) "
+                "VALUES (%s, %s, 'u', %s)",
+                (tenant, key, ago(at)),
+            )
         for asker, day in [
             ("long-ago", "2026-11-01"),
             ("yesterday", "2026-11-15"),
@@ -126,6 +146,13 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
                 "INSERT INTO sessions (tenant_id, session_hash, user_id, csrf_secret, expires_at) "
                 "VALUES (%s, %s, 'u', 'c', %s)",
                 (tenant, session, ago(expired_days_ago)),
+            )
+        for connection, expired_days_ago in [("ran-out", 1), ("in-use", -2)]:
+            c.execute(
+                "INSERT INTO assistant_connections "
+                "(tenant_id, connection_id, user_id, client_name, created_at, expires_at) "
+                "VALUES (%s, %s, 'u', 'n', %s, %s)",
+                (tenant, connection, ago(40), ago(expired_days_ago)),
             )
         c.execute(
             "INSERT INTO external_writes (tenant_id, idem_key, state, result_ref, lease_until, "
@@ -160,6 +187,10 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "owner_pings": "SELECT asker_user_id FROM owner_pings",
         "answer_feedback": "SELECT voter FROM answer_feedback",
         "slack_directory": "SELECT slack_id FROM slack_directory",
+        "setup_conversations": "SELECT member_id FROM setup_conversations",
+        "setup_messages": "SELECT member_id FROM setup_messages",
+        "setup_spend": "SELECT usage_key FROM setup_spend",
+        "assistant_connections": "SELECT connection_id FROM assistant_connections",
         "idempotency": "SELECT idem_key FROM idempotency_records",
         "sessions": "SELECT session_hash FROM sessions",
         "external_writes": "SELECT idem_key FROM external_writes",
@@ -193,6 +224,9 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["threads"] == {"active"} and after["owner_pings"] == {"yesterday", "today"}
     assert after["answer_feedback"] == {"young"}  # the old vote and its reason go with the row
     assert after["slack_directory"] == {"U_HERE"}  # the other was not listed for 31 days
+    assert after["setup_conversations"] == after["setup_messages"] == {"U_WRITES"}
+    assert after["setup_spend"] == {"this-month"}  # the month's limit still reads it
+    assert after["assistant_connections"] == {"in-use"}
     assert after["idempotency"] == {"middle", "young"}  # younger than the longest task life
     assert after["sessions"] == {"just-expired", "valid"}
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
@@ -206,6 +240,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     )
     assert (total.threads, total.owner_pings) == (1, 1)
     assert total.answer_feedback == total.slack_directory == 1
+    assert (total.setup_conversations, total.setup_messages, total.setup_spend) == (1, 1, 1)
     assert remaining(db, other_tenant) == before_other
 
 
@@ -342,7 +377,8 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
     assert capsys.readouterr().out.strip() == (
         f"tenant_id={tenant} messages=2 tool_outputs=1 idempotency=1 sessions=1 tool_inputs=1 "
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
-        "slack_directory=1"
+        "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
+        "assistant_connections=1"
     )
 
 

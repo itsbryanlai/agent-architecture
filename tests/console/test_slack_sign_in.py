@@ -9,7 +9,7 @@ import hmac
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 import pytest
@@ -28,7 +28,9 @@ from agentos.slack_signin import (
     SignInConfig,
     SlackSignInError,
     identity_from_token_response,
+    read_return_cookie,
     read_session_cookie,
+    return_cookie_value,
     sign_in_from_settings,
 )
 from agentos.tenant_store import StaticTenants
@@ -350,6 +352,26 @@ async def test_the_index_goes_to_the_users_tenant_or_to_sign_in(h):
     c = await h.signed_in(OWNER)
     async with using(c):
         assert (await c.get("/")).headers["location"] == f"/ui/{TENANT}/agents"
+
+
+@pytest.mark.parametrize(
+    ("page", "kept"),
+    [
+        (f"/ui/{TENANT}/agents/it-helper/talk", True),
+        (f"/ui/{TENANT}/agents/%2e%2e/talk", False),
+        (f"/ui/{TENANT}/%2E./{GLOBEX}/agents", False),
+        (f"/ui/{TENANT}/agents%2F..", False),
+        (f"/ui/{TENANT}/agents%5cit-helper", False),
+    ],
+)
+def test_a_sign_in_comes_back_only_to_an_address_read_one_way(page, kept):
+    """Fails if a sign-in returns to an address a browser or proxy can turn into another one."""
+    cookie = return_cookie_value("state", page)
+
+    assert (cookie is not None) is kept
+    assert read_return_cookie(f"state.{quote(page, safe='')}", "state", TENANT) == (
+        page if kept else None
+    )
 
 
 # --- the Slack client ---------------------------------------------------------------

@@ -63,7 +63,17 @@ from agentos.notion_picker import (
     Picker,
     picker_from_settings,
 )
+from agentos.own_assistant import OwnAssistants
+from agentos.own_assistant_auth import (
+    AUTHORIZE_PATH,
+    ENDPOINT_PATH,
+    TOKEN_PATH,
+    OwnAssistantConfig,
+    own_assistant_from_settings,
+)
 from agentos.sessions import SessionStore
+from agentos.setup_chat import SetupChat
+from agentos.slack_client import RealSlackPoster
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_PATH,
@@ -74,6 +84,7 @@ from agentos.slack_install import (
     open_installs_from_settings,
 )
 from agentos.slack_signin import (
+    ASSISTANT_CONTINUE_PATH,
     CALLBACK_PATH,
     Console,
     HttpSlackOidc,
@@ -265,6 +276,8 @@ class ControlDeps:
     picker: Picker | None = None
     install: Installer | None = None
     google_signin: GoogleSignIn | None = None
+    setup: SetupChat | None = None
+    assistants: OwnAssistants | None = None
 
 
 def create_app(
@@ -278,14 +291,20 @@ def create_app(
     picker: Picker | None = None,
     install: Installer | None = None,
     google_signin: GoogleSignIn | None = None,
+    setup: SetupChat | None = None,
+    own_assistant: OwnAssistantConfig | None = None,
 ) -> FastAPI:
     """Build the API. Tests pass fakes; the real process fills ``deps`` on startup.
 
     With a ``console`` the app also serves the web pages, and ``identity`` should be
     ``SlackSession()``. The Host and Origin allowlists then include the console URL.
+    ``own_assistant`` adds the way in for people's own AI assistants; without it no such
+    route exists.
     """
     hide_query_strings()
-    deps = ControlDeps(plane, as_source(tenants), sessions, console, picker, install, google_signin)
+    deps = ControlDeps(
+        plane, as_source(tenants), sessions, console, picker, install, google_signin, setup
+    )
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.deps = deps
     allowed_hosts = {f"{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
@@ -293,6 +312,10 @@ def create_app(
     if console is not None:
         allowed_hosts.add(console.sign_in.host)
         allowed_origins.add(console.sign_in.origin)
+    # Pages a browser may open from another site's link or redirect. Each only reads.
+    opened_from_outside = {"/", "/login", INSTALL_PATH}
+    if own_assistant is not None:
+        opened_from_outside |= {AUTHORIZE_PATH, ASSISTANT_CONTINUE_PATH}
 
     def form_origin_ok(headers: Mapping[str, str]) -> bool:
         """A form post comes from one of our pages: its Origin, or else its Referer."""
@@ -311,7 +334,7 @@ def create_app(
             and request.method in ("GET", "HEAD")
             and headers.get("sec-fetch-mode") == "navigate"
             and headers.get("sec-fetch-dest") == "document"
-            and (path in ("/", "/login", INSTALL_PATH) or path.startswith("/ui/"))
+            and (path in opened_from_outside or path.startswith("/ui/"))
         )
 
     @app.middleware("http")
@@ -324,7 +347,9 @@ def create_app(
         not JSON (a form or no-cors post is a simple request; JSON forces a preflight,
         which fails because no CORS is offered). Refusals say nothing about the request.
         A console form post is the one other write: it must come from our own origin
-        (the route then checks its CSRF token against the session).
+        (the route then checks its CSRF token against the session). An assistant's token
+        request is a form too, sent by a program that names no origin: it reads no cookie, so
+        a browser has nothing to lend it, and one that names a foreign origin is refused.
 
         A cross-site request is one exception besides the Slack callback: a top-level
         page navigation to a console page (the redirect after Slack sign-in, a link from
@@ -358,15 +383,25 @@ def create_app(
             return _error(403, "cross-site requests are not allowed")
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
             media_type = headers.get("content-type", "").split(";")[0].strip().lower()
+            is_form_type = media_type == "application/x-www-form-urlencoded"
+            is_token_request = (
+                own_assistant is not None and is_form_type and request.url.path == TOKEN_PATH
+            )
+            # An assistant ending a session has no body. There is none: the route answers 405.
+            ends_session = (
+                own_assistant is not None
+                and request.method == "DELETE"
+                and request.url.path == ENDPOINT_PATH
+            )
             is_form = (
                 console is not None
-                and media_type == "application/x-www-form-urlencoded"
+                and is_form_type
                 and request.url.path.startswith(CONSOLE_FORM_PREFIXES)
             )
             if is_form:
                 if not form_origin_ok(headers):
                     return _error(403, "origin not allowed")
-            elif media_type != "application/json":
+            elif media_type != "application/json" and not is_token_request and not ends_session:
                 return _error(415, "writes must be sent as application/json")
         return await call_next(request)
 
@@ -742,7 +777,7 @@ def create_app(
         return out({"events": events, "next_before": next_before})
 
     if console is not None:
-        install_web_ui(app)
+        install_web_ui(app, own_assistant)
 
     return app
 
@@ -755,19 +790,9 @@ async def _real_lifespan(app: FastAPI):
     """Build the real dependencies when the server starts, not at import."""
     from psycopg_pool import AsyncConnectionPool
 
-    from agentos.agent_feedback import PostgresAgentFeedbackStore
-    from agentos.agent_health import PostgresAgentHealthStore
-    from agentos.agent_store import PostgresAgentStore
-    from agentos.approval_policy import PostgresApprovalPolicyStore
-    from agentos.audience import SlackAudienceInspector
-    from agentos.audience_pauses import PostgresPauseStore
     from agentos.audit import PostgresAuditStore
-    from agentos.budgets import PostgresBudgetStore
     from agentos.config import KEY_SOURCE_DB
-    from agentos.connector_health import ConnectorHealthChecker, PostgresConnectorHealthStore
     from agentos.connectors.google_iam import GoogleError, accounts_from_settings
-    from agentos.connectors.notion import RealNotionAPI
-    from agentos.creator_access import PostgresCreatorAccessStore
     from agentos.credentials import PostgresCredentialStore, TenantCredentials
     from agentos.crypto_keys import (
         TenantKeyError,
@@ -777,25 +802,12 @@ async def _real_lifespan(app: FastAPI):
         tenant_key_material,
     )
     from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
-    from agentos.grant_checker import NotionGrantChecker
-    from agentos.grant_picks import PostgresGrantPickStore
-    from agentos.knowledge.reads import PostgresKnowledgeReadStore
-    from agentos.knowledge.store import PostgresKnowledgeStore
-    from agentos.members import PostgresMemberStore
-    from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
-    from agentos.request_lists import RequestLists
+    from agentos.plane_factory import build_plane
     from agentos.schema_version import wait_for_current_schema
     from agentos.sessions import PostgresSessionStore
-    from agentos.slack_client import RealSlackPoster
-    from agentos.slack_directory import PostgresSlackDirectoryStore
-    from agentos.stores import PostgresExternalWriteStore, PostgresIdempotencyStore
-    from agentos.switches import PostgresSwitchStore
     from agentos.temporal_client import build_temporal_client
     from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
-    from agentos.tenants import require_tenant_secret
-    from agentos.test_sets import PostgresTestSetStore
     from agentos.unit_of_work import PostgresUnitOfWork
-    from agentos.usage import PostgresUsageStore
 
     logging.basicConfig(level=logging.INFO)
     settings = load_settings()
@@ -817,7 +829,6 @@ async def _real_lifespan(app: FastAPI):
         # refresh loads it (and every other new key) without a restart, as in the gateway.
         key_refresh = start_key_refresh(keys)
         credentials = TenantCredentials(PostgresCredentialStore(pool), keys)
-        webhook_tokens = WebhookTokens(PostgresWebhookTokenStore(pool), keys)
         # Drive (D-45): configured only with both deployment settings; a malformed key
         # stops start-up with a plain message, never at the first click.
         try:
@@ -832,118 +843,44 @@ async def _real_lifespan(app: FastAPI):
         drive = None if google is None else PostgresDriveConnectionStore(pool)
         if google is not None:
             google.use_user_tokens(user_refresh_tokens(drive, credentials))
-        apis: dict[str, tuple[str, RealNotionAPI]] = {}
-
-        async def notion_for(tenant_id: str) -> RealNotionAPI:
-            # Built on first use and rebuilt when the credential changes (Connect Notion,
-            # a reconnect), as the Slack client is; a tenant with no token fails its own
-            # publish with a message naming the variable, not the whole console.
-            config = directory.latest().get(tenant_id)
-            token = await credentials.notion_token(config) or require_tenant_secret(
-                config, "notion_token_env"
-            )
-            entry = apis.get(tenant_id)
-            if entry is None or entry[0] != token:
-                entry = (token, RealNotionAPI(token))
-                apis[tenant_id] = entry
-            return entry[1]
-
-        slack_clients: dict[str, tuple[str, RealSlackPoster]] = {}
-
-        async def slack_for(tenant_id: str) -> RealSlackPoster:
-            # Built on first use and rebuilt when the credential changes, so a tenant
-            # whose Slack token is unavailable fails its own publish with a message
-            # naming the cause, not the whole console.
-            config = directory.latest().get(tenant_id)
-            token = await credentials.slack_bot_token(config)
-            entry = slack_clients.get(tenant_id)
-            if entry is None or entry[0] != token:
-                entry = (token, RealSlackPoster(token, tenant_id=tenant_id))
-                slack_clients[tenant_id] = entry
-            return entry[1]
-
-        def team_for(tenant_id: str) -> str:
-            return directory.latest().get(tenant_id).slack_team_id
-
-        async def connector_admins_for(tenant_id: str):
-            return directory.latest().get(tenant_id).admins
-
-        # Connector health (D-55): the settings page reads it; a reconnect marks a broken
-        # connector healthy and tells the admins once, like the worker's checks.
-        connector_checker = ConnectorHealthChecker(
-            PostgresConnectorHealthStore(pool),
-            PostgresAuditStore(pool),
-            PostgresIdempotencyStore(pool),
-            PostgresMemberStore(pool),
-            slack_for=slack_for,
-            admins_for=connector_admins_for,
-            uow=PostgresUnitOfWork(pool),
-        )
-
-        # Test runs start on Temporal's own queue. The client connects on the first run,
-        # so the console starts and serves every other page with Temporal down; a run
-        # started then fails with a message, and its row is closed as failed.
+        # Workflows are started on the first use, so the console starts and serves every other
+        # page with Temporal down; what is started then fails with a message.
         test_client = None
 
-        async def start_test_run(tenant_id: str, run_id: str) -> None:
+        async def temporal_client():
             nonlocal test_client
-            from temporalio.exceptions import WorkflowAlreadyStartedError
-
-            from agentos.config import TEST_TASK_QUEUE
-            from agentos.test_sets import RUN_LIMIT
-            from agentos.workflows.test_run import TestRunWorkflow
-
             if test_client is None:
                 test_client = await build_temporal_client(settings, keys)
-            try:
-                await test_client.start_workflow(
-                    TestRunWorkflow.run,
-                    args=[tenant_id, run_id],
-                    id=run_id,
-                    task_queue=TEST_TASK_QUEUE,
-                    execution_timeout=RUN_LIMIT,
-                )
-            except WorkflowAlreadyStartedError:
-                pass  # a retried start finds the run already going
+            return test_client
 
-        app.state.deps.sessions = PostgresSessionStore(pool)
-        app.state.deps.plane = ControlPlane(
-            PostgresAgentStore(pool),
-            PostgresMemberStore(pool),
-            PostgresAuditStore(pool),
+        built = build_plane(
+            settings,
+            pool,
+            keys,
             directory,
-            NotionGrantChecker(notion_for),
-            SlackAudienceInspector(slack_for, team_for),
-            usage=PostgresUsageStore(pool),
-            budgets=PostgresBudgetStore(pool),
-            pauses=PostgresPauseStore(pool),
-            switches=PostgresSwitchStore(pool),
-            unit_of_work=PostgresUnitOfWork(pool),
-            grant_picks=PostgresGrantPickStore(pool),
-            require_grant_picker=settings.require_grant_picker,
-            credentials=credentials,
-            tenant_store=tenant_store,
-            webhook_tokens=webhook_tokens,
-            slack_for=slack_for,
-            health=PostgresAgentHealthStore(pool),
-            creator_access=PostgresCreatorAccessStore(pool),
-            feedback_reads=PostgresAgentFeedbackStore(pool),
-            policies=PostgresApprovalPolicyStore(pool),
-            test_sets=PostgresTestSetStore(pool),
-            start_test_run=start_test_run,
-            drive=drive,
-            google=google,
-            connector_health=connector_checker,
-            knowledge=PostgresKnowledgeStore(pool),
-            knowledge_reads=PostgresKnowledgeReadStore(pool),
-            slack_directory=PostgresSlackDirectoryStore(pool),
-            request_lists=RequestLists(notion_for, PostgresExternalWriteStore(pool)),
+            credentials,
+            google,
+            temporal_client,
             console_url=(
                 None
                 if app.state.deps.console is None
                 else app.state.deps.console.sign_in.console_url
             ),
         )
+        app.state.deps.sessions = PostgresSessionStore(pool)
+        app.state.deps.plane = built.plane
+        app.state.deps.setup = built.setup
+        if app.state.deps.console is not None:
+            app.state.deps.assistants = OwnAssistants(
+                access=built.setup_access,
+                chat=built.setup,
+                store=built.assistants,
+                uow=PostgresUnitOfWork(pool),
+                audit=PostgresAuditStore(pool),
+                tenants=directory,
+                console_url=app.state.deps.console.sign_in.console_url,
+                slack_for=built.slack_for,
+            )
         app.state.deps.tenants = directory
         if app.state.deps.console is not None:
             try:
@@ -964,6 +901,9 @@ async def _real_lifespan(app: FastAPI):
                         PostgresUnitOfWork(pool),
                         ensure_key=lambda tenant_id, conn: tenant_key_material(
                             pool, masters, tenant_id, conn=conn
+                        ),
+                        poster_for=lambda tenant_id, token: RealSlackPoster(
+                            token, tenant_id=tenant_id
                         ),
                     )
         yield
@@ -991,12 +931,15 @@ def build_process_app(
     try:
         blocked_teams_from_settings(settings)
         open_installs_from_settings(settings)  # on without its limits: no console
+        own_assistant = own_assistant_from_settings(settings)
         sign_in = sign_in_from_settings(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err
     check_bind_host(host, sign_in_configured=sign_in is not None)
     check_database_for_bind(host, settings.database_url)
     if sign_in is None:
+        if own_assistant is not None:
+            log.warning("AGENTOS_OWN_ASSISTANT is on but does nothing: Slack sign-in is not set up")
         operator = operator_from_environment(environ)
         return create_app(None, None, operator, lifespan=_real_lifespan, port=port)
     slack = HttpSlackOidc(sign_in.client_id, sign_in.client_secret)
@@ -1034,6 +977,7 @@ def build_process_app(
         console=Console(sign_in, slack),
         picker=picker,
         google_signin=google_signin,
+        own_assistant=own_assistant,
     )
 
 

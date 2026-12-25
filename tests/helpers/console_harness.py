@@ -27,6 +27,7 @@ from agentos.grant_checker import NotionGrantChecker
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
+from agentos.own_assistant_store import InMemoryAssistantStore
 from agentos.request_lists import RequestLists
 from agentos.sessions import InMemorySessionStore
 from agentos.slack_directory import InMemorySlackDirectoryStore
@@ -140,6 +141,7 @@ class ConsoleHarness:
         connector_health=None,
         start_test_run=None,
         name_lookup_seconds: float = 2.0,
+        own_assistant=None,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -175,6 +177,7 @@ class ConsoleHarness:
         self.knowledge = InMemoryKnowledgeStore()
         self.knowledge_reads = InMemoryKnowledgeReadStore()
         self.slack_directory = InMemorySlackDirectoryStore()
+        self.assistants = InMemoryAssistantStore()
         self.plane = ControlPlane(
             self.agents,
             self.members,
@@ -188,6 +191,7 @@ class ConsoleHarness:
             pauses=self.pauses,
             switches=self.switches,
             require_grant_picker=require_grant_picker,
+            can_choose_from_notion=picker is not None,
             credentials=credentials,
             tenant_store=tenant_store,
             webhook_tokens=webhook_tokens,
@@ -211,6 +215,7 @@ class ConsoleHarness:
                 look_interval=0,
             ),
             console_url=console_url,
+            assistants=self.assistants,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)
@@ -222,6 +227,7 @@ class ConsoleHarness:
             console=self.console,
             picker=picker,
             google_signin=google_signin,
+            own_assistant=own_assistant,
         )
         self.base_url = console_url
         self._picker = picker
@@ -240,9 +246,11 @@ class ConsoleHarness:
         transport = httpx.ASGITransport(app=self.app)
         return httpx.AsyncClient(transport=transport, base_url=self.base_url)
 
-    async def sign_in_as(self, client: httpx.AsyncClient, user: str, team: str = TEAM):
-        """Run the whole sign-in; the client keeps the session cookie. Returns the callback."""
-        login = await client.get("/login")
+    async def sign_in_as(
+        self, client: httpx.AsyncClient, user: str, team: str = TEAM, begin="/login"
+    ):
+        """Run the whole sign-in from ``begin``; the client keeps the session cookie. Returns the callback."""
+        login = await client.get(begin)
         query = parse_qs(urlsplit(login.headers["location"]).query)
         self.slack.user, self.slack.team = user, team
         self.slack.nonce = query["nonce"][0]

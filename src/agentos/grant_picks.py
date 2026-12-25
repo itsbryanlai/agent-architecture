@@ -11,7 +11,7 @@ title, page text or the creator's token.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -45,6 +45,8 @@ class PickRecord:
     picked_at: datetime
     # Who chose it before ``picked_by``, the last one to.
     earlier_pickers: tuple[str, ...] = ()
+    # The list was taken out of a draft since it was last chosen, so nobody is asked about it.
+    set_aside: bool = False
 
     def chosen_by(self, user_id: str) -> bool:
         return user_id == self.picked_by or user_id in self.earlier_pickers
@@ -61,7 +63,13 @@ class GrantPickStore(Protocol):
         conn: Any = None,
     ) -> None:
         """Remember that ``picked_by`` chose these objects for the agent. Choosing one again
-        refreshes who and when, and keeps who chose it before."""
+        refreshes who and when, keeps who chose it before, and ends a setting aside."""
+        ...
+
+    async def set_aside(
+        self, tenant_id: str, agent_id: str, notion_ids: set[str], conn: Any = None
+    ) -> None:
+        """Mark these picks (normalised IDs) as taken out of a draft. No pick is deleted."""
         ...
 
     async def for_agent(
@@ -88,6 +96,12 @@ class InMemoryGrantPickStore:
             self._rows[(tenant_id, agent_id, key)] = PickRecord(
                 tenant_id, agent_id, key, obj.kind, picked_by, at, earlier
             )
+
+    async def set_aside(self, tenant_id, agent_id, notion_ids, conn=None) -> None:
+        for notion_id in notion_ids:
+            key = (tenant_id, agent_id, notion_id)
+            if held := self._rows.get(key):
+                self._rows[key] = replace(held, set_aside=True)
 
     async def for_agent(self, tenant_id, agent_id, conn=None) -> dict[str, PickRecord]:
         return {
@@ -124,7 +138,7 @@ class PostgresGrantPickStore:
                     VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, agent_id, notion_id)
                     DO UPDATE SET kind = EXCLUDED.kind, picked_by = EXCLUDED.picked_by,
-                                  picked_at = EXCLUDED.picked_at,
+                                  picked_at = EXCLUDED.picked_at, set_aside = false,
                                   earlier_pickers = array_remove(
                                     array_remove(grant_picks.earlier_pickers, grant_picks.picked_by)
                                       || grant_picks.picked_by,
@@ -133,17 +147,28 @@ class PostgresGrantPickStore:
                     (tenant_id, agent_id, normalize_id(obj.id), obj.kind, picked_by, at),
                 )
 
+    async def set_aside(self, tenant_id, agent_id, notion_ids, conn=None) -> None:
+        async with joined_transaction(self._pool, tenant_id, conn) as joined:
+            await joined.execute(
+                """
+                UPDATE grant_picks SET set_aside = true
+                WHERE tenant_id = %s AND agent_id = %s AND notion_id = ANY(%s)
+                """,
+                (tenant_id, agent_id, list(notion_ids)),
+            )
+
     async def for_agent(self, tenant_id, agent_id, conn=None) -> dict[str, PickRecord]:
         async with joined_transaction(self._pool, tenant_id, conn) as joined:
             cur = await joined.execute(
                 """
-                SELECT tenant_id, agent_id, notion_id, kind, picked_by, picked_at, earlier_pickers
+                SELECT tenant_id, agent_id, notion_id, kind, picked_by, picked_at, earlier_pickers,
+                       set_aside
                 FROM grant_picks WHERE tenant_id = %s AND agent_id = %s
                 """,
                 (tenant_id, agent_id),
             )
             rows = await cur.fetchall()
-        return {row[2]: PickRecord(*row[:6], tuple(row[6])) for row in rows}
+        return {row[2]: PickRecord(*row[:6], tuple(row[6]), row[7]) for row in rows}
 
     async def for_tenant(self, tenant_id) -> dict[str, set[str]]:
         async with joined_transaction(self._pool, tenant_id, None) as joined:

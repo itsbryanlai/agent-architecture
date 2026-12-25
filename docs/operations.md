@@ -473,7 +473,9 @@ workspace's tenant, taken from the signed event's `team_id`: in one unit of
 work it **disables the tenant**, **deletes its `slack_bot` credential** and
 its Drive connection row (and, for a connection to the agent's own Google
 user, its `google_user` credential, revoked at Google best effort) and the
-stored Slack names (`slack_directory`), and
+stored Slack names (`slack_directory`) and conversations about setting agents up
+(`setup_conversations`, `setup_messages`, `setup_spend`) and the connections of people's own AI
+assistants (`assistant_connections`, with their tokens), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1320,9 +1322,89 @@ wait for a lost connection and the card offered again the floor is 82 days. `set
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
-days in which no complete listing returned it. Audit and usage rows are kept (append-only by
+days in which no complete listing returned it. A conversation about setting an agent up is purged
+30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
+access ran out, 30 days after it was last renewed or 90 days after it was allowed. Audit and usage rows are kept (append-only by
 design), as are `external_writes`, `task_links` and agent definitions. An inbound event the relay
 has not yet delivered is never purged.
+
+## Setup by conversation
+
+Migration `050_setup_conversations.sql` adds the conversations about setting an agent up, their
+encrypted messages and what each person's setup cost (D-61). Apply it as the owner role before
+starting the new worker, gateway and console; the previous release keeps working beside it. The
+turns have their own task queue (`agentos-setup`), polled by the same worker process, eight
+activities at a time.
+
+Two settings limit what setup may cost in a calendar month (UTC), in US dollars. They are read
+whether or not the organisation has a budget, and `0` turns setup by conversation off. While it is
+off, or paused at a limit, the console is as it is without it: sign-in leads to **Agents**, **New
+agent** opens the form, and a new installer gets no message about it. A conversation already begun
+still opens and says why it is paused:
+
+| Variable | Default | Limit |
+|---|---|---|
+| `AGENTOS_SETUP_ORG_LIMIT_USD` | 5 | One organisation, everybody together |
+| `AGENTOS_SETUP_PERSON_LIMIT_USD` | 2 | One person in an organisation |
+
+**Give the worker and the console the same values** of these two: both processes check them. At a
+limit the person reads which limit it is and when or how setup comes back, and the agent's page
+keeps working. A model call that timed out, or whose reply was lost, may have been billed: it is
+recorded at the most it can have cost, so these rows can be higher than the provider's bill. A
+person has one running turn at a time in an organisation; one that never ended stops counting
+after five minutes. A model call without a known price pauses
+setup for the organisation, because what was spent is then not known: add the price and
+[price the month again](#usage-and-cost). Setup's rows on the usage records carry the agent ID
+`builtin-setup`.
+
+`AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Only an admin can try a draft with
+Notion or Google Drive content that the published version does not have, and for a Notion page or
+list it must be that admin's own pick. The flag still decides, on the console, whether a version can
+be submitted, or its test cases run, with Notion pages or lists nobody picked.
+
+The logs name the tenant, the agent, the turn's workflow and the tool, never what was written:
+`setup turn failed` (the workflow's error type), `setup turn did not start` (Temporal was not
+reached; the page offers to try again), `setup paused` (which limit), `turn on failed` (an admin's
+**Turn on** met an unexpected error; the person is told that the agent is not on) and `not a draft
+again` (after that, the version still waits for approval; its page still turns it on).
+
+## A person's own assistant
+
+Off unless `AGENTOS_OWN_ASSISTANT=1` is set for the console; off, none of its routes exists and no
+page mentions it. On, a member may connect the AI assistant they already use (one that can call an
+MCP server over HTTP) and prepare agents from it. Migration `052_own_assistant.sql` adds its tables;
+apply it as the owner role before starting the new release. It needs Slack sign-in and
+`AGENTOS_CONSOLE_URL`; without them the console logs that the setting does nothing.
+
+A person gives their assistant one address, `<console URL>/connect`. An admin finds it under
+**Settings**, **Use your own assistant**. A creator, who has no Settings, follows **use your own AI
+assistant** below the form for a new agent, or on the page where they describe one. The assistant registers itself, their browser opens the Slack sign-in, and one
+page asks them to connect it. Nobody configures anything.
+
+- **What it can do:** list, start and change drafts of the agents that person may change, and give
+  them links to the pages where they connect a service, choose what an agent reads, or turn it on. It
+  cannot turn an agent on, approve, or change members, budgets, switches or routing. The person's
+  role, their access to the agent and the switch for all agents are read on every call, and once more
+  as a change is written.
+- **What ends it:** the person's **Disconnect**, removing them as a member, disabling or uninstalling
+  the workspace, 30 days without use, or a code or refresh token used twice (it was copied, or an
+  answer was lost: they connect again). Two more end the access of somebody who left the company:
+  - When an assistant asks for new tokens, about once an hour while it is used, Slack is asked about
+    its person. If their Slack account is deactivated, all their connections end. When Slack does not
+    answer within 5 seconds the assistant goes on, and the console logs `cannot ask Slack about an
+    assistant's person` with the tenant ID.
+  - 90 days after the person allowed it, whatever was renewed. They then connect again.
+
+  Removing somebody as a member ends it at once; do that rather than wait. Turning the setting off closes the door for everybody; the
+  connections work again if it is turned on before they run out.
+- **Limits:** 60 calls a minute for a person, over all their assistants. We call no model for it, so
+  the limits of setup by conversation do not count it.
+- **Where a sign-in may return to:** a program on the person's own computer (`localhost`,
+  `127.0.0.1`, `[::1]`, any port) and Claude's own address. Allow others, exact `https` addresses
+  separated by commas, with `AGENTOS_OWN_ASSISTANT_CALLBACKS`. Allow only an address whose owner you
+  trust with a sign-in.
+- **Changing the Slack client secret** ends all registrations, which are signed with a key derived
+  from it: every person connects their assistant again.
 
 ## Slack directory
 
@@ -1625,6 +1707,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
+| `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |

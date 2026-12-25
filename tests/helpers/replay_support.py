@@ -43,7 +43,7 @@ from agentos.agent_store import seeded_agent_store
 from agentos.approval_policy import NO_APPROVAL
 from agentos.audit import InMemoryAuditStore, canonical_sha256
 from agentos.budgets import BudgetGuard, InMemoryBudgetStore
-from agentos.config import TASK_QUEUE, Settings, parse_agents_config
+from agentos.config import SETUP_TASK_QUEUE, TASK_QUEUE, Settings, parse_agents_config
 from agentos.connector_health import BROKEN, HEALTHY, SIGN_IN_LOST, ConnectorHealth
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import normalize_id
@@ -107,6 +107,7 @@ from agentos.workflows.creator_access import CreatorAccessWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
+from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
@@ -145,7 +146,9 @@ from tests.helpers.drive import (
     template_grant_block,
 )
 from tests.helpers.health import FlipsAfterReads
+from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
+from tests.helpers.setup_chat import says, setup_harness, uses
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "replay"
 CONVERTER = "tenant payload codec (encrypting), fixed test key"
@@ -2155,6 +2158,24 @@ async def slack_directory(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.slack_directory_workflow_id(TENANT))]
 
 
+async def setup_turn(r: Rig) -> list[Recorded]:
+    """Two turns of one setup conversation: one that uses a tool and answers, and one whose
+    model call fails twice, so the turn closes as failed."""
+    keys = RefreshableKeyStore({(TENANT, 1): bytes(32)})
+    async with setup_harness(r.client, SETUP_TASK_QUEUE, keys) as h:
+        agent = await h.draft()
+        h.llm.queue(uses("set_basics", name="Desk"), says("It is called Desk."))
+        answered = await h.say("call it Desk", agent)
+        h.llm.queue(RuntimeError("down"), RuntimeError("down"))
+        failed = await h.say("and now?", agent)
+        assert (answered.state, failed.state) == ("waiting", "failed")
+        names = ["answered", "failed"]
+        return [
+            await current(r, name, turn.workflow_id)
+            for name, turn in zip(names, h.started, strict=True)
+        ]
+
+
 async def test_run(r: Rig) -> list[Recorded]:
     """One run of a draft's three cases: a cited answer, a drafted write that stops its
     case, and a refusal. Nothing is posted to Slack and nothing is written."""
@@ -2408,6 +2429,8 @@ SCENARIOS["creator_access_lost"] = creator_access_lost
 SCENARIOS["creator_access_tenant_disabled"] = creator_access_tenant_disabled
 # The daily Slack directory run carries kinds and counts only: one shape.
 SCENARIOS["slack_directory"] = slack_directory
+# A setup turn carries its reference only: one shape.
+SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
 SCENARIOS["test_run"] = test_run
 SCENARIOS["test_run_tenant_disabled"] = test_run_tenant_disabled
@@ -2478,6 +2501,7 @@ async def replay(path: Path, key_dir: Path):
             TestRunWorkflow,
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
+            SetupTurnWorkflow,
         ],
         # An old file was recorded with the default converter; a new one with the encrypting one.
         data_converter=converter(key_dir) if header else DataConverter.default,

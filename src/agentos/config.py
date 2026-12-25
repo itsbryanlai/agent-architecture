@@ -22,6 +22,7 @@ import dataclasses
 import os
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +87,13 @@ TEST_TASK_QUEUE = "agentos-tests"
 # holds its slot for many minutes, and must never hold one a turn or a task needs.
 SLACK_DIRECTORY_TASK_QUEUE = "agentos-slack-directory"
 SLACK_DIRECTORY_SLOTS = 4
+# Turns of setup by conversation poll their own queue with a few slots: a person waits for
+# each, and they never hold a slot a turn or a task in Slack needs.
+SETUP_TASK_QUEUE = "agentos-setup"
+SETUP_SLOTS = 8
+# What setup by conversation may cost a month, per organisation and per person, in US dollars.
+DEFAULT_SETUP_ORG_LIMIT_USD = Decimal(5)
+DEFAULT_SETUP_PERSON_LIMIT_USD = Decimal(2)
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
 # second provider selectable for testing.
@@ -169,6 +177,9 @@ class Settings:
     notion_oauth_client_id: str | None = None
     notion_oauth_client_secret: str | None = field(default=None, repr=False)
     require_grant_picker: bool = False
+    # What setting agents up by conversation may cost a calendar month (UTC).
+    setup_org_limit_usd: Decimal = DEFAULT_SETUP_ORG_LIMIT_USD
+    setup_person_limit_usd: Decimal = DEFAULT_SETUP_PERSON_LIMIT_USD
     # The deployment's Google service account (D-45): it creates one service account per
     # tenant in the project and mints short-lived tokens for them. The JSON key is a
     # deployment secret: never logged, never in a repr. Drive is unavailable on a console
@@ -191,6 +202,9 @@ class Settings:
     open_install_cap_usd: str | None = None
     open_installs_per_day: str | None = None
     open_install_max_chunks: str | None = None
+    # People's own AI assistants (``own_assistant_auth``), as typed: the console alone reads them.
+    own_assistant: str | None = None
+    own_assistant_callbacks: str | None = None
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -274,6 +288,19 @@ def _parse_positive_int(env: Any, name: str, default: int) -> int:
     return value
 
 
+def _parse_dollars(env: Any, name: str, default: Decimal) -> Decimal:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation:
+        value = Decimal(-1)
+    if not value.is_finite() or value < 0:
+        raise ConfigError(f"{name} must be an amount in US dollars, 0 or more; got {raw!r}")
+    return value
+
+
 def validate_worker_capacity(settings: Settings) -> None:
     """Refuse a connection pool that cannot serve the activities the worker runs at once."""
     if settings.db_pool_max < settings.db_pool_min:
@@ -318,6 +345,12 @@ def load_settings() -> Settings:
         notion_oauth_client_id=env.get("NOTION_OAUTH_CLIENT_ID") or None,
         notion_oauth_client_secret=env.get("NOTION_OAUTH_CLIENT_SECRET") or None,
         require_grant_picker=_parse_flag(env.get("AGENTOS_REQUIRE_GRANT_PICKER")),
+        setup_org_limit_usd=_parse_dollars(
+            env, "AGENTOS_SETUP_ORG_LIMIT_USD", DEFAULT_SETUP_ORG_LIMIT_USD
+        ),
+        setup_person_limit_usd=_parse_dollars(
+            env, "AGENTOS_SETUP_PERSON_LIMIT_USD", DEFAULT_SETUP_PERSON_LIMIT_USD
+        ),
         google_project_id=env.get("GOOGLE_PROJECT_ID") or None,
         google_service_account_key=env.get("GOOGLE_SERVICE_ACCOUNT_KEY") or None,
         google_oauth_client_id=env.get("GOOGLE_OAUTH_CLIENT_ID") or None,
@@ -328,6 +361,8 @@ def load_settings() -> Settings:
         open_install_cap_usd=env.get("AGENTOS_OPEN_INSTALL_CAP_USD") or None,
         open_installs_per_day=env.get("AGENTOS_OPEN_INSTALLS_PER_DAY") or None,
         open_install_max_chunks=env.get("AGENTOS_OPEN_INSTALL_MAX_CHUNKS") or None,
+        own_assistant=env.get("AGENTOS_OWN_ASSISTANT") or None,
+        own_assistant_callbacks=env.get("AGENTOS_OWN_ASSISTANT_CALLBACKS") or None,
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(
@@ -656,6 +691,8 @@ AGENT_ID_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,39}")
 # The built-in assistant (``agentos.assistant``). It matches the pattern, because the tables that
 # keep an agent ID check it, and no agent definition may take it.
 ASSISTANT_ID = "builtin-assistant"
+# What setting an agent up by conversation spends is recorded under this ID; it is no agent.
+SETUP_ID = "builtin-setup"
 
 
 def check_agent_id(agent_id: object) -> str:
@@ -672,6 +709,8 @@ def check_agent_id(agent_id: object) -> str:
         )
     if agent_id == ASSISTANT_ID:
         raise ConfigError(f"agent ID {agent_id!r} is reserved for the built-in assistant")
+    if agent_id == SETUP_ID:
+        raise ConfigError(f"agent ID {agent_id!r} is reserved for setup by conversation")
     return agent_id
 
 

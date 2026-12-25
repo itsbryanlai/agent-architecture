@@ -39,6 +39,8 @@ from agentos.budgets import BudgetGuard, PostgresBudgetStore
 from agentos.config import (
     EMBED_DIMENSIONS,
     PROVIDER_QWEN,
+    SETUP_SLOTS,
+    SETUP_TASK_QUEUE,
     SLACK_DIRECTORY_SLOTS,
     SLACK_DIRECTORY_TASK_QUEUE,
     TASK_QUEUE,
@@ -79,9 +81,11 @@ from agentos.knowledge.reads import PostgresKnowledgeReadStore
 from agentos.knowledge.store import PostgresKnowledgeStore
 from agentos.llm import AnthropicLLMClient, LLMClient, QwenLLMClient
 from agentos.members import PostgresMemberStore
+from agentos.plane_factory import build_plane
 from agentos.retention import PostgresRetentionStore, RetentionActivities
 from agentos.schedules import refresh_schedules_once, run_schedule_refresh
 from agentos.schema_version import require_current_schema
+from agentos.setup_activities import SetupActivities
 from agentos.slack_client import RealSlackPoster, SlackPoster
 from agentos.slack_directory import PostgresSlackDirectoryStore, SlackDirectoryActivities
 from agentos.stores import (
@@ -107,6 +111,7 @@ from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.retention import RetentionWorkflow
+from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
@@ -524,6 +529,37 @@ async def main() -> None:
             activities=all_activities,
             max_concurrent_activities=settings.max_concurrent_activities,
         )
+
+        # The setup assistant acts for the signed-in person through the console's own control
+        # plane, so what it may do is decided where a click is.
+        async def temporal_client():
+            return client
+
+        built = build_plane(
+            settings,
+            pool,
+            keys,
+            directory,
+            credentials,
+            google,
+            temporal_client,
+        )
+        setup_worker = Worker(
+            client,
+            task_queue=SETUP_TASK_QUEUE,
+            workflows=[SetupTurnWorkflow],
+            activities=SetupActivities(
+                built.setup_store,
+                built.setup_access,
+                built.setup,
+                built.setup_limits,
+                llm,
+                usage,
+                activities,
+                settings.model,
+            ).all(),
+            max_concurrent_activities=SETUP_SLOTS,
+        )
         directory_worker = Worker(
             client,
             task_queue=SLACK_DIRECTORY_TASK_QUEUE,
@@ -532,10 +568,11 @@ async def main() -> None:
             max_concurrent_activities=SLACK_DIRECTORY_SLOTS,
         )
         log.info(
-            "tenants=%s worker started on %s, %s and %s",
+            "tenants=%s worker started on %s, %s, %s and %s",
             ",".join(registry.tenants()),
             TASK_QUEUE,
             TEST_TASK_QUEUE,
+            SETUP_TASK_QUEUE,
             SLACK_DIRECTORY_TASK_QUEUE,
         )
         # A tenant added to, changed in or disabled in the database is picked up here,
@@ -578,7 +615,9 @@ async def main() -> None:
             )
         )
         try:
-            await asyncio.gather(worker.run(), test_worker.run(), directory_worker.run())
+            await asyncio.gather(
+                worker.run(), test_worker.run(), setup_worker.run(), directory_worker.run()
+            )
         finally:
             refresher.cancel()
             health_refresher.cancel()

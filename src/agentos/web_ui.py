@@ -82,7 +82,7 @@ from agentos.budgets import PLATFORM as PLATFORM_CAP
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
 from agentos.budgets import TENANT as TENANT_BUDGET
 from agentos.budgets import BudgetNotFound, InvalidBudget
-from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, ConfigError
+from agentos.config import AGENT_ID_PATTERN, ASSISTANT_ID, DRIVE_ID, SETUP_ID, ConfigError
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
@@ -124,6 +124,7 @@ from agentos.notion_picker import (
 from agentos.notion_picker import (
     authorize_url as notion_authorize_url,
 )
+from agentos.own_assistant_auth import OwnAssistantConfig
 from agentos.request_lists import (
     NO_COLUMN,
     TITLE_MAX,
@@ -133,6 +134,7 @@ from agentos.request_lists import (
     mapping_words,
 )
 from agentos.sessions import SESSION_LIFETIME, session_hash
+from agentos.setup_chat import CardItem
 from agentos.setup_tools import SetupTools
 from agentos.slack_directory import search_key
 from agentos.slack_install import (
@@ -154,6 +156,7 @@ from agentos.slack_signin import (
     LOGIN_COOKIE,
     LOGIN_COOKIE_PATH,
     LOGIN_COOKIE_SECONDS,
+    RETURN_COOKIE,
     SESSION_COOKIE,
     SlackSignInError,
     authorize_url,
@@ -161,7 +164,9 @@ from agentos.slack_signin import (
     login_cookie_value,
     new_login_values,
     read_login_cookie,
+    read_return_cookie,
     read_session_cookie,
+    return_cookie_value,
     session_cookie_value,
 )
 from agentos.test_sets import (
@@ -185,6 +190,8 @@ MAX_FORM_BYTES = 256 * 1024
 # cut off a form that fits the size limit, and it caps the parsing work on the event loop.
 MAX_FORM_FIELDS = MAX_FORM_BYTES // 16
 AUDIT_PAGE = 50
+# What the built-in parts are called on the pages. No agent definition may take their IDs.
+BUILT_IN_NAMES = {ASSISTANT_ID: ASSISTANT_NAME, SETUP_ID: "Setup assistant"}
 # How many people or agents a page lists before it offers the next ones.
 LIST_PAGE = 20
 # Turning these off stops a whole organisation, so the form asks for a confirmation.
@@ -243,6 +250,7 @@ NOTICES = {
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
     "actions-saved": "Actions saved.",
+    "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
     "webhook-cleared": "Webhook token cleared. A new handshake is accepted.",
     "case-added": "Test case added to the draft. Choose its expected behaviour.",
@@ -315,9 +323,7 @@ def _reveal(value: Any) -> Markup:
 _env.filters["reveal"] = _reveal
 _env.filters["notion_id"] = normalize_id
 _env.filters["listed"] = listed
-_env.filters["agent_label"] = lambda agent_id: (
-    ASSISTANT_NAME if agent_id == ASSISTANT_ID else agent_id
-)
+_env.filters["agent_label"] = lambda agent_id: BUILT_IN_NAMES.get(agent_id, agent_id)
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["content_full_text"] = CONTENT_FULL_TEXT
@@ -489,6 +495,8 @@ class Ctx:
     form: dict[str, str] = field(default_factory=dict)
     # The name of each agent this page may show by name, by agent ID.
     agent_names: dict[str, str] = field(default_factory=dict)
+    # Whether the page may lead to connecting the person's own AI assistant.
+    own_assistant: bool = False
 
     @property
     def is_admin(self) -> bool:
@@ -496,9 +504,7 @@ class Ctx:
 
     def agent(self, agent_id: str) -> str:
         """The agent's name, or its ID while it has none."""
-        if agent_id == ASSISTANT_ID:
-            return ASSISTANT_NAME
-        return self.agent_names.get(agent_id, agent_id)
+        return BUILT_IN_NAMES.get(agent_id) or self.agent_names.get(agent_id, agent_id)
 
     def person(self, user_id: str) -> str:
         return self.names.users.get(user_id, user_id)
@@ -730,8 +736,14 @@ class PageOutOfDate(AgentStoreError):
 
 
 class WebUI:
-    def __init__(self, app: FastAPI):
+    def __init__(self, app: FastAPI, own_assistant: bool = False):
+        # The conversation's pages build on this module.
+        from agentos.web_talk import TalkPages, card_ref
+
         self.app = app
+        # Whether the pages lead to connecting a person's own AI assistant.
+        self.own_assistant = own_assistant
+        self._card_ref = card_ref
         app.add_route("/", self.index, methods=["GET"])
         app.add_route("/login", self.login, methods=["GET"])
         app.add_route(CALLBACK_PATH, self.callback, methods=["GET"])
@@ -743,6 +755,8 @@ class WebUI:
         self.route("GET", base + "/agents", self.agents)
         self.route("POST", base + "/agents", self.add_agent)
         self.route("GET", base + "/new-agent", self.new_agent)
+        # Before the page of an agent: "new" is no agent's ID (``ControlPlane.add_agent``).
+        self.talk = TalkPages(self)
         self.route("GET", agent, self.agent)
         self.route("GET", agent + "/feedback", self.feedback)
         self.route("POST", agent + "/channels/{channel}/resume", self.resume_channel)
@@ -846,7 +860,9 @@ class WebUI:
     async def authenticate(self, request: Request, tenant_id: str, post: bool) -> Ctx | Response:
         session = await self.session_of(request)
         if session is None:
-            return _redirect("/login")
+            # The script of a conversation is told; following the way to Slack would only fail.
+            ended = self.talk.signed_out(request)
+            return _redirect("/login") if ended is None else ended
         if session.tenant_id != tenant_id:
             return _message(
                 "Wrong organisation", "This session belongs to another organisation.", 403
@@ -871,6 +887,7 @@ class WebUI:
             config_admins=config.admins,
             now=deps.console.clock(),
             names=deps.plane.page_names(tenant_id),
+            own_assistant=self.own_assistant,
         )
         # The header names the signed-in user. A form post asks Slack nothing for it.
         if post:
@@ -1013,6 +1030,15 @@ class WebUI:
             path=LOGIN_COOKIE_PATH,
             **_cookie_options(sign_in.secure_cookies),
         )
+        page = return_cookie_value(state, request.query_params.get("next", ""), self.own_assistant)
+        if page is not None:
+            response.set_cookie(
+                RETURN_COOKIE,
+                page,
+                max_age=LOGIN_COOKIE_SECONDS,
+                path=LOGIN_COOKIE_PATH,
+                **_cookie_options(sign_in.secure_cookies),
+            )
         return response
 
     async def callback(self, request: Request) -> Response:
@@ -1047,7 +1073,14 @@ class WebUI:
         if await self.deps.plane.role_of(tenant_id, identity.user_id) is None:
             return done(self.no_access())
         issued = await self.deps.sessions.create(tenant_id, identity.user_id, console.clock())
-        response = _redirect(f"/ui/{quote(tenant_id, safe='')}/agents")
+        page = read_return_cookie(
+            request.cookies.get(RETURN_COOKIE), state, tenant_id, self.own_assistant
+        )
+        if page is None:
+            first = await self.first_page(tenant_id, identity.user_id)
+            page = f"/ui/{quote(tenant_id, safe='')}/{first}"
+        response = _redirect(page)
+        response.delete_cookie(RETURN_COOKIE, path=LOGIN_COOKIE_PATH)
         response.set_cookie(
             SESSION_COOKIE,
             session_cookie_value(tenant_id, issued.token),
@@ -1056,6 +1089,16 @@ class WebUI:
             **_cookie_options(sign_in.secure_cookies),
         )
         return done(response)
+
+    async def first_page(self, tenant_id: str, user_id: str) -> str:
+        """Where a sign-in ends: the agents, or the welcome page for an admin while there is
+        no agent, so the link in the message after an install leads there too."""
+        plane = self.deps.plane
+        if await plane.role_of(tenant_id, user_id) != ADMIN:
+            return "agents"
+        if await plane.list_agents(tenant_id, user_id):
+            return "agents"
+        return "welcome" if await self.talk.offered(tenant_id, user_id) else "agents"
 
     async def logout(self, request: Request) -> Response:
         """Delete the session row and the cookie. A post with a bad token changes nothing."""
@@ -1141,6 +1184,14 @@ class WebUI:
             log_refused(err)
             return refused(str(err), 503)
         if result.created:
+            # The tenant's row is made once, so its installer gets one message.
+            if install.poster_for is not None:
+                self.deps.plane.review_notices.installed(
+                    result.tenant_id,
+                    installer,
+                    install.poster_for(result.tenant_id, bot_token),
+                    lambda: self.talk.offered(result.tenant_id, installer, installing=True),
+                )
             text = (
                 f"The app is installed for workspace {result.team_id}. Sign in to finish the setup."
             )
@@ -1210,6 +1261,9 @@ class WebUI:
             listing=listing,
             need_total=sum(r.needs_you for r in listing.matches),
             total=len(rows),
+            new_url="/agents/new"
+            if await self.talk.offered(ctx.tenant_id, ctx.user_id)
+            else "/new-agent",
             stopped=switches.all_agents.off,
             budget_stop=budgets.everyone,
             writes_off=switches.writes.off,
@@ -1253,7 +1307,34 @@ class WebUI:
 
     def version_url(self, ctx: Ctx, agent_id: str, version: int, done: str | None = None) -> str:
         url = f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}/versions/{version}"
-        return url if done is None else f"{url}?done={done}"
+        if done is None:
+            return url
+        return f"{url}?{urlencode({'done': done, **self.carried(ctx), **self.one_step(ctx)})}"
+
+    @staticmethod
+    def one_step(ctx: Ctx, request: Request | None = None) -> dict[str, str]:
+        """What the page of a version hands on when a person's own assistant led there: an
+        admin turns on in one step, as from a conversation, but there is none to go back to."""
+        query = {} if request is None else request.query_params
+        return {"turn_on": "yes"} if "yes" in (ctx.get("turn_on"), query.get("turn_on")) else {}
+
+    def talk_url(self, ctx: Ctx, agent_id: str) -> str:
+        """The person's conversation about this agent, or "" where this deployment has none."""
+        return "" if self.deps.setup is None else self.talk.url(ctx.tenant_id, agent_id)
+
+    def card_ref(self, request: Request, ctx: Ctx) -> str:
+        """The card of a conversation this page was opened from, or ""."""
+        return "" if self.deps.setup is None else self._card_ref(request, ctx)
+
+    def carried(self, ctx: Ctx, request: Request | None = None) -> dict[str, str]:
+        """What a page opened from a conversation hands on, so the next one leads back there
+        too: the form's fields, and the page's own address when ``request`` is given."""
+        if self.deps.setup is None:
+            return {}
+        query = {} if request is None else request.query_params
+        if card := self._card_ref(request, ctx):
+            return {"card": card}
+        return {"talk": "yes"} if "yes" in (ctx.get("talk"), query.get("talk")) else {}
 
     async def agent(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
         return await self.agent_page(request, ctx, agent_id, notice=self.notice(request))
@@ -1335,6 +1416,8 @@ class WebUI:
             notice=notice,
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
+            talk_url=await self.talk.link(ctx, agent_id) if can_edit else "",
+            carried=self.carried(ctx, request),
             shown_url=self.version_url(ctx, agent_id, shown.version),
             change_url=self.version_url(ctx, agent_id, change.version) if change else "",
         )
@@ -1551,17 +1634,9 @@ class WebUI:
         if notice is None and request.query_params.get("done") == ALREADY_OPEN:
             who = ctx.names.users.get(record.created_by, record.created_by)
             notice = f"There is already an open change, started by {who}."
-        # Lists this person chose that the draft does not use, such as one left half set up.
         unused_lists = []
-        if picker is not None and editor and review and record.status == DRAFT:
-            held = {normalize_id(g.id) for g in record.agent().grants.notion_databases}
-            unused_lists = [
-                pick.notion_id
-                for pick in review.picks.values()
-                if pick.kind == "database"
-                and pick.chosen_by(ctx.user_id)
-                and pick.notion_id not in held
-            ]
+        if picker is not None and editor:
+            unused_lists = await ctx.plane.lists_to_set_up(ctx.tenant_id, ctx.principal, record)
         agent = record.agent()
         # A grant that reads like another one, in this version or in the one it would replace.
         twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
@@ -1642,6 +1717,9 @@ class WebUI:
             case_reason=CASE_REASON_TEXT,
             case_form=case_form or {},
             base=self.base(ctx),
+            carried=self.carried(ctx, request),
+            one_step=self.one_step(ctx, request),
+            talk_url=self.talk_url(ctx, agent_id),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
             version_url=self.version_url(ctx, agent_id, version),
         )
@@ -1838,7 +1916,9 @@ class WebUI:
         token = parsed[1] if parsed else ""
         return Flow(ctx.tenant_id, ctx.user_id, session_hash(token), agent_id, version)
 
-    async def pick_start(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+    async def pick_start(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, card: str = ""
+    ):
         picker = self.deps.picker
         if picker is None:
             return _message("Not available", "Choosing from Notion is not set up.", 404, ctx)
@@ -1846,6 +1926,7 @@ class WebUI:
         flow = replace(
             self.picker_flow(request, ctx, agent_id, version),
             consent=ctx.get("consent") == "yes",
+            card=card or self.card_ref(request, ctx),
         )
         state = picker.sessions.begin(flow, ctx.now)
         return _forward(
@@ -1872,7 +1953,8 @@ class WebUI:
             return _message("Could not sign in", "That Notion sign-in is not valid.", 400)
         if flow.purpose == "connect":
             return await self.notion_connect_callback(request, flow)
-        back = self.version_url_for(flow)
+        version_url = self.version_url_for(flow)
+        back = self.talk.url(flow.tenant_id, flow.agent_id) if flow.card else version_url
         code = request.query_params.get("code", "")
         if request.query_params.get("error") or not code:
             return _redirect(back)
@@ -1916,7 +1998,7 @@ class WebUI:
             except ConfigError as err:
                 return _message("Not possible now", str(err), 409, back=back)
         picker.sessions.store(flow, objects, now)
-        return _redirect(back + "/pick")
+        return _redirect(f"{version_url}/pick" + (f"?card={flow.card}" if flow.card else ""))
 
     def version_url_for(self, flow: Flow) -> str:
         return (
@@ -1978,6 +2060,8 @@ class WebUI:
         draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         ticked = _list_actions(request, ctx)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
+        ref = self.card_ref(request, ctx)
+        card = await self.talk.find_card(ctx.tenant_id, ctx.user_id, agent_id, ref)
         await ctx.name_agents()
         return _page(
             "pick.html",
@@ -1989,6 +2073,10 @@ class WebUI:
             version=version,
             base=self.base(ctx),
             version_url=self.version_url(ctx, agent_id, version),
+            carried=self.carried(ctx, request),
+            wanted=card.card.get("what", card.card["kind"]) if card else "",
+            new_title=ctx.get("title") or (card.card.get("title", "") if card else ""),
+            talk_url=self.talk_url(ctx, agent_id),
             **shown,
         )
 
@@ -2002,11 +2090,15 @@ class WebUI:
         done: str = "picked",
     ) -> str:
         """Where to go on: the lists still to set up, with the actions ticked for them, or the
-        version, saying what was ``done``, when there are none."""
+        version, saying what was ``done``, when there are none. A person who came from the
+        conversation goes back there."""
+        carried = self.carried(ctx)
         if not waiting:
+            if carried:
+                return self.talk_url(ctx, agent_id) + "#end"
             return self.version_url(ctx, agent_id, version, done)
         ticked = {} if actions is None else {"actions": ",".join(actions)}
-        query = urlencode({"list": ",".join(waiting), **ticked})
+        query = urlencode({"list": ",".join(waiting), **ticked, **carried})
         return f"{self.version_url(ctx, agent_id, version)}/pick?{query}"
 
     async def lists_page(
@@ -2074,6 +2166,19 @@ class WebUI:
             if not plan.in_use:
                 waiting.append(database)
         waiting += lists[LISTS_AT_ONCE:]
+        if card := self.card_ref(request, ctx):
+            # The assistant asks about the columns of a list that is not clear.
+            self.drop_listing(request, ctx, agent_id, version)
+            items = {o.id: CardItem(o.id, o.title or "(untitled)") for o in chosen}
+            return await self.talk.finish(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                card,
+                "choose",
+                [item for item in items.values() if item.id not in waiting],
+                [items[database] for database in waiting],
+            )
         done = "picked"
         if not waiting:
             self.drop_listing(request, ctx, agent_id, version)
@@ -2130,6 +2235,13 @@ class WebUI:
         except (RequestListRefused, GrantCheckUnavailable) as err:
             status = page_status(status_of(err) or 409)
             return await self.choose_page(request, ctx, agent_id, version, status, str(err))
+        if card := self.card_ref(request, ctx):
+            self.drop_listing(request, ctx, agent_id, version)
+            made = [CardItem(plan.database, plan.title)]
+            added, waiting = (made, []) if plan.in_use else ([], made)
+            return await self.talk.finish(
+                ctx.tenant_id, ctx.user_id, agent_id, card, "create", added, waiting
+            )
         if not plan.in_use:
             return _redirect(self.lists_url(ctx, agent_id, version, [plan.database], actions))
         self.drop_listing(request, ctx, agent_id, version)
@@ -2195,10 +2307,13 @@ class WebUI:
 
     async def _picked_from(self, request: Request, ctx: Ctx, agent_id: str, version: int) -> str:
         """The hash of the draft when this picking began. Each step carries it: the query on
-        a page, a hidden field on a form. The first page takes the draft as it is now."""
-        carried = ctx.get("base_sha256") or request.query_params.get("base_sha256", "")
-        if _SHA256.fullmatch(carried):
-            return carried
+        a page, a hidden field on a form. The first page takes the draft as it is now. One
+        that is there but empty or not a hash is refused: it must not mean the draft now."""
+        carried = ctx.getlist("base_sha256") or request.query_params.getlist("base_sha256")
+        if carried:
+            if not _SHA256.fullmatch(carried[0]):
+                raise PageOutOfDate()
+            return carried[0]
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         return "" if record is None else record.base_sha256
 
@@ -2214,6 +2329,7 @@ class WebUI:
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
         await ctx.name_agents()
+        card = self.card_ref(request, ctx)
         return _page(
             "drive_pick.html",
             ctx=ctx,
@@ -2223,7 +2339,9 @@ class WebUI:
             page_url=f"{back}/drive/pick",
             max_sheets=MAX_SHEETS_PER_PICK,
             base_sha256=base,
-            extra=f"&base_sha256={base}",
+            extra=f"&base_sha256={base}" + (f"&card={card}" if card else ""),
+            carried=self.carried(ctx, request),
+            talk_url=self.talk_url(ctx, agent_id),
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -2246,18 +2364,28 @@ class WebUI:
         chosen = [item for item in listing.items if item.id in ticked]
         sheets = [item for item in chosen if item.kind == "sheet"]
         others = [item for item in chosen if item.kind != "sheet"]
+        card = self.card_ref(request, ctx)
+        carried = [("card", card)] if card else []
         if len(sheets) > MAX_SHEETS_PER_PICK:
-            query = urlencode([("folder", folder), ("base_sha256", base)])
+            query = urlencode([("folder", folder), ("base_sha256", base), *carried])
             return self._choose_again(ctx, f"{back}/drive/pick?{query}", _TOO_MANY_SHEETS)
         if others:
             await ctx.plane.add_drive_grants(
                 ctx.tenant_id, ctx.user_id, agent_id, version, others, _form_request_id(ctx), base
             )
         if not sheets:
+            if card:
+                items = [CardItem(item.id, item.name) for item in others]
+                return await self.talk.finish(
+                    ctx.tenant_id, ctx.user_id, agent_id, card, "files", items
+                )
             return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
+        if card:
+            carried.append(("picked", ",".join(item.id for item in others)))
         # A Sheet is granted for one tab: the next step reads its tabs and asks which one.
         query = urlencode(
-            [("sheet", item.id) for item in sheets] + [("folder", folder), ("base_sha256", base)]
+            [("sheet", item.id) for item in sheets]
+            + [("folder", folder), ("base_sha256", base), *carried]
         )
         return _redirect(f"{back}/drive/pick/tabs?{query}")
 
@@ -2294,6 +2422,9 @@ class WebUI:
         return _page(
             "drive_tabs.html",
             ctx=ctx,
+            carried=self.carried(ctx, request),
+            talk_url=self.talk_url(ctx, agent_id),
+            picked=request.query_params.get("picked", ""),
             base_sha256=base,
             sheets=sheets,
             folder=folder,
@@ -2359,6 +2490,15 @@ class WebUI:
         if chosen:
             await ctx.plane.add_drive_grants(
                 ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
+            )
+        if card := self.card_ref(request, ctx):
+            # What the step before added, by the names the draft has for it.
+            record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            earlier = _ids(ctx.get("picked"))
+            items = [CardItem(g.id, g.name) for g in record.agent().grants.drive if g.id in earlier]
+            items += [CardItem(item.id, item.name) for item in chosen]
+            return await self.talk.finish(
+                ctx.tenant_id, ctx.user_id, agent_id, card, "files", items
             )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
@@ -2601,13 +2741,10 @@ class WebUI:
         if action == "submit":
             extra["base_sha256"] = await self.form_base(ctx, agent_id)
         if action == "publish":
-            extra["confirm_audience"] = _audience_confirmation(ctx)
             # The hash of the version the approver's page showed; the plane refuses a
             # different one. A form without it is refused as a changed version.
             extra["reviewed_sha256"] = ctx.get("definition_sha256").strip() or "none"
-            extra["acknowledge_widening"] = ctx.get("widening") == "yes"
-            extra["reviewed_published"] = ctx.get("reviewed_published").strip() or "unknown"
-            extra["reviewed_access"] = ctx.get("reviewed_access").strip() or "unknown"
+            extra |= reviewed(ctx)
         try:
             await call(
                 ctx.tenant_id,
@@ -3074,8 +3211,11 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.base(ctx) + "/settings?done=approval-policy-saved")
 
-    async def notion_connect_start(self, request: Request, ctx: Ctx) -> Response:
-        """Begin Connect Notion: the picker's state mechanism, purpose ``connect``."""
+    async def notion_connect_start(
+        self, request: Request, ctx: Ctx, agent_id: str = "", card: str = ""
+    ) -> Response:
+        """Begin Connect Notion: the picker's state mechanism, purpose ``connect``. With a
+        ``card`` it ends in the conversation about ``agent_id``."""
         picker = self.deps.picker
         if picker is None:
             return _message(
@@ -3084,7 +3224,15 @@ class WebUI:
         await ctx.plane.require_settings_admin(ctx.tenant_id, ctx.principal)
         parsed = read_session_cookie(request.cookies.get(SESSION_COOKIE))
         token = parsed[1] if parsed else ""
-        flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose="connect")
+        flow = Flow(
+            ctx.tenant_id,
+            ctx.user_id,
+            session_hash(token),
+            agent_id,
+            0,
+            purpose="connect",
+            card=card,
+        )
         state = picker.sessions.begin(flow, ctx.now)
         return _forward(
             notion_authorize_url(
@@ -3096,6 +3244,8 @@ class WebUI:
     async def notion_connect_callback(self, request: Request, flow: Flow) -> Response:
         """Notion sent the browser back from a workspace authorization."""
         back = f"/ui/{quote(flow.tenant_id, safe='')}/settings"
+        if flow.card:
+            back = self.talk.url(flow.tenant_id, flow.agent_id)
         query = request.query_params
         code = query.get("code", "")
         if query.get("error") or not code or len(code) > 1024:
@@ -3126,6 +3276,11 @@ class WebUI:
                 "This organisation's encryption key is not available yet. Try again in a moment.",
                 503,
                 back=back,
+            )
+        if flow.card:
+            items = [CardItem("notion", "Notion")]
+            return await self.talk.finish(
+                flow.tenant_id, flow.user_id, flow.agent_id, flow.card, "connect", items
             )
         return _redirect(back + "?done=notion-connected")
 
@@ -3331,12 +3486,23 @@ _TITLES = {
 }
 
 
-def _console_refusal(err: Exception) -> str | None:
+def reviewed(ctx: Ctx) -> dict[str, Any]:
+    """What the approver's page showed and what they confirmed on it, for ``publish_version``."""
+    return {
+        "confirm_audience": _audience_confirmation(ctx),
+        "acknowledge_widening": ctx.get("widening") == "yes",
+        "reviewed_published": ctx.get("reviewed_published").strip() or "unknown",
+        "reviewed_access": ctx.get("reviewed_access").strip() or "unknown",
+    }
+
+
+def _console_refusal(err: Exception, publish: str = "publish") -> str | None:
     """The console's own sentence for a missing role, a refused audience confirmation or a
     changed reach, or None.
 
     Chosen by the refusal's type and structured counts, never by rewriting the API's
-    message; every other refusal keeps the control plane's text.
+    message; every other refusal keeps the control plane's text. ``publish`` is what the page
+    calls publishing.
     """
     if isinstance(err, RoleForbidden):
         return "You don't have permission to do this. Ask an admin."
@@ -3356,7 +3522,7 @@ def _console_refusal(err: Exception) -> str | None:
         who = "The people in this channel"
     else:
         box = "I confirm these people may see what this agent can access"
-        action = "publish"
+        action = publish
         who = "The people who can reach this agent"
     if err.changed:
         return (
@@ -3468,5 +3634,9 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def install_web_ui(app: FastAPI) -> None:
-    WebUI(app)
+def install_web_ui(app: FastAPI, own_assistant: OwnAssistantConfig | None = None) -> None:
+    ui = WebUI(app, own_assistant is not None)
+    if own_assistant is not None:
+        from agentos.own_assistant_web import install_own_assistant
+
+        install_own_assistant(ui, own_assistant)

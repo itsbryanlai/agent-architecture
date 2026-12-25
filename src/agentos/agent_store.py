@@ -263,7 +263,9 @@ class AgentStore(Protocol):
         these Notion pages (normalised IDs). Nothing else of a version changes."""
         ...
 
-    async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None: ...
+    async def get_agent(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentRecord | None: ...
 
     async def list_agents(self, tenant_id: str) -> list[AgentRecord]:
         """Every agent of the tenant, drafts included, by agent ID."""
@@ -680,9 +682,11 @@ class PostgresAgentStore:
                         (changed_by, tenant_id, agent_id, record.version),
                     )
 
-    async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
-        async with tenant_transaction(self._pool, tenant_id) as conn:
-            cur = await conn.execute(
+    async def get_agent(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentRecord | None:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            cur = await db.execute(
                 f"SELECT {_AGENT_COLUMNS} FROM agents WHERE tenant_id = %s AND agent_id = %s",
                 (tenant_id, agent_id),
             )
@@ -1223,7 +1227,9 @@ class InMemoryAgentStore:
             if row.status in (DRAFT, PENDING) and _grants_a_page(row, page_ids):
                 self._set(row, changed_at=datetime.now(UTC), changed_by=changed_by)
 
-    async def get_agent(self, tenant_id: str, agent_id: str) -> AgentRecord | None:
+    async def get_agent(
+        self, tenant_id: str, agent_id: str, conn: Any = None
+    ) -> AgentRecord | None:
         rows = self._rows(tenant_id, agent_id)
         if not rows:
             return None

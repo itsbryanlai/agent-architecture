@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% set section, look = "settings" if ctx.is_admin else "agents", "narrow" %}
+{% from "macros.html" import button, hidden, person %}
+{% block title %}Connect your assistant{% endblock %}
+{% block body %}
+<div class="head"><h1>Let your assistant prepare agents?</h1><p>It can prepare changes. Only an admin can turn them on, here in the console.</p></div>
+<form method="post" action="{{ base }}/assistant/allow" class="card">
+  {{ hidden(ctx.csrf, {"request": signed}) }}
+  <dl class="facts">
+    <dt>It calls itself</dt><dd id="client-name">“{{ asked.client_name | reveal }}” <span class="small muted">(not checked by us)</span></dd>
+    <dt>You go back to</dt><dd id="goes-to">{% if asked.on_this_computer %}a program on this computer ({{ asked.goes_to }}){% else %}{{ asked.goes_to }}{% endif %}</dd>
+    <dt>It acts as</dt><dd>{{ person(ctx.user_id, ctx.names) }}, in the Slack workspace <code>{{ workspace }}</code></dd>
+  </dl>
+  {% if asked.on_this_computer %}<p class="warn gap">Any program on this computer can use this name. Go on only if you started this yourself just now.</p>{% endif %}
+  <p class="muted gap">It can see and change the drafts of the agents you may change, and can't do anything you couldn't do here. If you didn't start this, close this page.</p>
+  <div class="actions gap">{{ button("Connect", "primary") }}</div>
+</form>
+{% endblock %}

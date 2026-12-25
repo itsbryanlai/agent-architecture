@@ -6,6 +6,7 @@ import asyncio
 import json
 import secrets
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -19,6 +20,7 @@ from agentos.config import Settings
 from agentos.credentials import NOTION, SLACK_BOT, PostgresCredentialStore, TenantCredentials
 from agentos.crypto_keys import DatabaseKeyStore, MasterKeys, tenant_key_material
 from agentos.gateway.app import create_app
+from agentos.own_assistant_store import CodeGrant, PostgresAssistantStore
 from agentos.slack_install import InstallConfig, Installer, OpenInstalls, SlackInstallError
 from agentos.stores import InMemoryTaskLinkStore, tenant_transaction
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory
@@ -215,7 +217,8 @@ async def test_the_command_changes_one_workspace_as_the_owner_and_audits_it(
     db: TestDatabase, pool, tenant: str, other_tenant: str, role, command, row, event
 ):
     """Fails if the owner's command does not make its change, changes another limit or another
-    workspace, records no audit event, or the app role can change anything with it."""
+    workspace, records no audit event, or the app role can change anything with it, or if a
+    disabled workspace's people keep their own AI assistants connected."""
     async with AsyncConnectionPool(
         db.owner_url if role == "owner" else db.app_url, open=False
     ) as used:
@@ -226,9 +229,19 @@ async def test_the_command_changes_one_workspace_as_the_owner_and_audits_it(
                     " platform_max_chunks) VALUES (%s, %s, 20, 700)",
                     (t, f"T-{t}"),
                 )
+        assistants = PostgresAssistantStore(used)
+        now, grant = datetime.now(UTC), CodeGrant("c", "http://localhost/", "x")
+        ids_of = {}
+        for t in (tenant, other_tenant):
+            made, _ = await PostgresAssistantStore(pool).allow(t, "U1", "Claude", grant, now)
+            ids_of[t] = made.connection_id
         args = tenant_ops.build_parser().parse_args(["--tenant", tenant, *command])
         code = await tenant_ops.execute(
-            args, PostgresTenantStore(used), PostgresAuditStore(used), PostgresUnitOfWork(used)
+            args,
+            PostgresTenantStore(used),
+            PostgresAuditStore(used),
+            PostgresUnitOfWork(used),
+            assistants,
         )
 
     async def settings(t: str) -> tuple:
@@ -240,3 +253,5 @@ async def test_the_command_changes_one_workspace_as_the_owner_and_audits_it(
     assert (code, events) == (0 if event else 1, expected)
     assert await settings(tenant) == row
     assert await settings(other_tenant) == (20, 700, True)
+    connected = [await PostgresAssistantStore(pool).exists(t, c) for t, c in ids_of.items()]
+    assert connected == [row[2], True]

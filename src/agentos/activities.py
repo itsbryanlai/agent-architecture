@@ -2149,6 +2149,30 @@ class AgentActivities:
         """``pinned`` reads with that version's grants instead of the live published ones
         (a test run reads as its draft); ``audit=False`` keeps a test run's reads out of
         the audit log the feedback page reads — the run's own row records them."""
+        text, is_error, citations = await self._read(ctx, call, first_marker, refusal, pinned)
+        await self.tool_outputs.put(ctx.tenant_id, conversation_id, call.id, text, is_error)
+        if audit:
+            await self._record(
+                ctx,
+                "tool_call",
+                ids.audit_tool_call_key(conversation_id, call.id),
+                outcome="error" if is_error else "ok",
+                conversation_id=conversation_id,
+                tool=call.name,
+                input_sha256=canonical_sha256(call.input),
+                output_sha256=canonical_sha256(text),
+            )
+        return ToolResult(call.id, stored=True, is_error=is_error, citations=citations)
+
+    async def _read(
+        self,
+        ctx: TurnContext,
+        call: ToolCall,
+        first_marker: int,
+        refusal: Exception | None,
+        pinned: AgentVersion | None = None,
+    ) -> tuple[str, bool, list[Citation]]:
+        """What one read tool returns, whether it is an error, and its citations. Stores nothing."""
         citations: list[Citation] = []
         if isinstance(refusal, AgentOff):
             # A call dispatched before the agent was turned off. The model gets an error
@@ -2178,19 +2202,42 @@ class AgentActivities:
             text, is_error = await self._read_doc(ctx, call, pinned)
         else:
             text, is_error = await self._read_tool_output(ctx, call, pinned)
-        await self.tool_outputs.put(ctx.tenant_id, conversation_id, call.id, text, is_error)
-        if audit:
-            await self._record(
-                ctx,
-                "tool_call",
-                ids.audit_tool_call_key(conversation_id, call.id),
-                outcome="error" if is_error else "ok",
-                conversation_id=conversation_id,
-                tool=call.name,
-                input_sha256=canonical_sha256(call.input),
-                output_sha256=canonical_sha256(text),
-            )
-        return ToolResult(call.id, stored=True, is_error=is_error, citations=citations)
+        return text, is_error, citations
+
+    async def draft_offer(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, list[dict]]:
+        """The prompt and the tools of ``agent``, the version a person tries from the console.
+        Refused when a switch or a failed grant check stops the agent (``AgentOff``,
+        ``AgentUnavailable``)."""
+        refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
+        if refusal is not None:
+            raise refusal
+        return await self._offer(ctx, agent)
+
+    async def draft_read(
+        self,
+        ctx: TurnContext,
+        agent: AgentVersion,
+        call: ToolCall,
+        first_marker: int,
+        audit_key: str,
+    ) -> tuple[str, bool, list[Citation]]:
+        """One read with the grants of ``agent``, the version being tried: the definition the
+        caller checked, not one read again. The caller keeps the text. The audit event names no
+        conversation, which keeps it off the agent's feedback page."""
+        refusal = await self._gate_refusal(
+            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
+        )
+        text, is_error, citations = await self._read(ctx, call, first_marker, refusal, agent)
+        await self._record(
+            ctx,
+            "tool_call",
+            audit_key,
+            outcome="error" if is_error else "ok",
+            tool=call.name,
+            input_sha256=canonical_sha256(call.input),
+            output_sha256=canonical_sha256(text),
+        )
+        return text, is_error, citations
 
     async def _search_knowledge(
         self,
@@ -4923,37 +4970,6 @@ def _literal_blocks(text: str, title: str) -> list[dict]:
     return blocks
 
 
-def _section_before_blocks(before: str, title: str = "Before") -> list[dict]:
-    """The section's current text as Slack section blocks: the whole before text, escaped,
-    spread over blocks that each fit Slack's 3000-character section text, never silently cut.
-    The first block carries the label ``title``; an escape entity is never split across blocks
-    (D-50). The draft bounds the raw before text, so the blocks always fit the card."""
-    escaped = escape_slack(before)
-    label = f"*{title}*\n"
-    room = 3000 - len(label)
-    chunks: list[str] = []
-    cur = ""
-    i = 0
-    while i < len(escaped):
-        if escaped[i] == "&":
-            end = escaped.find(";", i)
-            token = escaped[i : end + 1] if end != -1 else escaped[i]
-        else:
-            token = escaped[i]
-        if cur and len(cur) + len(token) > room:
-            chunks.append(cur)
-            cur = ""
-        cur += token
-        i += len(token)
-    if cur:
-        chunks.append(cur)
-    if not chunks:
-        chunks = [""]
-    blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": label + chunks[0]}}]
-    blocks += [{"type": "section", "text": {"type": "mrkdwn", "text": c}} for c in chunks[1:]]
-    return blocks
-
-
 def approval_card_blocks(
     spec: TaskSpec,
     task_id: str,
@@ -5083,7 +5099,8 @@ def approval_card_blocks(
     elif spec.tool_name == "replace_section":
         # The Doc is named with its link, kept live like the comment's; the section's heading
         # is named beside it. The card previews the section's whole current text (before, read
-        # from the Doc and spread over section blocks, never cut) and the approved replacement.
+        # from the Doc) and the approved replacement, both as plain text so they show as they
+        # will be written, spread over section blocks and never cut.
         target = f"<{shown['item_url']}|{payload['item_title']}>"
         suggest = _spec_tool(spec) == SUGGEST_EDIT_TOOL
         verb = "suggest an edit to" if suggest else "replace"
@@ -5096,14 +5113,8 @@ def approval_card_blocks(
             },
         }
         body = [
-            *_section_before_blocks(section_card_text(shown.get("before", ""))),
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"*New text*\n{section_card_text(payload['text'])}",
-                },
-            },
+            *_literal_blocks(section_card_text(shown.get("before", "")), "Before"),
+            *_literal_blocks(section_card_text(shown["text"]), "New text"),
         ]
         note = (
             "Nothing is suggested until you click Submit. The Doc's owner accepts or rejects it."

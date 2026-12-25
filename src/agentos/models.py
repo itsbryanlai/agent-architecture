@@ -354,9 +354,8 @@ SIGNATURE_NAME_MAX = 26
 # frozen. A Notion name can be all "&", which escape to five characters each on the card.
 NUDGE_NAME_MAX = 80
 
-# The new text a section replace inserts: bounded so the approval card (a Slack section
-# text field holds 3000 characters) and the Edit form always fit. The before text the card
-# shows is read from the Doc and truncated for display, not capped here.
+# The new text a section replace inserts: bounded so the Edit form always fits. The card
+# shows it, and the before text read from the Doc, whole and spread over blocks.
 SECTION_TEXT_MAX = 2000
 
 # The fields a requester may edit on an approval card, per tool, with the
@@ -433,7 +432,6 @@ _CARD_ROOM = {
     "title": 2000 - len("*Title*\n"),
     "details": 2000 - len("*Details*\n"),
     "comment": 3000 - len("*Comment*\n"),
-    "text": 3000 - len("*New text*\n"),
 }
 # A nudge's comment preview shares its section with the mention ("@<name> ") behind a
 # longer label. The name is Notion-written, so its worst escaped size (five characters
@@ -453,9 +451,10 @@ def _field_problem(tool_name: str, name: str, value: str) -> tuple[str, str] | N
             limit, room = DOC_TITLE_MAX, _CARD_ROOM["title"]
         else:
             limit, room = BLANK_VALUE_MAX, _ROW_CELL_ROOM
-    elif tool_name == "suggest_doc_edit":
-        # Named by the draft; the card spreads a long text over blocks, so any text has room.
-        limit, room = DOC_EDIT_TEXT_MAX, 5 * DOC_EDIT_TEXT_MAX
+    elif tool_name in ("replace_section", "suggest_doc_edit"):
+        # Shown as plain text spread over blocks, so nothing is encoded and any text has room.
+        limit = SECTION_TEXT_MAX if tool_name == "replace_section" else DOC_EDIT_TEXT_MAX
+        room = 5 * limit
     else:
         limit = EDITABLE_FIELDS[tool_name][name]
         room = _NUDGE_COMMENT_ROOM if tool_name == "nudge" else _CARD_ROOM[name]
@@ -555,6 +554,8 @@ INSTALL_AUDIT_KINDS = ("install", "uninstall")
 HEALTH_AUDIT_KINDS = ("agent_health",)
 # A tenant's Notion workspace connected or disconnected in the console; never the token.
 CONNECTOR_AUDIT_KINDS = ("connector", "connector_health")
+# The ``tool`` of a change to a draft that a person's own AI assistant made for them.
+OWN_ASSISTANT = "own_assistant"
 # A tenant's default agent and channel routing, set by an admin in the console.
 TENANT_SETTINGS_AUDIT_KINDS = ("tenant_settings",)
 # A tenant's approval policy for a low-risk action, changed by an admin in the console.

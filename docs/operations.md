@@ -1496,15 +1496,15 @@ adds its tables; apply it as the owner role before starting the new release. It 
 An admin opens **Settings**, **Connect another system**, and pastes the address the system gives for
 AI assistants. A page shows the system's host and the host where they sign in; they go there, sign
 in, and are back on the system's page. A system without a sign-in is connected at once; one that
-shows anybody its tools but describes a sign-in is signed in to. Nobody
-registers an app or copies a key: the system's sign-in reads the console's own description at
+shows anybody its tools but describes a sign-in is signed in to. Nobody registers an app or
+copies a key: the system's sign-in reads the console's own description at
 `<console URL>/auth/systems/client.json`, which must be reachable from the internet, or lets the
 console register itself.
 
 - **Refused:** an address that is not public `https` on port 443; one that has moved (the page names
-  the new address); a system that only accepts a key; a sign-in that is described for another address (not this one, nor one above it on the same host)
-  than the one pasted, doesn't protect its codes (PKCE with S256), or doesn't let the console in as a
-  client. The console logs the host and a short code, never the address, which can hold a secret.
+  the new address); a system that only accepts a key; a sign-in that is described for neither the pasted
+  address nor one above it on the same host, doesn't protect its codes (PKCE with S256), or doesn't
+  let the console in as a client. The console logs the host and a short code, never the address, which can hold a secret.
 - **The sign-in** is one encrypted row of `tenant_credentials`, kind `connector:<id>`. It is renewed
   when a call needs it, by one process at a time. When the system refuses to renew it, the
   connection is marked broken, the admins are told once, and **Sign in again** on the system's page repairs it.

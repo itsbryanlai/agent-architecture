@@ -16,6 +16,7 @@ from agentos.connectors.manifest import (
     ToolSpec,
     request_list_actions,
     selectable_actions,
+    stopped_tools,
     tool_label,
 )
 from agentos.connectors.registry import held_grant_kinds
@@ -40,8 +41,8 @@ class ActionHint:
     text: str
 
 
-# The section of the actions a version names and no tool answers to any more. They stay ticked,
-# so the only thing to do with one is to untick it.
+# The section of the actions a version names and no tool answers to, for good or, as its label
+# says, until an admin looks at it. They stay ticked, so all one can do here is untick them.
 GONE = "No longer available"
 
 
@@ -60,7 +61,11 @@ def action_sections(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> list[
         )
         for service, specs in selectable_actions(tools).items()
     ]
-    gone = [ActionRow(name, name, True) for name in sorted(chosen - tools.keys())]
+    stopped = stopped_tools(tools)
+    gone = [
+        ActionRow(name, tool_label(tools, name) if name in stopped else name, True)
+        for name in sorted(chosen - tools.keys())
+    ]
     return [*sections, ActionSection(GONE, gone)] if gone else sections
 
 

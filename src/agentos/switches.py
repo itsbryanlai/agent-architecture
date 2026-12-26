@@ -43,8 +43,8 @@ import os
 import pwd
 import sys
 import uuid
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -100,8 +100,8 @@ WRITES_OFF_TEXT = "Writes are turned off by your admin; nothing was changed."
 WRITE_REFUSED_TEXT = f"{WRITES_OFF_TEXT} Ask again once they are turned back on."
 
 
-def connector_off_text(tenant_id: str, connector: str) -> str:
-    short = connector_words(tenant_id, connector).short
+def connector_off_text(tenant_id: str, connector: str, called: str = "") -> str:
+    short = connector_words(tenant_id, connector, called).short
     return f"{short} is turned off by an admin, so this can't be done now."
 
 
@@ -184,10 +184,12 @@ def check_switch(scope: str, target: str | None) -> str:
 
 @dataclass(frozen=True)
 class SwitchState:
-    """Every switch that is off for one tenant, as read just now."""
+    """Every switch that is off for one tenant, as read just now. ``names`` are what it calls
+    the systems it connected itself, for the words about one."""
 
     tenant_id: str
     rows: tuple[Switch, ...] = ()
+    names: Mapping[str, str] = field(default_factory=dict)
 
     def _has(self, scope: str, target: str = "") -> bool:
         return any(r.scope == scope and r.target == target for r in self.rows)
@@ -230,7 +232,8 @@ class SwitchState:
             raise ValueError(f"a {effect.value} names the connector it goes through")
         connector = READS_THROUGH.get(connector, connector)
         if self.connector_off(connector):
-            return ConnectorOff(connector_off_text(self.tenant_id, connector))
+            called = self.names.get(connector, "")
+            return ConnectorOff(connector_off_text(self.tenant_id, connector, called))
         return None
 
     def of(self, scope: str, target: str = "") -> Switch | None:
@@ -330,11 +333,13 @@ def _custom_off(rows: Iterable[Switch]) -> list[str]:
 
 @dataclass
 class SwitchLine:
-    """One switch and whether it is off. ``target`` is empty for the tenant-wide scopes."""
+    """One switch and whether it is off. ``target`` is empty for the tenant-wide scopes.
+    ``name`` is what people call a connector."""
 
     scope: str
     target: str
     switch: Switch | None  # None when it is on
+    name: str = ""
 
     @property
     def off(self) -> bool:
@@ -362,13 +367,16 @@ class SwitchesView:
 
     @classmethod
     def build(cls, state: SwitchState, agent_ids: list[str]) -> SwitchesView:
+        def line(connector: str) -> SwitchLine:
+            words = connector_words(state.tenant_id, connector, state.names.get(connector, ""))
+            return SwitchLine(CONNECTOR, connector, state.of(CONNECTOR, connector), words.label)
+
+        # Every connected system, and one that is off here and no longer connected.
+        custom = [*state.names, *(c for c in _custom_off(state.rows) if c not in state.names)]
         return cls(
             all_agents=SwitchLine(ALL_AGENTS, "", state.of(ALL_AGENTS)),
             writes=SwitchLine(WRITES, "", state.of(WRITES)),
-            connectors=[
-                SwitchLine(CONNECTOR, c, state.of(CONNECTOR, c))
-                for c in (*CONNECTORS, *_custom_off(state.rows))
-            ],
+            connectors=[line(c) for c in (*CONNECTORS, *custom)],
             agents=[SwitchLine(AGENT, a, state.of(AGENT, a)) for a in agent_ids],
             stopped_by={a: by for a in agent_ids if (by := state.agent_stopped_by(a)) is not None},
         )

@@ -203,6 +203,12 @@ class McpServer:
 
         return OutsideHttp(resolve, lambda ip: ip == "127.0.0.1", trusting_tls())
 
+    def usual_answer(self) -> Answer:
+        """For an ``instead``: what this server says to the request it just got."""
+        answer = self._answer(self.seen[-1])
+        assert answer is not None
+        return answer
+
     def methods(self) -> list[str]:
         return [seen.method for seen in self.seen]
 

@@ -147,10 +147,11 @@ class ConsoleHarness:
         name_lookup_seconds: float = 2.0,
         own_assistant=None,
         systems=None,
+        audit=None,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
-        self.audit = InMemoryAuditStore()
+        self.audit = audit or InMemoryAuditStore()
         self.feedback = InMemoryFeedbackStore()
         self.history = InMemoryHistoryStore()
         self.feedback_reads = InMemoryAgentFeedbackStore(self.audit, self.feedback, self.history)

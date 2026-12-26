@@ -42,6 +42,7 @@ from agentos.config import (
 from agentos.connectors.base import UnknownConnector
 from agentos.connectors.manifest import (
     ToolSpec,
+    access_words,
     is_custom_action,
     selectable_actions,
     tool_label,
@@ -662,7 +663,7 @@ def diff_access(
                         "added",
                         f"action {service}: {spec.label}",
                         True,
-                        plain=f"action '{spec.label}'",
+                        plain=access_words(spec),
                     )
                 )
             elif spec.name in old_actions and spec.name not in new_actions:
@@ -671,7 +672,7 @@ def diff_access(
                         "removed",
                         f"action {service}: {spec.label}",
                         False,
-                        plain=f"action '{spec.label}'",
+                        plain=access_words(spec),
                     )
                 )
 

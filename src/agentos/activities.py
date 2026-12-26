@@ -146,6 +146,7 @@ from agentos.connectors.base import (
     Entry,
     GrantDenied,
     UnknownConnector,
+    is_custom_connector,
 )
 from agentos.connectors.calendar import EVENT_RULES, WrittenEvent, today_line
 from agentos.connectors.calendar_drafts import DraftProblem, edited_event, when_text
@@ -881,6 +882,9 @@ class AgentActivities:
         fails and is retried rather than let through.
         """
         state = await read_state(self.switches, tenant_id)
+        called = await self._called(tenant_id, connector)
+        if called and connector is not None:
+            state = replace(state, names={connector: called})
         refusal = state.refusal(agent_id, effect, connector)
         if refusal is None:
             row = await self.health.get(tenant_id, agent_id)
@@ -893,7 +897,7 @@ class AgentActivities:
             # the connection's own health, and the gate reads both.
             connection = await self.connector_health.get(tenant_id, connector)
             if connection is not None and connection.status == CONNECTOR_BROKEN:
-                refusal = ConnectorBroken(tenant_id, connector, connection.cause)
+                refusal = ConnectorBroken(tenant_id, connector, connection.cause, called)
         if refusal is not None:
             log.info(
                 "%s refused tenant_id=%s agent_id=%s reason=%s",
@@ -903,6 +907,12 @@ class AgentActivities:
                 type(refusal).__name__,
             )
         return refusal
+
+    async def _called(self, tenant_id: str, connector: str | None) -> str:
+        """What the tenant calls a system it connected itself; empty for one of ours."""
+        if connector is None or not is_custom_connector(connector):
+            return ""
+        return (await self.catalog.system_names(tenant_id)).get(connector, "")
 
     async def _gate(
         self, tenant_id: str, agent_id: str, effect: Effect, connector: str | None = None
@@ -3160,14 +3170,15 @@ class AgentActivities:
         ctx = spec.ctx
         runtime = self._runtime(ctx.tenant_id)
         connector = _spec_connector(spec)
+        called = await self._called(ctx.tenant_id, connector)
         row = await self.connector_health.get(ctx.tenant_id, connector)
         if row is not None and row.status == CONNECTOR_BROKEN:
-            return broken_refusal_text(ctx.tenant_id, connector, row.cause)
+            return broken_refusal_text(ctx.tenant_id, connector, row.cause, called)
         # A disconnect removes the health row with the connection: not back yet either.
         found = find_connector(connector)
         if found is not None and await found.connected(runtime, self._connections):
             return None
-        return broken_refusal_text(ctx.tenant_id, connector, SIGN_IN_LOST)
+        return broken_refusal_text(ctx.tenant_id, connector, SIGN_IN_LOST, called)
 
     async def _post_card(self, spec: TaskSpec, task_id: str, key: str) -> str:
         ctx = spec.ctx
@@ -3578,8 +3589,9 @@ class AgentActivities:
         connector_name = tools[call.name].connector
         connection = await self.connector_health.get(ctx.tenant_id, connector_name)
         if connection is not None and connection.status == CONNECTOR_BROKEN:
+            called = await self._called(ctx.tenant_id, connector_name)
             return DraftOutcome(
-                error=broken_refusal_text(ctx.tenant_id, connector_name, connection.cause)
+                error=broken_refusal_text(ctx.tenant_id, connector_name, connection.cause, called)
             )
         found, raw = await self.content.get_tool_input(ctx.tenant_id, conversation_id, call.id)
         if not found:

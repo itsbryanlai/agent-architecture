@@ -408,7 +408,8 @@ async def test_an_uninstall_ends_the_sign_ins_to_the_workspaces_own_systems(
         client.app.state.deps.systems = systems
         trip = await systems.leave(TENANT, await systems.find(TENANT, URL), CALLBACK, OUR_DOCUMENT)
         code = site.person_signs_in(trip.url("a-state"))["code"]
-        system = await systems.save(TENANT, "U1", await systems.arrive(TENANT, trip, code), None)
+        arrived = await systems.arrive(TENANT, trip, code)
+        system = (await systems.save(TENANT, "U1", arrived, None)).system
         theirs = replace(system, tenant_id="globex")
         await systems.store.save(theirs)
         site.loses = {"/revoke"} if ending == "lost answer" else set()

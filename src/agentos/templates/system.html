@@ -1,12 +1,18 @@
 {% extends "base.html" %}
 {% set section, look = "settings", "narrow" %}
+{% set broken = connection.status == "broken" %}
 {% from "macros.html" import button, confirm_step, error_box, hidden, person, post_button, state %}
 {% block title %}{{ system.name }}{% endblock %}
-{% block body %}
-{% set broken = connection.status == "broken" %}
-<p class="crumb"><a href="{{ base }}/settings">Settings</a> · {{ system.name | reveal }}</p>
-<div class="head"><h1>{{ system.name | reveal }}</h1><p>{{ system.host }}</p></div>
-{{ error_box(error) }}
+{% macro unasked(name, value, is_ticked) %}
+<label class="opt"><input type="checkbox" name="{{ name }}" value="{{ value }}"{% if is_ticked %} checked{% endif %}><span>It only reads. <span class="muted">Runs without asking anyone. What the agent puts in the request is sent to {{ system.host }}.</span></span></label>
+{% endmacro %}
+{% macro words(line) %}
+{% if line.description %}<p class="instructions">{{ line.description | reveal(true) }}</p>{% endif %}
+{% if line.fields %}<ul class="small muted">{% for f in line.fields %}<li><code>{{ f.name | reveal(true) }}</code>{% if f.is_needed %} (needed){% endif %}{% if f.said %}: {{ f.said | reveal(true) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
+{% if line.hints %}<p class="small muted">A hint from {{ system.host }}, not checked: {{ line.hints | join("; ") }}.</p>{% endif %}
+<details class="fold"><summary class="small">Everything {{ system.host }} says about it<span class="sr">: {{ line.label }}</span></summary><pre>{{ line.everything | reveal(true) }}</pre></details>
+{% endmacro %}
+{% macro connection_card() %}
 <div class="card">
   <p>{% if broken %}{{ state("Not working", "bad") }}{% else %}{{ state("Connected", "ok") }}{% endif %}</p>
   {% if broken %}<p class="gap">{{ system.name | reveal }} no longer accepts this connection. Sign in again to repair it. What agents may do there stays the same.</p>
@@ -19,6 +25,57 @@
     {% call confirm_step("Disconnect", here ~ "/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about=system.name, look="quiet") %}Disconnect {{ system.name | reveal }}? Agents stop using it, and what you chose for it here is deleted.{% endcall %}
   </div>
 </div>
+{% endmacro %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/settings">Settings</a> · {{ system.name | reveal }}</p>
+<div class="head"><h1>{{ system.name | reveal }}</h1><p>{{ system.host }}</p></div>
+{{ error_box(error) }}
+{% if broken %}{{ connection_card() }}{% endif %}
+{% if paused %}
+<section id="paused"><h2 class="sech">Paused until you decide</h2>
+<ul class="list">
+  {% for line in paused %}
+  <li data-tool="{{ line.action }}"><div class="line"><h3>{{ line.label }}</h3>{{ state("Paused", "bad") }}</div>
+    <p>{{ line.paused | reveal }} Agents can't use it.</p>
+    {% for part, before, now in line.changes %}
+    <p class="small muted gap">{{ part }}, before</p><pre>{{ before | reveal(true) }}</pre>
+    <p class="small muted">{{ part }}, now</p><pre>{{ now | reveal(true) }}</pre>
+    {% endfor %}
+    {% if line.can_allow and not line.changes %}<p>It is as you allowed it again.</p>{% endif %}
+    {% if line.unusable %}<p class="error">The new version can't be used: {{ line.unusable }}.</p>{% endif %}
+    <form method="post" action="{{ here }}/tools/decide">
+      {{ hidden(ctx.csrf, {"request_id": new_token(), "action": line.action, "seen": line.seen}) }}
+      {% if line.can_allow %}{{ unasked("unasked", "yes", false) }}{% endif %}
+      <div class="end gap">
+        {% if line.can_allow %}<button type="submit" class="btn primary" name="decision" value="allow">Allow the new version<span class="sr">: {{ line.label }}</span></button>{% endif %}
+        <button type="submit" class="btn" name="decision" value="off">Turn it off<span class="sr">: {{ line.label }}</span></button>
+      </div>
+    </form></li>
+  {% endfor %}
+</ul></section>
+{% endif %}
+<section id="tools"><h2 class="sech">What agents may use</h2>
+<p class="muted">The words below are {{ system.host }}'s own. Tick what agents may use; then choose it for each agent, on the agent's page. An agent asks before each use, unless you say that it only reads.</p>
+{% if tools %}
+<form method="post" action="{{ here }}/tools">
+  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+  <ul class="list gap">
+    {% for line in tools %}
+    <li data-tool="{{ line.action }}"><input type="hidden" name="seen" value="{{ line.action }}:{{ line.seen }}">
+      {% if line.unusable or line.paused %}<h3>{{ line.label }}</h3>
+      <p class="error">It can't be used: {{ line.unusable or "it is offered twice, so it isn't clear which one is meant" }}.</p>
+      {% if line.is_on %}<label class="opt"><input type="checkbox" name="on" value="{{ line.action }}" checked><span>On</span></label>{% endif %}
+      {% else %}<label class="opt"><input type="checkbox" name="on" value="{{ line.action }}"{% if line.is_on %} checked{% endif %}><span><b>{{ line.label }}</b></span></label>
+      {{ unasked("unasked", line.action, line.runs_unasked) }}{% endif %}
+      {{ words(line) }}</li>
+    {% endfor %}
+  </ul>
+  <div class="end gap">{{ button("Save", "primary" if not broken else "") }}</div>
+</form>
+{% elif not paused %}<p>{{ system.host }} offers nothing agents can use.</p>{% endif %}
+<div class="end gap">{{ post_button(here ~ "/look", ctx.csrf, "Look for changes now", {"request_id": new_token()}) }}</div>
+</section>
+{% if not broken %}<h2 class="sech">Connection</h2>{{ connection_card() }}{% endif %}
 <form method="post" action="{{ here }}/rename" class="part">
   {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
   <div class="field"><label for="name">What people see it called</label>

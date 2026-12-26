@@ -289,7 +289,11 @@ NOTICES = {
     "calendar-user-connected": "Google Calendar connected as the agent's Google account. Share "
     "calendars with the address on this page; calendars shared with the built-in address need "
     "sharing again with this one.",
-    "system-connected": "Connected.",
+    "system-connected": "Connected. Choose what agents may use there.",
+    "system-tools-saved": "Saved.",
+    "system-tool-allowed": "Allowed. Agents can use it again.",
+    "system-tool-off": "Turned off.",
+    "system-looked": "This is what the system offers now.",
     "system-renamed": "Saved.",
     "system-disconnected": "Disconnected. Agents can't use that system any more.",
     "calendar-disconnected": "Google Calendar disconnected. Agents can't read or change calendars "
@@ -374,9 +378,9 @@ def _ago(then: datetime, now: datetime) -> str:
 _env.filters["stamp"] = _stamp
 
 
-def _reveal(value: Any) -> Markup:
+def _reveal(value: Any, strict: bool = False) -> Markup:
     """Text someone else wrote, escaped, with hidden characters set apart as their codes."""
-    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1")
+    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1", strict)
     # No NUL or SOH is left in the text itself: both are hidden characters.
     marked = str(escape(text)).replace("\0", '<mark title="hidden characters">')
     return Markup(marked.replace("\1", "</mark>"))
@@ -3325,7 +3329,13 @@ class WebUI:
             channels=[c for e in events for c in channels_in(e)],
         )
         channels = ctx.names.channels
-        names = Namer(ctx.person, lambda c: f"#{channels[c]}" if c in channels else c, ctx.agent)
+        systems = await ctx.plane.catalog.system_names(ctx.tenant_id)
+        names = Namer(
+            ctx.person,
+            lambda c: f"#{channels[c]}" if c in channels else c,
+            ctx.agent,
+            lambda c: systems.get(c, ""),
+        )
         agents = {a.agent_id for a in await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)}
         choices = sorted(agents | {ASSISTANT_ID} | ({agent_id} if agent_id else set()))
         return _page(

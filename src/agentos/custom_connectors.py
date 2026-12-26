@@ -8,10 +8,12 @@ fresh is ``custom_systems``.
 
 from __future__ import annotations
 
+import re
 import unicodedata
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any, Protocol
 
 from psycopg import errors
@@ -20,6 +22,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from agentos.access_diff import read_as
 from agentos.connectors import registry
+from agentos.connectors.mcp_client import OutsideTool
 from agentos.connectors.outside_http import Address
 from agentos.hidden_text import without_hidden
 from agentos.stores import joined_transaction, tenant_transaction
@@ -49,23 +52,38 @@ class CustomConnector:
         return Address.parse(self.address).host
 
 
+class Why(StrEnum):
+    """Why a tool is paused."""
+
+    CHANGED = "changed"
+    GONE = "gone"
+    TWICE = "twice"  # two tools of that name: there is no telling which one a call would reach
+
+
+@dataclass(frozen=True)
+class Pause:
+    """What was found instead of what an admin reviewed. ``now`` is the definition there is now
+    and ``sha256`` its hash; both are None when there is no one definition."""
+
+    why: Why
+    since: datetime
+    now: OutsideTool | None = None
+    sha256: str | None = None
+
+
 @dataclass(frozen=True)
 class CustomTool:
-    """What an admin reviewed of one tool. ``sha256`` is over all the system said about it;
-    while ``changed_to`` holds a changed definition, the tool is paused."""
+    """One tool of a system. ``reviewed`` is what an admin sees and decides about, ``sha256``
+    the hash of it. A tool that is on may be used only while it isn't paused."""
 
     tenant_id: str
     connector: str
-    tool_name: str
     action: str
-    title: str
-    description: str
-    input_schema: dict[str, Any]
-    output_schema: dict[str, Any] | None
+    reviewed: OutsideTool
     sha256: str
     effect: str = WRITE
     is_on: bool = False
-    changed_to: dict[str, Any] | None = None
+    paused: Pause | None = None
 
 
 class NameTaken(Exception):
@@ -73,8 +91,10 @@ class NameTaken(Exception):
 
 
 def clean_name(text: str) -> str:
-    """``text`` as a name: one line, no hidden characters, not too long. May be empty."""
-    plain = without_hidden(unicodedata.normalize("NFKC", text)).replace("\ufffd", "")
+    """``text`` as a name: one line, no hidden characters, not too long. May be empty. Without
+    the brackets Slack makes a mention or a link of."""
+    plain = without_hidden(unicodedata.normalize("NFKC", text))
+    plain = re.sub("[\ufffd<>]", "", plain)
     return " ".join(plain.split())[:MAX_NAME].strip()
 
 
@@ -127,11 +147,26 @@ class CustomConnectorStore(Protocol):
 
     async def drop_lease(self, tenant_id: str, connector: str, holder: str) -> None: ...
 
-    async def tools(self, tenant_id: str, connector: str) -> list[CustomTool]:
+    async def tools(self, tenant_id: str, connector: str, conn: Any = None) -> list[CustomTool]:
         """The system's tools, by the system's names for them."""
         ...
 
-    async def save_tool(self, tool: CustomTool, conn: Any = None) -> None: ...
+    async def tools_on(self, tenant_id: str) -> list[tuple[CustomConnector, CustomTool]]:
+        """Every tool that is on in the tenant, the paused ones too, with its system: by the
+        system's name, then the tool's."""
+        ...
+
+    async def save_tool(self, tool: CustomTool, conn: Any = None) -> None:
+        """Store the tool, over the row of the same name."""
+        ...
+
+    async def delete_tool(self, tool: CustomTool, conn: Any = None) -> None: ...
+
+
+async def name_of(store: CustomConnectorStore, tenant_id: str, connector: str) -> str:
+    """What the tenant calls the system; empty when it has none by that ID."""
+    system = await store.get(tenant_id, connector)
+    return "" if system is None else system.name
 
 
 class InMemoryCustomConnectorStore:
@@ -180,12 +215,23 @@ class InMemoryCustomConnectorStore:
         if self._leases.get((tenant_id, connector), ("",))[0] == holder:
             del self._leases[(tenant_id, connector)]
 
-    async def tools(self, tenant_id: str, connector: str) -> list[CustomTool]:
+    async def tools(self, tenant_id: str, connector: str, conn: Any = None) -> list[CustomTool]:
         found = [t for key, t in self._tools.items() if key[:2] == (tenant_id, connector)]
-        return sorted(found, key=lambda tool: tool.tool_name)
+        return sorted(found, key=lambda tool: tool.reviewed.name)
+
+    async def tools_on(self, tenant_id: str) -> list[tuple[CustomConnector, CustomTool]]:
+        return [
+            (system, tool)
+            for system in await self.all(tenant_id)
+            for tool in await self.tools(tenant_id, system.connector)
+            if tool.is_on
+        ]
 
     async def save_tool(self, tool: CustomTool, conn: Any = None) -> None:
-        self._tools[(tool.tenant_id, tool.connector, tool.tool_name)] = replace(tool)
+        self._tools[(tool.tenant_id, tool.connector, tool.reviewed.name)] = tool
+
+    async def delete_tool(self, tool: CustomTool, conn: Any = None) -> None:
+        self._tools.pop((tool.tenant_id, tool.connector, tool.reviewed.name), None)
 
 
 _COLUMNS = (
@@ -193,9 +239,30 @@ _COLUMNS = (
     "client_id, connected_by, connected_at"
 )
 _TOOL_COLUMNS = (
-    "tenant_id, connector, tool_name, action, title, description, input_schema, output_schema, "
-    "sha256, effect, is_on, changed_to"
+    "tenant_id, connector, tool_name, action, title, description, input_schema, annotations, "
+    "sha256, effect, is_on, paused"
 )
+
+
+def _paused(stored: dict[str, Any] | None) -> Pause | None:
+    if stored is None:
+        return None
+    now = stored["now"]
+    return Pause(
+        Why(stored["why"]),
+        datetime.fromisoformat(stored["since"]),
+        None if now is None else OutsideTool(**now),
+        stored["sha256"],
+    )
+
+
+def _tool(row: Sequence[Any]) -> CustomTool:
+    tenant_id, connector, name, action, title, description, schema, annotations, *rest = row
+    sha256, effect, is_on, paused = rest
+    reviewed = OutsideTool(name, title, description, schema, annotations)
+    return CustomTool(
+        tenant_id, connector, action, reviewed, sha256, effect, is_on, _paused(paused)
+    )
 
 
 class PostgresCustomConnectorStore:
@@ -279,19 +346,33 @@ class PostgresCustomConnectorStore:
                 (tenant_id, connector, holder),
             )
 
-    async def tools(self, tenant_id: str, connector: str) -> list[CustomTool]:
-        async with tenant_transaction(self._pool, tenant_id) as db:
+    async def tools(self, tenant_id: str, connector: str, conn: Any = None) -> list[CustomTool]:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
             cur = await db.execute(
                 f"SELECT {_TOOL_COLUMNS} FROM custom_tools "
                 'WHERE tenant_id = %s AND connector = %s ORDER BY tool_name COLLATE "C"',
                 (tenant_id, connector),
             )
-            return [CustomTool(*row) for row in await cur.fetchall()]
+            return [_tool(row) for row in await cur.fetchall()]
+
+    async def tools_on(self, tenant_id: str) -> list[tuple[CustomConnector, CustomTool]]:
+        systems = ", ".join(f"c.{column}" for column in _COLUMNS.split(", "))
+        tools = ", ".join(f"t.{column}" for column in _TOOL_COLUMNS.split(", "))
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                f"SELECT {systems}, {tools} FROM custom_tools t JOIN custom_connectors c "
+                "ON c.tenant_id = t.tenant_id AND c.connector = t.connector "
+                "WHERE t.tenant_id = %s AND t.is_on "
+                'ORDER BY c.name_key COLLATE "C", t.tool_name COLLATE "C"',
+                (tenant_id,),
+            )
+            split = len(_COLUMNS.split(", "))
+            return [
+                (CustomConnector(*row[:split]), _tool(row[split:])) for row in await cur.fetchall()
+            ]
 
     async def save_tool(self, tool: CustomTool, conn: Any = None) -> None:
-        def stored(value: dict[str, Any] | None) -> Jsonb | None:
-            return None if value is None else Jsonb(value)
-
+        reviewed, paused = tool.reviewed, tool.paused
         async with joined_transaction(self._pool, tool.tenant_id, conn) as db:
             await db.execute(
                 f"INSERT INTO custom_tools ({_TOOL_COLUMNS}) "
@@ -299,21 +380,30 @@ class PostgresCustomConnectorStore:
                 "ON CONFLICT (tenant_id, connector, tool_name) DO UPDATE SET "
                 "action = EXCLUDED.action, title = EXCLUDED.title, "
                 "description = EXCLUDED.description, input_schema = EXCLUDED.input_schema, "
-                "output_schema = EXCLUDED.output_schema, sha256 = EXCLUDED.sha256, "
-                "effect = EXCLUDED.effect, is_on = EXCLUDED.is_on, "
-                "changed_to = EXCLUDED.changed_to",
+                "annotations = EXCLUDED.annotations, sha256 = EXCLUDED.sha256, "
+                "effect = EXCLUDED.effect, is_on = EXCLUDED.is_on, paused = EXCLUDED.paused",
                 (
                     tool.tenant_id,
                     tool.connector,
-                    tool.tool_name,
+                    reviewed.name,
                     tool.action,
-                    tool.title,
-                    tool.description,
-                    stored(tool.input_schema),
-                    stored(tool.output_schema),
+                    reviewed.title,
+                    reviewed.description,
+                    Jsonb(reviewed.input_schema),
+                    Jsonb(reviewed.annotations),
                     tool.sha256,
                     tool.effect,
                     tool.is_on,
-                    stored(tool.changed_to),
+                    None
+                    if paused is None
+                    else Jsonb({**asdict(paused), "since": paused.since.isoformat()}),
                 ),
+            )
+
+    async def delete_tool(self, tool: CustomTool, conn: Any = None) -> None:
+        async with joined_transaction(self._pool, tool.tenant_id, conn) as db:
+            await db.execute(
+                "DELETE FROM custom_tools "
+                "WHERE tenant_id = %s AND connector = %s AND tool_name = %s",
+                (tool.tenant_id, tool.connector, tool.reviewed.name),
             )

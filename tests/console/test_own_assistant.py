@@ -14,6 +14,8 @@ import pytest
 from agentos.agent_store import DRAFT, PENDING, PUBLISHED
 from agentos.config import parse_agents_config
 from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
+from agentos.custom_connectors import InMemoryCustomConnectorStore
+from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.grant_picks import PickedObject
@@ -37,6 +39,7 @@ from tests.helpers.console_harness import (
     using,
     words_in,
 )
+from tests.helpers.custom_systems import a_system, a_tool
 from tests.helpers.drive import drive_account_email
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.own_assistant import (
@@ -540,6 +543,27 @@ async def test_no_tool_can_turn_on_or_change_who_may(h, mine, connected):
     assert await h.members.list_members(TENANT) == members
     assert {e.kind for e in h.audit.events[earlier:]} == {"agent_create", "agent_edit"}
     assert not fields & {"user", "user_id", "person", "member", "tenant", "owner", "creator"}
+
+
+async def test_an_action_of_a_connected_system_is_set_only_where_it_is_on(h, mine):
+    """Fails if the person's assistant can't give an agent a tool their own organisation turned
+    on, isn't told its name, or can give it one of another's."""
+    store = InMemoryCustomConnectorStore()
+    h.plane.catalog = CustomCatalog(store)
+    ours, theirs = a_system(TENANT), a_system("globex", "Boards", "2")
+    for system in (ours, theirs):
+        await store.save(system)
+        await store.save_tool(a_tool(system))
+
+    async def give(action: str) -> tuple[bool, str]:
+        base = await mine.base("it-helper")
+        return await mine.use("set_actions", agent="it-helper", base=base, actions=[action])
+
+    assert not (await give(a_tool(theirs).action))[0]
+    assert a_tool(ours).action in (await mine.use("see_setup", agent="it-helper"))[1]
+    assert (await give(a_tool(ours).action))[0]
+    draft = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert draft.agent().actions == {a_tool(ours).action}
 
 
 async def follow(c, text: str) -> SimpleNamespace:

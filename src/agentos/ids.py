@@ -103,6 +103,14 @@ def findings_schedule_id(tenant: str) -> str:
     return f"{tenant}:findings-schedule"
 
 
+def system_check_workflow_id(tenant: str) -> str:
+    return f"{tenant}:system-check"
+
+
+def system_check_schedule_id(tenant: str) -> str:
+    return f"{tenant}:system-check-schedule"
+
+
 def custom_connector(uuid: str) -> str:
     """The name of a system a tenant connects itself, from a new random UUID's hex digits."""
     return f"custom:{uuid[:10]}"
@@ -321,6 +329,11 @@ def audit_connector_health_key(tenant: str, connector: str, status: str, broke_a
     began (the row's ``since``), so two checks that race to the same transition name it
     alike."""
     return f"{tenant}:audit:connector-health:{connector}:{status}:{broke_at}"
+
+
+def audit_tool_paused_key(tenant: str, action: str, since: str) -> str:
+    """The audit event of one pause of a tool of a tenant's own system."""
+    return f"{tenant}:audit:tool-paused:{action}:{since}"
 
 
 def connector_health_notice_key(

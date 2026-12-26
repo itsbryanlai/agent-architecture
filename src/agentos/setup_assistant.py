@@ -30,6 +30,7 @@ from agentos.connectors.google_iam import GoogleError
 from agentos.connectors.input_check import check_input
 from agentos.connectors.manifest import (
     ToolSpec,
+    is_custom_action,
     request_list_actions,
     selectable_action_names,
     tool_label,
@@ -281,7 +282,16 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
     calendars = [item(g.name) for g in agent.grants.calendars]
     forms = [item(g.name) for g in agent.grants.forms]
     tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
-    actions = [f"{n} ({tool_label(tools, n)})" for n in sorted(effective_actions(agent))]
+    actions = [
+        f"{n} ({item(label) if is_custom_action(n) else label})"
+        for n in sorted(effective_actions(agent))
+        for label in [tool_label(tools, n)]
+    ]
+    more = [
+        f"{spec.name} ({item(spec.label)} in {item(spec.service)})"
+        for spec in tools.values()
+        if is_custom_action(spec.name)
+    ]
     is_admin = await _may_connect(ctx)
     if "not connected" not in state.values():
         connecting = []
@@ -299,6 +309,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
             f"Calendars: {', '.join(calendars) or 'none'}",
             f"Google Forms whose answers it reads: {', '.join(forms) or 'none'}. {FORM_TEXT}",
             f"May do: {', '.join(actions) or 'nothing besides answering from its documents'}",
+            *([f"Actions of other systems connected here: {', '.join(more)}"] if more else []),
             f"Who may use it: {'; '.join(who)}",
             f"Notion: {state['notion']}",
             f"Google Drive: {state['drive']}",

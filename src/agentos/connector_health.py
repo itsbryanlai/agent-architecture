@@ -77,39 +77,40 @@ CONNECTOR_RECHECK_SECONDS = 300.0
 # The plain words and the one fix per cause are the connector's own (``ConnectorEntry``);
 # the store keeps the code. A deployment_setup cause is the operator's to fix, so its words
 # say so rather than asking the customer admin to reconnect.
-def cause_text(tenant_id: str, connector: str, cause: str | None) -> str:
+def cause_text(tenant_id: str, connector: str, cause: str | None, called: str = "") -> str:
     """The plain words for a stored cause; an unknown cause still reads as a problem."""
-    words = connectors.connector_words(tenant_id, connector).cause_words
+    words = connectors.connector_words(tenant_id, connector, called).cause_words
     return words.get(cause or "", ("The connection reported a problem.",))[0]
 
 
-def cause_fix(tenant_id: str, connector: str, cause: str | None) -> str:
+def cause_fix(tenant_id: str, connector: str, cause: str | None, called: str = "") -> str:
     """The one thing to do for a stored cause."""
-    words = connectors.connector_words(tenant_id, connector).cause_words
+    words = connectors.connector_words(tenant_id, connector, called).cause_words
     return words.get(cause or "", ("", "An admin can check the connection on Settings."))[1]
 
 
-def broken_refusal_text(tenant_id: str, connector: str, cause: str | None) -> str:
+def broken_refusal_text(tenant_id: str, connector: str, cause: str | None, called: str = "") -> str:
     """The line a refused write shows: the cause, the fix, and that nothing changed."""
-    return f"{broken_notice_text(tenant_id, connector, cause)} Nothing was changed."
+    return f"{broken_notice_text(tenant_id, connector, cause, called)} Nothing was changed."
 
 
-def broken_notice_text(tenant_id: str, connector: str, cause: str | None) -> str:
+def broken_notice_text(tenant_id: str, connector: str, cause: str | None, called: str = "") -> str:
     """What the admins are told when a connector goes broken: the cause and the fix."""
-    return f"{cause_text(tenant_id, connector, cause)} {cause_fix(tenant_id, connector, cause)}"
+    text = cause_text(tenant_id, connector, cause, called)
+    return f"{text} {cause_fix(tenant_id, connector, cause, called)}"
 
 
-def recovered_notice_text(tenant_id: str, connector: str) -> str:
+def recovered_notice_text(tenant_id: str, connector: str, called: str = "") -> str:
     """What the admins are told when a connector's access check passes again."""
-    short = connectors.connector_words(tenant_id, connector).short
+    short = connectors.connector_words(tenant_id, connector, called).short
     return f"{short} is connected again: its access check passed."
 
 
 class ConnectorBroken(Exception):
     """The connector's own access is gone: its writes are refused until a check passes."""
 
-    def __init__(self, tenant_id: str, connector: str, cause: str | None):
-        super().__init__(broken_refusal_text(tenant_id, connector, cause))
+    def __init__(self, tenant_id: str, connector: str, cause: str | None, called: str = ""):
+        super().__init__(broken_refusal_text(tenant_id, connector, cause, called))
         self.connector = connector
         self.cause = cause
 
@@ -298,7 +299,7 @@ class ConnectorHealthChecker:
     runs the background re-check of broken connectors; the console calls ``mark_healthy``
     when an admin reconnects. ``slack_for`` and ``admins_for`` resolve the tenant's Slack
     client and configured admins, so the worker (a registry) and the console (a resolver)
-    both build one. A failure to record or notify never escapes into the call that found
+    both build one; ``name_of`` gives what a tenant calls a system it connected itself. A failure to record or notify never escapes into the call that found
     the error: it is logged with the tenant and connector, and the health state stands.
     """
 
@@ -313,8 +314,10 @@ class ConnectorHealthChecker:
         admins_for: Callable[[str], Awaitable[Sequence[str]]],
         uow: UnitOfWork | None = None,
         clock: Callable[[], datetime] = utcnow,
+        name_of: Callable[[str, str], Awaitable[str]] | None = None,
     ):
         self.store = store
+        self._name_of = name_of
         self._audit = audit
         self._idem = idem
         self._members = members
@@ -442,13 +445,29 @@ class ConnectorHealthChecker:
         log.info(
             "connector health tenant_id=%s connector=%s status=%s", tenant_id, connector, status
         )
+        called = "" if self._name_of is None else await self._name_of(tenant_id, connector)
         text = (
-            broken_notice_text(tenant_id, connector, cause)
+            broken_notice_text(tenant_id, connector, cause, called)
             if status == BROKEN
-            else recovered_notice_text(tenant_id, connector)
+            else recovered_notice_text(tenant_id, connector, called)
         )
-        people = await self._admins(tenant_id)
-        await self._notify(tenant_id, connector, status, broke_at, people, text)
+        await self.tell_admins(tenant_id, connector, status, broke_at, text)
+
+    async def tell_admins(
+        self, tenant_id: str, connector: str, what: str, since: datetime, text: str
+    ) -> None:
+        """Send each admin ``text`` once for the one thing that ``what`` and ``since`` name.
+        Best effort: what happened stands whether or not anybody could be told."""
+        try:
+            people = await self._admins(tenant_id)
+            await self._notify(tenant_id, connector, what, since, people, text)
+        except Exception as err:  # noqa: BLE001 - see above
+            log.warning(
+                "tenant_id=%s connector=%s admins not told error_type=%s",
+                tenant_id,
+                connector,
+                type(err).__name__,
+            )
 
     async def _admins(self, tenant_id: str) -> list[str]:
         """The tenant's configured and stored admins, each once. A lookup that fails is

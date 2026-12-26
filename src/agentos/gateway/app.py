@@ -1700,7 +1700,12 @@ async def _real_lifespan(app: FastAPI):
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),
-            systems=CustomSystems(PostgresCustomConnectorStore(pool), credentials),
+            systems=CustomSystems(
+                PostgresCustomConnectorStore(pool),
+                credentials,
+                audit=PostgresAuditStore(pool),
+                uow=PostgresUnitOfWork(pool),
+            ),
             database_answers=DatabaseProbe(pool).answers,
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.

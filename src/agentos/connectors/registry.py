@@ -234,26 +234,25 @@ class ConnectorWords:
     cause_words: dict[str, tuple[str, str]]
 
 
-_CUSTOM_WORDS = ConnectorWords(
-    "A connected system",
-    "A connected system",
-    {
-        SIGN_IN_LOST: (
-            "A connected system no longer accepts this organisation's connection.",
-            "An admin can reconnect it on Settings.",
-        )
-    },
-)
+def _custom_words(name: str) -> ConnectorWords:
+    lost = f"{name} no longer accepts this organisation's connection."
+    causes = {SIGN_IN_LOST: (lost, "An admin can reconnect it on Settings.")}
+    return ConnectorWords(name, name, causes)
+
+
 _ALL_CUSTOM_WORDS = ConnectorWords("Other connected systems", "Every other connected system", {})
 
 
-def connector_words(tenant_id: str, name: str) -> ConnectorWords:
-    """The words for the tenant's connector ``name``. Never raises: a switch or a health line
+def connector_words(tenant_id: str, name: str, called: str = "") -> ConnectorWords:
+    """The words for the tenant's connector ``name``. ``called`` is what the tenant calls a
+    system it connected itself, when the caller knows. Never raises: a switch or a health line
     about a connector that is gone, or not one of ours, still reads as a sentence."""
     found = _ENTRIES.get(name)
     if found is not None:
         return ConnectorWords(found.label, found.short, found.cause_words)
-    return _ALL_CUSTOM_WORDS if name == ALL_CUSTOM else _CUSTOM_WORDS
+    return (
+        _ALL_CUSTOM_WORDS if name == ALL_CUSTOM else _custom_words(called or "A connected system")
+    )
 
 
 def find(name: str) -> ConnectorEntry | None:

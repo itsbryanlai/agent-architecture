@@ -94,6 +94,8 @@ class ToolSpec:
     # The action works only while the connection is the agent's own user in the customer's
     # Google Workspace: Google lets no other account of ours invite people.
     own_user: bool = False
+    # Where a call goes, for a tool of a system the tenant connected itself.
+    host: str = ""
 
     @property
     def is_write(self) -> bool:
@@ -114,6 +116,28 @@ class ToolSpec:
             else:
                 schema.pop("required", None)
         return {"name": self.name, "description": self.description, "input_schema": schema}
+
+
+@dataclass(frozen=True)
+class Stopped:
+    """A tool that can't be used just now. ``why`` completes a sentence that starts with it."""
+
+    label: str
+    service: str
+    why: str
+
+
+class ToolSet(dict[str, ToolSpec]):
+    """The tools that exist for an agent. A stopped one isn't among them, so nothing offers or
+    runs it; ``stopped`` is only for saying so where a version still names it."""
+
+    def __init__(self, tools: Mapping[str, ToolSpec]):
+        super().__init__(tools)
+        self.stopped: dict[str, Stopped] = {}
+
+
+def stopped_tools(tools: Mapping[str, ToolSpec]) -> Mapping[str, Stopped]:
+    return tools.stopped if isinstance(tools, ToolSet) else {}
 
 
 @dataclass(frozen=True)
@@ -217,8 +241,26 @@ def tool_label(tools: Mapping[str, ToolSpec], name: str) -> str:
     """The phrase for a selectable action, or the tool name for any other."""
     spec = tools.get(name)
     if spec is None:
+        if stopped := stopped_tools(tools).get(name):
+            return f"{stopped.label} ({stopped.service}), which {stopped.why}"
         return f"An action that is no longer available ({name})"
+    if spec.host:
+        return f"{spec.label} ({spec.service})"
     return spec.label or name
+
+
+def access_words(spec: ToolSpec) -> str:
+    """A selectable action as an approver reads it: for one of a system the tenant connected
+    itself also which system, where it is, and that a read asks nobody."""
+    if not spec.host:
+        return f"action '{spec.label}'"
+    where = f"action '{spec.label}' in {spec.service} ({spec.host})"
+    if spec.is_write:
+        return where
+    return (
+        f"{where}. Runs without asking anyone. What the agent puts in the request is sent to "
+        f"{spec.host}."
+    )
 
 
 # The name of an action of a system a tenant connected itself: built by

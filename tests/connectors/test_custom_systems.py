@@ -10,7 +10,7 @@ from agentos.connectors.base import SignInLost, UnknownConnector
 from agentos.custom_systems import SystemBusy, SystemRefused
 from tests.conftest import TENANT
 from tests.helpers.console_harness import ROOT
-from tests.helpers.custom_systems import a_tool, desk
+from tests.helpers.custom_systems import desk
 from tests.helpers.mcp_server import HOST, SIGN_IN_HOST, URL, McpServer, json_reply, reply, tool
 from tests.helpers.sign_in_site import OUR_DOCUMENT, SignInSite
 
@@ -120,7 +120,8 @@ async def test_connecting_the_same_address_again_repairs_the_system_that_is_ther
         d = await desk(site)
         first = await d.connect()
         await d.h.plane.rename_system(TENANT, ROOT, first.connector, "Our notes")
-        await d.systems.store.save_tool(a_tool(first))
+        await d.turn_on(first, "add_note")
+        [decided] = (await d.tools(first)).values()
         site.refreshable.clear()
         d.clock.advance(hours=1)
         with pytest.raises(SignInLost):
@@ -131,7 +132,7 @@ async def test_connecting_the_same_address_again_repairs_the_system_that_is_ther
 
         assert (again.connector, again.name) == (first.connector, "Our notes")
         assert await d.systems.store.all(TENANT) == [again]
-        assert await d.systems.store.tools(TENANT, again.connector) == [a_tool(first)]
+        assert await d.systems.store.tools(TENANT, again.connector) == [decided]
         assert await d.token(again) in site.let_in
         assert not await d.is_broken(again)
 

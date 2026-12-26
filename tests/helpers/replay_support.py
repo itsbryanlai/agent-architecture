@@ -54,10 +54,13 @@ from agentos.config import SETUP_TASK_QUEUE, TASK_QUEUE, Settings, parse_agents_
 from agentos.connector_health import BROKEN, HEALTHY, SIGN_IN_LOST, ConnectorHealth
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import normalize_id
+from agentos.connectors.outside_http import OutsideHttp
 from agentos.content_store import InMemoryContentStore
 from agentos.creator_access import CreatorAccessActivities, InMemoryCreatorAccessStore
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.crypto_keys import LocalKeyStore
+from agentos.custom_connectors import InMemoryCustomConnectorStore
+from agentos.custom_systems import CustomSystems
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore, week_of
@@ -94,6 +97,7 @@ from agentos.stores import (
     InMemoryToolOutputStore,
 )
 from agentos.switches import NOTION, InMemorySwitchStore
+from agentos.system_check import SystemCheckActivities
 from agentos.temporal_client import tenant_data_converter
 from agentos.tenant_store import InMemoryTenantStore
 from agentos.tenants import TenantRegistry, runtime_for
@@ -125,6 +129,7 @@ from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
+from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
 from tests.conftest import (
@@ -145,6 +150,7 @@ from tests.conftest import (
 )
 from tests.helpers.agents import republish
 from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
+from tests.helpers.custom_systems import a_system
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -242,6 +248,18 @@ class Rig:
     @property
     def client(self) -> Client:
         return self.env.client
+
+
+async def _silent_systems(credentials: TenantCredentials) -> CustomSystems:
+    """Two systems the tenant connected itself, neither of which can be reached."""
+
+    async def nowhere(host: str, _: int) -> list[tuple[str, int]]:
+        raise OSError(host)
+
+    store = InMemoryCustomConnectorStore()
+    for n in "12":
+        await store.save(a_system(TENANT, f"Notes {n}", n))
+    return CustomSystems(store, credentials, OutsideHttp(nowhere))
 
 
 @asynccontextmanager
@@ -350,13 +368,15 @@ async def rig(key_dir: Path, *, workflows=None):
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
             FindingsWorkflow,
+            SystemCheckWorkflow,
         ],
         activities=acts.all()
         + index.all()
         + creator_access_acts.all()
         + drive_index.all()
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
-        + findings_acts.all(),
+        + findings_acts.all()
+        + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
         try:
@@ -2416,6 +2436,18 @@ async def findings(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.findings_workflow_id(TENANT))]
 
 
+async def system_check(r: Rig) -> list[Recorded]:
+    """One nightly run over two systems that don't answer: the first doesn't stop the second."""
+    done = await r.client.execute_workflow(
+        SystemCheckWorkflow.run,
+        TENANT,
+        id=ids.system_check_workflow_id(TENANT),
+        task_queue=TASK_QUEUE,
+    )
+    assert done == 0
+    return [await current(r, "", ids.system_check_workflow_id(TENANT))]
+
+
 async def setup_turn(r: Rig) -> list[Recorded]:
     """Two turns of one setup conversation: one that uses a tool and answers, and one whose
     model call fails twice, so the turn closes as failed."""
@@ -2716,6 +2748,8 @@ SCENARIOS["creator_access_tenant_disabled"] = creator_access_tenant_disabled
 SCENARIOS["slack_directory"] = slack_directory
 # The daily findings run carries the week, user IDs and counts only: one shape.
 SCENARIOS["findings"] = findings
+# The nightly look at a tenant's own systems carries their IDs only: one shape.
+SCENARIOS["system_check"] = system_check
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -2843,6 +2877,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
             FindingsWorkflow,
+            SystemCheckWorkflow,
             SetupTurnWorkflow,
         ],
         interceptors=interceptors,

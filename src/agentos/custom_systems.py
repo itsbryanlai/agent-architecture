@@ -9,6 +9,10 @@ their audit event and is what the pages call.
 sign-in server it was made for and is used for no other. A refresh token works once, so one
 process at a time renews it, under a lease on the system's row and outside any transaction; the
 renewal finishes when its caller is cancelled, and lands only over the sign-in it started from.
+
+``check`` is the only way to a tool that can be called. It reads what the system offers now and
+hands out the tool only when that is, to the letter, what an admin reviewed; otherwise the tool is
+paused and the admins are told. ``look`` is the same comparison without a call to make.
 """
 
 from __future__ import annotations
@@ -24,15 +28,24 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from agentos import ids
+from agentos.audit import AuditStore, InMemoryAuditStore
 from agentos.config import ConfigError, Settings
 from agentos.connector_health import ConnectorHealthChecker
 from agentos.connectors import outside_sign_in as sign_in
 from agentos.connectors.base import SignInLost, UnknownConnector
-from agentos.connectors.mcp_client import McpClient
+from agentos.connectors.mcp_client import McpClient, McpSession, OutsideTool, ToolList
 from agentos.connectors.outside_http import Address, Fault, OutsideError, OutsideHttp
 from agentos.connectors.outside_sign_in import Client, SignInError, SignInServer, Tokens, Unusable
 from agentos.credentials import TenantCredentials
-from agentos.custom_connectors import CustomConnector, CustomConnectorStore, free_name
+from agentos.custom_connectors import (
+    CustomConnector,
+    CustomConnectorStore,
+    CustomTool,
+    free_name,
+)
+from agentos.custom_tools import compare, label_of, pause_notice
+from agentos.models import AuditEvent
+from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import utcnow
 
 log = logging.getLogger("agentos.custom_systems")
@@ -42,6 +55,8 @@ SIGN_IN_SECONDS = 10.0  # for one request to the sign-in server
 LEASE_SECONDS = 20.0  # longer than a renewal takes, so nobody starts a second one beside it
 WAIT_SECONDS, WAITS = 0.5, 24  # for somebody else's renewal: a little longer than one takes
 RENEW_BEFORE = timedelta(seconds=60)
+
+IDENTITY = "system:custom-systems"
 
 _NO_ANSWER = "{host} didn't answer. Try again in a few minutes."
 _WORDS = {
@@ -97,12 +112,13 @@ class SystemBusy(Exception):
 
 @dataclass(frozen=True)
 class Found:
-    """What is at an address. ``sign_in`` is None when it asks for none; then ``title`` is
-    what the system calls itself."""
+    """What is at an address. ``sign_in`` is None when it asks for none. ``title`` is what the
+    system calls itself and ``tools`` what it offers, once it has let us in."""
 
     address: Address
     title: str
     sign_in: SignInServer | None
+    tools: ToolList | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -183,6 +199,29 @@ class Arrived:
 
 
 @dataclass(frozen=True)
+class Saved:
+    """A system as stored, and which of its tools that paused."""
+
+    system: CustomConnector
+    paused: list[CustomTool]
+
+
+class ToolStopped(Exception):
+    """The tool may not be called now. The text is for the model and the person who asked."""
+
+
+@dataclass(frozen=True)
+class Checked:
+    """A tool that was, a moment ago, exactly what an admin reviewed; and the session to call it
+    in. Made by ``CustomSystems.check`` alone, for one call."""
+
+    system: CustomConnector
+    tool: CustomTool
+    live: OutsideTool
+    session: McpSession
+
+
+@dataclass(frozen=True)
 class Ended:
     """A sign-in no longer stored, still to be ended at its server."""
 
@@ -197,6 +236,8 @@ class CustomSystems:
         credentials: TenantCredentials,
         http: OutsideHttp | None = None,
         health: ConnectorHealthChecker | None = None,
+        audit: AuditStore | None = None,
+        uow: UnitOfWork | None = None,
         clock: Callable[[], datetime] = utcnow,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
@@ -205,6 +246,8 @@ class CustomSystems:
         self._http = http or OutsideHttp()
         self._client = McpClient(self._http)
         self._health = health
+        self._audit = audit or InMemoryAuditStore()
+        self._uow = uow or InMemoryUnitOfWork(store, self._audit)
         self._clock = clock
         self._sleep = sleep
         self._renewals: set[asyncio.Task[str]] = set()
@@ -217,7 +260,8 @@ class CustomSystems:
         except OutsideError as err:
             raise SystemRefused(_WORDS[err.fault]) from None
         try:
-            return Found(address, await self._look(tenant_id, address, None), None)
+            session, tools = await self._ask(tenant_id, address, None)
+            return Found(address, session.server_title, None, tools)
         except OutsideError as err:
             if err.fault is not Fault.UNAUTHORIZED:
                 raise self._refused(tenant_id, address.host, err) from None
@@ -274,18 +318,18 @@ class CustomSystems:
         )
         arrived = Arrived(trip.found, server.revoke, kept)
         try:
-            title = await self._look(tenant_id, address, tokens.access)
+            session, tools = await self._ask(tenant_id, address, tokens.access)
         except OutsideError as err:
             await self.end(tenant_id, arrived)
             words = _TOKEN_REFUSED if err.fault in (Fault.UNAUTHORIZED, Fault.REFUSED) else None
             raise self._refused(tenant_id, address.host, err, words) from None
-        return replace(arrived, found=replace(trip.found, title=title))
+        found = replace(trip.found, title=session.server_title, tools=tools)
+        return replace(arrived, found=found)
 
-    async def save(
-        self, tenant_id: str, actor: str, arrived: Arrived, conn: Any
-    ) -> CustomConnector:
-        """Store the system on the unit of work's connection. One at the same address is the
-        same system: it keeps its name and what was decided about its tools."""
+    async def save(self, tenant_id: str, actor: str, arrived: Arrived, conn: Any) -> Saved:
+        """Store the system and its tools on the unit of work's connection. One at the same
+        address is the same system: it keeps its name and what was decided about its tools.
+        ``tell`` about the ones it paused, after the commit."""
         found, kept = arrived.found, arrived.kept
         server = found.sign_in
         others = await self.store.all(tenant_id, conn=conn)
@@ -308,14 +352,16 @@ class CustomSystems:
             await self._credentials.delete(tenant_id, kind, conn=conn)
         else:
             await self._credentials.store_with_current_key(tenant_id, kind, kept.write(), conn=conn)
-        return system
+        paused = [] if found.tools is None else await self._follow(system, found.tools, conn)
+        return Saved(system, paused)
 
-    async def _look(self, tenant_id: str, address: Address, token: str | None) -> str:
-        """What the system calls itself. Some answer anybody's first question and ask for a
-        sign-in only when it comes to the tools, so those are asked for too."""
+    async def _ask(
+        self, tenant_id: str, address: Address, token: str | None
+    ) -> tuple[McpSession, ToolList]:
+        """A session with the system, and its tools. Some answer anybody's first question and
+        ask for a sign-in only when it comes to the tools."""
         session = await self._client.open(tenant_id, address, token, deadline=LOOK_SECONDS)
-        await session.list_tools(deadline=LOOK_SECONDS)
-        return session.server_title
+        return session, await session.list_tools(deadline=LOOK_SECONDS)
 
     def _refused(
         self,
@@ -334,10 +380,129 @@ class CustomSystems:
             (words or _WORDS.get(err.fault, _NOT_USABLE)).format(host=host, moved=moved)
         )
 
+    # --- the tools ----------------------------------------------------------------------
+
+    async def check(self, tenant_id: str, connector: str, action: str) -> Checked:
+        """The tool ``action`` to call now, once: its live definition is the reviewed one.
+
+        ``ToolStopped`` when it isn't on, or isn't what an admin allowed: it is paused then.
+        Otherwise what ``access_token`` raises, and ``OutsideError`` when the system didn't
+        answer, which pauses nothing.
+        """
+        system, session, live = await self._live(tenant_id, connector)
+        rows = await self._keep_up(system, live)
+        tool = next((row for row in rows if row.action == action), None)
+        if tool is None or not tool.is_on:
+            raise ToolStopped("That action is no longer available.")
+        if tool.paused is not None:
+            raise ToolStopped(
+                f"{label_of(tool.reviewed)} ({system.name}) is paused until an admin has looked "
+                "at it."
+            )
+        same = next(one for one in live.tools if one.name == tool.reviewed.name)
+        return Checked(system, tool, same, session)
+
+    async def look(self, tenant_id: str, connector: str) -> None:
+        """Compare what the system offers now with what is stored. Raises as ``check`` does."""
+        system, _, live = await self._live(tenant_id, connector)
+        await self._keep_up(system, live)
+
+    async def look_for_admin(self, tenant_id: str, connector: str) -> None:
+        """``look``, for an admin who waits for it: what goes wrong is ``SystemRefused``."""
+        system = await self.store.get(tenant_id, connector)
+        if system is None:
+            raise SystemGone
+        try:
+            await self.look(tenant_id, connector)
+        except UnknownConnector:
+            raise SystemGone from None
+        except SignInLost:
+            raise SystemRefused(
+                f"{system.host} no longer accepts this connection. Sign in again."
+            ) from None
+        except SystemBusy:
+            raise SystemRefused(_NO_ANSWER.format(host=system.host)) from None
+        except OutsideError as err:
+            raise self._refused(tenant_id, system.host, err) from None
+
+    async def _live(
+        self, tenant_id: str, connector: str
+    ) -> tuple[CustomConnector, McpSession, ToolList]:
+        """What the system offers now. A token it refuses is renewed once, before its time."""
+        refused = None
+        while True:
+            token = await self.access_token(tenant_id, connector, refused)
+            system, text, _ = await self._held(tenant_id, connector)
+            try:
+                session, live = await self._ask(tenant_id, Address.parse(system.address), token)
+            except OutsideError as err:
+                if err.fault is not Fault.UNAUTHORIZED:
+                    raise
+                if token is None or refused is not None:
+                    raise await self._lost(tenant_id, connector, text) from None
+                refused = token
+                continue
+            if self._health is not None:
+                await self._health.mark_healthy(tenant_id, connector)
+            return system, session, live
+
+    async def _keep_up(self, system: CustomConnector, live: ToolList) -> list[CustomTool]:
+        """The system's tools as stored, once they say what it offers now."""
+        tenant_id, connector = system.tenant_id, system.connector
+        rows = await self.store.tools(tenant_id, connector)
+        if not compare(tenant_id, connector, rows, live, self._clock()):
+            return rows
+        async with self._uow.begin(tenant_id) as conn:
+            if await self.store.get(tenant_id, connector, conn=conn) is None:
+                raise UnknownConnector("the system is no longer connected")
+            paused = await self._follow(system, live, conn)
+            rows = await self.store.tools(tenant_id, connector, conn=conn)
+        await self.tell(system, paused)
+        return rows
+
+    async def _follow(self, system: CustomConnector, live: ToolList, conn: Any) -> list[CustomTool]:
+        """Store what changed, on the unit of work's connection. Returns what that paused."""
+        tenant_id, connector, now = system.tenant_id, system.connector, self._clock()
+        rows = await self.store.tools(tenant_id, connector, conn=conn)
+        paused = []
+        for change in compare(tenant_id, connector, rows, live, now):
+            if change.after is None:
+                assert change.before is not None
+                await self.store.delete_tool(change.before, conn=conn)
+                continue
+            await self.store.save_tool(change.after, conn=conn)
+            if change.pauses:
+                paused.append(change.after)
+                await self._audit.record(_pause_event(system, change.after, now), conn=conn)
+        return paused
+
+    async def tell(self, system: CustomConnector, paused: list[CustomTool]) -> None:
+        """Tell the admins about tools that were just paused, once."""
+        if not paused:
+            return
+        log.warning(
+            "tenant=%s: %s changed, %d tools paused",
+            system.tenant_id,
+            system.connector,
+            len(paused),
+        )
+        if self._health is not None:
+            assert paused[0].paused is not None
+            await self._health.tell_admins(
+                system.tenant_id,
+                system.connector,
+                "tools_paused",
+                paused[0].paused.since,
+                pause_notice(system, paused),
+            )
+
     # --- the token of a call ------------------------------------------------------------
 
-    async def access_token(self, tenant_id: str, connector: str) -> str | None:
-        """The token to call the system with, or None when it asks for no sign-in.
+    async def access_token(
+        self, tenant_id: str, connector: str, refused: str | None = None
+    ) -> str | None:
+        """The token to call the system with, or None when it asks for no sign-in. Never
+        ``refused``, one the system turned down although its time isn't up.
 
         ``SignInLost`` when only an admin's new sign-in helps, ``SystemBusy`` when trying again
         can, ``UnknownConnector`` when the system is no longer connected.
@@ -346,11 +511,11 @@ class CustomSystems:
             system, _, kept = await self._held(tenant_id, connector)
             if system.issuer is None:
                 return None
-            if kept is not None and kept.is_fresh(self._clock()):
+            if kept is not None and kept.is_fresh(self._clock()) and kept.access != refused:
                 return kept.access
             holder = uuid.uuid4().hex
             if await self.store.take_lease(tenant_id, connector, holder, LEASE_SECONDS):
-                renewal = asyncio.create_task(self._renew(tenant_id, connector, holder))
+                renewal = asyncio.create_task(self._renew(tenant_id, connector, holder, refused))
                 self._renewals.add(renewal)
                 renewal.add_done_callback(self._renewals.discard)
                 return await asyncio.shield(renewal)
@@ -372,10 +537,10 @@ class CustomSystems:
                 return system, text, kept
         return system, text, None
 
-    async def _renew(self, tenant_id: str, connector: str, holder: str) -> str:
+    async def _renew(self, tenant_id: str, connector: str, holder: str, refused: str | None) -> str:
         try:
             system, text, kept = await self._held(tenant_id, connector)
-            if kept is not None and kept.is_fresh(self._clock()):
+            if kept is not None and kept.is_fresh(self._clock()) and kept.access != refused:
                 return kept.access  # whoever held the lease before us renewed it
             if kept is None or kept.refresh is None:
                 raise await self._lost(tenant_id, connector, text)
@@ -402,7 +567,8 @@ class CustomSystems:
                 if await self._credentials.system_sign_in(tenant_id, connector) is None:
                     await self.end(tenant_id, Ended(_revoke_at(system), new))
                 raise SystemBusy
-            if self._health is not None:
+            # After a refusal, only an answer from the system says that it works again.
+            if self._health is not None and refused is None:
                 await self._health.mark_healthy(tenant_id, connector)
             return new.access
         finally:
@@ -453,6 +619,22 @@ class CustomSystems:
     async def end_all(self, tenant_id: str, ended: Iterable[Ended]) -> None:
         """``end`` for each at once, so many slow servers take no longer than one."""
         await asyncio.gather(*(self.end(tenant_id, one) for one in ended))
+
+
+def _pause_event(system: CustomConnector, tool: CustomTool, now: datetime) -> AuditEvent:
+    tenant_id = system.tenant_id
+    return AuditEvent(
+        tenant_id=tenant_id,
+        event_key=ids.audit_tool_paused_key(tenant_id, tool.action, now.isoformat()),
+        kind="connector",
+        agent_id=None,
+        agent_version=None,
+        requester_user_id=IDENTITY,
+        identity=IDENTITY,
+        tool="system_tool_paused",
+        target=f"{system.connector} {system.host} {tool.action}",
+        input_sha256=tool.sha256,
+    )
 
 
 def _revoke_at(system: CustomConnector) -> Address | None:

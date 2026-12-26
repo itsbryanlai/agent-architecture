@@ -270,12 +270,21 @@ from agentos.connectors.manifest import (
     request_list_actions,
     tool_label,
 )
+from agentos.connectors.mcp_client import OutsideTool
 from agentos.connectors.notion import normalize_id
 from agentos.connectors.registry import entry as connector_entry
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, NOTION, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
-from agentos.custom_connectors import CustomConnector, NameTaken, clean_name, is_reserved
+from agentos.custom_connectors import (
+    READ,
+    WRITE,
+    CustomConnector,
+    CustomTool,
+    NameTaken,
+    clean_name,
+    is_reserved,
+)
 from agentos.custom_systems import (
     Arrived,
     CustomSystems,
@@ -284,6 +293,7 @@ from agentos.custom_systems import (
     SystemGone,
     SystemRefused,
 )
+from agentos.custom_tools import CustomCatalog, label_of, turned_off, why_unusable
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
@@ -508,19 +518,41 @@ class ConnectionStatus:
 
 
 def _connection_status(
-    tenant_id: str, connector: str, row: ConnectorHealth | None
+    tenant_id: str, connector: str, row: ConnectorHealth | None, called: str = ""
 ) -> ConnectionStatus:
-    """How a connected system is, from its health row. No row means nothing went wrong."""
+    """How a connected system is, from its health row. No row means nothing went wrong.
+    ``called`` is the tenant's name for a system it connected itself."""
     if row is None or row.status != CONNECTOR_BROKEN:
         return ConnectionStatus(connector, CONNECTOR_HEALTHY)
     return ConnectionStatus(
         connector,
         row.status,
         row.cause,
-        cause_text(tenant_id, connector, row.cause),
-        cause_fix(tenant_id, connector, row.cause),
+        cause_text(tenant_id, connector, row.cause, called),
+        cause_fix(tenant_id, connector, row.cause, called),
         row.since,
     )
+
+
+@dataclass(frozen=True)
+class ToolChoices:
+    """What an admin ticked on a system's page, by action: the tools to have on, those of them
+    that run without asking, and the hash of each tool they were ``seen`` as."""
+
+    on: frozenset[str]
+    unasked: frozenset[str]
+    seen: Mapping[str, str]
+
+
+_CHANGED_MEANWHILE = "This changed since you opened the page. Look at it again."
+
+
+def _require_as_seen(tool: OutsideTool, sha256: str, seen: str) -> None:
+    """An admin turns on exactly what they were shown, and only what an agent can use."""
+    if sha256 != seen:
+        raise SystemRefused(_CHANGED_MEANWHILE)
+    if why := why_unusable(tool):
+        raise SystemRefused(f"'{label_of(tool)}' can't be used: {why}.")
 
 
 @dataclass(frozen=True)
@@ -832,7 +864,9 @@ class ControlPlane:
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
-        self.catalog = catalog or ManifestCatalog()
+        if catalog is None:
+            catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
+        self.catalog = catalog
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -1346,6 +1380,7 @@ class ControlPlane:
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         agents = [a for a in await self._agents.list_agents(tenant_id) if who.sees(a.agent_id)]
         state = await read_state(self._switches, tenant_id)
+        state = replace(state, names=await self.catalog.system_names(tenant_id))
         return SwitchesView.build(state, sorted(a.agent_id for a in agents))
 
     async def check_version_grants(
@@ -3628,7 +3663,7 @@ class ControlPlane:
         if self._connector_health is not None:
             rows = {h.connector: h for h in await self._connector_health.store.list(tenant_id)}
         return [
-            SystemView(s, _connection_status(tenant_id, s.connector, rows.get(s.connector)))
+            SystemView(s, _connection_status(tenant_id, s.connector, rows.get(s.connector), s.name))
             for s in await self._custom_systems().store.all(tenant_id)
         ]
 
@@ -3677,14 +3712,124 @@ class ControlPlane:
         systems = self._custom_systems()
         try:
             async with self._uow.begin(tenant_id) as conn:
-                system = await systems.save(tenant_id, actor, arrived, conn)
+                saved = await systems.save(tenant_id, actor, arrived, conn)
+                system = saved.system
                 await self._record_system("system_connect", system, actor, request_id, conn)
         except Exception:
             await systems.end(tenant_id, arrived)
             raise
+        await systems.tell(system, saved.paused)
         if self._connector_health is not None:
             await self._connector_health.mark_healthy(tenant_id, system.connector)
         return system
+
+    async def system_tools(self, tenant_id: str, actor: Actor, connector: str) -> list[CustomTool]:
+        """The tools of a system as last read from it, for review. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().store.tools(tenant_id, connector)
+
+    async def look_at_system(self, tenant_id: str, actor: Actor, connector: str) -> None:
+        """Read the system's tools again now. Only an admin; ``SystemRefused`` says why not."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        await self._custom_systems().look_for_admin(tenant_id, connector)
+
+    async def choose_system_tools(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        chosen: ToolChoices,
+        request_id: str | None = None,
+    ) -> None:
+        """Turn tools on and off, and say which run without asking. Only an admin.
+
+        ``chosen.seen`` holds the hash of each tool the admin was shown. One that is to be on
+        must still be that; a tool the admin wasn't shown, or that is paused, stays as it is.
+        """
+        await self._require_role(tenant_id, actor, ADMIN)
+        store = self._custom_systems().store
+        async with self._uow.begin(tenant_id) as conn:
+            system = await store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            for tool in await store.tools(tenant_id, connector, conn=conn):
+                seen = chosen.seen.get(tool.action)
+                if seen is None or tool.paused is not None:
+                    continue
+                is_on = tool.action in chosen.on
+                effect = READ if is_on and tool.action in chosen.unasked else WRITE
+                if (is_on, effect) == (tool.is_on, tool.effect):
+                    continue
+                if is_on:
+                    _require_as_seen(tool.reviewed, tool.sha256, seen)
+                await store.save_tool(replace(tool, is_on=is_on, effect=effect), conn=conn)
+                did = "system_tool_off"
+                if is_on:
+                    did = "system_tool_on" if effect == WRITE else "system_tool_unasked"
+                await self._record_tool(did, system, tool, tool.sha256, actor, request_id, conn)
+
+    async def decide_paused_tool(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        action: str,
+        allow_sha256: str | None,
+        unasked: bool = False,
+        request_id: str | None = None,
+    ) -> None:
+        """Allow the new version of a paused tool, the one with the hash the admin was shown;
+        or, with none, turn the tool off. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        store = self._custom_systems().store
+        async with self._uow.begin(tenant_id) as conn:
+            system = await store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            rows = await store.tools(tenant_id, connector, conn=conn)
+            tool = next((t for t in rows if t.action == action), None)
+            if tool is None or not tool.is_on or tool.paused is None:
+                raise SystemRefused("That was decided already. This is how it is now.")
+            if allow_sha256 is None:
+                new = turned_off(tool)
+                did = "system_tool_off"
+            else:
+                now, live = tool.paused.now, tool.paused.sha256
+                if now is None or live is None:
+                    raise SystemRefused(_CHANGED_MEANWHILE)
+                _require_as_seen(now, live, allow_sha256)
+                effect = READ if unasked else WRITE
+                new = replace(tool, reviewed=now, sha256=live, effect=effect, paused=None)
+                did = "system_tool_allow"
+            if new is None:
+                await store.delete_tool(tool, conn=conn)
+            else:
+                await store.save_tool(new, conn=conn)
+            sha256 = tool.sha256 if new is None else new.sha256
+            await self._record_tool(did, system, tool, sha256, actor, request_id, conn)
+
+    async def _record_tool(
+        self,
+        did: str,
+        system: CustomConnector,
+        tool: CustomTool,
+        sha256: str,
+        actor: str,
+        request_id: str | None,
+        conn: Any,
+    ) -> None:
+        """The event names the tool by our name for it and what was decided about by its hash:
+        the system's own words stay out."""
+        await self._record(
+            "connector",
+            system.tenant_id,
+            actor,
+            tool=did,
+            target=f"{system.connector} {system.host} {tool.action}",
+            request_id=None if request_id is None else f"{request_id}:{tool.action}",
+            conn=conn,
+            input_sha256=sha256,
+        )
 
     async def rename_system(
         self,

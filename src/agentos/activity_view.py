@@ -52,6 +52,11 @@ _SYSTEM_DID = {
     "system_connect": "connected",
     "system_disconnect": "disconnected",
     "system_rename": "renamed",
+    "system_tool_on": "let agents use a tool of",
+    "system_tool_off": "stopped agents using a tool of",
+    "system_tool_unasked": "let agents use a tool without asking, of",
+    "system_tool_allow": "allowed the new version of a tool of",
+    "system_tool_paused": "paused a tool that changed, of",
 }
 _AGENT_DID = {
     "agent_create": "created",
@@ -92,6 +97,8 @@ class Namer:
     person: Callable[[str], str]
     channel: Callable[[str], str]
     agent: Callable[[str], str]
+    # What the tenant calls a system it connected itself; empty when it has none by that ID.
+    system: Callable[[str], str] = lambda _: ""
 
 
 def people_in(event: AuditEvent) -> list[str]:
@@ -115,10 +122,11 @@ def channels_in(event: AuditEvent) -> list[str]:
     return [first] if CHANNEL_ID.fullmatch(first) else []
 
 
-def _connector(tenant_id: str, name: str) -> str:
+def _connector(tenant_id: str, name: str, names: Namer) -> str:
     """The connector inside a line of the log."""
-    label = connector_words(tenant_id, name).label
-    return label if connector_find(name) else label[:1].lower() + label[1:]
+    called = names.system(name)
+    label = connector_words(tenant_id, name, called).label
+    return label if called or connector_find(name) else label[:1].lower() + label[1:]
 
 
 def _tool(event: AuditEvent) -> str:
@@ -148,7 +156,7 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
         return "all changes to other systems"
     target = event.target or event.agent_id or ""
     if event.tool == "connector":
-        return _connector(event.tenant_id, target)
+        return _connector(event.tenant_id, target, names)
     return names.agent(target)
 
 
@@ -204,7 +212,7 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
         return f"{_AGENT_DID[event.kind]} {agent}", with_what
     role = tool.removeprefix("role:").capitalize()
     where = names.channel(target.split(" ")[0])
-    system = _connector(event.tenant_id, target)
+    system = _connector(event.tenant_id, target, names)
     match event.kind:
         case "member_add":
             return f"gave {names.person(target)} access", role
@@ -246,7 +254,10 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"looked at {system}", "Working" if tool == "healthy" else "Not working"
         case "connector":
             if tool in _SYSTEM_DID:
-                return f"{_SYSTEM_DID[tool]} the system at {target.partition(' ')[2]}", ""
+                connector, host, *_ = [*target.split(" "), "", ""]
+                called = names.system(connector)
+                where = f"{called} ({host})" if called else f"the system at {host}"
+                return f"{_SYSTEM_DID[tool]} {where}", ""
             return _CONNECTOR_DID.get(tool, "changed a connection"), ""
         case "tenant_settings" if tool == "disable":
             return "stopped serving this workspace", ""

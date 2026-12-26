@@ -39,12 +39,12 @@ CREATE TABLE IF NOT EXISTS custom_tools (
   title          text     NOT NULL,
   description    text     NOT NULL,
   input_schema   jsonb    NOT NULL,
-  output_schema  jsonb,
+  annotations    jsonb    NOT NULL,   -- the system's hints about it
   sha256         text     NOT NULL,   -- of all the system said about it
   effect         text     NOT NULL DEFAULT 'write' CONSTRAINT custom_tools_effect_check
     CHECK (effect IN ('read', 'write')),
   is_on          boolean  NOT NULL DEFAULT false,
-  changed_to     jsonb,               -- the changed definition it is paused for
+  paused         jsonb,               -- why it is paused, since when, and what it is now
   PRIMARY KEY (tenant_id, connector, tool_name),
   CONSTRAINT custom_tools_action_key UNIQUE (tenant_id, action),
   CONSTRAINT custom_tools_connector_fkey FOREIGN KEY (tenant_id, connector)

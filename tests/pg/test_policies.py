@@ -147,8 +147,9 @@ SEEDS = {
     "VALUES (%(t)s, 'custom:ab12cd34ef', 'n', 'n', 'https://t.example/', 'u', now())",
     # After custom_connectors, whose row it belongs to.
     "custom_tools": "INSERT INTO custom_tools "
-    "(tenant_id, connector, tool_name, action, title, description, input_schema, sha256) "
-    "VALUES (%(t)s, 'custom:ab12cd34ef', 'n', 'x_n', '', '', '{}', 'h')",
+    "(tenant_id, connector, tool_name, action, title, description, input_schema, "
+    "annotations, sha256) "
+    "VALUES (%(t)s, 'custom:ab12cd34ef', 'n', 'x_n', '', '', '{}', '{}', 'h')",
     "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
     "VALUES (%(t)s || '@acme.test', %(t)s)",
 }

@@ -6,27 +6,28 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import secrets
-from datetime import UTC, datetime
 
 import pytest
 
-from agentos import ids
+from agentos.audit import InMemoryAuditStore, PostgresAuditStore
+from agentos.connectors.mcp_client import OutsideTool
 from agentos.credentials import InMemoryCredentialStore, PostgresCredentialStore, TenantCredentials
 from agentos.custom_connectors import (
-    CustomConnector,
+    READ,
     InMemoryCustomConnectorStore,
     NameTaken,
+    Pause,
     PostgresCustomConnectorStore,
+    Why,
 )
-from agentos.custom_systems import CustomSystems
+from agentos.custom_systems import CustomSystems, ToolStopped
+from agentos.custom_tools import definition_sha256
 from agentos.unit_of_work import InMemoryUnitOfWork, PostgresUnitOfWork
 from tests.helpers.console_harness import Clock
-from tests.helpers.custom_systems import CALLBACK, a_tool
+from tests.helpers.custom_systems import CALLBACK, NOW, a_system, a_tool
 from tests.helpers.keys import RefreshableKeyStore
-from tests.helpers.mcp_server import URL, tool
+from tests.helpers.mcp_server import URL, McpServer, tool
 from tests.helpers.sign_in_site import OUR_DOCUMENT, SignInSite
-
-NOW = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -34,21 +35,6 @@ def store(store_pool):
     if store_pool is None:
         return InMemoryCustomConnectorStore()
     return PostgresCustomConnectorStore(store_pool)
-
-
-def a_system(tenant: str, name: str = "Notes", number: str = "1") -> CustomConnector:
-    return CustomConnector(
-        tenant_id=tenant,
-        connector=ids.custom_connector(number * 32),
-        name=name,
-        address=f"https://{number}.example.com/mcp",
-        issuer="https://sign-in.example.org",
-        token_endpoint="https://sign-in.example.org/token",
-        revocation_endpoint=None,
-        client_id="client",
-        connected_by="U1",
-        connected_at=NOW,
-    )
 
 
 async def test_a_tenants_systems_are_its_own(store, tenant: str, other_tenant: str):
@@ -71,13 +57,42 @@ async def test_a_tenants_systems_are_its_own(store, tenant: str, other_tenant: s
     assert await store.tools(other_tenant, theirs.connector) == [a_tool(theirs)]
 
 
+async def test_what_is_on_is_read_with_its_system_for_one_tenant(store, tenant, other_tenant):
+    """Fails if a tenant is given another's tools or one that is off, a paused one is left out,
+    or a tool the system dropped can't be deleted alone."""
+    mine, boards, theirs = (
+        a_system(tenant),
+        a_system(tenant, "Boards", "2"),
+        a_system(other_tenant),
+    )
+    for system in (mine, boards, theirs):
+        await store.save(system)
+        await store.save_tool(a_tool(system))
+    off = dataclasses.replace(a_tool(mine, "read_note"), is_on=False)
+    paused = dataclasses.replace(a_tool(mine, "find_note"), paused=Pause(Why.GONE, NOW))
+    for row in (off, paused):
+        await store.save_tool(row)
+
+    assert await store.tools_on(tenant) == [
+        (boards, a_tool(boards)),
+        (mine, a_tool(mine)),
+        (mine, paused),
+    ]
+    await store.delete_tool(a_tool(mine))
+    assert await store.tools(tenant, mine.connector) == [paused, off]
+    assert await store.tools_on(other_tenant) == [(theirs, a_tool(theirs))]
+
+
 async def test_a_system_saved_again_keeps_its_tools(store, tenant: str):
     """Fails if a new sign-in or a new name loses what an admin decided about the tools, or a
     tool saved again keeps its old review."""
     system = a_system(tenant)
     await store.save(system)
+    now = OutsideTool("add_note", "Add", "Says more", {"type": "object"}, {"readOnlyHint": True})
     paused = dataclasses.replace(
-        a_tool(system), effect="read", is_on=False, output_schema={}, changed_to={"title": "x"}
+        a_tool(system),
+        effect=READ,
+        paused=Pause(Why.CHANGED, NOW, now, definition_sha256(now)),
     )
     await store.save_tool(a_tool(system))
     await store.save_tool(paused)
@@ -138,13 +153,14 @@ async def test_two_processes_renew_a_sign_in_once(store, store_pool, tenant: str
 
     async with SignInSite([tool()], clients={OUR_DOCUMENT: {"redirect_uris": [CALLBACK]}}) as site:
         one, other = (
-            CustomSystems(store, credentials, site.http(), clock=clock, sleep=nap) for _ in "ab"
+            CustomSystems(store, credentials, site.http(), uow=uow, clock=clock, sleep=nap)
+            for _ in "ab"
         )
         trip = await one.leave(tenant, await one.find(tenant, URL), CALLBACK, OUR_DOCUMENT)
         code = site.person_signs_in(trip.url("a-state"))["code"]
         arrived = await one.arrive(tenant, trip, code)
         async with uow.begin(tenant) as conn:
-            system = await one.save(tenant, "U1", arrived, conn)
+            system = (await one.save(tenant, "U1", arrived, conn)).system
         site.asked.clear()
         site.before = {"/token": the_other_waits}
         clock.advance(hours=1)
@@ -162,3 +178,39 @@ async def test_two_processes_renew_a_sign_in_once(store, store_pool, tenant: str
             ended = await one.remove(system, conn)
         await one.end(tenant, ended)
         assert (await store.all(tenant), site.let_in) == ([], set())
+
+
+async def test_two_looks_at_once_pause_a_tool_once(store, store_pool, tenant: str):
+    """Fails if two calls that both see a changed tool record it twice, or either gets it."""
+    log = InMemoryAuditStore() if store_pool is None else PostgresAuditStore(store_pool)
+    stores = (store, log)
+    uow = InMemoryUnitOfWork(*stores) if store_pool is None else PostgresUnitOfWork(store_pool)
+    keys = RefreshableKeyStore({(tenant, 1): secrets.token_bytes(32)})
+    await keys.refresh()
+    credentials = TenantCredentials(InMemoryCredentialStore(), keys)
+    system = dataclasses.replace(
+        a_system(tenant), address=URL, issuer=None, token_endpoint=None, client_id=None
+    )
+    await store.save(system)
+    await store.save_tool(a_tool(system))
+    both_asked = asyncio.Barrier(2)
+
+    async with McpServer([tool()]) as site:
+
+        async def together(writer: asyncio.StreamWriter) -> None:
+            answer = site.usual_answer()
+            await both_asked.wait()
+            await answer(writer)
+
+        site.instead = {"tools/list": together}
+        calls = [
+            CustomSystems(store, credentials, site.http(), audit=log, uow=uow).check(
+                tenant, system.connector, a_tool(system).action
+            )
+            for _ in "ab"
+        ]
+        got = await asyncio.gather(*calls, return_exceptions=True)
+
+    assert [type(one) for one in got] == [ToolStopped, ToolStopped]
+    events = await log.list(tenant)
+    assert [event.tool for event in events] == ["system_tool_paused"]

@@ -518,6 +518,12 @@ def _setup_tool(
 ) -> OutsideTool:
     inner = SETUP_TOOLS[name]
     given = inner.shown(ACTIONS)
+    if name == "set_actions":
+        # The list of tools is the same for every tenant, so it can't name the actions of the
+        # systems one connected itself. see_setup does, and the tool checks every name.
+        ours = ", ".join(given["actions"]["items"]["enum"])
+        said = f"Each is one of: {ours}; or one that see_setup lists for a system connected here."
+        given = {"actions": {**inner.properties["actions"], "description": said}}
     if "list_id" in given:
         given = given | {"list_id": {**given["list_id"], "description": "From see_setup."}}
     extra = ({"agent": _AGENT} if agent else {}) | ({"base": _BASE} if writes else {})

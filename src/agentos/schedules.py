@@ -1,7 +1,8 @@
 """Every served tenant's nightly schedules, ensured with no operator step.
 
 The worker ensures each tenant's retention (04:00 UTC), creator-access (05:00 UTC),
-Slack directory (06:00 UTC) and findings (07:00 UTC) schedules and one index schedule (03:00 UTC) per wanted scope
+Slack directory (06:00 UTC) and findings (07:00 UTC) schedules, where systems can be connected
+the look at those (02:00 UTC), and one index schedule (03:00 UTC) per wanted scope
 (``knowledge.wanted``): at start-up for every served tenant, and on the directory cadence for a tenant the sync just
 admitted, a reinstall brought back, or whose wanted scopes changed. The same pass reads
 newly chosen content and deletes what nothing wants any more (``knowledge.reading``). Each apply is create-or-update
@@ -35,6 +36,7 @@ from agentos.knowledge.wanted import Wanted, wanted_scopes
 from agentos.retention import apply_schedule as apply_retention_schedule
 from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_directory import apply_schedule as apply_slack_directory_schedule
+from agentos.system_check import apply_schedule as apply_system_check_schedule
 from agentos.tenants import TenantRegistry
 from agentos.weekly_findings import apply_schedule as apply_findings_schedule
 
@@ -57,9 +59,11 @@ async def ensure_tenant_schedules(
     agents: AgentsConfig,
     wanted: Wanted,
     directory: SlackDirectoryStore | None = None,
+    systems: bool = False,
 ) -> None:
     """Apply one tenant's nightly schedules: retention, creator-access, findings, index per
-    scope, and the Slack directory's, which also starts a run now for a tenant with no names stored.
+    scope, the look at the tenant's own systems where ``systems`` can be connected, and the
+    Slack directory's, which also starts a run now for a tenant with no names stored.
 
     Every apply is idempotent (create-or-update, stale index schedules deleted), so this
     converges to the wanted scopes however often it runs. Stored pages are not purged
@@ -68,6 +72,8 @@ async def ensure_tenant_schedules(
     await apply_retention_schedule(client, agents.tenant_id)
     await apply_creator_access_schedule(client, agents.tenant_id)
     await apply_findings_schedule(client, agents.tenant_id)
+    if systems:
+        await apply_system_check_schedule(client, agents.tenant_id)
     await apply_index_schedules(client, agents, wanted=wanted)
     await apply_drive_schedules(client, agents, wanted)
     # Last, so a failure above that is retried on every pass does not start a run each time.
@@ -83,6 +89,7 @@ async def refresh_schedules_once(
     picks: GrantPickStore | None = None,
     reading: ScopeReading | None = None,
     directory: SlackDirectoryStore | None = None,
+    systems: bool = False,
 ) -> None:
     """One pass over the served tenants: ensure what is new or changed, skip the rest.
 
@@ -118,7 +125,7 @@ async def refresh_schedules_once(
                     await apply_index_schedules(client, config, wanted=wanted)
                     await apply_drive_schedules(client, config, wanted)
                 else:
-                    await ensure_tenant_schedules(client, config, wanted, directory)
+                    await ensure_tenant_schedules(client, config, wanted, directory, systems)
                 ensured[tenant_id] = fingerprint
                 log.info("tenant_id=%s nightly schedules ensured", tenant_id)
         except Exception as err:  # noqa: BLE001 - one tenant never stops the pass
@@ -144,13 +151,14 @@ async def run_schedule_refresh(
     picks: GrantPickStore | None = None,
     reading: ScopeReading | None = None,
     directory: SlackDirectoryStore | None = None,
+    systems: bool = False,
 ) -> None:
     """Ensure schedules forever on the directory cadence. A failed pass is logged, not fatal."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
             await refresh_schedules_once(
-                client, registry, agents, ensured, picks, reading, directory
+                client, registry, agents, ensured, picks, reading, directory, systems
             )
         except Exception as err:  # noqa: BLE001 - the loop must outlive one failed pass
             log.error("schedule refresh failed: %s", type(err).__name__)

@@ -36,6 +36,9 @@ class TenantCatalog:
     async def tools(self, tenant_id, agent):
         return dict(self._tools)
 
+    async def system_names(self, tenant_id):
+        return {CUSTOM: "Tickets"}
+
 
 def ticket_tools() -> list[ToolSpec]:
     return [

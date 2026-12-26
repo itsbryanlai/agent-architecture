@@ -44,8 +44,9 @@ CLIENT = {"name": "agentos", "version": "1"}
 MAX_EVENTS = 2000
 MAX_TOOLS = 200
 MAX_PAGES = 20
-# For one tenant and server, from one process. Opening a session takes one, each call another.
-TAKES_PER_MINUTE = 120
+# For one tenant and server, from one process. Opening a session takes one, and so does each
+# page of tools and each call.
+TAKES_PER_MINUTE = 240
 
 _HEADER_MISMATCH, _MISSING_CAPABILITY, _UNSUPPORTED_VERSION = -32020, -32021, -32022
 _LARGEST_INTEGER = 2**53 - 1
@@ -155,6 +156,7 @@ class McpSession:
         left_out: list[str] = []
         cursor: dict[str, Any] = {}
         for _ in range(MAX_PAGES):
+            await self._limit.acquire(bulk=False)
             result = _result(await self._ask("tools/list", cursor, until))
             for item in _typed(result.get("tools"), list):
                 tool = _tool(item)

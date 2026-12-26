@@ -26,6 +26,7 @@ from pathlib import Path
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.slack_response import SlackResponse
 from temporalio import workflow
+from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
 from temporalio.converter import DataConverter
 from temporalio.testing import WorkflowEnvironment
@@ -571,8 +572,17 @@ Scenario = Callable[[Rig], Awaitable[list[Recorded]]]
 
 
 async def current(r: Rig, name: str, workflow_id: str) -> Recorded:
-    history = await r.client.get_workflow_handle(workflow_id).fetch_history()
-    return Recorded(name, history)
+    # A step the workflow is still in would be recorded without its end.
+    open_step = (
+        EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+        EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+    )
+
+    async def settled() -> WorkflowHistory | None:
+        history = await r.client.get_workflow_handle(workflow_id).fetch_history()
+        return None if history.events[-1].event_type in open_step else history
+
+    return Recorded(name, await eventually(settled, timeout=30))
 
 
 async def dm_answer(r: Rig, stored: bool) -> list[Recorded]:

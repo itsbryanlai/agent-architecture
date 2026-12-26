@@ -234,6 +234,7 @@ from agentos.connector_health import (
     cause_fix,
     cause_text,
 )
+from agentos.connectors.base import UnknownConnector
 from agentos.connectors.drive import (
     SHARED_DRIVE_FOLDER_TEXT,
     DriveReader,
@@ -3153,6 +3154,8 @@ class ControlPlane:
             }
             for connector in CONNECTORS:
                 row = await self._connector_health.store.get(tenant_id, connector)
+                if connector not in is_connected:
+                    raise UnknownConnector(f"no connection of '{connector}' is read here")
                 if not is_connected[connector]:
                     connections.append(ConnectionStatus(connector, NOT_CONNECTED))
                 elif row is not None and row.status == CONNECTOR_BROKEN:

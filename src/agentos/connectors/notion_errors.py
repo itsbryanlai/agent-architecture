@@ -22,7 +22,7 @@ from enum import Enum
 from notion_client.errors import HTTPResponseError
 from temporalio.exceptions import ApplicationError
 
-from agentos.connectors.base import Entry
+from agentos.connectors.base import ITEM, SIGN_IN_LOST, TRANSIENT, Entry
 
 # Longest wait taken from a Retry-After header, so one odd header cannot park an activity.
 MAX_RETRY_AFTER_SECONDS = 300
@@ -105,3 +105,11 @@ def retry_failure(err: BaseException) -> ApplicationError | None:
     return ApplicationError(
         str(err), type=type(err).__name__, next_retry_delay=timedelta(seconds=seconds)
     )
+
+
+def classify(err: BaseException) -> str:
+    """What a Notion error means for the connection: a refused key is a lost sign-in."""
+    entry = entry_for(err)
+    if entry is None or entry.retryable:
+        return TRANSIENT
+    return SIGN_IN_LOST if _code(err) == "unauthorized" else ITEM

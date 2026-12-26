@@ -69,6 +69,7 @@ from agentos.connector_health import (
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
 from agentos.connectors.notion import NotionAPI, RealNotionAPI
+from agentos.connectors.registry import Connections
 from agentos.content_store import PostgresContentStore
 from agentos.creator_access import CreatorAccessActivities, PostgresCreatorAccessStore
 from agentos.credentials import PostgresCredentialStore, TenantCredentials
@@ -620,7 +621,10 @@ async def main() -> None:
         # healthy one is never polled (real calls find a break): recovery needs no restart.
         connector_health_refresher = asyncio.create_task(
             run_connector_health_refresh(
-                connector_checker, registry, google, drive_connections, TENANT_SYNC_SECONDS
+                connector_checker,
+                registry,
+                Connections(google, drive_connections),
+                TENANT_SYNC_SECONDS,
             )
         )
         # A newly admitted tenant, a reinstall or a changed grant gets its schedules on

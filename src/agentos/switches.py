@@ -54,6 +54,8 @@ from agentos import ids
 from agentos.agent_store import AgentNotFound, AgentStore
 from agentos.audit import AuditStore
 from agentos.config import TENANT_ID_PATTERN
+from agentos.connectors.registry import CONNECTORS
+from agentos.connectors.registry import entry as connector_entry
 from agentos.models import AuditEvent
 from agentos.slack_format import escape_slack
 from agentos.stores import joined_transaction
@@ -70,7 +72,6 @@ SCOPES = (AGENT, ALL_AGENTS, CONNECTOR, WRITES)
 
 NOTION = "notion"
 DRIVE = "drive"
-CONNECTORS = (NOTION, DRIVE)
 
 # Knowledge search reads through both Notion and Drive, so its connector switch is checked
 # per scope inside the search activity (a Notion scope answers to the Notion switch, a Drive
@@ -98,7 +99,9 @@ WRITE_REFUSED_TEXT = f"{WRITES_OFF_TEXT} Ask again once they are turned back on.
 
 
 def connector_off_text(connector: str) -> str:
-    return f"{connector.capitalize()} is turned off by an admin, so this can't be done now."
+    return (
+        f"{connector_entry(connector).short} is turned off by an admin, so this can't be done now."
+    )
 
 
 class SwitchError(ValueError):
@@ -200,21 +203,27 @@ class SwitchState:
     def connector_off(self, connector: str) -> bool:
         return self._has(CONNECTOR, connector)
 
-    def refusal(self, agent_id: str, effect: Effect, connector: str = NOTION) -> Exception | None:
+    def refusal(
+        self, agent_id: str, effect: Effect, connector: str | None = None
+    ) -> Exception | None:
         """Why ``agent_id`` may not do ``effect`` now, or None. One read of the switches.
 
         The agent switches stop every effect; ``writes`` stops a write; a connector
         switch stops a read, a write and a poll of its own connector (and of the
-        connectors that read through it). ``connector`` is the tool's manifest connector;
-        it defaults to Notion, the connector every effect went through before the
-        platform manifest existed.
+        connectors that read through it). ``connector`` is the tool's manifest connector.
+        Only ``model`` has none: any other effect without one is a mistake in the caller,
+        refused here rather than read as some connector's.
         """
         if (stopped := self.agent_stopped_by(agent_id)) is not None:
             return AgentOff(stopped)
         if effect == Effect.WRITE and self.writes_off:
             return WritesOff(WRITE_REFUSED_TEXT)
+        if effect == Effect.MODEL:
+            return None
+        if connector is None:
+            raise ValueError(f"a {effect.value} names the connector it goes through")
         connector = READS_THROUGH.get(connector, connector)
-        if effect != Effect.MODEL and self.connector_off(connector):
+        if self.connector_off(connector):
             return ConnectorOff(connector_off_text(connector))
         return None
 

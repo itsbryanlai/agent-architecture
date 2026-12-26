@@ -382,7 +382,11 @@ def state(*rows: tuple[str, str]) -> SwitchState:
 )
 def test_each_switch_stops_exactly_the_effects_it_covers(off, stopped):
     """Fails if a switch stops an effect outside its scope, or leaves one inside it running."""
-    refused = {e for e in Effect if state(off).refusal("it-helper", e) is not None}
+    refused = {
+        e
+        for e in Effect
+        if state(off).refusal("it-helper", e, None if e == Effect.MODEL else NOTION) is not None
+    }
 
     assert refused == stopped
 

@@ -38,6 +38,7 @@ from agentos.config import (
     Grants,
     effective_actions,
 )
+from agentos.connectors.base import UnknownConnector
 from agentos.connectors.manifest import action_label, selectable_actions
 from agentos.connectors.notion import normalize_id
 
@@ -168,9 +169,18 @@ _NOUNS = {
 }
 
 
+_SYSTEMS = {
+    "database": "notion",
+    "page": "notion",
+    **dict.fromkeys(_DRIVE_KIND_LABELS.values(), "drive"),
+}
+
+
 def _system(kind: str) -> str:
-    """The system a kind of grant belongs to: all of Google Drive's kinds are one."""
-    return "drive" if kind.startswith("drive ") else "notion"
+    """The connector a kind of grant belongs to: all of Google Drive's kinds are one."""
+    if kind not in _SYSTEMS:
+        raise UnknownConnector(f"no connector has a grant of kind '{kind}'")
+    return _SYSTEMS[kind]
 
 
 def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[GrantKey]) -> str:

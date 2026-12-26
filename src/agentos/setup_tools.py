@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 from agentos.agent_store import AgentVersionRecord
+from agentos.connectors.base import UnknownConnector
 from agentos.connectors.google_iam import DriveItem
 from agentos.control import ControlPlane, Within
 from agentos.grant_picks import PickedObject
@@ -60,7 +61,10 @@ class SetupTools:
     ) -> AgentVersionRecord:
         """Take one chosen thing out of the draft. Nothing changes in Notion or Drive."""
         plane = self._plane
-        call = plane.remove_drive_grant if system == "drive" else plane.remove_notion_grant
+        removers = {"notion": plane.remove_notion_grant, "drive": plane.remove_drive_grant}
+        if system not in removers:
+            raise UnknownConnector(f"nothing to remove content of '{system}' with")
+        call = removers[system]
         return await call(self._tenant, self._user, agent_id, version, item_id, request_id)
 
     # --- request lists -------------------------------------------------------

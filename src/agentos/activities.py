@@ -140,7 +140,13 @@ from agentos.connector_health import (
     cause_text,
     classify,
 )
-from agentos.connectors.base import Connector, ConnectorError, Entry, GrantDenied
+from agentos.connectors.base import (
+    Connector,
+    ConnectorError,
+    Entry,
+    GrantDenied,
+    UnknownConnector,
+)
 from agentos.connectors.drive import (
     SECTION_SHAPE_CHANGED_TEXT,
     DriveReader,
@@ -163,7 +169,8 @@ from agentos.connectors.manifest import (
     selectable_action_names,
 )
 from agentos.connectors.notion import is_unreachable, normalize_id, nudge_comment_text
-from agentos.connectors.registry import connector_for, error_classes
+from agentos.connectors.registry import Connections, connector_for, error_classes
+from agentos.connectors.registry import entry as connector_entry
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
@@ -448,11 +455,12 @@ def _non_retryable(err: Exception) -> ApplicationError:
 def _tool_connector(name: str) -> str:
     """The manifest connector of a tool, for the gate's connector scope.
 
-    A name no manifest declares answers to the Notion switch, as every read did before
-    the platform manifest existed; the call itself is refused as unknown either way.
+    A name no manifest declares has none: it raises ``UnknownConnector``.
     """
     spec = TOOLS.get(name)
-    return spec.connector if spec is not None and spec.connector else NOTION
+    if spec is None or not spec.connector:
+        raise UnknownConnector(f"no connector provides the tool '{name}'")
+    return spec.connector
 
 
 # A write the runtime starts on its own is the effect of one action the creator chose (D-52):
@@ -470,6 +478,18 @@ def _spec_tool(spec: TaskSpec) -> str:
     """The manifest tool a task runs: what the model called, or the kind for a task
     recorded before the spec carried it (a Notion tool is named by its kind)."""
     return spec.tool or spec.tool_name
+
+
+def _read_connector(name: str) -> str:
+    """``_tool_connector`` for the gate of a read. "" for a name no manifest declares (one the
+    model made up, or of a release since gone): no switch covers it, and ``_read`` refuses it
+    before any connector is built."""
+    return _tool_connector(name) if name in TOOLS else ""
+
+
+def _spec_connector(spec: TaskSpec) -> str:
+    """The connector a task's write goes through."""
+    return _tool_connector(_spec_action(spec))
 
 
 def _is_client_error(err: Exception) -> bool:
@@ -798,17 +818,20 @@ class AgentActivities:
                 self._versions.popitem(last=False)
         return agent
 
-    def _connector_for(
-        self, tenant_id: str, agent: AgentVersion, connector: str = NOTION
-    ) -> Connector:
-        """A connector limited to the grants of this version of the agent."""
-        return connector_for(connector, self._runtime(tenant_id), agent)
+    @property
+    def _connections(self) -> Connections:
+        """What the registry's connectors read their connection with."""
+        return Connections(self.google, self.drive_connections)
 
-    async def _connector(self, tenant_id: str, agent_id: str) -> Connector:
-        return self._connector_for(tenant_id, await self._agent(tenant_id, agent_id))
+    def _connector_for(self, tenant_id: str, agent: AgentVersion, connector: str) -> Connector:
+        """The named connector, limited to the grants of this version of the agent."""
+        return connector_for(connector, self._runtime(tenant_id), agent, self._connections)
+
+    async def _connector(self, tenant_id: str, agent_id: str, connector: str) -> Connector:
+        return self._connector_for(tenant_id, await self._agent(tenant_id, agent_id), connector)
 
     async def _gate_refusal(
-        self, tenant_id: str, agent_id: str, effect: Effect, connector: str = NOTION
+        self, tenant_id: str, agent_id: str, effect: Effect, connector: str | None = None
     ) -> Exception | None:
         """Why the agent may not do ``effect`` now, or None. The one place the gate is read.
 
@@ -817,7 +840,7 @@ class AgentActivities:
         effect, and one read of the agent's health stops an agent whose grant check failed.
         A write also answers to the connector's own health: a broken connector refuses its
         writes (its reads still run). An admin's switch is checked first; health covers every effect. The connector scope
-        covers the tool's own connector (``_tool_connector``), Notion by default. Read from
+        covers the tool's own connector (``_tool_connector``); only a model step has none. Read from
         the stores now, never cached. An unreadable switch or health row raises, so the step
         fails and is retried rather than let through.
         """
@@ -846,7 +869,7 @@ class AgentActivities:
         return refusal
 
     async def _gate(
-        self, tenant_id: str, agent_id: str, effect: Effect, connector: str = NOTION
+        self, tenant_id: str, agent_id: str, effect: Effect, connector: str | None = None
     ) -> None:
         """Stop for good, before any call, when a switch covers the effect.
 
@@ -864,24 +887,27 @@ class AgentActivities:
         """Let a real call's error mark its connector broken (D-55), where the activity
         already classifies it. A transient or item error changes no health; a failure to
         record never escapes into the call. No checker wired records nothing, and neither
-        does a Drive error on a service account connected moments ago."""
+        does an error on a Google service account connected moments ago."""
         if self._connector_checker is None:
             return
-        if connector == DRIVE and await self._new_drive_account(tenant_id):
+        if await self._new_google_account(tenant_id, connector):
             return
         await self._connector_checker.note_error(tenant_id, connector, err)
 
-    async def _new_drive_account(self, tenant_id: str) -> bool:
+    async def _new_google_account(self, tenant_id: str, connector: str) -> bool:
         """True for a service account connected within ``NEW_DRIVE_ACCOUNT_GRACE``. False
-        when the connection cannot be read, so the error is reported as usual."""
-        if self.drive_connections is None:
+        when the connection cannot be read, so the error is reported as usual, and for a
+        connector that has no Google account."""
+        account = connector_entry(connector).account
+        if account is None:
             return False
         try:
-            row = await self.drive_connections.get(tenant_id)
+            row = await account(tenant_id, self._connections)
         except Exception as err:  # noqa: BLE001 - the call that found the error must stand
             log.warning(
-                "drive connection not read tenant_id=%s error_type=%s",
+                "google connection not read tenant_id=%s connector=%s error_type=%s",
                 tenant_id,
+                connector,
                 type(err).__name__,
             )
             return False
@@ -931,7 +957,7 @@ class AgentActivities:
         write_key = write_key or idem_key
         async with self._unless_sent(ctx.tenant_id, write_key):
             refusal = await self._gate_refusal(
-                ctx.tenant_id, ctx.agent_id, Effect.WRITE, _tool_connector(_spec_tool(spec))
+                ctx.tenant_id, ctx.agent_id, Effect.WRITE, _spec_connector(spec)
             )
         if refusal is None:
             return
@@ -991,7 +1017,7 @@ class AgentActivities:
         tenant_id = spec.ctx.tenant_id
         async with self._unless_sent(tenant_id, write_key):
             agent = await self._agent(tenant_id, spec.ctx.agent_id)
-        return agent, self._connector_for(tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        return agent, self._connector_for(tenant_id, agent, _spec_connector(spec))
 
     @asynccontextmanager
     async def _write_failures(
@@ -1014,7 +1040,7 @@ class AgentActivities:
         try:
             yield claims.append
         except Exception as err:
-            await self._note_connector_error(tenant_id, _tool_connector(_spec_tool(spec)), err)
+            await self._note_connector_error(tenant_id, _spec_connector(spec), err)
             if isinstance(err, ConnectorError) or _is_client_error(err):
                 await self._raise_if_sent(tenant_id, idem_key, err, claims[0] if claims else None)
                 await self._record_write(
@@ -1594,7 +1620,7 @@ class AgentActivities:
         # An action is offered only when the agent's creator chose it (D-52) and the grant it
         # needs is there; a version with no ``actions`` list offers what its grants allow.
         actions = effective_actions(agent)
-        tools = self._connector_for(ctx.tenant_id, agent).tools_for_llm()
+        tools = self._connector_for(ctx.tenant_id, agent, NOTION).tools_for_llm()
         if agent.grants.drive:
             # The Drive tools join only an agent that was granted Drive folders or files;
             # the grant check before a write reads the same grants.
@@ -2198,7 +2224,7 @@ class AgentActivities:
         """
         self._log("run_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
         refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
+            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
         )
         return await self._run_read(ctx, conversation_id, call, first_marker, refusal)
 
@@ -2209,7 +2235,7 @@ class AgentActivities:
         """``run_read_tool`` for a call whose input is stored by tool-use ID, not passed in."""
         self._log("run_stored_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
         refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
+            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
         )
         found, tool_input = await self.content.get_tool_input(
             ctx.tenant_id, conversation_id, call.id
@@ -2270,6 +2296,8 @@ class AgentActivities:
         elif refusal is not None:
             # A connector switch: the refusal names the connector the tool reads through.
             text, is_error = str(refusal), True
+        elif call.name not in TOOLS:
+            text, is_error = f"Unknown tool '{call.name}'.", True
         elif call.name in SELECTABLE and call.name not in effective_actions(
             pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         ):
@@ -2310,7 +2338,7 @@ class AgentActivities:
         caller checked, not one read again. The caller keeps the text. The audit event names no
         conversation, which keeps it off the agent's feedback page."""
         refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
+            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
         )
         text, is_error, citations = await self._read(ctx, call, first_marker, refusal, agent)
         await self._record(
@@ -2564,11 +2592,9 @@ class AgentActivities:
         self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
     ) -> tuple[str, bool]:
         """The tool's output text and whether it is an error."""
-        connector = (
-            self._connector_for(ctx.tenant_id, pinned)
-            if pinned is not None
-            else await self._connector(ctx.tenant_id, ctx.agent_id)
-        )
+        connector_name = _tool_connector(call.name)
+        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
+        connector = self._connector_for(ctx.tenant_id, agent, connector_name)
         try:
             # The person is always the requester from the runtime; any
             # person field in the LLM's input is ignored.
@@ -2583,11 +2609,12 @@ class AgentActivities:
             # The connector answered that it will not do this, now or on a retry (a revoked
             # database, a refused key): the model gets an error result it can pass on and
             # the turn goes on. Anything retryable is raised for Temporal.
-            await self._note_connector_error(ctx.tenant_id, _tool_connector(call.name), err)
+            await self._note_connector_error(ctx.tenant_id, connector_name, err)
             entry = _final_entry(err)
             if entry is not None:
                 log.warning(
-                    "read tool refused by notion tenant_id=%s agent_id=%s tool=%s code=%s",
+                    "read tool refused by connector=%s tenant_id=%s agent_id=%s tool=%s code=%s",
+                    connector_name,
                     ctx.tenant_id,
                     ctx.agent_id,
                     call.name,
@@ -2670,7 +2697,7 @@ class AgentActivities:
         its draft, not as the published version, and its reads stay out of the audit log."""
         self._log("run_test_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
         refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(call.name)
+            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
         )
         found, tool_input = await self.content.get_tool_input(
             ctx.tenant_id, conversation_id, call.id
@@ -2716,13 +2743,11 @@ class AgentActivities:
                     resolved = await connector.resolve_item(item.strip())
                 except ConnectorError:
                     return DraftedWrite(call.name)
-                # A Drive target is the file ID as it is; Notion IDs are normalized.
-                target = (
-                    resolved.page_id
-                    if connector_name == DRIVE
-                    else normalize_id(resolved.database_id)
-                )
-                return DraftedWrite(call.name, target)
+                # A Drive target is the file ID as it is; a Notion one is the item's database.
+                if connector_name == DRIVE:
+                    return DraftedWrite(call.name, resolved.page_id)
+                if connector_name == NOTION:
+                    return DraftedWrite(call.name, normalize_id(resolved.database_id))
             return DraftedWrite(call.name)
         if call.kind == "append_row":
             # A sheet append names its target 'sheet' (a granted sheet's ID or name); the
@@ -2773,7 +2798,7 @@ class AgentActivities:
                     return DraftedWrite(call.name)
                 return DraftedWrite(call.name, found_doc.id)
             return DraftedWrite(call.name)
-        if agent.grants.notion_databases:
+        if call.kind == "create_item" and agent.grants.notion_databases:
             return DraftedWrite(call.name, normalize_id(agent.grants.notion_databases[0].id))
         return DraftedWrite(call.name)
 
@@ -3032,18 +3057,12 @@ class AgentActivities:
         else None. Reads the platform's own records only: no connector call."""
         ctx = spec.ctx
         runtime = self._runtime(ctx.tenant_id)
-        connector = _tool_connector(_spec_tool(spec))
+        connector = _spec_connector(spec)
         row = await self.connector_health.get(ctx.tenant_id, connector)
         if row is not None and row.status == CONNECTOR_BROKEN:
             return broken_refusal_text(connector, row.cause)
         # A disconnect removes the health row with the connection: not back yet either.
-        if connector == DRIVE:
-            connected = (
-                self.drive_connections is None
-                or await self.drive_connections.get(ctx.tenant_id) is not None
-            )
-        else:
-            connected = runtime.notion_api is not None
+        connected = await connector_entry(connector).connected(runtime, self._connections)
         return None if connected else broken_refusal_text(connector, SIGN_IN_LOST)
 
     async def _post_card(self, spec: TaskSpec, task_id: str, key: str) -> str:
@@ -3069,9 +3088,12 @@ class AgentActivities:
         grant removed since the draft stops the card. A Drive comment card names the file
         itself; the file's grant is checked when the draft resolves and again just before
         the write, so there is no database to look up here."""
-        if _tool_connector(_spec_tool(spec)) == DRIVE:
+        connector = _spec_connector(spec)
+        if connector == DRIVE:
             return ""
-        return self._connector_for(tenant_id, agent).grant_for(payload["database_id"]).name
+        if connector != NOTION:
+            raise UnknownConnector(f"no card names a grant of '{connector}'")
+        return self._connector_for(tenant_id, agent, NOTION).grant_for(payload["database_id"]).name
 
     async def _card_requester_line(
         self, spec: TaskSpec, task_id: str, agent: AgentVersion
@@ -3154,9 +3176,7 @@ class AgentActivities:
         fails before any card is posted or anything is written.
         """
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("prepare_comment", ctx.tenant_id, ctx.agent_id)
         return await self._resolve_comment(spec, spec.payload)
 
@@ -3168,9 +3188,7 @@ class AgentActivities:
         approval names; nothing was shown or approved before it. A retry finds it stored.
         """
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("prepare_stored_comment", ctx.tenant_id, ctx.agent_id)
         revision = spec.revision + 1
         resolved = await self.content.get_draft(ctx.tenant_id, spec.draft_ref, revision)
@@ -3183,12 +3201,12 @@ class AgentActivities:
         ctx = spec.ctx
         try:
             agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-            connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+            connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
             item = await connector.resolve_item(payload["item"])
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
-            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
+            await self._note_connector_error(ctx.tenant_id, _spec_connector(spec), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -3210,9 +3228,7 @@ class AgentActivities:
         the approval names. A retry finds it stored. The grant is checked here before any
         card, and again just before the write."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("prepare_stored_append", ctx.tenant_id, ctx.agent_id)
         revision = spec.revision + 1
         resolved = await self.content.get_draft(ctx.tenant_id, spec.draft_ref, revision)
@@ -3225,12 +3241,12 @@ class AgentActivities:
         ctx = spec.ctx
         try:
             agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-            connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+            connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
             item = await connector.resolve_item(payload["sheet_id"])
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
-            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
+            await self._note_connector_error(ctx.tenant_id, _spec_connector(spec), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -3248,9 +3264,7 @@ class AgentActivities:
         as the next revision, which the card then shows and the approval names. A retry finds
         it stored. The grant is checked here before any card, and again just before the write."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("prepare_stored_create_doc", ctx.tenant_id, ctx.agent_id)
         revision = spec.revision + 1
         resolved = await self.content.get_draft(ctx.tenant_id, spec.draft_ref, revision)
@@ -3263,14 +3277,14 @@ class AgentActivities:
         ctx = spec.ctx
         try:
             agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-            connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+            connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
             folder = await connector.resolve_doc_folder(
                 payload["template_id"], payload["folder_id"]
             )
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
-            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
+            await self._note_connector_error(ctx.tenant_id, _spec_connector(spec), err)
             if _is_client_error(err):
                 raise _non_retryable(err) from err
             _reraise(err)
@@ -3292,9 +3306,7 @@ class AgentActivities:
         just before the write. Suggested edits anywhere in a Doc (D-62) are resolved the same way:
         each edit's place, the text around it and the revision."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("prepare_stored_replace_section", ctx.tenant_id, ctx.agent_id)
         revision = spec.revision + 1
         resolved = await self.content.get_draft(ctx.tenant_id, spec.draft_ref, revision)
@@ -3307,7 +3319,7 @@ class AgentActivities:
         ctx = spec.ctx
         try:
             agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-            connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+            connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
             if spec.tool_name == SUGGEST_DOC_EDIT_TOOL:
                 return await connector.draft_doc_edits(payload["file"], payload["edits"])
             grant = connector.section_for(payload["section_id"])
@@ -3321,7 +3333,7 @@ class AgentActivities:
         except ConnectorError as err:
             raise _non_retryable(err) from err
         except Exception as err:
-            await self._note_connector_error(ctx.tenant_id, _tool_connector(_spec_tool(spec)), err)
+            await self._note_connector_error(ctx.tenant_id, _spec_connector(spec), err)
             if isinstance(err, GoogleError) and err.code == "view_only":
                 # A type of its own: the task posts its words, which say what to do.
                 raise ApplicationError(str(err), type=VIEW_ONLY_ERROR, non_retryable=True) from err
@@ -4092,10 +4104,10 @@ class AgentActivities:
         find it, which is not proof that nothing was filed.
         """
         ctx = spec.ctx
-        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ)
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, NOTION)
         self._log("reconcile_notion_item", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
-        connector = await self._connector(ctx.tenant_id, ctx.agent_id)
+        connector = await self._connector(ctx.tenant_id, ctx.agent_id, NOTION)
         idem_key = f"{task_id}:create"
         ref = await self.writes.result(ctx.tenant_id, idem_key)
         item = (
@@ -4118,13 +4130,11 @@ class AgentActivities:
     async def reconcile_notion_comment(self, spec: TaskSpec, task_id: str) -> str | None:
         """The comment counterpart of ``reconcile_notion_item``: its ID, or None for "not seen"."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("reconcile_notion_comment", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
         idem_key = f"{task_id}:comment"
         page_id = payload["page_id"]
         comment_id = await self.writes.result(ctx.tenant_id, idem_key)
@@ -4153,13 +4163,11 @@ class AgentActivities:
         The write's shape check runs first: a draft whose columns no longer match the live
         grant or header refuses, and the task says it could not confirm."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("reconcile_sheet_append", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
         idem_key = f"{task_id}:append"
         page_id = payload["page_id"]
         metadata_id = await self.writes.result(ctx.tenant_id, idem_key)
@@ -4192,13 +4200,11 @@ class AgentActivities:
         live grant, or whose folder left its recorded shared drive, refuses, and the task
         says it could not confirm."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("reconcile_drive_doc", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
         idem_key = f"{task_id}:create"
         page_id = payload["page_id"]
         ref = await self.writes.result(ctx.tenant_id, idem_key)
@@ -4234,13 +4240,11 @@ class AgentActivities:
         heading no longer matches the live grant, or a heading gone or duplicated, refuses, and
         the task says it could not confirm."""
         ctx = spec.ctx
-        await self._gate(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _tool_connector(_spec_tool(spec))
-        )
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, _spec_connector(spec))
         self._log("reconcile_drive_section", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        connector = self._connector_for(ctx.tenant_id, agent, _tool_connector(_spec_tool(spec)))
+        connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
         idem_key = f"{task_id}:replace"
         page_id = payload["page_id"]
         tool = _spec_tool(spec)
@@ -4299,12 +4303,12 @@ class AgentActivities:
         one, no email or no Slack match still offers: the card's fallbacks cover those.
         """
         ctx = spec.ctx
-        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ)
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, NOTION)
         self._log("nudge_offer", ctx.tenant_id, ctx.agent_id)
         if "add_comment" not in effective_actions(await self._agent(ctx.tenant_id, ctx.agent_id)):
             # A nudge posts a Notion comment, so an agent not set up to comment offers none.
             return False
-        connector = await self._connector(ctx.tenant_id, ctx.agent_id)
+        connector = await self._connector(ctx.tenant_id, ctx.agent_id, NOTION)
         try:
             assignee = await connector.assignee_user_id(page_id)
         except ConnectorError as err:
@@ -4386,12 +4390,12 @@ class AgentActivities:
         finds the draft stored and changes nothing.
         """
         ctx = spec.ctx
-        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ)
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, NOTION)
         self._log("prepare_nudge", ctx.tenant_id, ctx.agent_id)
         stored = await self.content.get_draft(ctx.tenant_id, child_id, 1)
         if stored is not None:
             return NudgePrepared(dm=bool(stored.get("assignee_slack_id")))
-        connector = await self._connector(ctx.tenant_id, ctx.agent_id)
+        connector = await self._connector(ctx.tenant_id, ctx.agent_id, NOTION)
         try:
             item = await connector.resolve_item(page_id)
             assignee = await connector.assignee_user_id(page_id)
@@ -4525,7 +4529,7 @@ class AgentActivities:
     @activity.defn(name="get_notion_item")
     async def get_notion_item(self, tenant_id: str, agent_id: str, page_id: str) -> NotionItem:
         """Read one item. Takes IDs only: the watch polls this thousands of times."""
-        refusal = await self._gate_refusal(tenant_id, agent_id, Effect.POLL)
+        refusal = await self._gate_refusal(tenant_id, agent_id, Effect.POLL, NOTION)
         self._log("get_notion_item", tenant_id, agent_id)
         return await self._poll_item(tenant_id, agent_id, page_id, refusal)
 
@@ -4533,7 +4537,7 @@ class AgentActivities:
     async def watch_notion_item(self, tenant_id: str, agent_id: str, page_id: str) -> NotionItem:
         """``get_notion_item`` for a task whose title is not carried by its workflow: only the
         page ID and the status come back."""
-        refusal = await self._gate_refusal(tenant_id, agent_id, Effect.POLL)
+        refusal = await self._gate_refusal(tenant_id, agent_id, Effect.POLL, NOTION)
         self._log("watch_notion_item", tenant_id, agent_id)
         item = await self._poll_item(tenant_id, agent_id, page_id, refusal)
         return NotionItem(page_id=item.page_id, url="", title="", status=item.status)
@@ -4554,9 +4558,9 @@ class AgentActivities:
             # Retryable on purpose: the task workflow treats a poll that fails after its
             # retries as "still watching" and polls again later, while a permanent
             # failure would end the watch. No Notion call is made.
-            raise ApplicationError(connector_off_text("notion"), type="ConnectorOff")
+            raise ApplicationError(connector_off_text(NOTION), type="ConnectorOff")
         try:
-            connector = await self._connector(tenant_id, agent_id)
+            connector = await self._connector(tenant_id, agent_id, NOTION)
             with connector.bulk_priority():
                 items = await connector.read("get_item", {"page_id": page_id})
             return items[0]
@@ -4650,7 +4654,9 @@ class AgentActivities:
                 payload.get("item_url", ""),
                 payload.get("page_id", ""),
             )
-        stored = await self.writes.result(spec.ctx.tenant_id, f"{task_id}:create")
+        stored = None
+        if spec.tool_name == "create_item":
+            stored = await self.writes.result(spec.ctx.tenant_id, f"{task_id}:create")
         if stored is not None:
             item = _item_from_ref(stored)
             return item.title, item.url, item.page_id
@@ -4848,7 +4854,7 @@ class AgentActivities:
         """
         ctx = spec.ctx
         refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.WRITE, _tool_connector(_spec_tool(spec))
+            ctx.tenant_id, ctx.agent_id, Effect.WRITE, _spec_connector(spec)
         )
         self._log("check_before_write", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
@@ -5221,6 +5227,8 @@ def _write_target(spec: TaskSpec, payload: dict, task_id: str) -> tuple[str, str
         return payload["page_id"], f"{task_id}:create"
     if spec.tool_name in DOC_WRITE_KINDS:
         return payload["page_id"], f"{task_id}:replace"
+    if spec.tool_name != "create_item":
+        raise UnknownConnector(f"no write is known for '{spec.tool_name}'")
     return payload["database_id"], f"{task_id}:create"
 
 
@@ -5576,13 +5584,15 @@ def approval_card_blocks(
             body.append({"type": "section", "text": {"type": "mrkdwn", "text": approved}})
         note = "Nothing is posted or sent until you click Submit."
     elif spec.tool_name == "add_comment":
-        tool = TOOLS.get(spec.tool)
-        if tool is not None and tool.connector == DRIVE:
+        connector = _spec_connector(spec)
+        if connector == DRIVE:
             # A Drive file is named with its link, kept live like the nudge DM's; the
             # title is escaped, the runtime-built URL is not.
             target = f"<{shown['item_url']}|{payload['item_title']}>"
-        else:
+        elif connector == NOTION:
             target = payload["item_title"]
+        else:
+            raise UnknownConnector(f"no card shows a comment through '{connector}'")
         head = {
             "type": "section",
             "text": {
@@ -5684,7 +5694,7 @@ def approval_card_blocks(
             else:
                 body += _literal_blocks("—", f"After{number} (removed)")
         note = "Nothing is suggested until you click Submit. The Doc's owner accepts or rejects it."
-    else:
+    elif spec.tool_name == "create_item":
         head = {
             "type": "section",
             "text": {
@@ -5702,6 +5712,8 @@ def approval_card_blocks(
             }
         ]
         note = "Nothing is filed until you click Submit."
+    else:
+        raise UnknownConnector(f"no card shows a change of kind '{spec.tool_name}'")
     if requester_line:
         # The requester has no Notion user, so the page body carries this line. It is
         # shown here so that what is approved is what is written.

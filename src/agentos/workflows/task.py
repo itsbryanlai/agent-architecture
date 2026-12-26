@@ -80,7 +80,7 @@ with workflow.unsafe.imports_passed_through():
         WatchState,
         check_field,
     )
-    from agentos.switches import DRIVE, agent_off_card_text, agent_off_text
+    from agentos.switches import DRIVE, NOTION, agent_off_card_text, agent_off_text
     from agentos.tasks import UNTRACKED
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
@@ -420,12 +420,15 @@ class TaskWorkflow:
                     self._state = "cancelled"
                     await self._record()
                     return self._state
-                tool = TOOLS.get(spec.tool)
-                if tool is not None and tool.connector == DRIVE:
+                tool = TOOLS.get(spec.tool or spec.tool_name)
+                connector = tool.connector if tool is not None else ""
+                if connector == DRIVE:
                     refusal = (
                         "I can't comment on that file: I couldn't find it, or it isn't in a "
                         "folder I have access to."
                     )
+                elif connector != NOTION:
+                    refusal = "I can't comment there: I couldn't find it, or I have no access."
                 else:
                     refusal = (
                         "I can't comment on that item: I couldn't find it, or it isn't in a "
@@ -1000,6 +1003,13 @@ class TaskWorkflow:
             return await self._run_replace_section(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "nudge":
             return await self._run_nudge(spec, task_id, card_ts, agent.name)
+        if spec.tool_name != "create_item":
+            # No write of this release: refused, never run as a new Notion item.
+            line = "Failed: this change is of a kind I can't make."
+            await self._try(AgentActivities.update_card_line, spec, task_id, card_ts, line)
+            self._state = "failed"
+            await self._record()
+            return self._state
 
         title = "" if self._refs else spec.payload["title"]
         database_id = spec.database_id if self._refs else spec.payload["database_id"]

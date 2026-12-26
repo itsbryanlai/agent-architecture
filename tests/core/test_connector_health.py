@@ -32,6 +32,7 @@ from agentos.connector_health import (
     refresh_connector_health_once,
 )
 from agentos.connectors.google_iam import GoogleError
+from agentos.connectors.registry import Connections
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import ToolCall, ToolCallRef, TurnContext
@@ -297,7 +298,7 @@ async def test_the_background_recheck_recovers_a_broken_connector_and_never_poll
     w = admin_world(notion=notion, clock=clock)
 
     # No row means healthy: a refresh reads nothing.
-    await refresh_connector_health_once(w.checker, w.registry, None, None, clock.now)
+    await refresh_connector_health_once(w.checker, w.registry, Connections(), clock.now)
     assert notion.count("bot_user_id") == 0
 
     await w.checker.note_error(TENANT, NOTION, api_error("unauthorized", 401))
@@ -305,21 +306,21 @@ async def test_the_background_recheck_recovers_a_broken_connector_and_never_poll
 
     # Within the bound: not re-checked.
     clock.now = NOW + timedelta(seconds=60)
-    await refresh_connector_health_once(w.checker, w.registry, None, None, clock.now)
+    await refresh_connector_health_once(w.checker, w.registry, Connections(), clock.now)
     assert notion.count("bot_user_id") == reads
     assert (await w.store.get(TENANT, NOTION)).status == BROKEN
 
     # Past the bound, a transient failure keeps it broken and moves checked_at.
     notion.error = api_error("rate_limited", 429)
     clock.now = NOW + timedelta(seconds=301)
-    await refresh_connector_health_once(w.checker, w.registry, None, None, clock.now)
+    await refresh_connector_health_once(w.checker, w.registry, Connections(), clock.now)
     row = await w.store.get(TENANT, NOTION)
     assert row.status == BROKEN and row.checked_at == clock.now
 
     # A passing read marks it healthy and tells the admin once.
     notion.error = None
     clock.now = NOW + timedelta(seconds=602)
-    await refresh_connector_health_once(w.checker, w.registry, None, None, clock.now)
+    await refresh_connector_health_once(w.checker, w.registry, Connections(), clock.now)
     assert (await w.store.get(TENANT, NOTION)).status == HEALTHY
     assert notion.count("bot_user_id") > reads
     assert sum("connected again" in text for text in w.dms()) == 1
@@ -342,7 +343,7 @@ async def test_a_failed_recheck_does_not_undo_a_reconnect_that_landed_during_it(
     await w.checker.note_error(TENANT, NOTION, api_error("unauthorized", 401))
 
     clock.now = NOW + timedelta(seconds=301)
-    await refresh_connector_health_once(w.checker, w.registry, None, None, clock.now)
+    await refresh_connector_health_once(w.checker, w.registry, Connections(), clock.now)
 
     assert (await w.store.get(TENANT, NOTION)).status == HEALTHY
     dms = w.dms()
@@ -363,7 +364,7 @@ async def test_a_broken_connector_takes_the_cause_found_last_and_tells_nobody_ag
             async def list_shared(self, account):
                 raise err
 
-        class Connections:
+        class DriveRow:
             async def get(self, tenant_id):
                 return SimpleNamespace(service_account_email="made-up")
 
@@ -372,7 +373,7 @@ async def test_a_broken_connector_takes_the_cause_found_last_and_tells_nobody_ag
             return
         clock.now += timedelta(seconds=301)
         await refresh_connector_health_once(
-            w.checker, w.registry, Google(), Connections(), clock.now
+            w.checker, w.registry, Connections(Google(), DriveRow()), clock.now
         )
 
     await fail(ours)

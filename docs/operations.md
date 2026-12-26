@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Weekly message about what to fix](#weekly-message-about-what-to-fix) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -293,8 +293,9 @@ uv run python -m agentos.tenant_store import
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
   served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
-  schedule (04:00 UTC), creator-access schedule (05:00 UTC) and Slack directory
-  schedule (06:00 UTC plus up to an hour) at start-up, and
+  schedule (04:00 UTC), creator-access schedule (05:00 UTC), Slack directory
+  schedule (06:00 UTC plus up to an hour) and findings schedule (07:00 UTC plus up to
+  an hour) at start-up, and
   on its 5-second refresh for a tenant just admitted, a reinstall, or a changed
   wanted scope. An unchanged tenant causes no schedule call. A failure is logged
   with the tenant ID and retried on the next pass; it never stops the worker or
@@ -1623,6 +1624,22 @@ Good to know:
   without having done anything.
 
 Alerts need migration `053` (a new install gets the table from `scripts/init_db.sql`).
+
+## Weekly message about what to fix
+
+Once a week each person who made an agent gets one Slack message with what often went wrong in
+its use over the last four weeks, and the agent's Feedback page lists the same. It holds counts
+and field names, never a question or a value. When that person left Slack or lost their role,
+the admins get it. Nothing is sent when there is nothing new to say.
+
+- The worker creates one schedule per tenant (`<tenant>:findings-schedule`, daily between 07:00
+  and 08:00 UTC, on the main task queue). The first run of an ISO week composes its messages; the
+  others send what Slack could not take before. A message still waiting when the week ends is not
+  sent, and what it named is said the next week.
+- An admin turns it off under Settings, "Weekly message about what to fix". The page stays.
+- A log line `findings refused by Slack` names the person and Slack's answer. The admins get what
+  that person missed the next week.
+- It needs migration `054` (a new install gets the tables from `scripts/init_db.sql`).
 
 ## Railway (hosted)
 

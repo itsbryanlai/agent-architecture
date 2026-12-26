@@ -581,11 +581,11 @@ def connector_health(store_pool):
     ],
 )
 async def test_health_is_kept_for_a_custom_connector_by_the_shape_of_its_name(
-    store_pool, tenant: str, name: str, kept: bool
+    pool, tenant: str, name: str, kept: bool
 ):
     """Fails if the database refuses the health of a system a tenant connected itself, or takes
     a name that is no connector's."""
-    store = PostgresConnectorHealthStore(store_pool)
+    store = PostgresConnectorHealthStore(pool)
     row = ConnectorHealth(tenant, name, BROKEN, SIGN_IN_LOST, NOW, NOW)
     if kept:
         await store.record(row)

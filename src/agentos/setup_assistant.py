@@ -203,7 +203,11 @@ async def connections(ctx: ToolCallContext) -> dict[str, str]:
     offered, drive = await ctx.plane.drive_connection_state(ctx.tenant_id, ctx.member_id)
     return {
         "notion": "connected" if notion else "not connected",
-        "drive": "connected" if drive else "not connected" if offered else "not available",
+        "drive": "connected"
+        if drive is not None
+        else "not connected"
+        if offered
+        else "not available",
     }
 
 
@@ -211,6 +215,13 @@ async def connections(ctx: ToolCallContext) -> dict[str, str]:
 CALENDAR_TEXT = (
     "You cannot connect Google Calendar or add a calendar. An admin connects it in the console's "
     "Settings; the person then adds the calendar on the agent's page, under 'What it can read'."
+)
+
+
+# Nor a form: what people answered is given by the form's link, never from the list of files.
+FORM_TEXT = (
+    "You cannot add a Google Form. When Google Drive is connected, the person adds the form on "
+    "the agent's page, under 'What it can read'."
 )
 
 
@@ -253,6 +264,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
     documents += [f"{g.kind.replace('_', ' ')} {item(g.name)}" for g in agent.grants.drive]
     lists = [item(g.name, id=g.id) for g in agent.grants.notion_databases]
     calendars = [item(g.name) for g in agent.grants.calendars]
+    forms = [item(g.name) for g in agent.grants.forms]
     actions = [f"{n} ({action_label(n)})" for n in sorted(effective_actions(agent))]
     is_admin = await _may_connect(ctx)
     if "not connected" not in state.values():
@@ -269,6 +281,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
             f"Documents: {', '.join(documents) or 'none'}",
             f"Request lists: {', '.join(lists) or 'none'}",
             f"Calendars: {', '.join(calendars) or 'none'}",
+            f"Google Forms whose answers it reads: {', '.join(forms) or 'none'}. {FORM_TEXT}",
             f"May do: {', '.join(actions) or 'nothing besides answering from its documents'}",
             f"Who may use it: {'; '.join(who)}",
             f"Notion: {state['notion']}",

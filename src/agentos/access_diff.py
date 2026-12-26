@@ -141,6 +141,7 @@ _DRIVE_KIND_LABELS = {
     "shared_drive": "drive shared drive",
     "sheet": "drive sheet",
     "template": "drive template",
+    "slides_template": "drive slides template",
     "section": "drive section",
 }
 
@@ -153,8 +154,10 @@ _SAID = {
     "drive shared drive": "Google shared drive and all in it",
     "drive sheet": "Google Sheet",
     "drive template": "Google Doc template",
+    "drive slides template": "Google Slides template",
     "drive section": "section of a Google Doc",
     "calendar": "Google calendar",
+    "form": "Google Form",
 }
 
 
@@ -166,8 +169,10 @@ _NOUNS = {
     "drive shared drive": "shared drive",
     "drive sheet": "Sheet",
     "drive template": "template",
+    "drive slides template": "template",
     "drive section": "section",
     "calendar": "calendar",
+    "form": "form",
 }
 
 
@@ -176,7 +181,11 @@ _SYSTEMS = {
     "page": "notion",
     **dict.fromkeys(_DRIVE_KIND_LABELS.values(), "drive"),
     "calendar": "calendar",
+    "form": "drive",
 }
+
+# What an approver is told of every form an agent gets.
+FORM_WARNING = "Can read every answer to this form. Answers can hold personal data."
 
 
 def _system(kind: str) -> str:
@@ -207,7 +216,8 @@ def read_as(label: str) -> str:
 
 
 def drive_key(grant: DriveGrant) -> GrantKey:
-    return _DRIVE_KIND_LABELS[grant.kind], grant.id
+    kind = f"{grant.file_type}_{grant.kind}" if grant.file_type else grant.kind
+    return _DRIVE_KIND_LABELS[kind], grant.id
 
 
 def same_name(*agents: AgentVersion) -> dict[GrantKey, str]:
@@ -281,13 +291,15 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
         found[drive_key(grant)] = (grant.name, mapping)
     for calendar in agent.grants.calendars:
         found["calendar", calendar.id] = (calendar.name, {})
+    for form in agent.grants.forms:
+        found["form", form.id] = (form.name, {})
     return found
 
 
 def grants_beyond(old: AgentVersion | None, new: AgentVersion) -> dict[tuple[str, str], str]:
     """(kind, normalised ID) -> label of every grant ``new`` has and ``old`` has not, or has
-    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``;
-    the others are Drive's."""
+    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``,
+    a Google Form's ``form``; the others are Drive's."""
     before = {} if old is None else _grants(old)
     return {
         key: label
@@ -339,16 +351,17 @@ def _pointed_words(
     """``_mapping_changes`` as a person says it. ``grant`` is the quoted name of the grant and
     ``names`` the granted folders and shared drives."""
     said = []
+    files = "decks" if kind == "drive slides template" else "Docs"
     for part, (old_key, old_name), (key, name) in moved:
         if part == "folder":
             now, was = _place("folder", key, names), _place("folder", old_key, names)
-            said.append(f"New Docs from {grant} go in {now}, before in {was}")
+            said.append(f"New {files} from {grant} go in {now}, before in {was}")
         elif part == "shared drive":
             now, was = (
                 _place("shared drive", nid, names) if nid else "a shared drive not read yet"
                 for nid in (key, old_key)
             )
-            said.append(f"New Docs from {grant} are in {now}, before in {was}")
+            said.append(f"New {files} from {grant} are in {now}, before in {was}")
         elif part == "blanks":
             said.append(f"In {grant} it fills in {_value(name)}, before {_value(old_name)}")
         elif part == "tab":
@@ -589,6 +602,8 @@ def diff_access(
         kind, nid = key
         if key not in before:
             plain = _said(key, label, twins, swapped)
+            if kind == "form":
+                plain = f"{plain}. {FORM_WARNING}"
             changes.append(
                 AccessChange("added", f"{kind} grant '{label}' ({nid})", True, plain=plain)
             )

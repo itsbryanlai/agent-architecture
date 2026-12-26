@@ -56,9 +56,10 @@ from agentos.agent_store import AgentStore
 from agentos.audit import AuditStore, canonical_sha256
 from agentos.config import AgentVersion
 from agentos.connector_health import HEALTHY, ConnectorHealthStore
-from agentos.connectors import calendar_errors
+from agentos.connectors import calendar_errors, drive_errors
 from agentos.connectors.base import TRANSIENT
 from agentos.connectors.google_calendar import CalendarError
+from agentos.connectors.google_iam import GoogleError
 from agentos.connectors.notion import ConnectorError, normalize_id
 from agentos.connectors.registry import NO_CONNECTIONS, Connections
 from agentos.creator_access import LOST, CreatorAccessStore, InMemoryCreatorAccessStore
@@ -376,8 +377,9 @@ class AgentHealthChecker:
         try:
             reports = await checker.check(tenant_id, agent)
             calendar_reason = await self._calendar_reason(tenant_id, agent)
+            form_reason = await self._form_reason(tenant_id, agent)
         except GrantCheckUnavailable as err:
-            # Notion or Calendar could not be read: no statement about the grants, no change.
+            # Notion, Calendar or a form could not be read: no statement about the grants, no change.
             log.warning(
                 "tenant_id=%s agent_id=%s health not checked: %s",
                 tenant_id,
@@ -409,7 +411,8 @@ class AgentHealthChecker:
                     note,
                 )
         creator_reason = await self._creator_lost_reason(tenant_id, agent)
-        reasons = [r for r in (unavailable_reason(reports), calendar_reason, creator_reason) if r]
+        found = (unavailable_reason(reports), calendar_reason, form_reason, creator_reason)
+        reasons = [reason for reason in found if reason]
         status = UNAVAILABLE if reasons else AVAILABLE
         await self._record(tenant_id, runtime, agent, status, "; ".join(reasons) or None, at)
 
@@ -433,6 +436,29 @@ class AgentHealthChecker:
                     )
                 elif calendar_errors.classify(err) == TRANSIENT:
                     raise GrantCheckUnavailable("could not read a granted calendar") from err
+                else:
+                    break
+        return "; ".join(problems) or None
+
+    async def _form_reason(self, tenant_id: str, agent: AgentVersion) -> str | None:
+        """``_calendar_reason`` for the agent's forms, which the Drive connection reads."""
+        google, rows = self._connections.google, self._connections.drive
+        if not agent.grants.forms or google is None or rows is None:
+            return None
+        row = await rows.get(tenant_id)
+        if row is None:
+            return "Google Drive is not connected; connect it or remove the forms"
+        problems = []
+        for grant in agent.grants.forms:
+            try:
+                await google.read_form(row.service_account_email, grant.id)
+            except GoogleError as err:
+                if drive_errors.is_gone(err):
+                    problems.append(
+                        f"form '{grant.name}': it is no longer shared with the agent's address"
+                    )
+                elif drive_errors.classify(err) == TRANSIENT:
+                    raise GrantCheckUnavailable("could not read a granted form") from err
                 else:
                     break
         return "; ".join(problems) or None

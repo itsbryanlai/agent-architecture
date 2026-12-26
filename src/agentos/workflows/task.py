@@ -65,6 +65,7 @@ with workflow.unsafe.imports_passed_through():
         EDITABLE_FIELDS,
         EVENT_KINDS,
         MOVE_EVENT,
+        REPLACE_SLIDE_TEXT,
         VIEW_ONLY_ERROR,
         ApprovalDecision,
         ApproverCard,
@@ -519,10 +520,11 @@ class TaskWorkflow:
                     self._state = "cancelled"
                     await self._record()
                     return self._state
+                what = "deck" if spec.tool == "create_slides_from_template" else "Doc"
                 await self._act(
                     AgentActivities.post_in_thread,
                     ctx,
-                    "I can't create a Doc from that template: I couldn't find it, or it "
+                    f"I can't create a {what} from that template: I couldn't find it, or it "
                     "isn't a template I have access to.",
                     f"{task_id}:failed",
                 )
@@ -1002,7 +1004,7 @@ class TaskWorkflow:
             return await self._run_append(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "create_doc":
             return await self._run_create_doc(spec, task_id, card_ts, agent.name)
-        if spec.tool_name in ("replace_section", "suggest_doc_edit"):
+        if spec.tool_name in ("replace_section", "suggest_doc_edit", REPLACE_SLIDE_TEXT):
             return await self._run_replace_section(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "nudge":
             return await self._run_nudge(spec, task_id, card_ts, agent.name)
@@ -1655,7 +1657,8 @@ class TaskWorkflow:
         A task whose tool is ``suggest_edit`` (D-54) runs the same steps and says "suggested"
         where this one says "replaced": the activities read the tool, so only the lines differ.
         A task made before the tool existed never has that tool, so its commands are unchanged.
-        Suggested edits anywhere in a Doc (``suggest_doc_edit``, D-62) say so in their own lines.
+        Suggested edits anywhere in a Doc (``suggest_doc_edit``, D-62) say so in their own lines,
+        as a change to a slide does, which ``notice_text`` tells apart by the kind of task.
         """
         self._state = "executing"
         await self._record()
@@ -1730,7 +1733,13 @@ class TaskWorkflow:
             spec,
             task_id,
             card_ts,
-            "Suggested" if suggest and not accepted else "Replaced" if not suggest else "Accepted",
+            "Changed"
+            if spec.tool_name == REPLACE_SLIDE_TEXT
+            else "Suggested"
+            if suggest and not accepted
+            else "Replaced"
+            if not suggest
+            else "Accepted",
         )
         await self._notice(
             done_line,

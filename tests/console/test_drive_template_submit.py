@@ -39,20 +39,30 @@ def template_definition(folder_id: str) -> dict:
 
 @pytest.mark.parametrize(
     "case",
-    ["reads and stores", "duplicates collapse", "not connected"],
-    ids=["stores", "duplicates", "not-connected"],
+    [
+        "reads and stores",
+        "a deck",
+        "a Doc said to be a deck",
+        "duplicates collapse",
+        "not connected",
+    ],
+    ids=["stores", "deck", "wrong-type", "duplicates", "not-connected"],
 )
 async def test_submit_reads_the_templates_blanks_once_and_stores_them(case):
-    """Fails if submit does not read the template's blanks once and store them, keeps a
-    duplicate blank name twice, or accepts an unconnected Drive."""
+    """Fails if submit does not read the template's blanks once and store them, stores another
+    file type than the template has, keeps a duplicate blank name twice, or accepts an
+    unconnected Drive."""
     h, _drive, google = template_harness()
     await h.seed_members()
     if case != "not connected":
         await h.plane.connect_drive(TENANT, ROOT)
-    add_template_tree(google)
+    add_template_tree(google, deck=case == "a deck")
     if case == "duplicates collapse":
         google.set_drive_content(DRIVE_TEMPLATE, [DriveSection("", "{{name}} {{name}} {{role}}")])
-    await h.plane.add_agent(TENANT, OWNER, "it-helper", template_definition(TEMPLATE_FOLDER))
+    definition = template_definition(TEMPLATE_FOLDER)
+    if case == "a Doc said to be a deck":
+        definition["grants"]["drive"]["templates"][0]["file_type"] = "slides"
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
 
     if case == "not connected":
         with pytest.raises(ConfigError, match="not connected"):
@@ -71,6 +81,7 @@ async def test_submit_reads_the_templates_blanks_once_and_stores_them(case):
     entry = record.definition["grants"]["drive"]["templates"][0]
     assert entry["blanks"] == expected
     assert entry["drive_id"] == TEMPLATE_DRIVE
+    assert entry.get("file_type") == ("slides" if case == "a deck" else None)
     email = f"{ids.drive_account_id(TENANT)}@test-project.iam.gserviceaccount.com"
     assert google.template_read_calls == [(email, DRIVE_TEMPLATE)]
 
@@ -129,7 +140,7 @@ async def test_publish_refuses_a_folder_outside_a_shared_drive(case):
         with pytest.raises(ConfigError) as err:
             await h.plane.publish_version(TENANT, ROOT, "it-helper", 1)
         needle = (
-            "New Docs can only be created in a shared drive folder"
+            "New Docs and decks can only be created in a shared drive folder"
             if case == "plain-folder"
             else "no shared drive recorded"
         )
@@ -138,8 +149,8 @@ async def test_publish_refuses_a_folder_outside_a_shared_drive(case):
 
 
 @pytest.mark.parametrize("case", ["a Sheet", "a PDF", "trashed"], ids=["sheet", "pdf", "trashed"])
-async def test_submit_refuses_a_template_that_is_not_an_untrashed_google_doc(case):
-    """Fails if a template that is not an untrashed Google Doc is submitted instead of refused."""
+async def test_submit_refuses_a_template_that_is_not_an_untrashed_doc_or_deck(case):
+    """Fails if a template that is no untrashed Google Doc or Slides deck is submitted."""
     h, _drive, google = template_harness()
     await h.seed_members()
     await h.plane.connect_drive(TENANT, ROOT)
@@ -153,6 +164,6 @@ async def test_submit_refuses_a_template_that_is_not_an_untrashed_google_doc(cas
         )
     await h.plane.add_agent(TENANT, OWNER, "it-helper", template_definition(TEMPLATE_FOLDER))
 
-    with pytest.raises(ConfigError, match="must be a Google Doc"):
+    with pytest.raises(ConfigError, match="must be a Google Doc or a Google Slides deck"):
         await h.plane.submit_version(TENANT, OWNER, "it-helper", 1)
     assert (await h.agents.get_version(TENANT, "it-helper", 1)).status == "draft"

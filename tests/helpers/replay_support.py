@@ -1672,6 +1672,69 @@ async def drive_create_doc(r: Rig) -> list[Recorded]:
     ]
 
 
+async def _slides_change(r: Rig, number: int, call: ToolCall, drive: dict, lost: str):
+    """A change to Google Slides from the question to its end: the model drafts it, the requester
+    approves the card, and with ``lost`` Google's answer to that write never arrives."""
+    thread = thread_ts(number)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(drive),
+            d.update(actions=[call.name]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 21, tzinfo=UTC)
+    )
+    if lost:
+        r.google.fail_after_write(lost)
+    r.llm.queue(tool_turn(call), answer("Sent you a card."))
+    await start_conversation(r, "it-helper", thread, "change the deck", stored=True)
+    cards = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    actions = next(b for b in cards[0]["blocks"] if b["type"] == "actions")
+    value = json.loads(actions["elements"][0]["value"])
+    handle = r.client.get_workflow_handle(value["task_id"])
+    await wait_state(handle, "awaiting_approval")
+    await approve(handle, value["nonce"])
+    assert await handle.result() == "done"
+    return [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
+def _slides_created(number: int, lost: str = "") -> Scenario:
+    async def scenario(r: Rig) -> list[Recorded]:
+        """A new deck copied from a granted Google Slides template and filled in."""
+        add_template_tree(r.google, deck=True)
+        values = {"name": "Bob", "role": "engineer"}
+        asked = {"template": DRIVE_TEMPLATE, "title": "Offer for Bob", "values": values}
+        call = ToolCall("tu_dsc", "create_slides_from_template", asked)
+        drive = {"templates": [template_grant_block(deck=True)]}
+        recorded = await _slides_change(r, number, call, drive, lost)
+        [new_id] = r.google.drive_children[TEMPLATE_FOLDER]
+        assert r.google.drive_content[new_id][0].text == "Dear Bob,\nYou are hired as engineer."
+        return recorded
+
+    return scenario
+
+
+def _slide_text_changed(number: int, lost: str = "") -> Scenario:
+    async def scenario(r: Rig) -> list[Recorded]:
+        """One text on a slide of a granted deck, changed after approval."""
+        r.google.add_drive_deck("drive-deck-0001", "Plan", [{"t": "Go on 1 May\n"}], DRIVE_FOLDER)
+        asked = {"file": "drive-deck-0001", "slide": 1, "old_text": "1 May", "new_text": "8 May"}
+        call = ToolCall("tu_dst", "replace_slide_text", asked)
+        drive = {"files": [{"id": "drive-deck-0001", "name": "Plan"}]}
+        recorded = await _slides_change(r, number, call, drive, lost)
+        assert r.google.slide_texts("drive-deck-0001") == [{"t": "Go on 8 May\n"}]
+        assert len(r.google.deck_write_calls) == 1
+        return recorded
+
+    return scenario
+
+
 async def _calendar_change(r: Rig, number: int, kind: str, ends: str, change=None):
     """A calendar change from the question on: the model drafts it, ``change`` happens in Google
     Calendar while the card waits, and the requester approves."""
@@ -2687,6 +2750,11 @@ SCENARIOS["calendar_created"] = calendar_created
 SCENARIOS["calendar_moved"] = calendar_moved
 SCENARIOS["calendar_changed_meanwhile"] = calendar_changed_meanwhile
 SCENARIOS["calendar_invited"] = calendar_invited
+# Google Slides: a deck from a template, and a text on a slide; each once with a lost answer.
+SCENARIOS["slides_created"] = _slides_created(341)
+SCENARIOS["slides_created_lost_answer"] = _slides_created(342, "copy")
+SCENARIOS["slide_text_changed"] = _slide_text_changed(343)
+SCENARIOS["slide_text_changed_lost_answer"] = _slide_text_changed(344, "slide")
 
 
 # --- files --------------------------------------------------------------------------------

@@ -144,6 +144,10 @@ def suggested(*new: str) -> dict:
     return {"page_id": "p", "edits": [{"find": "old", "replace": text} for text in new]}
 
 
+DECK = {"template_id": "t", "file_type": "slides", "title": "Plan", "values": {}}
+SLIDE_TEXT = {"page_id": "p", "slide_id": "s", "before": "a", "after": "b", "text": "b"}
+
+
 async def a_request_was_corrected(t):
     await t.card(REQUEST, REQUEST | {"title": "Big monitor"}, REQUEST | {"title": "Wide monitor"})
     await t.approved("create_item")
@@ -197,7 +201,9 @@ def approved_and_then_at_the_approver(how: str):
 
 
 async def expired_before_the_action_was_recorded(t):
-    for number, draft in enumerate([REQUEST, SECTION, sheet_row(name="bob"), COMMENT, EVENT]):
+    for number, draft in enumerate(
+        [REQUEST, SECTION, sheet_row(name="bob"), COMMENT, EVENT, DECK, SLIDE_TEXT]
+    ):
         await t.card(draft, task=f"t{number}")
         await t.closed("expired", task=f"t{number}")
 
@@ -288,6 +294,8 @@ async def drafted_before_the_window_and_approved_in_it(t):
                 ("card_expired", "append_row"),
                 ("card_expired", "add_comment"),
                 ("card_expired", "create_event"),
+                ("card_expired", "create_slides_from_template"),
+                ("card_expired", "replace_slide_text"),
             ],
         ),
         (a_reminder_was_approved_in_two_parts, [("card_edited", "nudge:comment")]),

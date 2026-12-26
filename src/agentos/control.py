@@ -236,7 +236,7 @@ from agentos.connector_health import (
     cause_fix,
     cause_text,
 )
-from agentos.connectors import calendar_errors
+from agentos.connectors import calendar_errors, drive_errors
 from agentos.connectors.base import UnknownConnector
 from agentos.connectors.drive import (
     SHARED_DRIVE_FOLDER_TEXT,
@@ -249,9 +249,11 @@ from agentos.connectors.drive import (
     template_blank_names,
 )
 from agentos.connectors.google_calendar import CalendarError, CalendarInfo, calendar_id
+from agentos.connectors.google_forms import GoogleForm, form_id, is_answer_link
 from agentos.connectors.google_iam import (
     MIME_DOC,
     MIME_FOLDER,
+    TEMPLATE_MIMES,
     DriveFile,
     DriveItem,
     DriveListing,
@@ -1852,7 +1854,9 @@ class ControlPlane:
         template_reads = await self._template_reads(tenant_id, read)
         markers = await self._section_reads(tenant_id, read)
         calendars = await self._calendar_reads(tenant_id, read)
-        looked_up = any(r is not None for r in (columns, template_reads, markers, calendars))
+        forms = await self._form_reads(tenant_id, read)
+        reads = (columns, template_reads, markers, calendars, forms)
+        looked_up = any(r is not None for r in reads)
 
         def with_reads(current: AgentVersionRecord) -> dict[str, Any]:
             if current.base_sha256 != read.base_sha256:
@@ -1864,6 +1868,7 @@ class ControlPlane:
                     entry.update(columns[entry["id"]])
             for entry in drive_block.get("templates", []):
                 if template_reads is not None and entry["id"] in template_reads:
+                    entry.pop("file_type", None)
                     entry.update(template_reads[entry["id"]])
             for entry in drive_block.get("sections", []):
                 if markers is not None and entry["id"] in markers:
@@ -1871,6 +1876,9 @@ class ControlPlane:
             for entry in definition.get("grants", {}).get("calendar", {}).get("calendars", []):
                 if calendars is not None and entry["id"] in calendars:
                     entry.update(calendars[entry["id"]])
+            for entry in definition.get("grants", {}).get("forms", []):
+                if forms is not None and entry["id"] in forms:
+                    entry["name"] = forms[entry["id"]]
             return definition
 
         async with self._uow.begin(tenant_id) as conn:
@@ -1958,12 +1966,12 @@ class ControlPlane:
     async def _template_reads(
         self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
-        """Each granted template's ``{{field name}}`` blanks and destination folder's shared
-        drive by template ID, or None when there is nothing to read (no template grant, or
+        """Each granted template's ``{{field name}}`` blanks, its file type when it is a deck
+        and its destination folder's shared drive by template ID, or None when there is nothing to read (no template grant, or
         not a draft).
 
         Refuses when Drive is not set up or connected, a template is not an untrashed Google
-        Doc, its text cannot be read or its blanks do not fit the card and the Edit form
+        Doc or Google Slides deck, its text cannot be read or its blanks do not fit the card and the Edit form
         (D-49). The reads are the template's metadata and text and the folder's metadata
         only, never the whole Drive; duplicate blank names collapse to one. The write fills
         the blanks the definition froze here and refuses a folder whose live shared drive is
@@ -1986,10 +1994,13 @@ class ControlPlane:
                 file = await reader.get_file(grant.id)
             except GoogleError as err:
                 raise ConfigError(f"could not read the template '{grant.name}': {err}") from err
-            if file.mime_type != MIME_DOC or file.trashed:
-                raise ConfigError(f"template '{grant.name}' must be a Google Doc")
+            if file.mime_type not in TEMPLATE_MIMES or file.trashed:
+                raise ConfigError(
+                    f"template '{grant.name}' must be a Google Doc or a Google Slides deck"
+                )
+            file_type = TEMPLATE_MIMES[file.mime_type]
             try:
-                text = await reader.read_template_text(grant.id)
+                text = await reader.read_template_text(grant.id, file_type)
             except GoogleError as err:
                 raise ConfigError(f"could not read the template '{grant.name}': {err}") from err
             names = list(template_blank_names(text))
@@ -2009,6 +2020,8 @@ class ControlPlane:
                     f"could not read the destination folder of template '{grant.name}': {err}"
                 ) from err
             reads[grant.id] = {"blanks": names, "drive_id": folder.drive_id}
+            if file_type:
+                reads[grant.id]["file_type"] = file_type
         return reads
 
     async def _section_reads(
@@ -3788,13 +3801,15 @@ class ControlPlane:
     # admin's approval at publish is the check, so there is no per-creator sign-in and no
     # pick gate (the Notion ``_require_picked`` does not apply to Drive grants).
 
-    async def drive_connection_state(self, tenant_id: str, actor: Actor) -> tuple[bool, bool]:
-        """(configured, connected) for the version page's Drive section. Configured means the
-        deployment has a Google client; connected means the tenant has a connection row."""
+    async def drive_connection_state(
+        self, tenant_id: str, actor: Actor
+    ) -> tuple[bool, DriveConnection | None]:
+        """Whether Drive is set up on this deployment (it has a Google client), and the
+        organisation's connection."""
         await self._require(tenant_id, actor, ADMIN, CREATOR)
         configured = self._drive is not None and self._google is not None
         row = None if self._drive is None else await self._drive.get(tenant_id)
-        return configured, row is not None
+        return configured, row
 
     async def drive_connection_kind(self, tenant_id: str, actor: Actor) -> str | None:
         """The tenant's Drive connection kind (``service_account`` or ``user``), or None
@@ -3937,6 +3952,8 @@ class ControlPlane:
                     entry["tab"] = item.tab
                 if item.kind == "template":
                     entry["folder_id"] = item.folder_id
+                    if file_type := TEMPLATE_MIMES.get(item.mime_type):
+                        entry["file_type"] = file_type
                 if item.kind == "section":
                     entry["doc_id"] = item.id
                     entry["heading"] = item.heading
@@ -4074,6 +4091,102 @@ class ControlPlane:
                 await self._read_calendar(tenant_id, g.id, f"the calendar '{g.name}' ({g.id})")
             )
             for g in calendars
+        }
+
+    # --- forms -------------------------------------------------------------------------
+    # A form comes in by its pasted link, like a calendar: a pick from the Drive list gives an
+    # agent what is in a file, and this gives it what people answered. The Drive connection's
+    # account reads it.
+
+    async def _read_form(self, tenant_id: str, form: str, label: str) -> GoogleForm:
+        """One form as the organisation's Drive address sees it. Refused in plain words, with
+        the address to share it with, when Google does not show it."""
+        if self._drive is None or self._google is None:
+            raise ConfigError("Google Drive is not set up on this deployment")
+        row = await self._drive.get(tenant_id)
+        if row is None:
+            raise ConfigError("Google Drive is not connected for this organisation")
+        try:
+            found = await self._google.read_form(row.service_account_email, form)
+        except GoogleError as err:
+            if drive_errors.is_gone(err):
+                raise ConfigError(
+                    f"Google does not show {label} to the agent. In Google Forms, share it with "
+                    f"{row.service_account_email} as Editor, then try again."
+                ) from err
+            raise ConfigError(f"could not read {label}: {err}") from err
+        # A grant needs a name, and Google lets a form go without a title.
+        return found if found.title.strip() else replace(found, title="Form without a title")
+
+    async def add_form(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        ref: str,
+        actions: Sequence[str] = (),
+        request_id: str | None = None,
+    ) -> GoogleForm:
+        """Give the draft the form a pasted link names, with ``actions`` added to those it has.
+        One it already has only gets the actions."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        if is_answer_link(ref):
+            raise ConfigError(
+                "That is the link people answer with. Open the form for editing and copy that "
+                "address."
+            )
+        form = form_id(ref)
+        if form is None:
+            raise ConfigError(
+                "That is not a Google Form's link. Open the form for editing and copy its address."
+            )
+        found = await self._read_form(tenant_id, form, "that form")
+
+        def added(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            definition = agent_definition(agent)
+            definition["actions"] = sorted({*effective_actions(agent), *actions})
+            if all(g.id != form for g in agent.grants.forms):
+                forms = definition["grants"].setdefault("forms", [])
+                forms.append({"id": form, "name": found.title})
+            return definition
+
+        await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)
+        return found
+
+    async def remove_form_grant(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        grant_id: str,
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Take one form out of the draft as it is now, keeping every other change."""
+        await self._require_editor(tenant_id, actor, agent_id)
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            definition = agent_definition(current.agent())
+            kept = [g for g in definition["grants"].pop("forms", []) if g["id"] != grant_id]
+            if kept:
+                definition["grants"]["forms"] = kept
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
+
+    async def _form_reads(
+        self, tenant_id: str, record: AgentVersionRecord
+    ) -> dict[str, str] | None:
+        """Each granted form's real title by its ID, read as the definition is frozen for
+        review, as ``_calendar_reads`` does. None when there is nothing to read."""
+        forms = record.agent().grants.forms
+        if record.status != DRAFT or not forms:
+            return None
+        return {
+            g.id: (await self._read_form(tenant_id, g.id, f"the form '{g.name}' ({g.id})")).title
+            for g in forms
         }
 
     async def notion_connected(self, tenant_id: str, actor: Actor) -> bool:

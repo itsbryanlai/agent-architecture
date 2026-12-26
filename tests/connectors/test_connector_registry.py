@@ -100,6 +100,9 @@ async def test_removing_content_of_an_unknown_system_removes_nothing():
         async def remove_calendar_grant(self, *args):
             self.removed.append(args)
 
+        async def remove_form_grant(self, *args):
+            self.removed.append(args)
+
     plane = Plane()
     with pytest.raises(UnknownConnector):
         await SetupTools(plane, "acme", "U1").remove_content("it-helper", 1, "made-up", "id")

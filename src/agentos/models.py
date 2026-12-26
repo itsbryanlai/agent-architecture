@@ -327,8 +327,9 @@ class TaskSpec:
     # "replace_section" or "nudge" — what the workflow routes on and the editable fields
     # are keyed by. A Drive comment is an "add_comment" task too; a Drive sheet append is
     # an "append_row" task; a Drive section replace is a "replace_section" task; suggested
-    # edits anywhere in a Doc are a "suggest_doc_edit" task. A calendar change is a task of its
-    # own kind (``EVENT_KINDS``).
+    # edits anywhere in a Doc are a "suggest_doc_edit" task. A deck from a template is a
+    # "create_doc" task, and a change on a slide a "replace_slide_text" one. A calendar change
+    # is a task of its own kind (``EVENT_KINDS``).
     tool_name: str
     # Empty on a task made now: the payload is a revision of ``task_drafts`` (``draft_ref``,
     # ``revision``). A task recorded before that carries its frozen payload here.
@@ -413,6 +414,11 @@ MAX_GUESTS = 20
 _EVENT_TIMES = {"start": 16, "end": 16}
 _EVENT_FIELDS = {"title": 150, **_EVENT_TIMES, "place": 300, "description": 2000}
 
+# A change to the text on a slide: its own kind of task, named like its tool. The card shows the
+# old and the new text whole.
+REPLACE_SLIDE_TEXT = "replace_slide_text"
+SLIDE_TEXT_MAX = 2000
+
 # The fields a requester may edit on an approval card, per tool, with the
 # longest value each may hold. Every path that accepts a value (the model's
 # first draft, an edit) checks ``check_field``, so an accepted value always fits
@@ -439,6 +445,7 @@ EDITABLE_FIELDS = {
     # The editable fields are the new text of each suggested change, named by the stored
     # draft (``doc_edit_fields``). The empty map marks suggest_doc_edit a write kind.
     "suggest_doc_edit": {},
+    REPLACE_SLIDE_TEXT: {"text": SLIDE_TEXT_MAX},
     # Times are the calendar's local ones, written YYYY-MM-DD HH:MM. The guests are one address
     # on each line; together they fit one block of the card, so no address is ever cut.
     CREATE_EVENT: _EVENT_FIELDS,
@@ -515,7 +522,8 @@ def _field_problem(tool_name: str, name: str, value: str) -> tuple[str, str] | N
         # Shown as plain text spread over blocks, so nothing is encoded and any text has room.
         limit = SECTION_TEXT_MAX if tool_name == "replace_section" else DOC_EDIT_TEXT_MAX
         room = 5 * limit
-    elif tool_name in EVENT_KINDS:
+    elif tool_name == REPLACE_SLIDE_TEXT or tool_name in EVENT_KINDS:
+        # Plain text too.
         limit = EDITABLE_FIELDS[tool_name][name]
         room = 5 * limit
     else:

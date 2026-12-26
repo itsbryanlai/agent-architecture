@@ -432,7 +432,8 @@ async def reached(t, case: str) -> object:
     if case == "connect Notion":
         return await plane.notion_connected(TENANT, ROOT)
     if case == "connect Drive":
-        return await plane.drive_connection_state(TENANT, ROOT)
+        configured, connection = await plane.drive_connection_state(TENANT, ROOT)
+        return configured, connection is not None
     if case == "pages":
         return [g.name for g in grants.notion_pages]
     if case in ("files", "sheet"):

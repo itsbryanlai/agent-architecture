@@ -104,6 +104,7 @@ with workflow.unsafe.imports_passed_through():
         NO_ANSWER,
         OUT_OF_STEPS,
         READ_KIND,
+        REPLACE_SLIDE_TEXT,
         TURN_FAILED,
         Citation,
         ConversationRef,
@@ -1516,7 +1517,10 @@ def _drafted_text(
     elif kind == "append_row":
         drafted, pending = "the row", "appended"
     elif kind == "create_doc":
-        drafted, pending = "the new Doc", "created"
+        deck = tool == "create_slides_from_template"
+        drafted, pending = "the new deck" if deck else "the new Doc", "created"
+    elif kind == REPLACE_SLIDE_TEXT:
+        drafted, pending = "the change to the slide", "changed"
     elif kind == "suggest_doc_edit":
         drafted, pending = "the suggested edits", "suggested"
     elif kind == "replace_section":

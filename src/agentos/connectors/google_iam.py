@@ -54,7 +54,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple, Protocol
 from urllib.parse import quote
 
@@ -76,6 +76,20 @@ from agentos.connectors.google_calendar import (
     parse_event,
     parse_found,
 )
+from agentos.connectors.google_forms import (
+    FormAnswer,
+    GoogleForm,
+    parse_answer,
+    parse_form,
+)
+from agentos.connectors.google_slides import (
+    SLIDES,
+    DeckRead,
+    Slide,
+    SlideElement,
+    deck_template_text,
+    parse_slides,
+)
 from agentos.connectors.notion import Hang
 from agentos.usage import utcnow
 
@@ -86,6 +100,10 @@ IAM_CREDENTIALS = "https://iamcredentials.googleapis.com/v1"
 DRIVE = "https://www.googleapis.com/drive/v3"
 SHEETS = "https://sheets.googleapis.com/v4"
 DOCS = "https://docs.googleapis.com/v1"
+SLIDES_API = "https://slides.googleapis.com/v1"
+FORMS = "https://forms.googleapis.com/v1"
+# The most answers Google gives on one page.
+FORM_PAGE_SIZE = 5000
 CALENDAR = "https://www.googleapis.com/calendar/v3"
 CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
 # The agent's own Google user (D-53): its stored refresh token is traded here for an access
@@ -103,6 +121,8 @@ MIME_DOC = "application/vnd.google-apps.document"
 MIME_SHEET = "application/vnd.google-apps.spreadsheet"
 MIME_SLIDES = "application/vnd.google-apps.presentation"
 EXPORTABLE = (MIME_DOC, MIME_SHEET, MIME_SLIDES)
+# What a template can be, with the file type its grant names.
+TEMPLATE_MIMES = {MIME_DOC: "", MIME_SLIDES: SLIDES}
 # The full Drive scope: the comment write (D-47) needs it, and it covers every read too
 # (the Sheets tab export included). One constant, so a minted token serves reads and writes.
 DRIVE_SCOPES = ("https://www.googleapis.com/auth/drive",)
@@ -174,6 +194,30 @@ def view_only_error(email: str, *, suggestions: bool) -> GoogleError:
     )
 
 
+# The Slides or the Forms API is not switched on. Drive and Docs work without them, so the
+# connection is not broken.
+API_OFF = "api_off"
+
+
+def view_only_deck_error(email: str) -> GoogleError:
+    return GoogleError(
+        "view_only",
+        f"The agent can only view this deck. Ask its owner to share it with {email} as Editor.",
+    )
+
+
+def _switched_apart(url: str) -> str:
+    """The name of an API that is switched on apart from Drive's own. Empty for any other."""
+    names = {SLIDES_API: "Google Slides", FORMS: "Google Forms"}
+    return next((name for start, name in names.items() if url.startswith(start)), "")
+
+
+def _text_file_url(file_id: str, file_type: str) -> str:
+    """Where Google serves the text of a Doc, or of a deck (``SLIDES``)."""
+    kind = f"{SLIDES_API}/presentations" if file_type == SLIDES else f"{DOCS}/documents"
+    return f"{kind}/{quote(file_id, safe='')}"
+
+
 def problem_text(code: str | None) -> str:
     """The plain words for a stored error code; an unknown code still reads as a problem."""
     return PROBLEM_TEXT.get(code or "", "Google Drive reported a problem.")
@@ -213,7 +257,7 @@ class DriveItem:
     ``kind`` is ``folder``, ``file``, ``shared_drive``, ``sheet``, ``template`` or
     ``section``, so the grant picker knows which grant to add. ``tab`` is empty on a
     listing; the picker's tab step fills it for a Sheet before the grant is added.
-    ``mime_type`` is the file's Drive mime type (the template picker offers Docs only);
+    ``mime_type`` is the file's Drive mime type (the template picker offers Docs and decks);
     ``folder_id`` is empty on a listing, the template picker's folder step fills it before
     the grant is added. ``drive_id`` is the shared drive the item sits in, empty for one in
     My Drive; the template picker offers only folders with one as destinations (D-49).
@@ -750,17 +794,25 @@ class GoogleAccounts(Protocol):
         create-from-template write (D-49)."""
         ...
 
-    async def fill_doc(self, email: str, file_id: str, replacements: list[tuple[str, str]]) -> None:
-        """Apply the ordered ``(old, new)`` literal replacements in ONE Docs
-        ``documents.batchUpdate`` (one ``replaceAllText`` per pair, ``matchCase``): the
+    async def fill_doc(
+        self,
+        email: str,
+        file_id: str,
+        replacements: list[tuple[str, str]],
+        file_type: str = "",
+    ) -> None:
+        """Apply the ordered ``(old, new)`` literal replacements in ONE
+        ``batchUpdate`` of a Doc, or of a deck (``file_type``): one ``replaceAllText`` per
+        pair, ``matchCase``. They are the
         create write's two passes — every raw ``{{blank}}`` form to its sentinel, then each
         sentinel to its value — so a value containing another blank's placeholder lands
         literally (D-49). A string no longer present is a no-op, so a retry fills only what
         is left."""
         ...
 
-    async def read_template_text(self, email: str, file_id: str) -> str:
-        """The text of every part of a Doc that can hold a ``{{blank}}``: one
+    async def read_template_text(self, email: str, file_id: str, file_type: str = "") -> str:
+        """The text of every part of a Doc, or of a deck (``file_type``; see
+        ``deck_template_text``), that can hold a ``{{blank}}``. For a Doc: one
         ``documents.get`` of every tab's body, headers, footers and footnotes, joined with
         newlines. The plain-text export leaves headers and footers out, so the template
         blank read and the post-fill check use this instead (D-49)."""
@@ -802,6 +854,30 @@ class GoogleAccounts(Protocol):
         ``ALL_SAVED``, raises ``GoogleError`` (``refused``): nothing is done."""
         ...
 
+    async def read_deck(self, email: str, file_id: str) -> DeckRead:
+        """The text on a deck's slides and the revision it was read at. ``view_only`` for an
+        account that may not change the deck."""
+        ...
+
+    async def replace_slide_text(
+        self, email: str, file_id: str, revision_id: str, slide_id: str, old: str, new: str
+    ) -> int:
+        """Replace ``old`` everywhere on one slide, if the deck is still at ``revision_id``, and
+        return how many places Google changed. A deck that moved is a 400, as is any other
+        request Google does not take: nothing was written."""
+        ...
+
+    async def read_form(self, email: str, form_id: str) -> GoogleForm:
+        """A form's title and questions, without any answer."""
+        ...
+
+    async def list_form_answers(
+        self, email: str, form_id: str, since: datetime | None, most: int
+    ) -> tuple[list[FormAnswer], bool]:
+        """Up to ``most`` answers sent at or after ``since``, in no promised order, and whether
+        those are all."""
+        ...
+
 
 def _code_for(status: int) -> str:
     if status == 400:
@@ -841,14 +917,16 @@ def _json_object(response: requests.Response) -> dict:
 
 
 def _drive_reason(response: requests.Response) -> str | None:
-    """The first ``error.errors[].reason`` of an error body, or None when the body
-    carries none (a refusal with no reason reads as lost sharing)."""
+    """The first ``error.errors[].reason`` of an error body, or the ``error.details[].reason``
+    the newer APIs give for one that is switched off. None when the body carries neither (a
+    refusal with no reason reads as lost sharing)."""
     try:
-        errors = response.json()["error"]["errors"]
-        reason = errors[0]["reason"]
-    except (ValueError, KeyError, TypeError, IndexError):
+        error = response.json()["error"]
+        found = [e.get("reason") for e in [*error.get("errors", []), *error.get("details", [])]]
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
-    return reason if isinstance(reason, str) else None
+    reasons = [reason for reason in found if isinstance(reason, str)]
+    return next((r for r in reasons if r in DRIVE_DISABLED_REASONS), next(iter(reasons), None))
 
 
 # What is read of one event: enough to show it, and to tell whether and how it may be changed.
@@ -978,6 +1056,14 @@ class RealGoogleAccounts:
                 # A quota wave, not lost sharing: retry like a 429, with Google's wait.
                 raise GoogleError(
                     "rate_limited", status=status, retry_after=retry_after, reason=reason
+                )
+            if reason in DRIVE_DISABLED_REASONS and (api := _switched_apart(response.url)):
+                raise GoogleError(
+                    API_OFF,
+                    f"This deployment's Google setup is not working: the {api} API is off. "
+                    "Ask whoever runs this deployment to switch it on.",
+                    status=status,
+                    reason=reason,
                 )
             raise GoogleError(
                 "permission_denied",
@@ -2076,7 +2162,13 @@ class RealGoogleAccounts:
 
         return await self._with_token(DRIVE_CONNECTOR, email, call)
 
-    async def fill_doc(self, email: str, file_id: str, replacements: list[tuple[str, str]]) -> None:
+    async def fill_doc(
+        self,
+        email: str,
+        file_id: str,
+        replacements: list[tuple[str, str]],
+        file_type: str = "",
+    ) -> None:
         def call(token: str) -> None:
             session = self._drive_session_for_call()
             try:
@@ -2087,11 +2179,12 @@ class RealGoogleAccounts:
                 # setting: its reference says only "all instances of text matching a
                 # criteria" and, without ``tabsCriteria``, every tab. Whether that reaches
                 # headers and footers is not stated there, so the create write reads every
-                # segment after the fill and refuses while a blank is left.
+                # segment after the fill and refuses while a blank is left. Slides takes the
+                # same request.
                 response = self._send(
                     session,
                     "POST",
-                    f"{DOCS}/documents/{quote(file_id, safe='')}:batchUpdate",
+                    f"{_text_file_url(file_id, file_type)}:batchUpdate",
                     headers={"Authorization": f"Bearer {token}"},
                     json={
                         "requests": [
@@ -2113,20 +2206,24 @@ class RealGoogleAccounts:
 
         return await self._with_token(DRIVE_CONNECTOR, email, call)
 
-    async def read_template_text(self, email: str, file_id: str) -> str:
+    async def read_template_text(self, email: str, file_id: str, file_type: str = "") -> str:
         def call(token: str) -> str:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
                     session,
                     "GET",
-                    f"{DOCS}/documents/{quote(file_id, safe='')}",
+                    _text_file_url(file_id, file_type),
                     headers={"Authorization": f"Bearer {token}"},
-                    params={"includeTabsContent": "true", "fields": "tabs"},
+                    params={"fields": "slides,layouts,masters"}
+                    if file_type == SLIDES
+                    else {"includeTabsContent": "true", "fields": "tabs"},
                 )
                 self._check_drive(response)
                 body = _json_object(response)
                 try:
+                    if file_type == SLIDES:
+                        return deck_template_text(body)
                     return "\n".join(_doc_segment_texts(body.get("tabs", [])))
                 except (KeyError, TypeError, AttributeError) as err:
                     raise GoogleError("unavailable") from err
@@ -2349,6 +2446,87 @@ class RealGoogleAccounts:
                     session.close()
 
         return await self._with_token(DRIVE_CONNECTOR, email, call)
+
+    async def _drive_json[T](
+        self, email: str, method: str, url: str, parse: Callable[[dict], T], **kwargs: Any
+    ) -> T:
+        """One request with the account's token, and what ``parse`` makes of the answer."""
+
+        def call(token: str) -> T:
+            session = self._drive_session_for_call()
+            try:
+                headers = {"Authorization": f"Bearer {token}"}
+                response = self._send(session, method, url, headers=headers, **kwargs)
+                self._check_drive(response)
+                try:
+                    return parse(_json_object(response))
+                except (KeyError, TypeError, ValueError, AttributeError, IndexError) as err:
+                    raise GoogleError("unavailable") from err
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
+
+    async def read_deck(self, email: str, file_id: str) -> DeckRead:
+        def parse(body: dict) -> DeckRead:
+            # Google leaves the revision out for an account that can only view.
+            if "revisionId" not in body and "presentationId" in body:
+                raise view_only_deck_error(email)
+            return DeckRead(str(body["revisionId"]), parse_slides(body))
+
+        return await self._drive_json(
+            email,
+            "GET",
+            _text_file_url(file_id, SLIDES),
+            parse,
+            params={"fields": "presentationId,revisionId,slides(objectId,pageElements)"},
+        )
+
+    async def replace_slide_text(
+        self, email: str, file_id: str, revision_id: str, slide_id: str, old: str, new: str
+    ) -> int:
+        def parse(body: dict) -> int:
+            return int(body["replies"][0].get("replaceAllText", {}).get("occurrencesChanged", 0))
+
+        replace_text = {
+            "containsText": {"text": old, "matchCase": True},
+            "replaceText": new,
+            "pageObjectIds": [slide_id],
+        }
+        return await self._drive_json(
+            email,
+            "POST",
+            f"{_text_file_url(file_id, SLIDES)}:batchUpdate",
+            parse,
+            json={
+                "requests": [{"replaceAllText": replace_text}],
+                "writeControl": {"requiredRevisionId": revision_id},
+            },
+        )
+
+    async def read_form(self, email: str, form_id: str) -> GoogleForm:
+        url = f"{FORMS}/forms/{quote(form_id, safe='')}"
+        return await self._drive_json(email, "GET", url, parse_form)
+
+    async def list_form_answers(
+        self, email: str, form_id: str, since: datetime | None, most: int
+    ) -> tuple[list[FormAnswer], bool]:
+        def parse(body: dict) -> tuple[list[FormAnswer], str]:
+            page = [parse_answer(answer) for answer in body.get("responses", [])]
+            return page, body.get("nextPageToken", "")
+
+        params = {"pageSize": str(min(most, FORM_PAGE_SIZE))}
+        if since is not None:
+            params["filter"] = f"timestamp >= {since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
+        url = f"{FORMS}/forms/{quote(form_id, safe='')}/responses"
+        found: list[FormAnswer] = []
+        while True:
+            page, following = await self._drive_json(email, "GET", url, parse, params=params)
+            found += page
+            if not following or len(found) >= most:
+                return found[:most], not following and len(found) <= most
+            params = {**params, "pageToken": following}
 
 
 SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."
@@ -3236,6 +3414,7 @@ class FakeGoogleAccounts:
             "copy": 0,
             "fill": 0,
             "replace": 0,
+            "slide": 0,
             "suggest": 0,
             "event": 0,
             "revoke": 0,
@@ -3247,6 +3426,7 @@ class FakeGoogleAccounts:
             "append": [],
             "copy": [],
             "replace": [],
+            "slide": [],
             "suggest": [],
             "event": [],
             "revoke": [],
@@ -3334,6 +3514,16 @@ class FakeGoogleAccounts:
         # lives in its Doc's model (``docs[id]["suggestions"]``), outside ``paragraphs``, so the
         # plain text is unchanged until the owner accepts.
         self.doc_suggest_calls: list[tuple[str, str]] = []
+        # Decks as a change on a slide sees them: the revision, and each slide's texts by
+        # element ID. ``deck_write_calls`` are the (email, ID) of every request to change one.
+        self.decks: dict[str, dict] = {}
+        self.deck_write_calls: list[tuple[str, str]] = []
+        self._before_deck_write: list[Callable[[], None]] = []
+        # The forms shared with the account and what was answered; ``form_calls`` are the
+        # (email, ID) of every read of either.
+        self.forms: dict[str, tuple[GoogleForm, list[FormAnswer]]] = {}
+        self.form_errors: dict[str, Exception] = {}
+        self.form_calls: list[tuple[str, str]] = []
         self.export_calls: list[tuple[str, str]] = []
         self.get_calls: list[tuple[str, str]] = []
         self.list_calls: list[tuple[str, str]] = []
@@ -3349,14 +3539,14 @@ class FakeGoogleAccounts:
 
     def fail_after_write(self, kind: str = "create", times: int = 1) -> None:
         """The next ``times`` writes of ``kind`` ("create", "delete", "comment", "append",
-        "copy", "fill", "replace", "suggest", "event" or "revoke") take effect and then raise, as
-        when the response is lost."""
+        "copy", "fill", "replace", "slide", "suggest", "event" or "revoke") take effect and then
+        raise, as when the response is lost."""
         self._fail_after_write[kind] = times
 
     def hang_after_write(self, kind: str = "create") -> Hang:
         """The next write of ``kind`` ("create", "delete", "comment", "append", "copy",
-        "replace", "suggest", "event" or "revoke") takes effect, then waits until the returned ``Hang`` is released. Another
-        attempt meanwhile runs normally: this is how two overlap."""
+        "replace", "slide", "suggest", "event" or "revoke") takes effect, then waits until the
+        returned ``Hang`` is released. Another attempt meanwhile runs normally: this is how two overlap."""
         hang = Hang()
         self._hang_after_write[kind].append(hang)
         return hang
@@ -3446,12 +3636,12 @@ class FakeGoogleAccounts:
         await self._after_write("revoke")
 
     async def _after_write(self, kind: str) -> None:
-        if self._fail_after_write[kind]:
-            self._fail_after_write[kind] -= 1
-            raise GoogleError("unavailable")
         hangs = self._hang_after_write.get(kind)
         if hangs:
             await hangs.pop(0).wait()
+        if self._fail_after_write[kind]:
+            self._fail_after_write[kind] -= 1
+            raise GoogleError("unavailable")
 
     async def list_shared(self, email: str) -> DriveListing:
         self.picker_calls.append(("list_shared", ""))
@@ -3742,6 +3932,33 @@ class FakeGoogleAccounts:
             "revision_id": revision_id,
             "paragraphs": [dict(p) for p in paragraphs],
         }
+
+    def add_drive_deck(
+        self, file_id: str, name: str, slides: list[dict[str, str]], parent: str
+    ) -> None:
+        """A Google Slides deck: for each slide, its texts by element ID."""
+        text = "\n".join(t for slide in slides for t in slide.values())
+        self.add_drive_file(file_id, name, MIME_SLIDES, parent, [DriveSection("", text)])
+        self.decks[file_id] = {
+            "revision_id": uuid.uuid4().hex,
+            "slides": [dict(slide) for slide in slides],
+        }
+
+    def edit_slide(self, file_id: str, slide: int, element_id: str, text: str) -> None:
+        """Somebody changes one text of the deck. ``slide`` counts from 1."""
+        self.decks[file_id]["slides"][slide - 1][element_id] = text
+        self.decks[file_id]["revision_id"] = uuid.uuid4().hex
+
+    def before_deck_write(self, change: Callable[[], None]) -> None:
+        """Run ``change`` just before the next request to change a deck reaches Google, as when
+        somebody edits between our read and our write."""
+        self._before_deck_write.append(change)
+
+    def slide_texts(self, file_id: str) -> list[dict[str, str]]:
+        return [dict(slide) for slide in self.decks[file_id]["slides"]]
+
+    def add_form(self, form: GoogleForm, answers: list[FormAnswer] | None = None) -> None:
+        self.forms[form.id] = (form, list(answers or []))
 
     def set_doc_revision(self, file_id: str, revision_id: str) -> None:
         """Move a Doc to another revision, as a collaborator's edit would (the write's
@@ -4076,12 +4293,24 @@ class FakeGoogleAccounts:
         self._tick(self._hidden_copies)
         return found
 
-    async def fill_doc(self, email: str, file_id: str, replacements: list[tuple[str, str]]) -> None:
-        self.fill_calls.append((email, file_id))
+    def _check_text_file(self, file_id: str, file_type: str) -> None:
+        """Docs and Slides each refuse the other's files."""
         if file_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         if file_id not in self.drive_files:
             raise GoogleError("not_found", status=404)
+        if (self.drive_files[file_id].mime_type == MIME_SLIDES) != (file_type == SLIDES):
+            raise GoogleError("refused", status=400)
+
+    async def fill_doc(
+        self,
+        email: str,
+        file_id: str,
+        replacements: list[tuple[str, str]],
+        file_type: str = "",
+    ) -> None:
+        self.fill_calls.append((email, file_id))
+        self._check_text_file(file_id, file_type)
         filled = []
         for section in self.drive_content.get(file_id, []):
             text = section.text
@@ -4097,12 +4326,9 @@ class FakeGoogleAccounts:
         self.drive_segments[file_id] = segments
         await self._after_write("fill")
 
-    async def read_template_text(self, email: str, file_id: str) -> str:
+    async def read_template_text(self, email: str, file_id: str, file_type: str = "") -> str:
         self.template_read_calls.append((email, file_id))
-        if file_id in self.drive_refused:
-            raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
-        if file_id not in self.drive_files:
-            raise GoogleError("not_found", status=404)
+        self._check_text_file(file_id, file_type)
         body = [s.text for s in self.drive_content.get(file_id, [])]
         return "\n".join(body + self.drive_segments.get(file_id, []))
 
@@ -4248,6 +4474,53 @@ class FakeGoogleAccounts:
         self.set_drive_version(file_id, doc["revision_id"])
         await self._after_write("suggest")
         return (suggestion_id,)
+
+    async def read_deck(self, email: str, file_id: str) -> DeckRead:
+        self._check_text_file(file_id, SLIDES)
+        if file_id in self.viewer_only:
+            raise view_only_deck_error(email)
+        deck = self.decks[file_id]
+        return DeckRead(
+            deck["revision_id"],
+            tuple(
+                Slide(f"slide-{n}", tuple(SlideElement(i, t) for i, t in texts.items()))
+                for n, texts in enumerate(deck["slides"], 1)
+            ),
+        )
+
+    async def replace_slide_text(
+        self, email: str, file_id: str, revision_id: str, slide_id: str, old: str, new: str
+    ) -> int:
+        self.deck_write_calls.append((email, file_id))
+        if self._before_deck_write:
+            self._before_deck_write.pop(0)()
+        self._check_text_file(file_id, SLIDES)
+        deck = self.decks[file_id]
+        if revision_id != deck["revision_id"]:
+            raise GoogleError("refused", status=400)
+        texts = deck["slides"][int(slide_id.removeprefix("slide-")) - 1]
+        changed = sum(text.count(old) for text in texts.values())
+        texts.update({element_id: text.replace(old, new) for element_id, text in texts.items()})
+        deck["revision_id"] = uuid.uuid4().hex
+        await self._after_write("slide")
+        return changed
+
+    def _form(self, email: str, form_id: str) -> tuple[GoogleForm, list[FormAnswer]]:
+        self.form_calls.append((email, form_id))
+        if form_id in self.form_errors:
+            raise self.form_errors[form_id]
+        if form_id not in self.forms:
+            raise GoogleError("not_found", status=404)
+        return self.forms[form_id]
+
+    async def read_form(self, email: str, form_id: str) -> GoogleForm:
+        return self._form(email, form_id)[0]
+
+    async def list_form_answers(
+        self, email: str, form_id: str, since: datetime | None, most: int
+    ) -> tuple[list[FormAnswer], bool]:
+        found = [a for a in self._form(email, form_id)[1] if since is None or a.sent_at >= since]
+        return found[:most], len(found) <= most
 
     def accept_suggestions(self, file_id: str, only: str | None = None) -> None:
         """The Doc's owner accepting every pending suggestion, or ``only`` the changes that

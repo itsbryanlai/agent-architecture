@@ -41,6 +41,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
 from agentos.access_diff import (
+    FORM_WARNING,
     AccessChanged,
     WideningNotAcknowledged,
     drive_key,
@@ -98,7 +99,14 @@ from agentos.config import (
     ConfigError,
     effective_actions,
 )
-from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
+from agentos.connectors.google_iam import (
+    MIME_DOC,
+    MIME_FOLDER,
+    MIME_SLIDES,
+    TEMPLATE_MIMES,
+    DriveItem,
+    GoogleError,
+)
 from agentos.connectors.manifest import TOOLS, selectable_actions
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
@@ -285,6 +293,8 @@ NOTICES = {
     "any more.",
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
+    "form-added": "Form added.",
+    "form-removed": "Form removed from the draft.",
     "calendar-added": "Calendar added.",
     "calendar-busy-only": "Calendar added. It is shared with the agent for free and busy times only: "
     "the agent sees when it is free, and no titles.",
@@ -746,7 +756,8 @@ class Form(dict):
 
 
 _TEMPLATE_GONE = (
-    "That template is not an untrashed Google Doc the workspace's Drive account can see."
+    "That template is not an untrashed Google Doc or Google Slides deck the workspace's Drive "
+    "account can see."
 )
 
 
@@ -883,6 +894,8 @@ class WebUI:
         self.route("GET", version + "/drive/pick/section", self.drive_section_page)
         self.route("POST", version + "/drive/pick/section", self.drive_section_choose)
         self.route("POST", version + "/drive/remove", self.drive_remove)
+        self.route("POST", version + "/form/add", self.form_add)
+        self.route("POST", version + "/form/remove", self.form_remove)
         self.route("POST", version + "/calendar/add", self.calendar_add)
         self.route("POST", version + "/calendar/remove", self.calendar_remove)
         self.route("POST", version + "/test-cases", self.add_test_case)
@@ -1747,13 +1760,14 @@ class WebUI:
         run_review = await ctx.plane.test_run_review(
             ctx.tenant_id, ctx.principal, agent_id, version
         )
-        drive_configured = drive_connected = calendar_configured = False
-        calendar = None
+        form_read = TOOLS["read_form_responses"]
+        drive_configured = calendar_configured = False
+        calendar = drive = None
         if editor or ctx.is_admin:
             calendar_configured, calendar = await ctx.plane.calendar_connection(
                 ctx.tenant_id, ctx.principal
             )
-            drive_configured, drive_connected = await ctx.plane.drive_connection_state(
+            drive_configured, drive = await ctx.plane.drive_connection_state(
                 ctx.tenant_id, ctx.principal
             )
         paused = await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else []
@@ -1858,7 +1872,12 @@ class WebUI:
                 record.agent(), own_user=None if calendar is None else calendar.kind == USER
             ),
             drive_configured=drive_configured,
-            drive_connected=drive_connected,
+            drive_connected=drive is not None,
+            drive_address=None if drive is None else drive.service_account_email,
+            form_grants=[(g, twins.get(("form", g.id))) for g in agent.grants.forms],
+            form_action=None if form_read.name in effective_actions(agent) else form_read,
+            form_warning=FORM_WARNING,
+            pasted_form=ctx.get("form"),
             calendar_grants=[(g, twins.get(("calendar", g.id))) for g in agent.grants.calendars],
             calendar_configured=calendar_configured,
             calendar_address=None if calendar is None else calendar.service_account_email,
@@ -2752,7 +2771,7 @@ class WebUI:
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
     async def drive_template_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        """The template picker, in two steps (D-49): browse to the template Doc, then browse
+        """The template picker, in two steps (D-49): browse to the template, then browse
         to its destination folder. A destination is a folder inside a shared drive, picked
         from a folder list or as the folder being browsed; a shared drive's root is not one
         and a folder outside a shared drive cannot hold a new Doc."""
@@ -2774,14 +2793,15 @@ class WebUI:
             )
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
-        if template is not None and (template.mime_type != MIME_DOC or template.trashed):
+        if template is not None and (template.mime_type not in TEMPLATE_MIMES or template.trashed):
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
         await ctx.name_agents()
         return _page(
             "drive_template.html",
             ctx=ctx,
             listing=listing,
-            templates=[item for item in listing.items if item.mime_type == MIME_DOC],
+            templates=[item for item in listing.items if item.mime_type in TEMPLATE_MIMES],
+            mime_slides=MIME_SLIDES,
             folders=[item for item in listing.items if _is_destination(item)],
             chosen_template=template,
             can_use_here=location is not None and _is_destination_folder(location),
@@ -2813,12 +2833,12 @@ class WebUI:
             except GoogleError as err:
                 return self._drive_unavailable(ctx, err, back)
             template = next(
-                (i for i in listing.items if i.id == template_id and i.mime_type == MIME_DOC),
+                (i for i in listing.items if i.id == template_id and i.mime_type in TEMPLATE_MIMES),
                 None,
             )
             if template is None:
                 return _message(
-                    "Choose again", "Pick a template Doc from the Drive list.", 409, ctx, back=back
+                    "Choose again", "Pick a template from the Drive list.", 409, ctx, back=back
                 )
             query = urlencode({"template": template.id, "base_sha256": base})
             return _redirect(f"{back}/drive/pick/template?{query}")
@@ -2846,7 +2866,7 @@ class WebUI:
             ).file
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
-        if template.mime_type != MIME_DOC or template.trashed:
+        if template.mime_type not in TEMPLATE_MIMES or template.trashed:
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
         chosen = [
             DriveItem(
@@ -2854,6 +2874,7 @@ class WebUI:
                 name=template.name,
                 link=template.web_view_link,
                 kind="template",
+                mime_type=template.mime_type,
                 folder_id=dest_id,
             )
         ]
@@ -3002,6 +3023,42 @@ class WebUI:
         elif info.role == "reader" and any(spec.is_write for spec in ticked):
             done = "calendar-look-only"
         return _redirect(self.version_url(ctx, agent_id, version, done))
+
+    async def form_add(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Give the draft the form whose link was pasted, and the read when it was ticked."""
+        try:
+            await ctx.plane.add_form(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("form"),
+                ctx.getlist("action"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.version_page(
+                    request, ctx, agent_id, version, status=status, error=message
+                )
+
+            return await self.failure(request, ctx, err, rerender=again)
+        return _redirect(self.version_url(ctx, agent_id, version, "form-added"))
+
+    async def form_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        try:
+            await ctx.plane.remove_form_grant(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("grant_id"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "form-removed"))
 
     async def calendar_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         try:
@@ -3928,6 +3985,7 @@ def _held(agent) -> list[tuple[str, str, str]]:
         *((g.name, "Notion list", g.id) for g in grants.notion_databases),
         *((g.name, "Notion", g.id) for g in grants.notion_pages),
         *((g.name, "Google Drive", g.id) for g in grants.drive),
+        *((g.name, "Google Form", g.id) for g in grants.forms),
         *((g.name, "Google Calendar", g.id) for g in grants.calendars),
     ]
     lines = Counter((read_as(name), source) for name, source, _ in rows)

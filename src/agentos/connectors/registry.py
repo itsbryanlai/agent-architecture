@@ -103,7 +103,7 @@ async def _notion_recheck(runtime: TenantRuntime, _: Connections) -> bool:
 
 
 def _drive(runtime: TenantRuntime, agent: AgentVersion, _: Connections) -> Connector:
-    return DriveConnector(runtime.drive, agent.grants.drive)
+    return DriveConnector(runtime.drive, agent.grants.drive, forms=agent.grants.forms)
 
 
 async def _drive_account(tenant_id: str, connections: Connections) -> DriveConnection | None:

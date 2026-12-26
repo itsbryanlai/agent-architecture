@@ -29,6 +29,8 @@ from typing import Any
 import yaml
 
 from agentos.connectors.google_calendar import CALENDAR_ID
+from agentos.connectors.google_forms import FORM_ID
+from agentos.connectors.google_slides import SLIDES
 from agentos.connectors.manifest import TOOLS, selectable_action_names
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -519,7 +521,8 @@ class DriveGrant:
     version is submitted and frozen into the definition. The write refuses when the live
     grant's blanks or folder no longer match the draft's, or the folder's live shared
     drive is not the recorded one. A template grant is copy-only: it is not a read or
-    comment target.
+    comment target. ``file_type`` says what it is a template of: empty for a Doc, ``slides``
+    for a Google Slides deck. It is read at submit too, and decides which action copies it.
 
     A ``section`` is a granted Doc the agent may replace one headed section of: ``id``
     is the Doc's file ID (granted as for reads, indexed like any file), ``doc_id`` the
@@ -546,6 +549,7 @@ class DriveGrant:
     folder_id: str = ""
     blanks: tuple[str, ...] = ()
     drive_id: str = ""
+    file_type: str = ""
     doc_id: str = ""
     heading: str = ""
     marker: str = ""
@@ -562,12 +566,22 @@ class CalendarGrant:
     time_zone: str = ""
 
 
+@dataclass(frozen=True)
+class FormGrant:
+    """A Google Form whose answers the agent may read, by the form's ID. ``name`` is its title,
+    read from Google when it was added. No Drive folder or file grant includes one."""
+
+    id: str
+    name: str
+
+
 @dataclass
 class Grants:
     notion_databases: list[NotionDatabaseGrant] = field(default_factory=list)
     notion_pages: list[NotionPageGrant] = field(default_factory=list)
     drive: list[DriveGrant] = field(default_factory=list)
     calendars: list[CalendarGrant] = field(default_factory=list)
+    forms: list[FormGrant] = field(default_factory=list)
 
 
 # The most an agent definition may ask for. A task lives at most one approval window plus one
@@ -793,7 +807,7 @@ _AGENT_KEYS = frozenset(
         "actions",
     }
 )
-_GRANT_KEYS = frozenset({"notion", "drive", "calendar"})
+_GRANT_KEYS = frozenset({"notion", "drive", "calendar", "forms"})
 _NOTION_KEYS = frozenset({"databases", "pages"})
 _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
 _PAGE_KEYS = frozenset({"id", "name"})
@@ -801,7 +815,7 @@ _DRIVE_KEYS = frozenset({"folders", "files", "shared_drives", "sheets", "templat
 _DRIVE_ITEM_KEYS = frozenset({"id", "name"})
 _DRIVE_SHEET_KEYS = frozenset({"id", "name", "tab", "columns", "header_row", "first_column"})
 _COLUMN_LETTER = re.compile(r"[A-Z]{1,3}")
-_DRIVE_TEMPLATE_KEYS = frozenset({"id", "name", "folder_id", "blanks", "drive_id"})
+_DRIVE_TEMPLATE_KEYS = frozenset({"id", "name", "folder_id", "blanks", "drive_id", "file_type"})
 _DRIVE_SECTION_KEYS = frozenset({"id", "name", "doc_id", "heading", "marker"})
 # The style signature of a section's marker line, recorded at submit: a heading style, or a
 # normal line that is wholly bold or underlined (``NORMAL_TEXT:bold+caps`` when also all capitals).
@@ -810,6 +824,9 @@ _MARKER_SIGNATURE = re.compile(
 )
 _CALENDAR_KEYS = frozenset({"calendars"})
 _CALENDAR_ITEM_KEYS = frozenset({"id", "name", "time_zone"})
+_FORM_KEYS = frozenset({"id", "name"})
+# Submitting a version and the nightly check read each form once.
+MAX_FORMS = 50
 _TIME_ZONE = re.compile(r"[A-Za-z0-9_+/-]{1,64}")
 # Google answers a free/busy question about at most this many calendars.
 MAX_CALENDARS = 50
@@ -1034,10 +1051,14 @@ def _parse_drive_template(agent_id: str, raw: dict[str, Any], index: int = 0) ->
         raise ConfigError(
             f"{where}: 'drive_id' must be a Drive ID (letters, digits, - and _, 10 to 128)"
         )
+    file_type = raw.get("file_type", "")
+    if file_type not in ("", SLIDES):
+        raise ConfigError(f"{where}: 'file_type' can only be '{SLIDES}'; leave it out for a Doc")
     return DriveGrant(
         id=grant_id,
         name=_text(where, "name", _require(raw, "name", where)),
         kind="template",
+        file_type=file_type,
         folder_id=folder_id,
         blanks=blanks,
         drive_id=drive_id,
@@ -1115,6 +1136,24 @@ def _parse_calendar_grants(agent_id: str, raw: Any) -> list[CalendarGrant]:
             raise ConfigError(f"{where}: '{address}' is granted more than once")
         name = _text(at, "name", _require(item, "name", at))
         grants[address] = CalendarGrant(address, name, zone)
+    return list(grants.values())
+
+
+def _parse_form_grants(agent_id: str, raw: Any) -> list[FormGrant]:
+    where = f"agent '{agent_id}' grants.forms"
+    items = _list_of(where, raw)
+    if len(items) > MAX_FORMS:
+        raise ConfigError(f"{where}: at most {MAX_FORMS} forms")
+    grants: dict[str, FormGrant] = {}
+    for i, item in enumerate(items):
+        at = f"{where}[{i}]"
+        _mapping(at, item, _FORM_KEYS)
+        form = _text(at, "id", _require(item, "id", at))
+        if not FORM_ID.fullmatch(form):
+            raise ConfigError(f"{at}: 'id' must be the ID in the form's address")
+        if form in grants:
+            raise ConfigError(f"{where}: '{form}' is granted more than once")
+        grants[form] = FormGrant(form, _text(at, "name", _require(item, "name", at)))
     return list(grants.values())
 
 
@@ -1219,6 +1258,7 @@ def parse_agent(
             notion_pages=pages,
             drive=drive,
             calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
+            forms=_parse_form_grants(agent_id, grants_raw.get("forms")),
         ),
         follow_up=_parse_policy(
             f"{where} follow_up",
@@ -1300,6 +1340,8 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
                 for g in agent.grants.calendars
             ]
         }
+    if agent.grants.forms:
+        definition["grants"]["forms"] = [{"id": g.id, "name": g.name} for g in agent.grants.forms]
     return definition
 
 
@@ -1319,6 +1361,8 @@ def _drive_grant_entry(grant: DriveGrant) -> dict[str, Any]:
             entry["blanks"] = list(grant.blanks)
         if grant.drive_id:
             entry["drive_id"] = grant.drive_id
+        if grant.file_type:
+            entry["file_type"] = grant.file_type
     if grant.kind == "section":
         entry["doc_id"] = grant.doc_id
         entry["heading"] = grant.heading

@@ -38,6 +38,8 @@ WRITE_KINDS = {
     "marker_text": "add_comment",
     "developer_metadata": "append_row",
     "app_properties": "create_doc",
+    # A slide's text is done once its element reads as approved.
+    "slide_text": "replace_slide_text",
     "revision": "replace_section",
     "revision_suggest": "replace_section",
     "revision_suggest_edits": "suggest_doc_edit",

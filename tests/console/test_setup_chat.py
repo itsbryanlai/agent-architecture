@@ -661,6 +661,10 @@ def with_a_folder(block: dict) -> None:
     block["grants"]["drive"] = {"folders": [{"id": "folder-0001", "name": "Payroll"}]}
 
 
+def with_a_form(block: dict) -> None:
+    block["grants"]["forms"] = [{"id": "form-survey-0001", "name": "Survey"}]
+
+
 def as_it_is(block: dict) -> None:
     pass
 
@@ -683,6 +687,7 @@ ONLY_ADMINS = "that no admin has approved: .* ask an admin with the button you g
         pytest.param([as_it_is], pointed_elsewhere, {}, OWNER, ONLY_ADMINS, id="other-column"),
         pytest.param([as_it_is], with_a_folder, {}, OWNER, ONLY_ADMINS, id="drive-creator"),
         pytest.param([as_it_is], with_a_folder, {}, ADMIN2, None, id="drive-admin"),
+        pytest.param([as_it_is], with_a_form, {}, OWNER, ONLY_ADMINS, id="form-creator"),
         pytest.param([with_a_folder], with_a_folder, {}, OWNER, None, id="drive-approved"),
         pytest.param(
             [with_a_folder, as_it_is], with_a_folder, {}, OWNER, ONLY_ADMINS, id="approved-before"

@@ -150,17 +150,22 @@ from agentos.connectors.base import (
 from agentos.connectors.calendar import EVENT_RULES, WrittenEvent, today_line
 from agentos.connectors.calendar_drafts import DraftProblem, edited_event, when_text
 from agentos.connectors.drive import (
+    FORM_RULES,
+    READ_SLIDES_MAX,
     SECTION_SHAPE_CHANGED_TEXT,
     DriveReader,
     doc_edit_preview,
     doc_edits_error,
     doc_window,
     drive_file_id,
+    edited_slide_text,
     fill_markup_error,
     section_card_text,
     section_control_char_error,
+    slide_text_error,
 )
 from agentos.connectors.google_iam import GoogleAccounts, GoogleError
+from agentos.connectors.google_slides import AUTO_TEXT, SLIDES, DeckRead
 from agentos.connectors.manifest import (
     MANIFEST_DIR,
     TOOLS,
@@ -216,6 +221,7 @@ from agentos.models import (
     MOVE_EVENT,
     NO_ANSWER,
     NUDGE_NAME_MAX,
+    REPLACE_SLIDE_TEXT,
     VIEW_ONLY_ERROR,
     ApproverCard,
     ApproverCheck,
@@ -353,7 +359,9 @@ EVENT_METHODS = {
     MOVE_EVENT: "event_etag",
 }
 # The task kinds that write in a Doc already there, on one activity path (D-50, D-62).
-DOC_WRITE_KINDS = ("replace_section", SUGGEST_DOC_EDIT_TOOL)
+DOC_WRITE_KINDS = ("replace_section", SUGGEST_DOC_EDIT_TOOL, REPLACE_SLIDE_TEXT)
+# The read a change to a slide needs, offered exactly when the change is.
+READ_SLIDES_TOOL = "read_slides"
 # The actions an agent's creator chooses (D-52), and the writes among them.
 SELECTABLE = selectable_action_names()
 WRITE_ACTIONS = frozenset(name for name in SELECTABLE if TOOLS[name].is_write)
@@ -1668,6 +1676,8 @@ class AgentActivities:
             tools = [t for t in tools if t["name"] != READ_SECTION_TOOL]
         if not any(t["name"] == SUGGEST_DOC_EDIT_TOOL for t in tools):
             tools = [t for t in tools if t["name"] != READ_DOC_TOOL]
+        if not any(t["name"] == REPLACE_SLIDE_TEXT for t in tools):
+            tools = [t for t in tools if t["name"] != READ_SLIDES_TOOL]
         # Every agent has the Notion read tools, whose output is page text people wrote.
         system = f"{agent.system_prompt}\n\n{ITEM_RULES}"
         if agent.grants.notion_pages or agent.grants.drive:
@@ -1675,6 +1685,8 @@ class AgentActivities:
             # the model is told to treat what it returns as data.
             tools = tools + [self.knowledge_tool.llm_definition()]
             system = f"{system}\n\n{KNOWLEDGE_RULES}"
+        if agent.grants.forms:
+            system = f"{system}\n\n{FORM_RULES}"
         if agent.grants.calendars:
             # The date is last, so the prompt before it stays the same from day to day.
             today = today_line(agent.grants.calendars, self.clock())
@@ -2356,6 +2368,8 @@ class AgentActivities:
             text, is_error = await self._read_section(ctx, call, pinned)
         elif call.name == READ_DOC_TOOL:
             text, is_error = await self._read_doc(ctx, call, pinned)
+        elif call.name == READ_SLIDES_TOOL:
+            text, is_error = await self._read_slides(ctx, call, pinned)
         else:
             text, is_error = await self._read_tool_output(ctx, call, pinned)
         return text, is_error, citations
@@ -2612,6 +2626,32 @@ class AgentActivities:
         )
         return format_doc_view(file.name, text, notes), False
 
+    async def _read_slides(
+        self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
+    ) -> tuple[str, bool]:
+        """The live text of a deck the agent may change, wrapped as untrusted data. Checked here
+        as well as where it is offered: it answers only an agent that may change slides."""
+        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
+        if REPLACE_SLIDE_TEXT not in effective_actions(agent):
+            return action_not_chosen_text(REPLACE_SLIDE_TEXT), True
+        ref, start = call.input.get("file"), call.input.get("from_slide", 1)
+        if not isinstance(ref, str) or not ref.strip():
+            return f"{call.name} needs a non-empty 'file'.", True
+        if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+            return f"{call.name} needs 'from_slide' as the number of a slide.", True
+        connector = self._connector_for(ctx.tenant_id, agent, DRIVE)
+        try:
+            file, deck = await connector.open_deck(await self._doc_ref(ctx.tenant_id, agent, ref))
+        except ConnectorError as err:
+            return str(err), True
+        except Exception as err:  # noqa: BLE001 - final connector errors become a result, the rest re-raise
+            await self._note_connector_error(ctx.tenant_id, DRIVE, err)
+            entry = _final_entry(err)
+            if entry is not None:
+                return entry.text, True
+            _reraise(err)
+        return format_deck_view(file.name, deck, start), False
+
     async def _doc_ref(self, tenant_id: str, agent: AgentVersion, ref: str) -> str:
         """The ID of the Doc a title names, or ``ref`` as it is (a link or an ID). The title is
         that of a granted Doc or of one indexed under the agent's grants, which is what the
@@ -2810,7 +2850,7 @@ class AgentActivities:
             if refusal is None and isinstance(template, str) and template.strip():
                 connector = self._connector_for(ctx.tenant_id, agent, connector_name)
                 try:
-                    grant = connector.template_for(template.strip())
+                    grant = connector.template_for(template.strip(), call.name)
                 except ConnectorError:
                     return DraftedWrite(call.name)
                 return DraftedWrite(call.name, grant.id)
@@ -2827,15 +2867,17 @@ class AgentActivities:
                     return DraftedWrite(call.name)
                 return DraftedWrite(call.name, grant.doc_id)
             return DraftedWrite(call.name)
-        if call.kind == SUGGEST_DOC_EDIT_TOOL:
-            # Suggested edits name their Doc 'file' (a link, an ID or a title); the drafted
-            # write's target is its file ID (D-62).
+        if call.kind in (SUGGEST_DOC_EDIT_TOOL, REPLACE_SLIDE_TEXT):
+            # Suggested edits name their Doc 'file' (a link, an ID or a title), and a change to
+            # a slide its deck; the drafted write's target is its file ID (D-62).
             file = tool_input.get("file")
             if refusal is None and isinstance(file, str) and file.strip():
                 connector = self._connector_for(ctx.tenant_id, agent, connector_name)
                 try:
                     doc_ref = await self._doc_ref(ctx.tenant_id, agent, file)
-                    found_doc = await connector.doc_file(doc_ref)
+                    slides = call.kind == REPLACE_SLIDE_TEXT
+                    look = connector.deck_file if slides else connector.doc_file
+                    found_doc = await look(doc_ref)
                 except ConnectorError:
                     return DraftedWrite(call.name)
                 return DraftedWrite(call.name, found_doc.id)
@@ -3325,7 +3367,7 @@ class AgentActivities:
             agent = await self._agent(ctx.tenant_id, ctx.agent_id)
             connector = self._connector_for(ctx.tenant_id, agent, _spec_connector(spec))
             folder = await connector.resolve_doc_folder(
-                payload["template_id"], payload["folder_id"]
+                payload["template_id"], payload["folder_id"], _spec_tool(spec)
             )
         except ConnectorError as err:
             raise _non_retryable(err) from err
@@ -3603,7 +3645,7 @@ class AgentActivities:
                 return DraftOutcome(error=str(read_refusal))
             connector = self._connector_for(ctx.tenant_id, agent, DRIVE)
             try:
-                grant = connector.template_for(template_ref.strip())
+                grant = connector.template_for(template_ref.strip(), call.name)
             except ConnectorError as err:
                 return DraftOutcome(error=str(err))
             blanks = list(grant.blanks)
@@ -3643,6 +3685,8 @@ class AgentActivities:
                 "title": title.strip(),
                 "values": clean_values,
             }
+            if grant.file_type:
+                payload["file_type"] = grant.file_type
         elif kind == "replace_section":
             section_ref, text = tool_input.get("section"), tool_input.get("text")
             if not isinstance(section_ref, str) or not section_ref.strip():
@@ -3709,6 +3753,30 @@ class AgentActivities:
                     return DraftOutcome(error=str(err))
                 _reraise(err)
             payload = {"file": checked["page_id"], "edits": clean_edits}
+        elif kind == REPLACE_SLIDE_TEXT:
+            file, number = tool_input.get("file"), tool_input.get("slide")
+            old, new = tool_input.get("old_text"), tool_input.get("new_text")
+            if not isinstance(file, str) or not file.strip():
+                return DraftOutcome(error=f"{call.name} needs a non-empty 'file'.")
+            if not isinstance(number, int) or isinstance(number, bool):
+                return DraftOutcome(error=f"{call.name} needs 'slide' as the slide's number.")
+            if error := slide_text_error(old, new):
+                return DraftOutcome(error=error)
+            read_refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, DRIVE)
+            if read_refusal is not None:
+                return DraftOutcome(error=str(read_refusal))
+            connector = self._connector_for(ctx.tenant_id, agent, DRIVE)
+            try:
+                deck_ref = await self._doc_ref(ctx.tenant_id, agent, file)
+                # Complete as it is: the card shows it and the write runs it.
+                payload = await connector.draft_slide_text(deck_ref, number, old, new)
+            except ConnectorError as err:
+                return DraftOutcome(error=str(err))
+            except Exception as err:  # noqa: BLE001 - a client error answers the model, the rest retries
+                await self._note_connector_error(ctx.tenant_id, DRIVE, err)
+                if _is_client_error(err):
+                    return DraftOutcome(error=str(err))
+                _reraise(err)
         elif kind in EVENT_KINDS:
             read_refusal = await self._gate_refusal(
                 ctx.tenant_id, ctx.agent_id, Effect.READ, CALENDAR
@@ -3804,7 +3872,7 @@ class AgentActivities:
         clean: dict = {}
         for key, value in fields.items():
             text = value.strip() if isinstance(value, str) else ""
-            if spec.tool_name == SUGGEST_DOC_EDIT_TOOL:
+            if spec.tool_name in (SUGGEST_DOC_EDIT_TOOL, REPLACE_SLIDE_TEXT):
                 # Spaces and line breaks at the ends are part of the change.
                 clean[key] = value if isinstance(value, str) else ""
                 continue
@@ -3838,6 +3906,11 @@ class AgentActivities:
                 log.warning("ignored edit: invalid new text tenant_id=%s", ctx.tenant_id)
                 return False
             updated = {**current, "edits": edits}
+        elif spec.tool_name == REPLACE_SLIDE_TEXT:
+            if slide_text_error(current["old_text"], clean["text"]):
+                log.warning("ignored edit: invalid new text tenant_id=%s", ctx.tenant_id)
+                return False
+            updated = edited_slide_text(current, clean["text"])
         elif spec.tool_name == "append_row":
             # The edited cells replace the row's values; the columns themselves are fixed.
             updated = {**current, "row": {**current.get("row", {}), **clean}}
@@ -3905,6 +3978,7 @@ class AgentActivities:
             count=len(payload.get("edits") or payload.get("guests") or []),
             approver=approver,
             task_kind=spec.tool_name,
+            deck=payload.get("file_type") == SLIDES,
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
 
@@ -4149,7 +4223,7 @@ class AgentActivities:
         suggestion: the look is the pending suggestion holding the approved text, and the result
         is the suggestion's ID (a small value), not the Doc's. Suggested edits anywhere in a Doc
         (``suggest_doc_edit``, D-62) do too, with the live access to the Doc checked again in
-        place of the section's shape.
+        place of the section's shape. A change to a slide compares the text of its element.
         """
         ctx = spec.ctx
         idem_key = f"{task_id}:replace"
@@ -4158,6 +4232,7 @@ class AgentActivities:
         method = {
             SUGGEST_EDIT_TOOL: "revision_suggest",
             SUGGEST_DOC_EDIT_TOOL: "revision_suggest_edits",
+            REPLACE_SLIDE_TEXT: "slide_text",
         }.get(tool, "revision")
         await self._gate_write(spec, task_id, idem_key, "page_id")
         self._log("replace_doc_section", ctx.tenant_id, ctx.agent_id)
@@ -4175,7 +4250,7 @@ class AgentActivities:
                     idem_key,
                     find=lambda: connector.find_doc_write(tool, page_id, payload),
                     write=lambda: connector.write(
-                        tool if suggest else "replace_section",
+                        tool if suggest or tool == REPLACE_SLIDE_TEXT else "replace_section",
                         page_id,
                         payload,
                         idem_key,
@@ -4355,7 +4430,7 @@ class AgentActivities:
             # The approved shape must still hold: a republish since the draft, or a folder
             # moved out of its shared drive, stops the look, which the task reads as "not
             # confirmed", never as "nothing created".
-            await connector.check_doc_shape(page_id, payload["blanks"], payload["folder_id"])
+            await connector.check_doc_shape(page_id, payload)
             item = cast(
                 NotionItem | None, await connector.find_write("create_doc", page_id, idem_key)
             )
@@ -5488,6 +5563,27 @@ def format_doc_view(title: str, text: str, notes: list[str]) -> str:
     return f'<document title="{escape_attribute(title)}">\n{body}\n</document>\n{said}'
 
 
+def format_deck_view(title: str, deck: DeckRead, start: int) -> str:
+    """The text of a deck from slide ``start`` on, as ``format_doc_view`` shows a Doc's. Whole
+    slides only, but at least one, so a deck is read on from the next number."""
+    shown: list[str] = []
+    room = READ_SLIDES_MAX
+    following = None
+    for number, slide in enumerate(deck.slides[start - 1 :], start):
+        texts = "\n".join(f"- {e.text.strip()}" for e in slide.elements) or "(no text)"
+        block = f"Slide {number}\n{texts}"
+        if shown and len(block) > room:
+            following = number
+            break
+        shown.append(block[:room] + (" (cut here)" if len(block) > room else ""))
+        room -= len(block)
+    notes = [f"The deck has {len(deck.slides)} slide{'' if len(deck.slides) == 1 else 's'}."]
+    if following is not None:
+        notes.append(f"Read on with from_slide {following}.")
+    notes.append(f"{AUTO_TEXT} stands for a text that Google fills in; it can't be changed.")
+    return format_doc_view(title, "\n\n".join(shown), notes)
+
+
 def _without_content(spec: TaskSpec, item: NotionItem) -> NotionItem:
     """``item`` as a task's workflow may carry it: a task with a stored draft gets no title or link."""
     if not spec.draft_ref:
@@ -5502,7 +5598,10 @@ def _card_text(spec: TaskSpec, payload: dict, db_name: str) -> str:
     if spec.tool_name == "append_row":
         return escape_slack(f"Approve row append to {payload['item_title']}")
     if spec.tool_name == "create_doc":
-        return escape_slack(f"Approve new Doc: {payload['title']}")
+        what = "deck" if payload.get("file_type") == SLIDES else "Doc"
+        return escape_slack(f"Approve new {what}: {payload['title']}")
+    if spec.tool_name == REPLACE_SLIDE_TEXT:
+        return escape_slack(f"Approve changed text in {payload['item_title']}")
     if spec.tool_name == "replace_section":
         if _spec_tool(spec) == SUGGEST_EDIT_TOOL:
             return escape_slack(f"Approve suggested edit in {payload['item_title']}")
@@ -5798,11 +5897,12 @@ def approval_card_blocks(
         # like the comment's. The filled blanks preview as a two-column table (blank, value):
         # a pair of section fields per blank, at most ten fields (five blanks) to a section.
         folder = f"<{shown['folder_url']}|{payload['folder_name']}>"
+        what = "the deck " if shown.get("file_type") == SLIDES else ""
         head = {
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"*{agent_name}* wants to create *{payload['title']}* in {folder}.",
+                "text": f"*{agent_name}* wants to create {what}*{payload['title']}* in {folder}.",
             },
         }
         values = shown.get("values", {})
@@ -5860,6 +5960,21 @@ def approval_card_blocks(
             else:
                 body += _literal_blocks("—", f"After{number} (removed)")
         note = "Nothing is suggested until you click Submit. The Doc's owner accepts or rejects it."
+    elif spec.tool_name == REPLACE_SLIDE_TEXT:
+        target = f"<{shown['item_url']}|{payload['item_title']}>"
+        head = {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": f"*{agent_name}* wants to change text on slide "
+                f"{shown['slide_number']} of *{target}*.",
+            },
+        }
+        body = [
+            *_literal_blocks(shown["old_text"], "Old text"),
+            *_literal_blocks(shown["text"], "New text"),
+        ]
+        note = "Nothing is changed until you click Submit."
     elif spec.tool_name in EVENT_KINDS:
         head, body, note = _event_card(agent_name, db_name, spec.tool_name, shown)
     elif spec.tool_name == "create_item":

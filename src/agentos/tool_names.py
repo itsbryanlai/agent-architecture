@@ -20,6 +20,7 @@ HAND_OFF_TOOL = "hand_off"
 _PHRASES = {
     HAND_OFF_TOOL: "Hand over to another agent",
     "read_doc": "Read a Google Doc",
+    "read_slides": "Read a Google Slides deck",
     "read_section": "Read a section of a Doc",
     "search_knowledge": "Search the documents",
     "get_item": "Read a Notion item",

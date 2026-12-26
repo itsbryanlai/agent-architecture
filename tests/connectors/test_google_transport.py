@@ -2976,3 +2976,251 @@ async def test_a_change_google_says_is_there_already_is_looked_up_and_not_repeat
     made = await connector.write_event(kind, draft, "the-key", FROM - timedelta(days=1))
     assert (made.event_id, made.deleted) == ("abc123", False)
     assert [r.method for r in calls()] == requests
+
+
+# --- decks and forms ----------------------------------------------------------------------
+
+
+def api_client(answers, deployment_key):
+    """A client whose API calls get ``answers`` in order, the last one again and again, and the
+    calls it made."""
+    rest = list(answers)
+
+    def handler(request):
+        if (minted := _mint(request)) is not None:
+            return minted
+        status, body = rest.pop(0) if len(rest) > 1 else rest[0]
+        return reply(request, status, body)
+
+    client, sent = client_with(handler, deployment_key)
+    return client, lambda: [r for r in sent if not r.url.startswith(TOKEN_URI) and not _mint(r)]
+
+
+def text_body(*pieces) -> dict:
+    return {"textElements": [{"paragraphMarker": {}}, *pieces]}
+
+
+def run_of(text: str) -> dict:
+    return {"textRun": {"content": text}}
+
+
+def box(element_id: str, text: str) -> dict:
+    return {"objectId": element_id, "shape": {"text": text_body(run_of(text))}}
+
+
+DECK_PATH = "/v1/presentations/deck1"
+DECK_SLIDES = [
+    {
+        "objectId": "p1",
+        "pageElements": [
+            {"objectId": "i1", "shape": {"text": text_body(run_of("Launch "), run_of("plan\n"))}},
+            {"objectId": "i2", "image": {}},
+            {"objectId": "i3", "shape": {}},
+        ],
+    },
+    {
+        "objectId": "p2",
+        "pageElements": [
+            {"objectId": "g1", "elementGroup": {"children": [box("i4", "Inside\n")]}},
+            {
+                "objectId": "t1",
+                "table": {
+                    "tableRows": [
+                        {"tableCells": [{"text": text_body(run_of("A\n"))}, {}]},
+                        {"tableCells": [{}, {"text": text_body(run_of("D\n"))}]},
+                    ]
+                },
+            },
+            {
+                "objectId": "i5",
+                "shape": {
+                    "text": text_body({"autoText": {"type": "SLIDE_NUMBER"}}, run_of(" of 2\n"))
+                },
+            },
+        ],
+    },
+]
+
+
+async def test_a_deck_read_returns_the_revision_and_every_text_by_its_element(deployment_key):
+    """Fails if a text in a group, a table cell or beside a slide number is missing or joined to
+    another's, or a deck that names no revision is not said to be view-only."""
+    body = {"presentationId": "deck1", "revisionId": "rev-1", "slides": DECK_SLIDES}
+    view_only = {k: v for k, v in body.items() if k != "revisionId"}
+    client, calls = api_client([(200, body), (200, view_only)], deployment_key)
+
+    deck = await client.read_deck(EMAIL, "deck1")
+    with pytest.raises(GoogleError) as refused:
+        await client.read_deck(EMAIL, "deck1")
+
+    assert deck.revision_id == "rev-1"
+    assert [(s.id, [(e.id, e.text) for e in s.elements]) for s in deck.slides] == [
+        ("p1", [("i1", "Launch plan\n")]),
+        ("p2", [("i4", "Inside\n"), ("t1/0/0", "A\n"), ("t1/1/1", "D\n"), ("i5", "\ufffc of 2\n")]),
+    ]
+    assert f"share it with {EMAIL} as Editor" in str(refused.value)
+    assert urlsplit(calls()[0].url).path == DECK_PATH
+    assert calls()[0].headers["Authorization"] == "Bearer tenant-token"
+
+
+@pytest.mark.parametrize(
+    ("replies", "changed"),
+    [
+        ([{"replaceAllText": {"occurrencesChanged": 1}}], 1),
+        ([{"replaceAllText": {}}], 0),
+        ([{}], 0),
+    ],
+)
+async def test_a_slide_change_is_one_replacement_locked_to_the_slide_and_the_revision(
+    deployment_key, replies, changed
+):
+    """Fails if a change can reach another slide or a deck that moved, matches another case, or
+    does not say how many places Google changed."""
+    client, calls = api_client([(200, {"replies": replies})], deployment_key)
+
+    assert (
+        await client.replace_slide_text(EMAIL, "deck1", "rev-1", "p2", "1 May", "8 May") == changed
+    )
+
+    [call] = calls()
+    assert (call.method, call.path_url) == ("POST", f"{DECK_PATH}:batchUpdate")
+    assert json.loads(call.body) == {
+        "requests": [
+            {
+                "replaceAllText": {
+                    "containsText": {"text": "1 May", "matchCase": True},
+                    "replaceText": "8 May",
+                    "pageObjectIds": ["p2"],
+                }
+            }
+        ],
+        "writeControl": {"requiredRevisionId": "rev-1"},
+    }
+
+
+async def test_a_deck_template_is_read_and_filled_where_slides_serves_it(deployment_key):
+    """Fails if a blank in a slide, its notes, a layout, a master or word art is missed, or a deck
+    is read or filled as a Doc."""
+    art = {"objectId": "w1", "wordArt": {"renderedText": "{{art}}"}}
+    notes = {"notesPage": {"pageElements": [box("n1", "{{note}}\n")]}}
+    body = {
+        "slides": [{"objectId": "p1", "pageElements": [box("i1", "{{name}}\n"), art]}],
+        "layouts": [{"objectId": "l1", "pageElements": [box("i2", "{{layout}}\n")]}],
+        "masters": [{"objectId": "m1", "pageElements": [box("i3", "{{master}}\n")]}],
+    }
+    body["slides"][0]["slideProperties"] = notes
+    client, calls = api_client([(200, body), (200, {"replies": [{}]})], deployment_key)
+
+    text = await client.read_template_text(EMAIL, "deck1", "slides")
+    await client.fill_doc(EMAIL, "deck1", [("{{name}}", "Bob")], "slides")
+
+    names = ("name", "art", "note", "layout", "master")
+    assert [n for n in names if f"{{{{{n}}}}}" not in text] == []
+    assert [urlsplit(c.url).path for c in calls()] == [DECK_PATH, f"{DECK_PATH}:batchUpdate"]
+    assert all(c.url.startswith("https://slides.googleapis.com/") for c in calls())
+
+
+FORM_BODY = {
+    "formId": "form1",
+    "info": {"title": "Survey", "documentTitle": "Survey file"},
+    "items": [
+        {"title": "Your team?", "questionItem": {"question": {"questionId": "q1"}}},
+        {"title": "A picture", "imageItem": {}},
+        {
+            "title": "How good?",
+            "questionGroupItem": {
+                "questions": [
+                    {"questionId": "q2", "rowQuestion": {"title": "Food"}},
+                    {"questionId": "q3", "rowQuestion": {"title": "Room"}},
+                ]
+            },
+        },
+        {"title": "Your CV", "questionItem": {"question": {"questionId": "q4"}}},
+    ],
+}
+
+
+async def test_a_form_and_its_answers_are_read_through_every_page(deployment_key):
+    """Fails if a page of answers is left out, 'since' is not Google's filter in UTC, a grid loses
+    its rows, or an upload or a collected address is missing."""
+    first = {
+        "responseId": "r1",
+        "createTime": "2026-12-01T08:00:00Z",
+        "lastSubmittedTime": "2026-12-01T09:00:00.123456Z",
+        "respondentEmail": "dana@acme.test",
+        "answers": {
+            "q1": {"textAnswers": {"answers": [{"value": "IT"}, {"value": "HR"}]}},
+            "q4": {"fileUploadAnswers": {"answers": [{"fileId": "secret", "fileName": "cv.pdf"}]}},
+        },
+    }
+    second = {"responseId": "r2", "createTime": "2026-12-02T08:00:00Z"}
+    pages = [{"responses": [first], "nextPageToken": "p2"}, {"responses": [second]}]
+    client, calls = api_client([(200, FORM_BODY), *((200, p) for p in pages)], deployment_key)
+    since = datetime(2026, 12, 1, 1, tzinfo=timezone(timedelta(hours=1)))
+
+    form = await client.read_form(EMAIL, "form1")
+    answers, complete = await client.list_form_answers(EMAIL, "form1", since, 5000)
+
+    assert (form.title, form.questions) == (
+        "Survey",
+        {"q1": "Your team?", "q2": "How good?: Food", "q3": "How good?: Room", "q4": "Your CV"},
+    )
+    assert complete and [a.id for a in answers] == ["r1", "r2"]
+    assert answers[0].values == {"q1": ("IT", "HR"), "q4": ("cv.pdf",)}
+    assert answers[0].email == "dana@acme.test" and answers[0].sent_at.hour == 9
+    asked = [parse_qs(urlsplit(c.url).query) for c in calls()[1:]]
+    assert {urlsplit(c.url).path for c in calls()[1:]} == {"/v1/forms/form1/responses"}
+    assert [q["filter"] for q in asked] == [["timestamp >= 2026-12-01T00:00:00Z"]] * 2
+    assert [q.get("pageToken") for q in asked] == [None, ["p2"]]
+
+
+async def test_reading_answers_stops_at_the_most_asked_for_and_says_so(deployment_key):
+    """Fails if a form with more answers than may be read is read on, or passes as complete."""
+    answer = {"responseId": "r", "createTime": "2026-12-01T08:00:00Z"}
+    page = {"responses": [answer, answer], "nextPageToken": "more"}
+    client, calls = api_client([(200, page)], deployment_key)
+
+    answers, complete = await client.list_form_answers(EMAIL, "form1", None, 4)
+
+    assert (len(answers), complete, len(calls())) == (4, False, 2)
+
+
+NEW_CALLS = {
+    "read_deck": ("deck1",),
+    "replace_slide_text": ("deck1", "rev-1", "p1", "old", "new"),
+    "read_form": ("form1",),
+    "list_form_answers": ("form1", None, 50),
+}
+
+
+@pytest.mark.parametrize("call", NEW_CALLS)
+@pytest.mark.parametrize(
+    ("status", "reason", "gone", "final", "cause"),
+    [
+        (400, None, False, True, ITEM),
+        (401, None, False, True, SIGN_IN_LOST),
+        (403, None, True, True, ITEM),
+        (403, "SERVICE_DISABLED", False, True, ITEM),
+        (404, None, True, True, ITEM),
+        (429, None, False, False, TRANSIENT),
+        (503, None, False, False, TRANSIENT),
+    ],
+)
+async def test_each_deck_and_form_refusal_is_told_apart(
+    call, status, reason, gone, final, cause, deployment_key
+):
+    """Fails if a refusal that can pass is final, one file's trouble or an API that is switched
+    off breaks the whole Drive connection, or the latter does not name the deployment."""
+    details = [{"reason": reason}] if reason else []
+    client, _ = api_client([(status, {"error": {"details": details}})], deployment_key)
+
+    with pytest.raises(GoogleError) as err:
+        await getattr(client, call)(EMAIL, *NEW_CALLS[call])
+
+    assert err.value.status == status
+    assert drive_errors.is_gone(err.value) is gone
+    assert drive_errors.is_final(err.value) is final
+    assert drive_errors.classify(err.value) == cause
+    if reason:
+        shown = drive_errors.entry_for(err.value).text
+        assert "This deployment's Google setup is not working" in shown

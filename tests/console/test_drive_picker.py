@@ -252,6 +252,26 @@ async def test_the_template_picker_takes_a_nested_template_then_a_shared_drive_f
         assert record.agent().grants.drive == []
 
 
+async def test_a_deck_is_picked_as_a_template_for_decks():
+    """Fails if a Google Slides deck can't be picked as a template, or the draft and the page
+    don't say that it makes decks and not Docs."""
+    h, google = await picker_harness()
+    add_template_tree(google, deck=True)
+    pick = VERSION + "/drive/pick/template"
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        listed = (await c.get(f"{pick}?folder={TEMPLATE_DRIVE}")).text
+        assert "Offer template (deck)" in listed
+        step_two = (await c.get(f"{pick}?template={DRIVE_TEMPLATE}&folder={TEMPLATE_FOLDER}")).text
+        assert "Put new decks in this folder" in step_two
+        chosen = {"template": DRIVE_TEMPLATE, "folder": TEMPLATE_FOLDER, "here": "yes"}
+        done = await post(c, pick, csrf_in(step_two), request_id="r1", **chosen)
+        page = (await c.get(done.headers["location"])).text
+    assert "template for new decks" in page and "New decks go in" in page
+    [grant] = (await h.agents.get_version(TENANT, "it-helper", 1)).agent().grants.drive
+    assert (grant.kind, grant.file_type, grant.folder_id) == ("template", "slides", TEMPLATE_FOLDER)
+
+
 @pytest.mark.parametrize(
     "case",
     ["from list", "typed", "already granted", "nested"],

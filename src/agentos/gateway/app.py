@@ -84,7 +84,7 @@ from agentos.connectors.calendar_drafts import (
     edited_event,
     event_fields,
 )
-from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
+from agentos.connectors.drive import doc_edits_form_error, fill_markup_error, slide_text_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
@@ -112,6 +112,7 @@ from agentos.models import (
     DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
     EVENT_KINDS,
+    REPLACE_SLIDE_TEXT,
     ApprovalDecision,
     ApproverDecision,
     AudienceEvent,
@@ -1220,7 +1221,7 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
     values = (view.get("state") or {}).get("values") or {}
     draft = await _query_draft(d, tenant, task_id)
     # Spaces and line breaks at the ends of a suggested change are part of it.
-    exact = draft is not None and draft.tool_name == "suggest_doc_edit"
+    exact = draft is not None and draft.tool_name in ("suggest_doc_edit", REPLACE_SLIDE_TEXT)
     fields: dict[str, str] = {}
     for block_id, actions in values.items():
         raw = (actions.get("value") or {}).get("value")
@@ -1262,8 +1263,12 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
                 errors[name] = message
         if exact and not errors and draft.revision and d.content is not None:
             stored = await d.content.get_draft(tenant, task_id, draft.revision) or {}
-            edits = with_doc_edit_fields(stored.get("edits", []), fields)
-            if problem := doc_edits_form_error(edits):
+            if draft.tool_name == REPLACE_SLIDE_TEXT:
+                if message := slide_text_error(stored.get("old_text"), fields.get("text")):
+                    errors = {"text": message}
+            elif problem := doc_edits_form_error(
+                with_doc_edit_fields(stored.get("edits", []), fields)
+            ):
                 errors = {problem[0]: problem[1]}
     if errors:
         return _form_errors(errors)

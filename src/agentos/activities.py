@@ -1309,7 +1309,8 @@ class AgentActivities:
         self, tenant_id: str, idem_key: str, channel: str, since: datetime
     ) -> bool:
         """Whether an earlier attempt already posted this. Slack is asked only when one may
-        have; where Slack refuses to show history the answer is no."""
+        have. Raises ``SlackHistoryUnavailable`` where Slack refuses to show its history, so
+        nobody can tell."""
         if await self.idem.get(tenant_id, idem_key) is not None:
             return True
         if not await self.writes.may_be_sent(tenant_id, ids.slack_post_write_key(idem_key)):
@@ -1320,7 +1321,7 @@ class AgentActivities:
             return await slack.find_post(channel, None, marker, since.timestamp()) is not None
         except SlackHistoryUnavailable as refused:
             self._note_history_refused(tenant_id, refused)
-            return False
+            raise
 
     def _note_history_refused(self, tenant_id: str, refused: SlackHistoryUnavailable) -> None:
         """Say once per tenant that Slack refused to show history, and what it lacks."""

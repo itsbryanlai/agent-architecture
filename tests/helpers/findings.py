@@ -124,6 +124,7 @@ class WebAPI:
         self.posts: list[dict] = []
         self.refused: dict[str, str] = {}  # person -> Slack's error
         self.lose_next_answer = False  # the next post arrives, but its answer does not
+        self.history_refused: str | None = None  # Slack's error to a history read
 
     async def conversations_open(self, users: str) -> dict:
         if users in self.refused:
@@ -139,6 +140,8 @@ class WebAPI:
         return {"ts": ts}
 
     async def conversations_history(self, channel: str, oldest: str, **_) -> dict:
+        if self.history_refused:
+            raise slack_error(self.history_refused)
         return {
             "messages": [
                 p for p in self.posts if p["channel"] == channel and float(p["ts"]) >= float(oldest)

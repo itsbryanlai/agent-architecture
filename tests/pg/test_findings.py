@@ -427,6 +427,22 @@ async def test_a_post_whose_answer_was_lost_is_not_made_again_the_next_day(run):
     assert len(run.said) == 1
 
 
+async def test_a_post_nobody_can_look_up_is_not_made_again_that_week(run):
+    """Fails if a person gets a second message in a week because Slack does not show whether
+    the first arrived, or never hears again of what the lost one named."""
+    await run.agent("helper")
+    await run.goes_wrong("helper", 5)
+    run.slack.lose_next_answer, run.slack.history_refused = True, "missing_scope"
+    for _ in range(3):
+        await run.day()
+        run.later(days=1)
+    in_the_first_week = len(run.said)
+    run.later(days=4)
+    await run.day()
+
+    assert (in_the_first_week, len(run.said)) == (1, 2)
+
+
 async def test_a_message_slack_could_not_take_is_sent_the_next_day(run):
     """Fails if a passing Slack fault loses the week's message."""
     await run.agent("helper")

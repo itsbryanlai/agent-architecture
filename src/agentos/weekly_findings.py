@@ -12,7 +12,8 @@ Rules kept here:
   week, and the next week their agents go to the admins.
 * Just before sending, what the person may no longer open and what was closed since is left out,
   and nothing is sent once an admin switched the message off. An attempt that may have sent it
-  is looked up first, so a retry never posts a second, shorter message.
+  is looked up first, so a retry never posts a second, shorter message. Where Slack does not
+  show the history to look in, the week ends there and the next one says what still goes wrong.
 * Temporal history and log lines carry IDs, the week, counts and error types only.
 """
 
@@ -57,6 +58,7 @@ from agentos.findings import (
     week_of,
 )
 from agentos.members import ADMIN, MemberStore, may_edit_agent, role_in
+from agentos.slack_client import SlackHistoryUnavailable
 from agentos.slack_directory import PERSON, SCHEDULE_JITTER, SlackDirectoryStore
 from agentos.tenant_store import TenantStore
 from agentos.tenants import TenantRegistry, UnknownTenant
@@ -228,6 +230,15 @@ class WeeklyFindingsActivities:
                 names = {agent_id: agent.name for agent_id, agent in agents.items()}
                 text = message_text(items, names, lambda agent: self._page(tenant_id, agent))
                 await self._poster.post_dm_once(tenant_id, key, channel, text, since)
+        except SlackHistoryUnavailable:
+            log.warning(
+                "tenant_id=%s week=%s person=%s findings may have been sent; not sent again",
+                tenant_id,
+                week,
+                person,
+            )
+            await self._findings.keep(tenant_id, week, person, ())
+            return
         except SlackApiError as err:
             code = (getattr(err, "response", None) or {}).get("error") or ""
             if code not in LASTING_REFUSALS:

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 import pytest
 
 from agentos import ids
+from agentos.config import effective_actions
 from agentos.connectors.google_iam import (
     MIME_DOC,
     MIME_SHEET,
@@ -252,24 +253,64 @@ async def test_the_template_picker_takes_a_nested_template_then_a_shared_drive_f
         assert record.agent().grants.drive == []
 
 
-async def test_a_deck_is_picked_as_a_template_for_decks():
-    """Fails if a Google Slides deck can't be picked as a template, or the draft and the page
-    don't say that it makes decks and not Docs."""
+DECK_ACTION = "create_slides_from_template"
+
+
+@pytest.mark.parametrize(
+    ("deck", "posted", "granted", "added"),
+    [
+        (True, DECK_ACTION, False, True),
+        (True, DECK_ACTION, True, True),
+        (True, None, False, False),
+        (True, "append_row", False, False),
+        (False, DECK_ACTION, False, False),
+    ],
+    ids=["ticked", "already granted", "unticked", "another action", "docs template"],
+)
+async def test_a_deck_is_picked_as_a_template_for_decks(deck, posted, granted, added):
+    """Fails if picking a deck template doesn't offer to tick making decks, ticking it doesn't
+    add the action with the grant, or an action is added that was not ticked or not picked."""
+    h, google = await picker_harness()
+    add_template_tree(google, deck=deck)
+    pick = VERSION + "/drive/pick/template"
+    step = f"{pick}?template={DRIVE_TEMPLATE}&folder={TEMPLATE_FOLDER}"
+    chosen = {"template": DRIVE_TEMPLATE, "folder": TEMPLATE_FOLDER, "here": "yes"}
+    box = f'name="action" value="{DECK_ACTION}" checked'
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        if granted:
+            first = (await c.get(step)).text
+            await post(c, pick, csrf_in(first), request_id="r0", **chosen)
+        before = (await h.agents.get_version(TENANT, "it-helper", 1)).agent()
+        step_two = (await c.get(step)).text
+        assert (box in step_two) == deck
+        extra = {"action": posted} if posted else {}
+        done = await post(c, pick, csrf_in(step_two), request_id="r1", **chosen, **extra)
+        page = (await c.get(done.headers["location"])).text
+        again = (await c.get(step)).text
+    agent = (await h.agents.get_version(TENANT, "it-helper", 1)).agent()
+    [grant] = agent.grants.drive
+    assert (grant.kind, grant.folder_id) == ("template", TEMPLATE_FOLDER)
+    assert grant.file_type == ("slides" if deck else "")
+    new = {DECK_ACTION} if added else set()
+    assert effective_actions(agent) == effective_actions(before) | new
+    assert (box in again) == (deck and not added)
+    if deck:
+        assert "template for new decks" in page and "New decks go in" in page
+
+
+async def test_the_deck_picker_says_it_makes_decks():
+    """Fails if a Google Slides deck can't be picked as a template, or the picker doesn't say
+    that it makes decks and not Docs."""
     h, google = await picker_harness()
     add_template_tree(google, deck=True)
     pick = VERSION + "/drive/pick/template"
     c = await h.signed_in(ROOT)
     async with using(c):
         listed = (await c.get(f"{pick}?folder={TEMPLATE_DRIVE}")).text
-        assert "Offer template (deck)" in listed
         step_two = (await c.get(f"{pick}?template={DRIVE_TEMPLATE}&folder={TEMPLATE_FOLDER}")).text
-        assert "Put new decks in this folder" in step_two
-        chosen = {"template": DRIVE_TEMPLATE, "folder": TEMPLATE_FOLDER, "here": "yes"}
-        done = await post(c, pick, csrf_in(step_two), request_id="r1", **chosen)
-        page = (await c.get(done.headers["location"])).text
-    assert "template for new decks" in page and "New decks go in" in page
-    [grant] = (await h.agents.get_version(TENANT, "it-helper", 1)).agent().grants.drive
-    assert (grant.kind, grant.file_type, grant.folder_id) == ("template", "slides", TEMPLATE_FOLDER)
+    assert "Offer template (deck)" in listed
+    assert "Put new decks in this folder" in step_two
 
 
 @pytest.mark.parametrize(

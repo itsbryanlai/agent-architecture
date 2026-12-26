@@ -755,6 +755,7 @@ class Form(dict):
     lists: dict[str, list[str]]
 
 
+_DECK_ACTION = "create_slides_from_template"
 _TEMPLATE_GONE = (
     "That template is not an untrashed Google Doc or Google Slides deck the workspace's Drive "
     "account can see."
@@ -2795,6 +2796,11 @@ class WebUI:
             return self._drive_unavailable(ctx, err, back)
         if template is not None and (template.mime_type not in TEMPLATE_MIMES or template.trashed):
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
+        deck_action = None
+        if template is not None and template.mime_type == MIME_SLIDES:
+            record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if record is not None and _DECK_ACTION not in effective_actions(record.agent()):
+                deck_action = TOOLS[_DECK_ACTION]
         await ctx.name_agents()
         return _page(
             "drive_template.html",
@@ -2804,6 +2810,7 @@ class WebUI:
             mime_slides=MIME_SLIDES,
             folders=[item for item in listing.items if _is_destination(item)],
             chosen_template=template,
+            deck_action=deck_action,
             can_use_here=location is not None and _is_destination_folder(location),
             folder=folder,
             location=location,
@@ -2878,8 +2885,17 @@ class WebUI:
                 folder_id=dest_id,
             )
         ]
+        # The only action picking a template can bring with it, and only for a deck.
+        ticked = template.mime_type == MIME_SLIDES and _DECK_ACTION in ctx.getlist("action")
         await ctx.plane.add_drive_grants(
-            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
+            ctx.tenant_id,
+            ctx.user_id,
+            agent_id,
+            version,
+            chosen,
+            _form_request_id(ctx),
+            base,
+            actions=[_DECK_ACTION] if ticked else [],
         )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 

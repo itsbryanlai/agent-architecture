@@ -3909,12 +3909,14 @@ class ControlPlane:
         items: list[DriveItem],
         request_id: str | None = None,
         base_sha256: str | None = None,
+        actions: Sequence[str] = (),
     ) -> AgentVersionRecord:
         """Add the picked folders/files/shared drives/sheets/templates to the draft's Drive
         grants. ``items`` come from a listing of the workspace's account (the picker matches
         them), so only what is shared with the address is granted. A sheet carries the tab its
         picker step chose; a template carries the destination folder its picker step chose;
         their columns / blanks are read at submit. An item already granted is not added twice.
+        ``actions`` are added to those the draft has, in the same change.
 
         The grants are added to the draft as it is now, so two people adding different items
         both succeed. ``base_sha256`` is the hash of the draft when the picking began: if it
@@ -3959,6 +3961,8 @@ class ControlPlane:
                     entry["heading"] = item.heading
                 drive_block.setdefault(keys[item.kind], []).append(entry)
                 existing[item.id] = wanted
+            if actions:
+                definition["actions"] = sorted({*effective_actions(agent), *actions})
             return definition
 
         return await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)

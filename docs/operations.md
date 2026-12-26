@@ -535,9 +535,12 @@ status changes on connect or disconnect.
 
 1. Create a Google Cloud project for the agents (or pick one). Note its
    project ID.
-2. Enable the APIs: **IAM**, **IAM Credentials**, **Drive**, **Sheets** and
-   **Docs** (the last two are for the write tickets; enabling them now costs
-   nothing).
+2. Enable the APIs: **IAM**, **IAM Credentials**, **Drive**, **Sheets**,
+   **Docs**, **Slides** (Google Slides API) and **Forms** (Google Forms API). All of
+   them work with the Drive access the agents already have, so nobody signs in
+   again. While the Slides or the Forms API is off, everything else works, and an
+   agent asked for a deck or a form's answers says that the deployment's Google
+   setup is not working.
 3. Create a **deployment service account** in the project. Grant it, on the
    project: **Service Account Admin** (`roles/iam.serviceAccountAdmin`, to
    create and delete the tenant accounts) and **Service Account Token
@@ -569,7 +572,7 @@ turn the button on for every tenant at once:
 
 Google Cloud setup (once per deployment, in the same project):
 
-1. Enable the **Google Drive API** (and the Sheets and Docs APIs) on the
+1. Enable the **Google Drive API** (and the Sheets, Docs, Slides and Forms APIs) on the
    project, as above.
 2. On the OAuth consent screen choose **Internal** (the hosting company's own
    Google organisation) and add the scopes `openid`, `email` and
@@ -748,7 +751,7 @@ names a shared-drive folder where the new Docs will land. Keep the blanks in
 the Doc's body: the platform reads the exported body text, so blanks written
 only in a header or footer are not read. To grant it, the creator picks the
 template Doc and the destination folder from what the account can see on the
-version page (**Choose a template**) — only Google Docs are offered as
+version page (**Choose a template**) — only Google Docs and Slides files are offered as
 templates and only folders inside a shared drive as destinations (a
 shared drive's top level is not one: open it and pick a folder, or browse into a
 folder and choose **Put new Docs in this folder**); the
@@ -762,8 +765,8 @@ writes into the folder). New Docs can only be created in a shared drive folder
 outside a shared drive refuses the publish with "New Docs can only be created
 in a shared drive folder; pick a folder inside a shared drive." The creator
 names no blanks and no drive: when the version is submitted, the platform
-checks the template is an untrashed Google Doc (anything else refuses with
-"template '<name>' must be a Google Doc"), reads its text once and stores its
+checks the template is an untrashed Google Doc or Slides file (anything else refuses with
+"template '<name>' must be a Google Doc or a Google Slides deck"), reads its text once and stores its
 `{{field name}}` names as the grant's `blanks` (duplicates collapse to one),
 and reads the destination folder's shared drive as the grant's `drive_id`, so
 the admin approves the blanks the agent will fill and the drive they land in,
@@ -887,6 +890,54 @@ the revision the card was drawn from, and the agent's access is checked again ju
 If anything in the Doc changed after the card, nothing is written and the thread says so.
 After a lost response the platform looks for these very edits, pending or already accepted,
 and never suggests them twice.
+
+**Drive writes (create a Slides deck from a template).** A Google Slides file can be a
+template too. It is picked, granted and filled in the same way as a Doc, but it is an
+action of its own, `create_slides_from_template`, with its own tick: an agent that may
+create Docs does not get it. Which of the two a template is for is read from the file when
+the version is submitted, and stored in the grant as `file_type: slides`. A grant without
+it is a Doc. Blanks are read from the slides, their speaker notes, the layouts and the
+masters, and filled in all of them. After a lost response the copy is found and what is
+still blank is filled; the deck counts as created when no blank is left in it. A template
+that no longer has a blank the draft has refuses the create before anything is copied.
+
+**Drive writes (change text on a slide).** An agent whose creator chose "Change text on a
+slide" is offered `replace_slide_text`, and `read_slides` with it, for every deck it can
+read; never a template. The deck has to be shared **as Editor**. The model gives the
+slide's number, the words to change and the new words. The words must be on that slide
+once, inside one text box or table cell and one paragraph; anything else is refused before
+a card, as are characters that Google drops or that do not show. The card links the deck
+and shows the slide's number and the text before and after; Edit offers the new text only.
+The requester always approves. The write is locked to the version of the deck that was read
+just before it, and to that slide. When somebody else edits the deck in between, the text is
+looked up again, a few times. If the text on the slide changed after the card, nothing is
+written and the thread says so. After a lost response the thread says that the change could
+not be confirmed, unless the slide shows it.
+
+**Google Forms.** `read_form_responses` reads the answers of the forms a version was given
+(`grants.forms`, each `{id, name}`). A creator pastes the form's link on the agent's page;
+the form has to be shared with the agents' address as Editor. A form is never reached through
+a Drive folder that holds it.
+
+- **What an admin sees.** The form's title as Google gives it, and "Can read every answer to
+  this form. Answers can hold personal data." It counts as wider access. A version whose form
+  can't be read is not submitted.
+- **What is read.** Answers are read when somebody asks and are never indexed. Nothing is stored,
+  except the answer in the conversation's own history. The newest come first, 50 at most, with how
+  many more there are. Email addresses the form collected are shown. An uploaded file is only
+  named.
+- **More than 5,000 answers.** Google gives them in no order, so the agent stops at 5,000 and says
+  that the list is incomplete. Only the answers from a given date on can then be listed
+  completely.
+- **The nightly check** also reads each form an agent was given. An agent whose form is no longer
+  shared is unavailable until it is shared again or removed.
+- The Drive connector switch stops these reads while it is off.
+
+**Releasing decks and forms.** The release before them can't load a version that has a deck
+template (`file_type`) or a form (`grants.forms`). So give no agent a deck template or a form until
+every process runs the new release. Before going back, publish those agents without them. The two
+new actions and the form read are unknown to the old release as well: take out their ticks too.
+A Doc template's grant is stored as before.
 
 **Drive writes (suggest an edit, D-54).** An agent whose creator chose the action
 "Suggest an edit to a section of a Doc" and that holds a granted section is offered
@@ -1413,7 +1464,7 @@ setup for the organisation, because what was spent is then not known: add the pr
 `builtin-setup`.
 
 `AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Only an admin can try a draft with
-Notion, Google Drive or Google Calendar content that the published version does not have, and for a Notion page or
+Notion, Google Drive, Google Forms or Google Calendar content that the published version does not have, and for a Notion page or
 list it must be that admin's own pick. The flag still decides, on the console, whether a version can
 be submitted, or its test cases run, with Notion pages or lists nobody picked.
 
@@ -2370,7 +2421,7 @@ app role).
 
 Every write asks the requester to approve before it runs, unless an admin turned
 approval off for that low-risk action (D-43). The manifest's `low_risk` flag marks
-which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit`, which always asks);
+which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit` or `replace_slide_text`, which always ask);
 loading refuses the flag on any create, append or replace. The policy is one row per tenant and
 action in `approval_policies` (migration 040): `requester_approval` (the default,
 also for an action with no row) or `none`. An admin changes it in the **Approvals**

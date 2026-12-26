@@ -1212,8 +1212,8 @@ async def test_people_found_in_slack_are_added_together_and_a_refusal_names_who_
 
 
 async def test_activity_names_who_acted_and_one_publish_is_one_line():
-    """Fails if an event is told as done by someone who only asked for it, or publishing
-    reads as several acts."""
+    """Fails if an event is told as done by someone who only asked for it, publishing reads
+    as several acts, or a tool reads as its function's name."""
     h = await named_harness(directory())
     await make_pending(h)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
@@ -1223,11 +1223,15 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     seed_event(h, "approval_closed", tool="declined", approver=OWNER)
     seed_event(h, "approval_closed", tool="expired")
     seed_event(h, "answer")
+    seed_event(h, "tool_call", tool="read_doc")
+    seed_event(h, "tool_call", tool="tool_since_removed")
     c = await h.signed_in(ADMIN2)
     async with using(c):
         page = html.unescape((await c.get(f"{UI}/activity")).text)
     told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
     assert told == [
+        ("IT helper", f"looked something up for {ASKER}: Tool since removed"),
+        ("IT helper", f"looked something up for {ASKER}: Read a Google Doc"),
         (ASKER, "asked IT helper"),
         ("IT helper", f"stopped waiting for {ASKER} to approve a change"),
         ("Olive Owner", "declined a change by IT helper"),

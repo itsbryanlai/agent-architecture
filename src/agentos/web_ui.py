@@ -103,6 +103,7 @@ from agentos.control import (
 )
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
+from agentos.findings import WINDOW, sentence
 from agentos.google_signin import (
     GOOGLE_CALLBACK_PATH,
     NOT_WORKSPACE,
@@ -252,6 +253,11 @@ NOTICES = {
     "channel-saved": "Saved. Agents follow it within seconds.",
     "routing-saved": "Saved. Agents follow it within seconds.",
     "approval-policy-saved": "Saved. It applies from the next request.",
+    "findings-on": "Saved. People get the message about what to fix every week.",
+    "findings-off": "Saved. Nobody gets the weekly message. What to fix is still on each "
+    "agent's Feedback page.",
+    "finding-fixed": "Closed. It is listed again if it keeps going wrong.",
+    "finding-not-a-problem": "Closed. It is listed again if it happens twice as often.",
     "notion-connected": "Notion connected.",
     "notion-disconnected": "Notion disconnected.",
     "drive-connected": "Google Drive connected. Share folders and files with the address on this page.",
@@ -829,6 +835,7 @@ class WebUI:
         self.talk = TalkPages(self)
         self.route("GET", agent, self.agent)
         self.route("GET", agent + "/feedback", self.feedback)
+        self.route("POST", agent + "/findings/close", self.close_finding)
         self.route("POST", agent + "/channels/{channel}/resume", self.resume_channel)
         self.route("POST", agent + "/drafts", self.new_draft)
         self.route("GET", version, self.version)
@@ -878,6 +885,7 @@ class WebUI:
         self.route("POST", base + "/settings/routing", self.set_routing)
         self.route("POST", base + "/settings/channels", self.set_channel)
         self.route("POST", base + "/settings/approvals", self.set_approval_policy)
+        self.route("POST", base + "/settings/findings", self.set_weekly_findings)
         self.route("POST", base + "/settings/notion/start", self.notion_connect_start)
         self.route("POST", base + "/settings/notion/disconnect", self.notion_disconnect)
         self.route("POST", base + "/settings/drive/connect", self.drive_connect)
@@ -1510,9 +1518,30 @@ class WebUI:
             agent_id=agent_id,
             days=days,
             days_choices=FEEDBACK_DAYS,
+            sentence=sentence,
+            fix_weeks=WINDOW.days // 7,
+            notice=self.notice(request),
             base=self.base(ctx),
             agent_url=f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}",
         )
+
+    async def close_finding(self, request: Request, ctx: Ctx, agent_id: str) -> Response:
+        """Take one thing off the feedback page's list, as fixed or as not a problem."""
+        page = f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}/feedback"
+        why = ctx.get("why")
+        try:
+            await ctx.plane.close_finding(
+                ctx.tenant_id,
+                ctx.principal,
+                agent_id,
+                ctx.get("kind"),
+                ctx.get("subject"),
+                why,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, back=page)
+        return _redirect(f"{page}?done=finding-{why.replace('_', '-')}")
 
     async def resume_channel(self, request: Request, ctx: Ctx, agent_id: str, channel: str):
         try:
@@ -3336,6 +3365,19 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.base(ctx) + "/settings?done=approval-policy-saved")
 
+    async def set_weekly_findings(self, request: Request, ctx: Ctx) -> Response:
+        """Whether people get the weekly message about what to fix."""
+        choice = ctx.get("weekly")
+        try:
+            if choice not in ("on", "off"):
+                raise ConfigError("choose on or off")
+            await ctx.plane.set_weekly_findings(
+                ctx.tenant_id, ctx.user_id, choice == "on", request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=self.settings_again(request, ctx))
+        return _redirect(f"{self.base(ctx)}/settings?done=findings-{choice}")
+
     async def notion_connect_start(
         self, request: Request, ctx: Ctx, agent_id: str = "", card: str = ""
     ) -> Response:
@@ -3745,7 +3787,7 @@ def _open_section(request: Request, ctx: Ctx) -> str | None:
     if any(_asked(request, ctx, name) for name in ("channel", "q", "page")):
         return "routing"
     came_from = request.url.path.split("/settings")[-1] + request.query_params.get("done", "")
-    return next((x for x in ("routing", "approval", "webhook") if x in came_from), None)
+    return next((x for x in ("routing", "approval", "webhook", "findings") if x in came_from), None)
 
 
 def _offers_latest(err: Exception) -> bool:

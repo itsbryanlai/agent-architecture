@@ -160,6 +160,18 @@
     </ul>
   </div></details></li>
 
+  <li id="findings"><details class="fold"{% if open_section == "findings" %} open{% endif %}><summary class="line"><b class="grow">Weekly message about what to fix</b><span class="small muted">{{ "On" if view.weekly_findings else "Off" }}</span></summary><div>
+    <p class="small muted">Once a week, the person who made an agent gets one Slack message with what often goes wrong when people use it. It holds counts, never a question or a name. Each agent's Feedback page shows the same, also when the message is off.</p>
+    <form method="post" action="{{ base }}/settings/findings" class="line gap">
+      {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+      <label class="grow" for="weekly">Send the weekly message</label>
+      <span class="end"><select name="weekly" id="weekly">
+        <option value="on"{% if view.weekly_findings %} selected{% endif %}>On</option>
+        <option value="off"{% if not view.weekly_findings %} selected{% endif %}>Off</option>
+      </select><button type="submit" class="btn">Save<span class="sr">: Weekly message about what to fix</span></button></span>
+    </form>
+  </div></details></li>
+
   <li id="where"><details class="fold"{% if open_section == "routing" %} open{% endif %}><summary class="line"><b class="grow">Where agents answer</b><span class="small muted">{% if view.default_agent %}{{ ctx.agent(view.default_agent) }} answers first{% else %}Questions go to the right agent{% endif %}</span></summary><div>
     <form method="post" action="{{ base }}/settings/routing">
       {{ hidden(ctx.csrf, {"request_id": new_token()}) }}

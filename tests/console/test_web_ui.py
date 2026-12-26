@@ -382,8 +382,10 @@ async def test_pages_need_a_session(h):
             assert response.status_code == 303 and response.headers["location"] == "/login", path
         for path in (
             f"{VERSION}/publish",
+            f"{UI}/agents/it-helper/findings/close",
             f"{UI}/settings/routing",
             f"{UI}/settings/approvals",
+            f"{UI}/settings/findings",
         ):
             posted = await post(c, path, "anything")
             assert posted.status_code == 303 and posted.headers["location"] == "/login", path
@@ -1396,6 +1398,7 @@ FORM_ROUTES = [
     ("settings/routing", {"default_agent": "it-helper"}),
     ("settings/channels", {"channel": "C0REQUESTS", "agent_id": "it-helper"}),
     ("settings/approvals", {"action": "add_comment", "policy": "none"}),
+    ("settings/findings", {"weekly": "off"}),
     ("settings/notion/start", {}),
     ("settings/notion/disconnect", {}),
     ("settings/drive/connect", {}),
@@ -1405,6 +1408,7 @@ FORM_ROUTES = [
     ("settings/webhook/clear", {}),
     ("agents/new", {"text": "hello"}),
     ("agents/it-helper/talk", {"text": "hello"}),
+    ("agents/it-helper/findings/close", {"kind": "turn_failed", "why": "fixed"}),
     ("agents/it-helper/talk/try", {"text": "hello"}),
     ("agents/it-helper/talk/resend", {"thread": "talk"}),
     ("agents/it-helper/talk/again", {}),
@@ -1741,6 +1745,61 @@ async def test_the_feedback_page_is_shown_to_the_agents_creator_and_admins(h, us
     assert f'href="{UI}/agents/it-helper"' in page.text
 
 
+CLOSE = f"{UI}/agents/it-helper/findings/close"
+FAILURES = {"kind": "turn_failed", "subject": "failure"}
+
+
+async def test_someone_who_may_not_open_an_agent_cannot_close_what_is_to_fix(h):
+    """Fails if a creator can close a finding of an agent another creator made."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    for _ in range(5):
+        seed_event(h, "notice", tool="failure", at=h.clock())
+    other, owner = await h.signed_in(OTHER), await h.signed_in(OWNER)
+    async with using(other), using(owner):
+        refused = await post(other, CLOSE, await csrf_token(other), **FAILURES, why="fixed")
+        page = html.unescape((await owner.get(FEEDBACK)).text)
+    assert refused.status_code == 404
+    assert "5 questions ended with an error." in page
+
+
+async def test_closing_a_finding_twice_leaves_one_event_and_what_came_back(h):
+    """Fails if a form sent twice closes what came back in between, or closing is not told
+    on the Activity page, or a column's name is kept in the event."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+
+    async def edited_cards(first: int) -> None:
+        for number in range(first, first + 5):
+            for revision, cell in enumerate(("a", "b"), start=1):
+                row = {"sheet_id": "s", "columns": ["Salary"], "row": {"Salary": cell}}
+                await h.content.put_draft(TENANT, f"t{number}", revision, row)
+                h.content.draft_times[TENANT, f"t{number}", revision] = h.clock()
+            seed_event(h, "approval", tool="append_row", at=h.clock())
+            h.audit.events[-1] = replace(h.audit.events[-1], task_id=f"t{number}")
+
+    said = 'People changed "Salary" on 5 of {} new sheet rows before approving.'
+    form = {
+        "kind": "card_edited",
+        "subject": "append_row:Salary",
+        "why": "fixed",
+        "request_id": "a" * 32,
+    }
+    c, admin = await h.signed_in(OWNER), await h.signed_in(ROOT)
+    async with using(c), using(admin):
+        await edited_cards(1)
+        assert said.format(5) in html.unescape((await c.get(FEEDBACK)).text)
+        closed = await post(c, CLOSE, await csrf_token(c), **form)
+        after = html.unescape((await c.get(closed.headers["location"])).text)
+        h.clock.advance(seconds=60)
+        await edited_cards(6)
+        await post(c, CLOSE, await csrf_token(c), **form)
+        back = html.unescape((await c.get(FEEDBACK)).text)
+        activity = (await admin.get(f"{UI}/activity")).text
+    assert "Salary" not in after
+    assert 'changed "Salary" on 5 of' in back
+    assert activity.count("closed something to fix in") == 1
+    assert "Salary" not in activity
+
+
 async def test_the_feedback_page_never_shows_who_asked_or_who_voted(h):
     """Fails if an asker's, voter's or approver's ID, or the agent identity, appears on the page."""
     await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
@@ -1757,11 +1816,14 @@ async def test_the_feedback_page_never_shows_who_asked_or_who_voted(h):
     seed_event(h, "write", tool="add_comment", outcome="error", approver=APPROVER)
     await seed_vote(h, "down", reason="cited the wrong page", voter=VOTER, answer_ts="1.1")
     await seed_vote(h, "up", voter="U_VOTER2", answer_ts="2.2")
+    for n in range(5):
+        await seed_turn(h, f"r{n}", "is Monday off", "answer", output=NO_ANSWER)
     c = await h.signed_in(OWNER)
     async with using(c):
         page = (await c.get(FEEDBACK)).text
     assert "how do I reset my password" in page  # the rows themselves rendered
     assert "cited the wrong page" in page
+    assert "questions found no answer." in page and page.count("is Monday off") > 5
     for person in (ASKER, VOTER, "U_VOTER2", APPROVER, "agent:it-helper"):
         assert person not in page, person
 

@@ -1,7 +1,7 @@
 """Every served tenant's nightly schedules, ensured with no operator step.
 
-The worker ensures each tenant's retention (04:00 UTC), creator-access (05:00 UTC) and
-Slack directory (06:00 UTC) schedules and one index schedule (03:00 UTC) per wanted scope
+The worker ensures each tenant's retention (04:00 UTC), creator-access (05:00 UTC),
+Slack directory (06:00 UTC) and findings (07:00 UTC) schedules and one index schedule (03:00 UTC) per wanted scope
 (``knowledge.wanted``): at start-up for every served tenant, and on the directory cadence for a tenant the sync just
 admitted, a reinstall brought back, or whose wanted scopes changed. The same pass reads
 newly chosen content and deletes what nothing wants any more (``knowledge.reading``). Each apply is create-or-update
@@ -36,6 +36,7 @@ from agentos.retention import apply_schedule as apply_retention_schedule
 from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_directory import apply_schedule as apply_slack_directory_schedule
 from agentos.tenants import TenantRegistry
+from agentos.weekly_findings import apply_schedule as apply_findings_schedule
 
 log = logging.getLogger("agentos.schedules")
 
@@ -57,8 +58,8 @@ async def ensure_tenant_schedules(
     wanted: Wanted,
     directory: SlackDirectoryStore | None = None,
 ) -> None:
-    """Apply one tenant's nightly schedules: retention, creator-access, index per scope, and
-    the Slack directory's, which also starts a run now for a tenant with no names stored.
+    """Apply one tenant's nightly schedules: retention, creator-access, findings, index per
+    scope, and the Slack directory's, which also starts a run now for a tenant with no names stored.
 
     Every apply is idempotent (create-or-update, stale index schedules deleted), so this
     converges to the wanted scopes however often it runs. Stored pages are not purged
@@ -66,6 +67,7 @@ async def ensure_tenant_schedules(
     """
     await apply_retention_schedule(client, agents.tenant_id)
     await apply_creator_access_schedule(client, agents.tenant_id)
+    await apply_findings_schedule(client, agents.tenant_id)
     await apply_index_schedules(client, agents, wanted=wanted)
     await apply_drive_schedules(client, agents, wanted)
     # Last, so a failure above that is retried on every pass does not start a run each time.

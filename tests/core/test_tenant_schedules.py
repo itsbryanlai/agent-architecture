@@ -107,6 +107,7 @@ async def test_a_newly_admitted_tenant_gets_every_schedule_kind_once(monkeypatch
         [
             ("create", ids.retention_schedule_id(GLOBEX)),
             ("create", ids.creator_access_schedule_id(GLOBEX)),
+            ("create", ids.findings_schedule_id(GLOBEX)),
             ("create", ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B))),
         ]
     )
@@ -166,6 +167,7 @@ async def test_one_tenants_failure_stops_neither_the_other_nor_the_next_pass(mon
         [
             ids.retention_schedule_id(GLOBEX),
             ids.creator_access_schedule_id(GLOBEX),
+            ids.findings_schedule_id(GLOBEX),
             ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B)),
         ]
     )
@@ -177,6 +179,7 @@ async def test_one_tenants_failure_stops_neither_the_other_nor_the_next_pass(mon
         [
             ids.retention_schedule_id(TENANT),
             ids.creator_access_schedule_id(TENANT),
+            ids.findings_schedule_id(TENANT),
             ids.index_schedule_id(TENANT, ids.knowledge_scope(ROOT_A)),
             ids.index_schedule_id(TENANT, ids.knowledge_scope(ROOT_B)),
         ]
@@ -196,10 +199,12 @@ async def test_start_up_ensures_every_served_tenants_schedules(monkeypatch):
         [
             ids.retention_schedule_id(TENANT),
             ids.creator_access_schedule_id(TENANT),
+            ids.findings_schedule_id(TENANT),
             ids.index_schedule_id(TENANT, ids.knowledge_scope(ROOT_A)),
             ids.index_schedule_id(TENANT, ids.knowledge_scope(ROOT_B)),
             ids.retention_schedule_id(GLOBEX),
             ids.creator_access_schedule_id(GLOBEX),
+            ids.findings_schedule_id(GLOBEX),
             ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B)),
         ]
     )
@@ -232,6 +237,7 @@ async def test_a_reinstalled_tenant_is_re_ensured(monkeypatch):
         [
             ("update", ids.retention_schedule_id(GLOBEX)),
             ("update", ids.creator_access_schedule_id(GLOBEX)),
+            ("update", ids.findings_schedule_id(GLOBEX)),
             ("update", ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B))),
         ]
     )

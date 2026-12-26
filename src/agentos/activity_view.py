@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
+from agentos.findings import FIXED
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
 from agentos.tool_names import action_words
@@ -232,6 +233,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return "stopped serving this workspace", ""
         case "tenant_settings" if tool == "enable":
             return "started serving this workspace again", ""
+        case "tenant_settings" if tool == "weekly_findings":
+            return f"turned {target} the weekly message about what to fix", ""
         case "tenant_settings" if routed := _routed(event):
             channel, chosen = names.channel(routed[0]), routed[1]
             if chosen == "-":
@@ -244,6 +247,9 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"changed approval of: {_tool(event)}", check
         case "feedback":
             return f"rated an answer from {agent}", "Helpful" if target == "up" else "Not helpful"
+        case "finding_close":
+            closed = "Fixed" if tool == FIXED else "Not a problem"
+            return f"closed something to fix in {agent}", closed
         case "test_case":
             return f"{_TEST_CASE.get(tool, 'changed the test questions of')} {agent}", ""
     return event.kind.replace("_", " "), ""

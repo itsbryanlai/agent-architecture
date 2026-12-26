@@ -22,7 +22,8 @@ Employees never open a console. They send the app a direct message, or @mention 
 | Ask a question | The agent answers in the thread from the sources it was given, and lists them as numbered links. |
 | Honest "I don't know" | When its sources don't have the answer, it says so. If it searched but used nothing, it shows what it searched. If a source couldn't be checked, it says that too. |
 | Progress | While it works, the message says what it is doing, such as reading Notion. |
-| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can approve. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both). |
+| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can approve it. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both). |
+| Second approval | When an admin named somebody else who must approve, that person gets a card after the requester submits, with **Approve** and **Decline**. Nothing is changed until both have approved. A decline comes with a reason, shown to the requester. |
 | Follow-up | After filing a Notion request, the agent watches it and posts in the same thread when it is done. It watches for 30 days by default. |
 | Nudge | If a request hasn't moved for 3 days, the agent offers to nudge the assignee: a comment on the item and a direct message, both shown for approval first. Two nudges per request by default. |
 | "Where is my request?" | Lists the asker's own requests, open ones first, with their status and links. |
@@ -97,6 +98,7 @@ Creators see only their own agents.
 | Approve and publish | See the agent's full instructions with what was added and removed, exactly what a new version changes, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
 | Routing | Questions are passed to the right agent automatically. Optionally choose a default agent instead, or send a channel to a particular agent. |
 | Approval policy | Turn approval off for the two low-risk actions above. |
+| Who else must approve | For each agent, name a person or a Slack group who must approve every change, or one kind of change, after the requester. Turning approval off doesn't skip them. |
 | Usage and cost | Tokens and dollars per month by agent, team and model, with a CSV download. Never by person. |
 | Budgets | Monthly limits for the organisation and each agent: a warning from 80%, and the agent stops at 100%. |
 | Switches | Turn off one agent, all agents, a connector or all writes. It applies from the next step, and covers changes that were approved but haven't run. |
@@ -120,7 +122,7 @@ Creators see only their own agents.
 - Microsoft Teams, Telegram, email or web chat
 - Jira, Confluence, ServiceNow, Google Calendar or custom connectors
 - PDFs and Office files as sources
-- Approval by someone other than the requester, such as a manager
+- Approval in more than two steps, or by the requester's own manager, looked up automatically
 - Agents that run on a schedule or start by themselves
 - Agents built by every employee
 - Exporting the audit log, or changing how long data is kept, from the console

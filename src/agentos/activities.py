@@ -1101,7 +1101,8 @@ class AgentActivities:
         one way. When they disagree the write is refused before anything is sent, audited like
         any other refused write, and not retried.
         """
-        agent = await self._agent(spec.ctx.tenant_id, spec.ctx.agent_id)
+        async with self._unless_sent(spec.ctx.tenant_id, idem_key):
+            agent = await self._agent(spec.ctx.tenant_id, spec.ctx.agent_id)
         try:
             require_idempotency(await self.catalog.tools(spec.ctx.tenant_id, agent), method)
         except ValueError as err:

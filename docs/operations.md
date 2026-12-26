@@ -1276,7 +1276,7 @@ event, `switch_off` or `switch_on`.
 | `GET /tenants/{t}/switches` | every switch and its state (a creator sees their own agents) |
 | `PUT`, `DELETE /tenants/{t}/switches/agents/{a}` | turn an agent off, on |
 | `PUT`, `DELETE /tenants/{t}/switches/all-agents` | turn every agent off, on |
-| `PUT`, `DELETE /tenants/{t}/switches/connectors/notion` | turn a connector off, on (`notion`, `drive`, `calendar`, `custom:<id>`, or `custom:*` for every system the tenant connected itself) |
+| `PUT`, `DELETE /tenants/{t}/switches/connectors/{c}` | turn a connector off, on (`{c}` is `notion`, `drive`, `calendar`, `custom:<id>`, or `custom:*` for every system the tenant connected itself) |
 | `PUT`, `DELETE /tenants/{t}/switches/writes` | turn all writes off, on |
 
 The same switches work with the console down:
@@ -1289,10 +1289,11 @@ uv run python -m agentos.switches --tenant acme off --connector custom:ab12cd34e
 uv run python -m agentos.switches --tenant acme on --writes
 ```
 
-A system a tenant connected itself is named `custom:<id>`, ten lowercase letters and digits.
-The command checks only that shape, so it works when nothing can be read about the system.
-`custom:*` is one switch for all of them, also those connected later; `--everything` turns it
-off, and `on --everything` also lifts a switch on a single one.
+`--connector` takes `notion`, `drive`, `calendar`, or a system the tenant connected itself:
+`custom:<id>` for one, where the ID is ten lowercase letters and digits, or `custom:*` for all
+of them, also those connected later. The command checks only that shape, so it works when
+nothing can be read about the system. `off --everything` turns `custom:*` off, and
+`on --everything` also lifts a switch on a single one.
 
 The command reads no Slack identity. It is audited as `operator:<login of the OS account
 running it>`, which the runtime reads, so it cannot be typed or chosen by the model.
@@ -1638,15 +1639,15 @@ is separate: it is checked first, and turning an agent off is not a health
 transition.
 
 A broken **connection** is tracked separately from a broken grant (D-55): the
-tenant's own Notion token or Drive account, not one agent's access. One
+tenant's own Notion token or Drive or Calendar account, not one agent's access. One
 `connector_health` row per tenant and connector (`notion`, `drive`, `calendar`;
 migration `057` also lets in `custom:<id>`) is `healthy`
 or `broken` with a cause; no row means healthy. A real call that fails with a
 lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a deleted
 Drive service account) marks the connector broken; the worker also re-checks
 **broken** connectors only, at most once every five minutes, with one cheap
-authenticated read (Notion's bot user, Drive's first shared-items page), and a
-pass marks it healthy. A healthy connector is never polled. While broken, the
+authenticated read (Notion's bot user, Drive's first shared-items page, one
+free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` has no such check yet. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that
@@ -1657,7 +1658,7 @@ tenant's admins get one Slack DM per transition (to
 broken: the cause and the fix; recovered: one line), and each transition is
 audited as `connector_health`. The settings page's **Connections** section shows
 each connector healthy, or broken with the cause text, the fix and since when.
-An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
+An admin reconnects Notion, Drive or Calendar on Settings to fix a lost sign-in; the
 reconnect marks the connector healthy at once. An approved write stopped
 by the broken connection is offered again: its card says so, the request waits
 (listed as awaiting approval), and once the connector is healthy a new card is
@@ -2290,7 +2291,7 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
 | `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own); `platform` (admins) only when the workspace has a platform limit |
-| `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/notion, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
+| `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/{c}, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
 | `PUT`, `DELETE /tenants/{t}/budget`; `PUT`, `DELETE /tenants/{t}/agents/{a}/budget` | set or raise (`{amount}` in dollars, at most two decimals) or remove the organisation or an agent budget; admins only |
 | `GET /tenants/{t}/usage?month=YYYY-MM` | usage and cost by agent, team and model for a UTC month (default the current one); a creator sees only their agents |
 | `GET /tenants/{t}/audit?limit=&before=` | audit log, newest first |

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# One line per check of the hosted stack on Railway: each of the six services'
+# One line per check of the hosted stack on Railway: each of the seven services'
 # latest deployment, the gateway's and console's /healthz, the schema version
 # inside the worker, then the Slack app settings to compare. It reads no secret
 # and starts and changes nothing.
@@ -62,7 +62,7 @@ if ! railway status >/dev/null 2>&1 </dev/null; then
 fi
 
 # Each service's latest deployment.
-for s in postgres temporal ollama worker gateway console; do
+for s in postgres temporal temporal-server ollama worker gateway console; do
   if out="$(railway deployment list --service "$s" --limit 1 2>&1 </dev/null)"; then
     state="$(printf '%s\n' "$out" | grep ' | ' | head -n 1 | awk -F'|' '{gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2}')"
     if [[ "$state" == SUCCESS ]]; then

@@ -1,5 +1,5 @@
 // The whole hosted project as code: three app processes from the root
-// Dockerfile, three infrastructure images from deploy/. Apply with the Railway
+// Dockerfile, four infrastructure images from deploy/. Apply with the Railway
 // CLI (railway config plan, then railway config apply); deploys do not read
 // this file. Secrets are never written here: each is a project shared
 // variable, set once in the dashboard, and a service gets only the ones it
@@ -9,9 +9,9 @@
 // resolved from the same service's variables at run time.
 //
 // Public domains for gateway and console are generated in the dashboard (a
-// generated domain is not part of this file). postgres, temporal, ollama and
-// worker have no public domain: they are reachable only over the private
-// network at <service>.railway.internal.
+// generated domain is not part of this file). postgres, temporal,
+// temporal-server, ollama and worker have no public domain: they are reachable
+// only over the private network at <service>.railway.internal.
 import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
 const REPO = "itsbryanlai/agent-architecture";
@@ -66,6 +66,45 @@ export default defineRailway(() => {
       RAILWAY_RUN_UID: "0",
     },
     volumeMounts: { "/data": temporalData },
+  });
+
+  // Our own Temporal server, with Postgres as its store. It runs beside
+  // "temporal", which the app services still use. No volume.
+  const temporalServer = service("temporal-server", {
+    source: github(REPO, { branch: DEPLOY_BRANCH, rootDirectory: "deploy/temporal-server" }),
+    start: "/bin/sh /etc/temporal/start.sh",
+    // Makes the database role, both databases and their schemas; safe to repeat.
+    preDeploy: ["/bin/sh /etc/temporal/prepare.sh"],
+    deploy: {
+      preDeployTimeoutSeconds: 300,
+      healthcheckPath: "/api/v1/system-info",
+      healthcheckTimeout: 300,
+      restartPolicyType: "ON_FAILURE",
+      restartPolicyMaxRetries: 10,
+    },
+    env: {
+      DB: "postgres12_pgx",
+      POSTGRES_SEEDS: "postgres.railway.internal",
+      DB_PORT: "5432",
+      // The server's own database role; the pre-deploy command makes it.
+      POSTGRES_USER: "temporal",
+      POSTGRES_PWD: "${{shared.AGENTOS_TEMPORAL_DB_PASSWORD}}",
+      // Read only by the pre-deploy command, never by the server process.
+      OWNER_USER: "agentos",
+      OWNER_PWD: "${{shared.AGENTOS_OWNER_DB_PASSWORD}}",
+      // Fixed for the life of the database: it can't be changed after the first start.
+      NUM_HISTORY_SHARDS: "512",
+      BIND_ON_IP: "0.0.0.0",
+      // Smaller connection pools than the image's defaults (20 and 10).
+      SQL_MAX_CONNS: "10",
+      SQL_MAX_IDLE_CONNS: "5",
+      SQL_VIS_MAX_CONNS: "5",
+      SQL_VIS_MAX_IDLE_CONNS: "2",
+      // The HTTP port, which the health check uses; clients connect to 7233.
+      PORT: "7243",
+      // Old and new run together for a moment on a deploy: time for the old one to hand over.
+      RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
+    },
   });
 
   const ollama = service("ollama", {
@@ -240,6 +279,6 @@ export default defineRailway(() => {
   });
 
   return project("agent-architecture", {
-    resources: [postgres, temporal, ollama, worker, gateway, console],
+    resources: [postgres, temporal, temporalServer, ollama, worker, gateway, console],
   });
 });

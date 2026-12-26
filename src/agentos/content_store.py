@@ -60,6 +60,10 @@ class ContentStore(Protocol):
         """The events not yet delivered to their workflow, oldest first."""
         ...
 
+    async def waiting(self, tenant_id: str, since: datetime) -> int:
+        """How many events stored at or before ``since`` are not yet delivered."""
+        ...
+
     async def consume_inbound(
         self, tenant_id: str, event_id: str, stub: dict, now: datetime
     ) -> None:
@@ -141,6 +145,17 @@ class PostgresContentStore:
                 (tenant_id, limit),
             )
             return [InboundRow(*row) for row in await cur.fetchall()]
+
+    async def waiting(self, tenant_id: str, since: datetime) -> int:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT count(*) FROM inbound_events
+                WHERE tenant_id = %s AND delivered_at IS NULL AND received_at <= %s
+                """,
+                (tenant_id, since),
+            )
+            return (await cur.fetchone())[0]
 
     async def consume_inbound(
         self, tenant_id: str, event_id: str, stub: dict, now: datetime
@@ -274,6 +289,7 @@ class InMemoryContentStore:
 
     def __init__(self) -> None:
         self.inbound: dict[tuple[str, str], dict] = {}
+        self.received: dict[tuple[str, str], datetime] = {}
         self.delivered: dict[tuple[str, str], datetime] = {}
         self.attempts: dict[tuple[str, str], tuple[int, datetime]] = {}
         self.order: list[tuple[str, str]] = []
@@ -289,6 +305,7 @@ class InMemoryContentStore:
             return False
         self.inbound[key] = copy.deepcopy(payload)
         self.order.append(key)
+        self.received[key] = datetime.now(UTC)
         if delivered:
             self.delivered[key] = datetime.now(UTC)
         return True
@@ -306,6 +323,13 @@ class InMemoryContentStore:
             attempts, retry_at = self.attempts.get(key, (0, epoch))
             rows.append(InboundRow(key[1], copy.deepcopy(self.inbound[key]), attempts, retry_at))
         return rows[:limit]
+
+    async def waiting(self, tenant_id: str, since: datetime) -> int:
+        return sum(
+            at <= since
+            for key, at in self.received.items()
+            if key[0] == tenant_id and key not in self.delivered
+        )
 
     async def consume_inbound(
         self, tenant_id: str, event_id: str, stub: dict, now: datetime

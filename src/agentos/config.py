@@ -109,6 +109,9 @@ DEFAULT_MODELS = {PROVIDER_ANTHROPIC: DEFAULT_MODEL, PROVIDER_QWEN: DEFAULT_QWEN
 # a file name, so it may hold only lowercase letters, digits and hyphens.
 TENANT_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
+# A Slack channel, public (C) or private (G): its ID, never its name.
+_CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,}")
+
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
@@ -118,6 +121,14 @@ class ConfigError(ValueError):
 
 # Settings whose variable is not the upper-cased field name.
 _ENV_NAMES = {"database_url": "AGENTOS_DATABASE_URL"}
+
+
+@dataclass(frozen=True)
+class AlertChannel:
+    """The Slack channel that is told about faults, and the tenant whose app posts there."""
+
+    tenant_id: str
+    channel: str
 
 
 @dataclass(frozen=True)
@@ -164,6 +175,8 @@ class Settings:
     temporal_namespace: str = DEFAULT_TEMPORAL_NAMESPACE
     # The gateway keeps storing Slack messages but hands none to Temporal (``gateway.relay``).
     pause_delivery: bool = False
+    # Where faults of this deployment are posted (``alerts``). None: they are only logged.
+    alert_channel: AlertChannel | None = None
     # The app connects as agentos_app, which cannot bypass row-level security. There is no
     # default: the URL holds the role's password, which the operator exports and no file
     # in the repository carries.
@@ -260,6 +273,18 @@ def _parse_flag(raw: str | None) -> bool:
     return (raw or "").strip().lower() in _TRUE_VALUES
 
 
+def _parse_alert_channel(raw: str | None) -> AlertChannel | None:
+    if not raw or not raw.strip():
+        return None
+    tenant_id, _, channel = raw.strip().partition(":")
+    if not TENANT_ID_PATTERN.fullmatch(tenant_id) or not _CHANNEL_ID.fullmatch(channel):
+        raise ConfigError(
+            "AGENTOS_ALERT_CHANNEL must be <tenant ID>:<channel ID>, for example "
+            f"t-t0123abcdef:C0123ABCDEF; got {raw!r}"
+        )
+    return AlertChannel(tenant_id, channel)
+
+
 def _parse_install_teams(raw: str | None) -> tuple[str, ...]:
     """Comma-separated Slack team IDs; unset or empty names no team."""
     return tuple(part.strip() for part in (raw or "").split(",") if part.strip())
@@ -342,6 +367,7 @@ def load_settings() -> Settings:
         temporal_address=env.get("AGENTOS_TEMPORAL_ADDRESS") or DEFAULT_TEMPORAL_ADDRESS,
         temporal_namespace=env.get("AGENTOS_TEMPORAL_NAMESPACE") or DEFAULT_TEMPORAL_NAMESPACE,
         pause_delivery=_parse_flag(env.get("AGENTOS_PAUSE_DELIVERY")),
+        alert_channel=_parse_alert_channel(env.get("AGENTOS_ALERT_CHANNEL")),
         database_url=env.get("AGENTOS_DATABASE_URL") or None,
         config_path=env.get("AGENTOS_CONFIG") or DEFAULT_CONFIG_PATH,
         prices_path=env.get("AGENTOS_PRICES") or DEFAULT_PRICES_PATH,

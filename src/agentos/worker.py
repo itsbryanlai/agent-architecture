@@ -31,6 +31,15 @@ from agentos.agent_store import (
     published_tenants,
     startup_agent_failure,
 )
+from agentos.alert_checks import (
+    CONNECTOR_LOOK_SECONDS,
+    HOURLY_LOOK_SECONDS,
+    keep_looking,
+    look_at_connectors,
+    look_at_nightly_runs,
+    look_at_spend,
+)
+from agentos.alerts import Alerts, PostgresAlertStore
 from agentos.approval_policy import PostgresApprovalPolicyStore
 from agentos.audience_pauses import PostgresPauseStore
 from agentos.audience_watch import AudienceWatchActivities
@@ -615,6 +624,24 @@ async def main() -> None:
                 slack_directory,
             )
         )
+        # What only the worker can see is looked at here; the gateway posts it (``alerts``).
+        alerts = Alerts(PostgresAlertStore(pool), settings.alert_channel)
+        alert_checks = [
+            asyncio.create_task(keep_looking(look, seconds))
+            for look, seconds in (
+                (
+                    lambda: look_at_connectors(alerts, registry, connector_health),
+                    CONNECTOR_LOOK_SECONDS,
+                ),
+                (lambda: look_at_nightly_runs(alerts, client, utcnow()), HOURLY_LOOK_SECONDS),
+                (
+                    lambda: look_at_spend(
+                        alerts, registry, budget_guard.budgets, budget_guard.usage, utcnow()
+                    ),
+                    HOURLY_LOOK_SECONDS,
+                ),
+            )
+        ]
         try:
             await asyncio.gather(
                 worker.run(), test_worker.run(), setup_worker.run(), directory_worker.run()
@@ -625,6 +652,9 @@ async def main() -> None:
             connector_health_refresher.cancel()
             schedule_refresher.cancel()
             stopped = [health_refresher, connector_health_refresher, schedule_refresher]
+            for check in alert_checks:
+                check.cancel()
+            stopped.extend(alert_checks)
             if key_refresh is not None:
                 key_refresh.cancel()
                 stopped.append(key_refresh)

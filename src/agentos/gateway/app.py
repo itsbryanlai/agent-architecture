@@ -16,6 +16,9 @@ people wrote into Temporal history:
   An uninstall (``app_uninstalled``, or ``tokens_revoked`` naming bot tokens) disables
   the workspace's tenant and deletes its Slack credential in one unit of work, audited
   ``uninstall``; the Notion credential is kept, and a repeat event changes nothing more.
+  The gateway starts without Temporal and connects at the first call that needs it.
+* ``GET /healthz`` says that the process runs; ``GET /readyz`` asks Postgres too, and answers
+  503 when it does not answer.
 * ``POST /slack/interactivity``: Submit / Cancel clicks become a ``decision``
   signal to the task named on the card. The gateway passes on who clicked; the
   task workflow decides whether that person may approve. An Edit click opens a
@@ -149,6 +152,7 @@ MULTILINE_FIELDS = {"details", "comment", "text"}
 # gets this long, and the "try again" notice a little less than what is left.
 CLICK_TIMEOUT_SECONDS = 2.0
 NOTICE_TIMEOUT_SECONDS = 0.7
+READY_TIMEOUT_SECONDS = 2.0
 TRY_AGAIN = "That didn't go through. Please try again in a moment."
 
 
@@ -206,6 +210,38 @@ class GatewayDeps:
     setup: SetupStore | None = None
     # People's own AI assistants, disconnected with the disable.
     assistants: AssistantStore | None = None
+    # Whether the database answers, for ``/readyz``. None: there is no database to ask.
+    database_answers: Callable[[], Awaitable[bool]] | None = None
+
+
+class DatabaseProbe:
+    """Asks Postgres one question for ``/readyz``, and waits ``seconds`` for it at most.
+
+    Requests that come while a question is out wait for that one, so however often the public
+    route is called it holds one connection. Giving up on a silent server can itself take
+    seconds, which is why the caller never waits for the question to be withdrawn.
+    """
+
+    def __init__(self, pool: Any, seconds: float = READY_TIMEOUT_SECONDS):
+        self._pool = pool
+        self._seconds = seconds
+        self._asked: asyncio.Task[bool] | None = None
+
+    async def answers(self) -> bool:
+        if self._asked is None or self._asked.done():
+            self._asked = asyncio.create_task(self._ask())
+        asked = self._asked
+        done, _ = await asyncio.wait({asked}, timeout=self._seconds)
+        return asked in done and asked.result()
+
+    async def _ask(self) -> bool:
+        try:
+            async with asyncio.timeout(self._seconds), self._pool.connection() as conn:
+                await conn.execute("SELECT 1")
+        except Exception as err:  # noqa: BLE001 - whatever failed, the database gave no answer
+            log.warning("the database does not answer error_type=%s", type(err).__name__)
+            return False
+        return True
 
 
 def create_app(
@@ -232,6 +268,7 @@ def create_app(
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
     assistants: AssistantStore | None = None,
+    database_answers: Callable[[], Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
     hide_query_strings()
@@ -264,6 +301,7 @@ def create_app(
             slack_directory=slack_directory,
             setup=setup,
             assistants=assistants,
+            database_answers=database_answers,
         )
 
     def deps(request: Request) -> GatewayDeps:
@@ -284,6 +322,12 @@ def create_app(
     @app.get("/healthz")
     async def healthz() -> dict:
         return {"ok": True}
+
+    @app.get("/readyz")
+    async def readyz(request: Request) -> Response:
+        ask = deps(request).database_answers
+        ready = ask is not None and await ask()
+        return Response(status_code=200 if ready else 503)
 
     @app.post("/slack/events")
     async def slack_events(request: Request) -> Response:
@@ -1364,6 +1408,8 @@ async def _real_lifespan(app: FastAPI):
     from slack_sdk.signature import SignatureVerifier
 
     from agentos.agent_store import PostgresAgentStore
+    from agentos.alert_checks import GATEWAY_LOOK_SECONDS, GatewayChecks, keep_looking
+    from agentos.alerts import AlertPoster, Alerts, PostgresAlertStore
     from agentos.audit import PostgresAuditStore
     from agentos.config import load_settings
     from agentos.connectors.google_iam import GoogleError, accounts_from_settings
@@ -1400,6 +1446,7 @@ async def _real_lifespan(app: FastAPI):
     agent_store = PostgresAgentStore(pool)
     relay_task: asyncio.Task | None = None
     key_refresh: asyncio.Task | None = None
+    alert_tasks: list[asyncio.Task] = []
     try:
         tenant_store = PostgresTenantStore(pool)
         directory = TenantDirectory(tenant_store)
@@ -1414,7 +1461,8 @@ async def _real_lifespan(app: FastAPI):
         agent_failure = await startup_agent_failure(agent_store, tenants)
         if agent_failure:
             raise SystemExit(agent_failure)
-        client = await build_temporal_client(settings, keys)
+        # Not connected yet: with Temporal down the gateway still stores messages and says so.
+        client = await build_temporal_client(settings, keys, lazy=True)
         credentials = TenantCredentials(PostgresCredentialStore(pool), keys)
         slack_clients: dict[str, tuple[str, RealSlackPoster]] = {}
 
@@ -1470,12 +1518,28 @@ async def _real_lifespan(app: FastAPI):
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),
+            database_answers=DatabaseProbe(pool).answers,
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.
         relay_task = asyncio.create_task(relay.run(), name="inbound-relay")
         key_refresh = start_key_refresh(keys)
+        alert_store = PostgresAlertStore(pool)
+        checks = GatewayChecks(
+            Alerts(alert_store, settings.alert_channel),
+            client,
+            directory,
+            content,
+            paused=settings.pause_delivery,
+        )
+        alert_tasks.append(asyncio.create_task(keep_looking(checks.look, GATEWAY_LOOK_SECONDS)))
+        if settings.alert_channel is not None:
+            poster = AlertPoster(alert_store, settings.alert_channel, slack_for)
+            alert_tasks.append(asyncio.create_task(poster.run()))
         yield
     finally:
+        for task in alert_tasks:
+            task.cancel()
+        await asyncio.gather(*alert_tasks, return_exceptions=True)
         if relay_task is not None:
             relay_task.cancel()
             await asyncio.gather(relay_task, return_exceptions=True)

@@ -5,22 +5,27 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import json
 import os
 import secrets
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from temporalio.api.common.v1 import Payload
 from temporalio.converter import WorkflowSerializationContext
 
 import agentos.gateway.app as gateway_app
 from agentos import ids, temporal_client, worker
-from agentos.config import Settings, load_settings
+from agentos.config import Settings, TenantsConfig, load_settings
 from agentos.content_store import InMemoryContentStore
 from agentos.crypto_keys import key_var_name
 from agentos.gateway.app import _real_lifespan, create_app
 from agentos.gateway.relay import InboundRelay
 from agentos.temporal_client import build_temporal_client
+from agentos.tenant_store import as_source
+from tests.conftest import TENANT
+from tests.helpers.gateway import im_event, signed_headers
 
 
 class FakePool:
@@ -70,7 +75,7 @@ async def acme_tenant(*args, **kwargs):
     return SimpleNamespace(tenants={"acme": None})
 
 
-async def fake_client(settings, keys=None, pool=None):
+async def fake_client(settings, keys=None, pool=None, lazy=False):
     return object()
 
 
@@ -127,7 +132,7 @@ async def start_gateway(
     monkeypatch.setattr(temporal_client, "build_temporal_client", connect)
     app = create_app(None, None, None, None, None, lifespan=_real_lifespan)
     async with _real_lifespan(app):
-        await running()
+        await running(app)
 
 
 @pytest.mark.parametrize(
@@ -163,7 +168,7 @@ async def test_the_running_gateway_hands_stored_messages_to_temporal_unless_deli
         # No tenant has a key or a Slack token to check; the relay reads the directory.
         return SimpleNamespace(tenants={})
 
-    async def until_the_relay_has_acted():
+    async def until_the_relay_has_acted(app):
         async with asyncio.timeout(5):
             while not delivered and "delivery is paused" not in caplog.text:
                 await asyncio.sleep(0)
@@ -177,6 +182,35 @@ async def test_the_running_gateway_hands_stored_messages_to_temporal_unless_deli
         running=until_the_relay_has_acted,
     )
     assert delivered == handed_over
+
+
+async def test_the_gateway_stores_a_message_while_temporal_is_unreachable(monkeypatch, agents):
+    """Fails if the gateway does not start, or loses a Slack message, while nothing answers at Temporal's address."""
+    content = InMemoryContentStore()
+    tenants = as_source(TenantsConfig.of(agents))
+    monkeypatch.setattr("agentos.content_store.PostgresContentStore", lambda pool: content)
+    monkeypatch.setattr("agentos.tenant_store.TenantDirectory", lambda store: tenants)
+    settings = dataclasses.replace(ENV_SETTINGS, temporal_address="127.0.0.1:1")
+
+    async def no_tenants(*args, **kwargs):
+        return SimpleNamespace(tenants={})  # none has a key or a Slack token to check
+
+    async def say(app):
+        body = json.dumps(im_event()).encode()
+        headers = signed_headers(settings.slack_signing_secret, body, "application/json")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as http:
+            answer = await http.post("/slack/events", content=body, headers=headers)
+        assert answer.status_code == 200
+
+    await start_gateway(
+        monkeypatch,
+        settings,
+        tenants=no_tenants,
+        connect=build_temporal_client,
+        running=say,
+    )
+    assert [row.event_id for row in await content.undelivered(TENANT, 10)] == ["Ev42"]
 
 
 async def start_worker(monkeypatch, settings):

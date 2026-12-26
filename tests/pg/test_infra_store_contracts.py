@@ -132,6 +132,18 @@ async def test_content_store_keeps_the_first_inbound_event_it_is_given_twice(con
     assert await content.get_inbound(tenant, "Ev2") is None
 
 
+async def test_content_store_counts_the_events_that_wait_since(
+    content, tenant: str, other_tenant: str
+):
+    """Fails if a delivered, a just stored or another tenant's event counts as waiting, or an old one does not."""
+    await content.put_inbound(tenant, "Ev1", {})
+    await content.put_inbound(tenant, "Ev2", {}, delivered=True)
+    await content.put_inbound(other_tenant, "Ev3", {})
+    now = datetime.now(UTC)
+    assert await content.waiting(tenant, now + timedelta(minutes=1)) == 1
+    assert await content.waiting(tenant, now - timedelta(minutes=1)) == 0
+
+
 async def test_content_store_keeps_the_first_model_step_it_is_given_twice(content, tenant: str):
     """Fails if a retried model step replaces the stored one."""
     one = StoredStep("end_turn", [{"type": "text", "text": "a"}], "a")

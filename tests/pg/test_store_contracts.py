@@ -37,6 +37,7 @@ from agentos.budgets import BudgetNotFound, InMemoryBudgetStore, PostgresBudgetS
 from agentos.config import Settings, TenantsConfig, parse_agents_config
 from agentos.connector_health import (
     BROKEN,
+    DEPLOYMENT_SETUP,
     HEALTHY,
     SIGN_IN_LOST,
     ConnectorHealth,
@@ -588,6 +589,24 @@ async def test_connector_health_reports_a_transition_once_and_reads_the_last_che
     assert (await connector_health.get(tenant, "drive")).status == HEALTHY
     assert await connector_health.get(other_tenant, "notion") is None
     assert await connector_health.list(other_tenant) == []
+
+
+async def test_a_recheck_writes_the_changed_cause_of_a_broken_connector_only(
+    connector_health, tenant: str
+):
+    """Fails if a re-check loses the cause it found, or marks a reconnected connector broken again."""
+    broken = ConnectorHealth(tenant, "drive", BROKEN, SIGN_IN_LOST, NOW, NOW)
+    later = NOW + timedelta(minutes=5)
+    await connector_health.record(broken)
+    assert await connector_health.touch_broken(tenant, "drive", later, DEPLOYMENT_SETUP) is True
+    assert await connector_health.touch_broken(tenant, "drive", later) is True
+    changed = dataclasses.replace(broken, cause=DEPLOYMENT_SETUP, checked_at=later)
+    assert await connector_health.get(tenant, "drive") == changed
+
+    healthy = ConnectorHealth(tenant, "drive", HEALTHY, None, None, later)
+    await connector_health.record(healthy)
+    assert await connector_health.touch_broken(tenant, "drive", later, SIGN_IN_LOST) is False
+    assert await connector_health.get(tenant, "drive") == healthy
 
 
 # --- tasks ---------------------------------------------------------------------------

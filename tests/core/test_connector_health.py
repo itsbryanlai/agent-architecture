@@ -7,6 +7,7 @@ time-skipping test server for the Submit path.
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -347,6 +348,39 @@ async def test_a_failed_recheck_does_not_undo_a_reconnect_that_landed_during_it(
     dms = w.dms()
     assert sum("no longer accepts" in text for text in dms) == 1
     assert sum("connected again" in text for text in dms) == 1
+
+
+@pytest.mark.parametrize("found_by", ["real_call", "recheck"])
+async def test_a_broken_connector_takes_the_cause_found_last_and_tells_nobody_again(found_by):
+    """Fails if a fault of ours stays hidden behind the customer's lost sign-in that came first, a passing error replaces the cause, or the admins are told again."""
+    ours = GoogleError("invalid_key")
+    clock = Clock(NOW)
+    w = admin_world(clock=clock)
+    await w.checker.note_error(TENANT, DRIVE, GoogleError("reconnect_needed"))
+
+    async def fail(err):
+        class Google:
+            async def list_shared(self, account):
+                raise err
+
+        class Connections:
+            async def get(self, tenant_id):
+                return SimpleNamespace(service_account_email="made-up")
+
+        if found_by == "real_call":
+            await w.checker.note_error(TENANT, DRIVE, err)
+            return
+        clock.now += timedelta(seconds=301)
+        await refresh_connector_health_once(
+            w.checker, w.registry, Google(), Connections(), clock.now
+        )
+
+    await fail(ours)
+    await fail(GoogleError("unavailable"))
+
+    row = await w.store.get(TENANT, DRIVE)
+    assert (row.status, row.cause, row.since) == (BROKEN, DEPLOYMENT_SETUP, NOW)
+    assert len(w.dms()) == 1
 
 
 # --- writes refused while broken, reads still run ---------------------------------------

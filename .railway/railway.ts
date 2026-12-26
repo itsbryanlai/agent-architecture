@@ -149,6 +149,8 @@ export default defineRailway(() => {
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
       // Optional, and the same on all three: unset means the "default" namespace.
       AGENTOS_TEMPORAL_NAMESPACE: preserve(),
+      // Optional, and the same on the gateway: where faults are posted (docs/operations.md, Alerts).
+      AGENTOS_ALERT_CHANNEL: preserve(),
       AGENTOS_EMBED_BASE_URL: "http://ollama.railway.internal:11434/v1",
       AGENTOS_EMBED_MODEL: "bge-m3",
       // Tenant payload keys live in the database, wrapped by the master key; the same in the gateway
@@ -197,6 +199,8 @@ export default defineRailway(() => {
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
       // Optional, and the same on all three: unset means the "default" namespace.
       AGENTOS_TEMPORAL_NAMESPACE: preserve(),
+      // Optional, and the same on the worker: where faults are posted (docs/operations.md, Alerts).
+      AGENTOS_ALERT_CHANNEL: preserve(),
       // Optional: set to 1 to hold Slack messages in Postgres (docs/operations.md, Pausing delivery).
       AGENTOS_PAUSE_DELIVERY: preserve(),
       // The same payload keys as the worker; the Notion webhook token is

@@ -58,6 +58,38 @@ class ApprovalDecision:
     approved: bool
 
 
+# The longest reason an approver may give for declining.
+DECLINE_REASON_MAX = 500
+
+
+@dataclass
+class ApproverDecision:
+    """A click by somebody the requester's own yes is not enough without."""
+
+    nonce: str  # ``TaskSpec.approver_nonce``, never the requester's
+    user_id: str  # Slack user ID of whoever clicked
+    approved: bool
+    # The ``inbound_events`` row that holds why it was declined; never the words.
+    reason_id: str = ""
+
+
+@dataclass
+class ApproverCard:
+    """One approver's card in their direct messages: IDs only."""
+
+    user_id: str
+    channel: str
+    ts: str
+
+
+@dataclass
+class ApproverCheck:
+    """Who else must approve a change. Neither field set: nobody."""
+
+    approver: str = ""  # a Slack user or user group ID
+    refusal: str = ""  # why the change can't be made: nobody but the requester could decide
+
+
 @dataclass
 class ExternalUpdate:
     page_id: str
@@ -329,6 +361,13 @@ class TaskSpec:
     # Set once the draft is offered again after a reconnect: a refused write is then audited
     # once per approval.
     reoffered: bool = False
+    # Who else must approve (a Slack user or user group ID), as the platform last read it from
+    # the agent's published version; empty when nobody has to.
+    approver: str = ""
+    # The nonce of the approvers' cards; empty until the requester approved.
+    approver_nonce: str = ""
+    # The approver who said yes to this offer.
+    approved_by: str = ""
 
 
 @dataclass

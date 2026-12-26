@@ -637,7 +637,7 @@ def task_record(tenant: str, task_id: str, **fields) -> TaskRecord:
 
 async def test_a_task_report_replaces_the_row_and_reads_back(tasks, tenant: str):
     """Fails if a second report for one task adds a row, or the row read back is not the latest report."""
-    await tasks.record(task_record(tenant, "k1"))
+    await tasks.record(task_record(tenant, "k1", approver_id="U_DANA"))
     later = task_record(
         tenant, "k1", state="done", last_status="Done", updated_at=NOW + timedelta(hours=1)
     )

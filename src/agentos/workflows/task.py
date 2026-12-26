@@ -65,6 +65,9 @@ with workflow.unsafe.imports_passed_through():
         EDITABLE_FIELDS,
         VIEW_ONLY_ERROR,
         ApprovalDecision,
+        ApproverCard,
+        ApproverCheck,
+        ApproverDecision,
         DraftOutcome,
         DraftView,
         EditRequest,
@@ -124,6 +127,33 @@ SUGGEST_APPROVAL_POLICY_PATCH = "suggest-approval-policy"
 # Histories recorded before it end a task whose write met a broken connector; they never
 # wait for the reconnect or post a second card.
 REOFFER_PATCH = "reoffer-after-reconnect"
+# Histories recorded before a second person could be asked never ask who that is. A write of
+# theirs is still refused when one must approve now (``check_before_write``).
+SECOND_APPROVER_PATCH = "second-approver"
+# The requester's part of the approval window ends this long before the window does, or at
+# half of a window shorter than twice this; the approver has the rest.
+APPROVER_PART = timedelta(hours=24)
+# How often an approver may be replaced while one offer is open.
+MAX_APPROVER_CHANGES = 3
+# What the approver's part needs is tried again after a pause, doubling up to the longest,
+# until the window ends: Slack being down never decides a request.
+ASK_AGAIN_FIRST = timedelta(minutes=1)
+ASK_AGAIN_LONGEST = timedelta(hours=1)
+# As many as 50 cards, each a few Slack calls; it heartbeats between them.
+APPROVER_CARDS_TIMEOUT = timedelta(minutes=5)
+# No card is posted before it is known who must approve; a Slack that can't say is asked this long.
+ASK_BEFORE_CARD_FOR = timedelta(hours=1)
+APPROVER_UNCHECKED_TEXT = (
+    "I couldn't check who else must approve this. Nothing was changed. Please ask me again."
+)
+APPROVER_CHANGED_TEXT = (
+    "Who must approve this was changed several times, so I closed the request. "
+    "Nothing was changed. Please ask me again."
+)
+APPROVER_NOT_REACHED_TEXT = (
+    "I couldn't send this to anyone who can approve it. Nothing was changed. "
+    "Ask an admin to choose who approves this agent's changes."
+)
 # How often a task waiting for a reconnect reads the connector's health, and for how long
 # it uses the first interval.
 RECONNECT_POLL = timedelta(minutes=5)
@@ -162,6 +192,8 @@ class TaskWorkflow:
         self._edit_pending: EditRequest | None = None
         self._state = "drafted"
         self._decision: ApprovalDecision | None = None
+        # Clicks on the approvers' cards of ``spec.approver_nonce``, in order, one per person.
+        self._clicks: list[ApproverDecision] = []
         self._page_key: str | None = None
         self._poked = False
         self._edits = 0
@@ -265,6 +297,17 @@ class TaskWorkflow:
             workflow.logger.warning("ignored decision: clicker is not the requester")
             return
         self._decision = d
+
+    @workflow.signal(name="approver_decision")
+    def approver_decision(self, d: ApproverDecision) -> None:
+        """Queue a click on an approver's card. Who may decide is asked before it counts."""
+        if not self._spec.approver_nonce or d.nonce != self._spec.approver_nonce:
+            workflow.logger.warning("ignored approver decision: nonce does not match")
+            return
+        if any(click.user_id == d.user_id for click in self._clicks):
+            workflow.logger.warning("ignored approver decision: this person already clicked")
+            return
+        self._clicks.append(d)
 
     @workflow.signal(name="external_update")
     def external_update(self, u: ExternalUpdate) -> None:
@@ -524,12 +567,26 @@ class TaskWorkflow:
                 await self._record()
                 return self._state
             self._spec = dataclasses.replace(spec, revision=section.revision)
+        # Somebody else may have to approve too. Then nothing runs without a card, whatever
+        # the policy below says, and a change nobody else could approve gets no card at all.
+        if workflow.patched(SECOND_APPROVER_PATCH):
+            check: ApproverCheck | None = await self._until(
+                workflow.now() + ASK_BEFORE_CARD_FOR, AgentActivities.approver_for, self._spec
+            )
+            refusal = APPROVER_UNCHECKED_TEXT if check is None else check.refusal
+            if check is None or refusal:
+                await self._act(AgentActivities.post_in_thread, ctx, refusal, f"{task_id}:failed")
+                self._state = "failed"
+                await self._record()
+                return self._state
+            self._spec = dataclasses.replace(self._spec, approver=check.approver)
         # The policy may let this comment run without a card (D-43): the activity reads
         # the tenant's setting and the platform's own record of who filed the item.
         # Histories recorded before the policy never ask and always show the card.
         if (
             workflow.patched(APPROVAL_POLICY_PATCH)
             and spec.tool_name == "add_comment"
+            and not self._spec.approver
             and await self._act(AgentActivities.comment_approval_policy, self._spec)
         ):
             self._spec = dataclasses.replace(self._spec, under_policy=True)
@@ -539,6 +596,7 @@ class TaskWorkflow:
         if (
             spec.tool == "suggest_edit"
             and workflow.patched(SUGGEST_APPROVAL_POLICY_PATCH)
+            and not self._spec.approver
             and await self._act(AgentActivities.suggest_approval_policy, self._spec)
         ):
             self._spec = dataclasses.replace(self._spec, under_policy=True)
@@ -560,10 +618,67 @@ class TaskWorkflow:
                 card_ts = offered
 
     async def _decide_and_write(self, task_id: str, agent: AgentVersion, card_ts: str) -> str:
-        """Wait for the requester's decision on one card, then run what it approved."""
-        # --- wait for a valid decision, with one reminder, until expiry ---------
-        expires = timedelta(hours=agent.approval.expires_after_hours)
+        """Wait for the requester's decision on one card, and for the second person's when one
+        must approve, then run what they approved."""
+        ends = await self._await_requester(task_id, agent, card_ts)
+        spec = self._spec
+        if self._decision is None:
+            return await self._expire(spec, task_id, card_ts)
+
+        if not self._decision.approved:
+            if workflow.patched(PATCH_APPROVAL_CLOSED):
+                await self._try(AgentActivities.record_approval_closed, spec, task_id, "declined")
+            closed = f"Cancelled ({task_notices.MAY_BE_WRITTEN})" if spec.no_edit else "Cancelled"
+            await self._try(AgentActivities.update_card, spec, task_id, card_ts, closed)
+            self._state = "cancelled"
+            await self._record()
+            return self._state
+
+        if workflow.patched(SECOND_APPROVER_PATCH):
+            if not await self._await_approver(task_id, agent, card_ts, ends):
+                return self._state
+            spec = self._spec
+
+        if workflow.patched(PRE_WRITE_PATCH):
+            # Pending cards do not outlive what let them run: an agent turned off, a channel
+            # paused or an audience changed since the card was shown stops the write here.
+            try:
+                stopped = await self._act(AgentActivities.check_before_write, spec, task_id)
+            except ActivityError as err:
+                if workflow.patched(TENANT_DISABLED_PATCH) and is_tenant_disabled(err):
+                    return await self._stop_for_tenant_disabled(spec, task_id)
+                # The check could not be completed: fail closed, take the buttons off.
+                stopped = UNCHECKED_CARD_TEXT
+            if (
+                stopped is not None
+                and workflow.patched(REOFFER_PATCH)
+                and stopped == await self._broken_line(spec)
+            ):
+                raise _Reoffer(stopped)
+            if stopped is not None:
+                await self._try(
+                    AgentActivities.update_card_line,
+                    spec,
+                    task_id,
+                    card_ts,
+                    self._closing(stopped),
+                )
+                self._state = "cancelled"
+                await self._record()
+                return self._state
+
+        return await self._execute(spec, task_id, card_ts, agent)
+
+    async def _await_requester(self, task_id: str, agent: AgentVersion, card_ts: str) -> datetime:
+        """Wait for a valid decision, with one reminder. Returns when the approval window ends,
+        counted from the card or its last edit: the approver's part ends there too."""
+        window = timedelta(hours=agent.approval.expires_after_hours)
+        expires = window
         remind = timedelta(hours=agent.approval.reminder_after_hours)
+        if self._spec.approver:
+            expires = window - min(APPROVER_PART, window / 2)
+            if remind >= expires:
+                remind = expires / 2
         started = workflow.now()
         reminded = remind >= expires
         reminder_key = f"{task_id}:reminder"
@@ -601,49 +716,251 @@ class TaskWorkflow:
                 if not reminded and workflow.now() - started >= remind:
                     reminded = True
                     await self._notice(task_notices.REMINDER, reminder_key, task_id)
+        return started + window
 
-        spec = self._spec
-        if self._decision is None:
-            return await self._expire(spec, task_id, card_ts)
+    async def _await_approver(
+        self, task_id: str, agent: AgentVersion, card_ts: str, ends: datetime
+    ) -> bool:
+        """After the requester's yes: get the second person's, when one must approve now.
 
-        if not self._decision.approved:
-            if workflow.patched(PATCH_APPROVAL_CLOSED):
-                await self._try(AgentActivities.record_approval_closed, spec, task_id, "declined")
-            closed = f"Cancelled ({task_notices.MAY_BE_WRITTEN})" if spec.no_edit else "Cancelled"
-            await self._try(AgentActivities.update_card, spec, task_id, card_ts, closed)
-            self._state = "cancelled"
+        True means the write may go on. False means the task ended here, with its state set.
+        Every way out takes the buttons off the approvers' cards first, except a removed
+        tenant's, whose Slack token is gone.
+        """
+        try:
+            return await self._ask_approvers(task_id, card_ts, ends)
+        except ActivityError as err:
+            if is_tenant_disabled(err):
+                await self._stop_for_tenant_disabled(self._spec, task_id)
+                return False
+            await self._close_approvers(task_id, [], "Closed")
+            if _is_agent_off(err):
+                await self._stop_for_agent_off(self._spec, task_id, card_ts, agent.name)
+                return False
+            if _is_agent_unavailable(err):
+                await self._stop_for_agent_unavailable(self._spec, task_id, card_ts, agent.name)
+                return False
+            # Anything else no retry can fix: say so, so the request never stays open unseen.
+            return await self._stop_approval(task_id, card_ts, APPROVER_UNCHECKED_TEXT)
+
+    async def _ask_approvers(self, task_id: str, card_ts: str, ends: datetime) -> bool:
+        changes = 0
+        while True:
+            # Asked again even when nobody had to approve as the card was posted: an admin may
+            # have named somebody since.
+            check: ApproverCheck | None = await self._until(
+                ends, AgentActivities.approver_for, self._spec
+            )
+            if check is None:
+                return await self._expire_at_approver(task_id, card_ts, [])
+            if check.refusal:
+                return await self._stop_approval(task_id, card_ts, check.refusal)
+            self._clicks = []
+            self._spec = dataclasses.replace(
+                self._spec,
+                approver=check.approver,
+                approver_nonce=str(workflow.uuid4()) if check.approver else "",
+                approved_by="",
+            )
+            if not check.approver:
+                return True
+            cards: list[ApproverCard] | None = await self._until(
+                ends,
+                AgentActivities.open_approver_stage,
+                self._spec,
+                task_id,
+                timeout=APPROVER_CARDS_TIMEOUT,
+            )
+            if cards is None:
+                return await self._expire_at_approver(task_id, card_ts, [])
+            if not cards:
+                return await self._stop_approval(task_id, card_ts, APPROVER_NOT_REACHED_TEXT)
+            await self._try(
+                AgentActivities.update_card,
+                self._spec,
+                task_id,
+                card_ts,
+                "Submitted, waiting for the second approval",
+            )
             await self._record()
-            return self._state
+            answer, click = await self._approver_answer(task_id, cards, ends)
+            if answer == "expired":
+                return await self._expire_at_approver(task_id, card_ts, cards)
+            if answer == "changed":
+                await self._close_approvers(task_id, cards, "The approver was changed")
+                changes += 1
+                if changes >= MAX_APPROVER_CHANGES:
+                    return await self._stop_approval(task_id, card_ts, APPROVER_CHANGED_TEXT)
+                continue
+            if not click.approved:
+                return await self._decline(task_id, card_ts, cards, click)
+            self._spec = dataclasses.replace(self._spec, approved_by=click.user_id)
+            await self._close_approvers(task_id, cards, f"Approved by <@{click.user_id}>")
+            return True
 
-        if workflow.patched(PRE_WRITE_PATCH):
-            # Pending cards do not outlive what let them run: an agent turned off, a channel
-            # paused or an audience changed since the card was shown stops the write here.
+    async def _approver_answer(
+        self, task_id: str, cards: list[ApproverCard], ends: datetime
+    ) -> tuple[str, ApproverDecision | None]:
+        """The first click by somebody who may decide, ``changed`` when an admin named another
+        approver, or ``expired``.
+
+        Clicks are asked about in order. One that Slack can't say anything about yet stays
+        first, and is asked about again until the window ends.
+        """
+        remind_at: datetime | None = workflow.now() + (ends - workflow.now()) / 2
+        ask_at: datetime | None = None
+        pause = ASK_AGAIN_FIRST
+        while (now := workflow.now()) < ends:
+            if self._clicks and (ask_at is None or now >= ask_at):
+                click = self._clicks[0]
+                answer = await self._may_decide(click)
+                if answer == "yes":
+                    return "decided", click
+                if answer == "changed":
+                    return "changed", None
+                if answer == "no":
+                    self._clicks.pop(0)
+                    ask_at, pause = None, ASK_AGAIN_FIRST
+                    continue
+                ask_at, pause = workflow.now() + pause, min(pause * 2, ASK_AGAIN_LONGEST)
+                continue
+            if remind_at is not None and now >= remind_at:
+                remind_at = None
+                # Whoever was named since has no card yet, so ask that before reminding.
+                if await self._approver_changed():
+                    return "changed", None
+                await self._remind_approvers(task_id, cards)
+                continue
+            stops = [at for at in (ends, remind_at, ask_at) if at is not None]
             try:
-                stopped = await self._act(AgentActivities.check_before_write, spec, task_id)
-            except ActivityError as err:
-                if workflow.patched(TENANT_DISABLED_PATCH) and is_tenant_disabled(err):
-                    return await self._stop_for_tenant_disabled(spec, task_id)
-                # The check could not be completed: fail closed, take the buttons off.
-                stopped = UNCHECKED_CARD_TEXT
-            if (
-                stopped is not None
-                and workflow.patched(REOFFER_PATCH)
-                and stopped == await self._broken_line(spec)
-            ):
-                raise _Reoffer(stopped)
-            if stopped is not None:
-                await self._try(
-                    AgentActivities.update_card_line,
-                    spec,
-                    task_id,
-                    card_ts,
-                    self._closing(stopped),
+                await workflow.wait_condition(
+                    lambda: bool(self._clicks) and ask_at is None,  # noqa: B023 - awaited here
+                    timeout=min(stops) - now,
                 )
-                self._state = "cancelled"
-                await self._record()
-                return self._state
+            except TimeoutError:
+                pass
+        return "expired", None
 
-        return await self._execute(spec, task_id, card_ts, agent)
+    async def _remind_approvers(self, task_id: str, cards: list[ApproverCard]) -> None:
+        try:
+            await self._act(AgentActivities.remind_approvers, self._spec, task_id, cards)
+        except ActivityError as err:
+            # An agent turned off ends the wait here; a reminder Slack didn't take does not.
+            if _is_permanent(err):
+                raise
+
+    async def _may_decide(self, click: ApproverDecision) -> str:
+        try:
+            return await self._act(AgentActivities.may_decide, self._spec, click.user_id)
+        except ActivityError as err:
+            if _is_permanent(err):
+                raise
+            return "unknown"
+
+    async def _approver_changed(self) -> bool:
+        try:
+            check: ApproverCheck = await self._act(AgentActivities.approver_for, self._spec)
+        except ActivityError as err:
+            if _is_permanent(err):
+                raise
+            return False
+        return bool(check.refusal) or check.approver != self._spec.approver
+
+    async def _until(self, ends: datetime, method, *args, timeout: timedelta = ACTIVITY_TIMEOUT):
+        """Run an activity, and again after a pause while it fails for now. None once ``ends``
+        passed; a failure no retry can fix is raised."""
+        pause = ASK_AGAIN_FIRST
+        while True:
+            try:
+                return await workflow.execute_activity_method(
+                    method,
+                    args=list(args),
+                    start_to_close_timeout=timeout,
+                    heartbeat_timeout=None
+                    if timeout == ACTIVITY_TIMEOUT
+                    else WRITE_HEARTBEAT_TIMEOUT,
+                    retry_policy=RETRY,
+                )
+            except ActivityError as err:
+                if _is_permanent(err):
+                    raise
+            left = ends - workflow.now()
+            if left <= timedelta(0):
+                return None
+            await workflow.sleep(min(pause, left))
+            pause = min(pause * 2, ASK_AGAIN_LONGEST)
+
+    async def _close_approvers(self, task_id: str, cards: list[ApproverCard], line: str) -> None:
+        if self._spec.approver_nonce:
+            await self._try(AgentActivities.close_approver_cards, self._spec, task_id, cards, line)
+
+    async def _decline(
+        self, task_id: str, card_ts: str, cards: list[ApproverCard], click: ApproverDecision
+    ) -> bool:
+        """The approver said no. Why is moved and shown by activities; only its ID is here."""
+        await self._try(
+            AgentActivities.close_at_approver,
+            self._spec,
+            task_id,
+            "declined_by_approver",
+            click.user_id,
+            click.reason_id,
+        )
+        await self._close_approvers(task_id, cards, f"Declined by <@{click.user_id}>")
+        closed = "Declined by the second approver"
+        if self._spec.no_edit:
+            closed = f"{closed} ({task_notices.MAY_BE_WRITTEN})"
+        await self._try(AgentActivities.update_card, self._spec, task_id, card_ts, closed)
+        await self._try(
+            AgentActivities.post_task_notice,
+            self._spec,
+            task_id,
+            task_notices.DECLINED_BY_APPROVER,
+            f"{task_id}:declined",
+            "",
+            click.user_id,
+            0,
+        )
+        self._state = "cancelled"
+        await self._record()
+        return False
+
+    async def _expire_at_approver(
+        self, task_id: str, card_ts: str, cards: list[ApproverCard]
+    ) -> bool:
+        """The window ended without a decision by the second person."""
+        await self._try(
+            AgentActivities.close_at_approver,
+            self._spec,
+            task_id,
+            "expired_at_approver",
+            "",
+            "",
+        )
+        await self._close_approvers(task_id, cards, "Expired")
+        await self._try(AgentActivities.update_card, self._spec, task_id, card_ts, "Expired")
+        await self._try(
+            AgentActivities.post_task_notice,
+            self._spec,
+            task_id,
+            task_notices.EXPIRED_AT_APPROVER,
+            f"{task_id}:expired",
+            "",
+            "",
+            0,
+        )
+        self._state = "expired"
+        await self._record()
+        return False
+
+    async def _stop_approval(self, task_id: str, card_ts: str, line: str) -> bool:
+        """Nobody can give the second approval: say why, on the card and in the thread."""
+        line = self._closing(line)
+        await self._try(AgentActivities.update_card_line, self._spec, task_id, card_ts, line)
+        await self._try(AgentActivities.post_in_thread, self._spec.ctx, line, f"{task_id}:failed")
+        self._state = "cancelled"
+        await self._record()
+        return False
 
     async def _execute(
         self, spec: TaskSpec, task_id: str, card_ts: str, agent: AgentVersion
@@ -765,9 +1082,12 @@ class TaskWorkflow:
             approval_nonce=str(workflow.uuid4()),
             no_edit=write_started,
             reoffered=True,
+            approver_nonce="",
+            approved_by="",
         )
         spec = self._spec
         self._decision = None
+        self._clicks = []
         self._offers += 1
         self._state = "awaiting_approval"
         await self._record()
@@ -805,6 +1125,14 @@ class TaskWorkflow:
                     return None
                 continue
             try:
+                if workflow.patched(SECOND_APPROVER_PATCH):
+                    check = await self._until(deadline, AgentActivities.approver_for, spec)
+                    if check is None:
+                        continue
+                    if check.refusal:
+                        await self._stop_approval(task_id, card_ts, check.refusal)
+                        return None
+                    spec = self._spec = dataclasses.replace(spec, approver=check.approver)
                 return await self._act(AgentActivities.post_offer_card, spec, task_id)
             except ActivityError as err:
                 if _is_agent_off(err):

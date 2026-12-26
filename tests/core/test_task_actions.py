@@ -15,6 +15,7 @@ from agentos.config import TASK_QUEUE, Settings, TenantsConfig
 from agentos.gateway.app import create_app
 from agentos.models import (
     ApprovalDecision,
+    ApproverDecision,
     ConversationRef,
     DraftView,
     EditRequest,
@@ -29,7 +30,7 @@ from agentos.stores import InMemoryTaskLinkStore
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.task import MAX_EDITS, TaskWorkflow
 from tests.conftest import ALICE, BOB, DB_ID, OTHER_DB_ID, TEAM, TENANT, eventually, title_prop
-from tests.helpers.gateway import FakeTemporalClient, signed_headers
+from tests.helpers.gateway import FakeHandle, FakeTemporalClient, signed_headers
 
 NONCE = "nonce-1"
 
@@ -207,7 +208,7 @@ class QueryableHandle:
         return self._client.draft
 
     async def signal(self, name, arg):
-        self._client.signals.append((self.workflow_id, name, arg))
+        await FakeHandle(self._client, self.workflow_id).signal(name, arg)
 
 
 class QueryableTemporal(FakeTemporalClient):
@@ -448,6 +449,70 @@ def test_edit_that_cannot_be_applied_keeps_the_modal_open(agents, draft, values,
 
     assert body["response_action"] == "errors"
     assert block in body["errors"]
+    assert temporal.signals == []
+
+
+# --- the approver's card ----------------------------------------------------------
+
+
+def approver_click(action_id: str, task_id: str = TASK_ID) -> dict:
+    click = edit_click(BOB, nonce="n-approver")
+    value = json.dumps({"task_id": task_id, "nonce": "n-approver"})
+    click["actions"] = [{"action_id": action_id, "value": value}]
+    return click
+
+
+def decline_form(client, sec, slack, reason: str | None) -> dict:
+    """The form a click on Decline opened, filled in by the same person."""
+    assert post_interaction(client, sec, approver_click("approver_decline")).status_code == 200
+    view = slack.views()[-1]["view"]
+    return {
+        "type": "view_submission",
+        "team": {"id": TEAM},
+        "user": {"id": BOB},
+        "view": view | {"state": {"values": {"reason": {"value": {"value": reason}}}}},
+    }
+
+
+def test_an_approvers_yes_reaches_the_task_as_theirs(agents):
+    """Fails if Approve on the approver's card is sent as the requester's decision, or as
+    anybody's but the person Slack says clicked, or one of another tenant's task is sent."""
+    client, sec, temporal, _ = gateway(agents, an_edit_draft())
+
+    post_interaction(client, sec, approver_click("approver_approve", "other:task:abc"))
+    post_interaction(client, sec, approver_click("approver_approve"))
+
+    assert temporal.signals == [
+        (TASK_ID, "approver_decision", ApproverDecision("n-approver", BOB, True))
+    ]
+
+
+async def test_a_decline_is_sent_with_a_reference_to_its_reason(agents):
+    """Fails if the reason itself is signalled, is lost, or a form sent again after a failure
+    is refused or counts as another reason."""
+    client, sec, temporal, slack = gateway(agents, an_edit_draft())
+    form = decline_form(client, sec, slack, " Too expensive ")
+    temporal.fail_next_signal = TimeoutError("no answer")
+
+    assert post_interaction(client, sec, form).json()["response_action"] == "errors"
+    [kept] = client.app.state.deps.content.inbound
+    assert post_interaction(client, sec, form).content == b""
+
+    [(_, name, decision)] = temporal.signals
+    assert name == "approver_decision"
+    assert decision == ApproverDecision("n-approver", BOB, False, kept[1])
+    row = await client.app.state.deps.content.get_inbound(TENANT, decision.reason_id)
+    assert (row["task_id"], row["user_id"], row["text"]) == (TASK_ID, BOB, "Too expensive")
+
+
+@pytest.mark.parametrize("reason", [None, "   ", "x" * 501], ids=["none", "blank", "too-long"])
+def test_a_decline_needs_a_reason_that_fits(agents, reason):
+    """Fails if a decline is sent without a reason, or with one longer than the form allows."""
+    client, sec, temporal, slack = gateway(agents, an_edit_draft())
+
+    answer = post_interaction(client, sec, decline_form(client, sec, slack, reason)).json()
+
+    assert list(answer["errors"]) == ["reason"]
     assert temporal.signals == []
 
 

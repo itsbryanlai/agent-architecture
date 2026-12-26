@@ -169,6 +169,9 @@ def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
             return Line(approver, f"approved a change by {agent}: {_tool(event)}", "")
         case "approval_closed" if tool == "expired":
             return Line(agent, f"stopped waiting for {asker} to approve a change", "Not done")
+        case "approval_closed" if tool == "expired_at_approver":
+            ended = f"stopped waiting for the approver of a change {asker} asked for"
+            return Line(agent, ended, "Not done")
         case "approval_closed":
             return Line(approver, f"declined a change by {agent}", "Not done")
         case "write":

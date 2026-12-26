@@ -172,6 +172,15 @@ async def declined_with_its_action(t):
     await t.closed("declined", "suggest_edit")
 
 
+def approved_and_then_at_the_approver(how: str):
+    async def turn(t):
+        await t.card(REQUEST, REQUEST | {"title": "Big monitor"})
+        await t.approved("create_item")
+        await t.closed(how, "create_item")
+
+    return turn
+
+
 async def expired_before_the_action_was_recorded(t):
     for number, draft in enumerate([REQUEST, SECTION, sheet_row(name="bob"), COMMENT]):
         await t.card(draft, task=f"t{number}")
@@ -249,6 +258,11 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (two_new_texts_were_corrected, [("card_edited", "suggest_doc_edit:text")]),
         (approved_and_then_expired, []),
         (declined_with_its_action, [("card_declined", "suggest_edit")]),
+        (
+            approved_and_then_at_the_approver("declined_by_approver"),
+            [("card_declined_by_approver", "create_item")],
+        ),
+        (approved_and_then_at_the_approver("expired_at_approver"), []),
         (
             expired_before_the_action_was_recorded,
             [

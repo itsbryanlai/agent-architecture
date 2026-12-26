@@ -12,6 +12,8 @@ task are kept here, by those IDs, in Postgres (``scripts/migrations/022_content_
 * ``tool_inputs``: the input of each tool call, by tool-use ID.
 * ``task_drafts``: the frozen payload of a task, one row per revision. A revision is never
   changed: an edit adds the next one.
+* ``approval_reasons``: why a second person declined a task's change, by the offer they
+  answered (``scripts/migrations/055_second_approver.sql``).
 
 Every method takes ``tenant_id`` and runs under the tenant's row-level security, like the
 other stores.
@@ -105,6 +107,16 @@ class ContentStore(Protocol):
         ...
 
     async def get_draft(self, tenant_id: str, task_id: str, revision: int) -> dict | None: ...
+
+    async def put_reason(
+        self, tenant_id: str, task_id: str, nonce: str, decided_by: str, reason: str
+    ) -> None:
+        """Store why an approver declined the offer ``nonce``. The first write wins."""
+        ...
+
+    async def get_reason(self, tenant_id: str, task_id: str, nonce: str) -> tuple[str, str] | None:
+        """Who declined the offer ``nonce`` and why."""
+        ...
 
 
 class PostgresContentStore:
@@ -271,6 +283,32 @@ class PostgresContentStore:
             row = await cur.fetchone()
             return row[0] if row else None
 
+    async def put_reason(
+        self, tenant_id: str, task_id: str, nonce: str, decided_by: str, reason: str
+    ) -> None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                INSERT INTO approval_reasons
+                  (tenant_id, task_id, approver_nonce, decided_by, reason)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, task_id, approver_nonce) DO NOTHING
+                """,
+                (tenant_id, task_id, nonce, decided_by, reason),
+            )
+
+    async def get_reason(self, tenant_id: str, task_id: str, nonce: str) -> tuple[str, str] | None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                """
+                SELECT decided_by, reason FROM approval_reasons
+                WHERE tenant_id = %s AND task_id = %s AND approver_nonce = %s
+                """,
+                (tenant_id, task_id, nonce),
+            )
+            row = await cur.fetchone()
+            return (row[0], row[1]) if row else None
+
 
 async def _read_step(conn, tenant_id: str, conversation_id: str, step_key: str):
     cur = await conn.execute(
@@ -297,6 +335,8 @@ class InMemoryContentStore:
         self.tool_inputs: dict[tuple[str, str, str], object] = {}
         self.drafts: dict[tuple[str, str, int], dict] = {}
         self.draft_times: dict[tuple[str, str, int], datetime] = {}
+        # (tenant ID, task ID, approver nonce) to who declined and why.
+        self.reasons: dict[tuple[str, str, str], tuple[str, str]] = {}
 
     async def put_inbound(
         self, tenant_id: str, event_id: str, payload: dict, delivered: bool = False
@@ -377,6 +417,14 @@ class InMemoryContentStore:
     async def get_draft(self, tenant_id: str, task_id: str, revision: int) -> dict | None:
         found = self.drafts.get((tenant_id, task_id, revision))
         return copy.deepcopy(found) if found is not None else None
+
+    async def put_reason(
+        self, tenant_id: str, task_id: str, nonce: str, decided_by: str, reason: str
+    ) -> None:
+        self.reasons.setdefault((tenant_id, task_id, nonce), (decided_by, reason))
+
+    async def get_reason(self, tenant_id: str, task_id: str, nonce: str) -> tuple[str, str] | None:
+        return self.reasons.get((tenant_id, task_id, nonce))
 
 
 def backoff(attempts: int, now: datetime, base: float = 1.0, cap: float = 300.0) -> datetime:

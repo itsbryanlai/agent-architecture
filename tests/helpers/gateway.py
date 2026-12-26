@@ -17,6 +17,9 @@ class FakeHandle:
         self.workflow_id = workflow_id
 
     async def signal(self, name, arg):
+        error, self._client.fail_next_signal = self._client.fail_next_signal, None
+        if error is not None:
+            raise error
         if self.workflow_id in self._client.missing:
             raise RPCError("workflow not found", RPCStatusCode.NOT_FOUND, b"")
         self._client.signals.append((self.workflow_id, name, arg))
@@ -27,6 +30,7 @@ class FakeTemporalClient:
         self.signal_with_starts: list[dict] = []
         self.signals: list[tuple] = []
         self.missing: set[str] = set()
+        self.fail_next_signal: Exception | None = None
 
     async def start_workflow(self, workflow, arg=None, **kwargs):
         self.signal_with_starts.append({"workflow": workflow, "arg": arg, **kwargs})

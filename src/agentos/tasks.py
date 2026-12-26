@@ -20,6 +20,7 @@ uses, so the watch's ``POKE_GAP`` spacing still applies.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -90,6 +91,8 @@ class TaskRecord:
     updated_at: datetime
     channel: str
     thread_ts: str
+    # The Slack user or user group that must approve next; empty while nobody else has to.
+    approver_id: str = ""
 
 
 class TaskStore(Protocol):
@@ -155,7 +158,7 @@ class InMemoryTaskStore:
 
 _COLUMNS = (
     "tenant_id, task_id, requester_user_id, agent_id, title, url, page_id, "
-    "state, last_status, updated_at, channel, thread_ts"
+    "state, last_status, updated_at, channel, thread_ts, approver_id"
 )
 
 
@@ -168,8 +171,9 @@ class PostgresTaskStore:
             await conn.execute(
                 """
                 INSERT INTO tasks (tenant_id, task_id, requester_user_id, agent_id, title, url,
-                                   page_id, state, last_status, updated_at, channel, thread_ts)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                   page_id, state, last_status, updated_at, channel, thread_ts,
+                                   approver_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (tenant_id, task_id) DO UPDATE SET
                   requester_user_id = EXCLUDED.requester_user_id,
                   agent_id = EXCLUDED.agent_id,
@@ -180,7 +184,8 @@ class PostgresTaskStore:
                   last_status = EXCLUDED.last_status,
                   updated_at = EXCLUDED.updated_at,
                   channel = EXCLUDED.channel,
-                  thread_ts = EXCLUDED.thread_ts
+                  thread_ts = EXCLUDED.thread_ts,
+                  approver_id = EXCLUDED.approver_id
                 """,
                 (
                     record.tenant_id,
@@ -195,6 +200,7 @@ class PostgresTaskStore:
                     record.updated_at,
                     record.channel,
                     record.thread_ts,
+                    record.approver_id,
                 ),
             )
 
@@ -246,12 +252,15 @@ UNTRACKED_NOTE = (
 )
 
 
-def format_task_list(records: list[TaskRecord], *, team_id: str) -> str:
+def format_task_list(
+    records: list[TaskRecord], *, team_id: str, approvers: Mapping[str, str] | None = None
+) -> str:
     """The model-facing output of ``my_tasks``: one line per task, open ones first.
 
     Titles and statuses are text people wrote, so they are wrapped and escaped the way
     ``search_items`` output is. The thread link opens the channel the task's thread lives
     in (Slack's universal link; a thread permalink would need the workspace's domain).
+    ``approvers`` names whom a request waits for, by Slack ID.
     """
     if not records:
         return "No requests found for you."
@@ -259,8 +268,12 @@ def format_task_list(records: list[TaskRecord], *, team_id: str) -> str:
     for r in records:
         thread = f"https://slack.com/app_redirect?team={team_id}&channel={r.channel}"
         updated = r.updated_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+        waiting = ""
+        if r.approver_id:
+            name = (approvers or {}).get(r.approver_id) or "the approver"
+            waiting = f'waiting_for="{escape_attribute(f"{name}'s approval")}" '
         lines.append(
-            f'<item url="{escape_attribute(r.url)}" state="{escape_attribute(r.state)}" '
+            f'<item url="{escape_attribute(r.url)}" state="{escape_attribute(r.state)}" {waiting}'
             f'status="{escape_attribute(r.last_status or "none")}" '
             f'updated="{escape_attribute(updated)}" thread="{escape_attribute(thread)}">'
             f"{escape_attribute(r.title)}</item>"

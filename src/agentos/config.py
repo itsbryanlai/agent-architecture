@@ -225,6 +225,8 @@ class Settings:
     # People's own AI assistants (``own_assistant_auth``), as typed: the console alone reads them.
     own_assistant: str | None = None
     own_assistant_callbacks: str | None = None
+    # Systems a tenant connects itself (``custom_systems``), as typed.
+    custom_connectors: str | None = None
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -398,6 +400,7 @@ def load_settings() -> Settings:
         open_install_max_chunks=env.get("AGENTOS_OPEN_INSTALL_MAX_CHUNKS") or None,
         own_assistant=env.get("AGENTOS_OWN_ASSISTANT") or None,
         own_assistant_callbacks=env.get("AGENTOS_OWN_ASSISTANT_CALLBACKS") or None,
+        custom_connectors=env.get("AGENTOS_CUSTOM_CONNECTORS") or None,
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(

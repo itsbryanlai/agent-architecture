@@ -1010,15 +1010,17 @@ CREATE POLICY key_insert ON tenant_payload_keys FOR INSERT
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
 -- Per-tenant connector credentials, encrypted with the tenant's payload key. Same as
--- migrations 032, 034, 038, 043 and 056: the kinds are 'slack_bot', 'notion', the agent's
--- Google user ('google_user', for its calendar 'google_calendar_user') and a creator's
--- kept Notion sign-in ('notion_creator:<Slack user ID>'), and Disconnect or a consent
+-- migrations 032, 034, 038, 043, 056 and 058: the kinds are 'slack_bot', 'notion', the agent's
+-- Google user ('google_user', for its calendar 'google_calendar_user'), a creator's
+-- kept Notion sign-in ('notion_creator:<Slack user ID>') and the sign-in to a system the
+-- tenant connected itself ('connector:<id>'), and Disconnect or a consent
 -- revoke removes a row, so the app role may DELETE too.
 CREATE TABLE IF NOT EXISTS tenant_credentials (
   tenant_id   text        NOT NULL,
   kind        text        NOT NULL CHECK (
     kind IN ('slack_bot', 'notion', 'google_user', 'google_calendar_user')
-    OR kind ~ '^notion_creator:[A-Z0-9_]{1,64}$'),
+    OR kind ~ '^notion_creator:[A-Z0-9_]{1,64}$'
+    OR kind ~ '^connector:[a-z0-9]{10}$'),
   ciphertext  bytea       NOT NULL,
   key_version integer     NOT NULL CHECK (key_version >= 1),
   updated_at  timestamptz NOT NULL DEFAULT now(),
@@ -1730,6 +1732,72 @@ CREATE POLICY tenant_isolation ON calendar_connections
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Same as migration 058.
+-- custom_connectors: one row per system a tenant's admin connected (AGENTOS_CUSTOM_CONNECTORS).
+-- Its sign-in, and any client secret, is the credential of kind 'connector:<id>'. The lease lets
+-- one process at a time renew that sign-in: a refresh token works once.
+-- custom_tools: what an admin reviewed of one system's tools. Goes with the system's row.
+CREATE TABLE IF NOT EXISTS custom_connectors (
+  tenant_id            text        NOT NULL,
+  connector            text        NOT NULL CONSTRAINT custom_connectors_connector_check
+    CHECK (connector ~ '^custom:[a-z0-9]{10}$'),
+  name                 text        NOT NULL,   -- what people see
+  name_key             text        NOT NULL,   -- the name as a person reads it
+  address              text        NOT NULL,   -- can hold a secret: never on a page or in a log
+  issuer               text,                   -- where the admin signed in; null for no sign-in
+  token_endpoint       text,
+  revocation_endpoint  text,
+  client_id            text,
+  connected_by         text        NOT NULL,
+  connected_at         timestamptz NOT NULL,
+  lease_holder         text,                   -- who is renewing the sign-in just now
+  lease_until          timestamptz,
+  PRIMARY KEY (tenant_id, connector),
+  CONSTRAINT custom_connectors_name_key UNIQUE (tenant_id, name_key),
+  CONSTRAINT custom_connectors_address_key UNIQUE (tenant_id, address),
+  CONSTRAINT custom_connectors_sign_in_check
+    CHECK ((issuer IS NULL) = (token_endpoint IS NULL)
+           AND (issuer IS NULL) = (client_id IS NULL)
+           AND (issuer IS NOT NULL OR revocation_endpoint IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS custom_tools (
+  tenant_id      text     NOT NULL,
+  connector      text     NOT NULL,
+  tool_name      text     NOT NULL,   -- the system's own name for it
+  action         text     NOT NULL,   -- the name a definition and the model know it by
+  title          text     NOT NULL,
+  description    text     NOT NULL,
+  input_schema   jsonb    NOT NULL,
+  output_schema  jsonb,
+  sha256         text     NOT NULL,   -- of all the system said about it
+  effect         text     NOT NULL DEFAULT 'write' CONSTRAINT custom_tools_effect_check
+    CHECK (effect IN ('read', 'write')),
+  is_on          boolean  NOT NULL DEFAULT false,
+  changed_to     jsonb,               -- the changed definition it is paused for
+  PRIMARY KEY (tenant_id, connector, tool_name),
+  CONSTRAINT custom_tools_action_key UNIQUE (tenant_id, action),
+  CONSTRAINT custom_tools_connector_fkey FOREIGN KEY (tenant_id, connector)
+    REFERENCES custom_connectors (tenant_id, connector) ON DELETE CASCADE
+);
+
+REVOKE ALL ON custom_connectors, custom_tools FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON custom_connectors, custom_tools TO agentos_app;
+
+ALTER TABLE custom_connectors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE custom_connectors FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON custom_connectors;
+CREATE POLICY tenant_isolation ON custom_connectors
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE custom_tools ENABLE ROW LEVEL SECURITY;
+ALTER TABLE custom_tools FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON custom_tools;
+CREATE POLICY tenant_isolation ON custom_tools
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1741,5 +1809,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058')
 ON CONFLICT DO NOTHING;

@@ -103,6 +103,18 @@ def findings_schedule_id(tenant: str) -> str:
     return f"{tenant}:findings-schedule"
 
 
+def custom_connector(uuid: str) -> str:
+    """The name of a system a tenant connects itself, from a new random UUID's hex digits."""
+    return f"custom:{uuid[:10]}"
+
+
+def connector_credential_kind(connector: str) -> str:
+    """The credential kind of the sign-in to a tenant's own system; the row carries the tenant."""
+    if not is_custom_connector(connector):
+        raise ValueError("not a connector of a tenant's own system")
+    return f"connector:{connector.removeprefix('custom:')}"
+
+
 def custom_action_name(connector: str, tool: str) -> str:
     """The name the model and a definition know a tool of a tenant's own system by.
 

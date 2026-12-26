@@ -31,6 +31,8 @@ from agentos.control import ControlPlane
 from agentos.creator_access import PostgresCreatorAccessStore
 from agentos.credentials import TenantCredentials
 from agentos.crypto_keys import KeyStore
+from agentos.custom_connectors import PostgresCustomConnectorStore
+from agentos.custom_systems import CustomSystems, custom_systems_on
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -206,6 +208,11 @@ def build_plane(
         console_url=console_url,
         assistants=assistants,
         findings=PostgresFindingsStore(pool),
+        systems=(
+            CustomSystems(PostgresCustomConnectorStore(pool), credentials, health=connector_checker)
+            if custom_systems_on(settings)
+            else None
+        ),
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)

@@ -20,11 +20,13 @@ another token.
 A reinstall or a Notion reconnect replaces the row (``put`` upserts); Disconnect removes
 the Notion row (``delete``). A creator who consents at the picker keeps their own Notion
 sign-in as kind ``notion_creator:<Slack user ID>`` (``ids.notion_creator_kind``), one row
-per tenant and creator; a consented pick replaces it and revoking consent deletes it.
+per tenant and creator; a consented pick replaces it and revoking consent deletes it. The
+sign-in to a system a tenant connected itself is kind ``connector:<id>``.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,13 +42,14 @@ from agentos.payload_codec import decrypt_for_tenant, encrypt_for_tenant, encryp
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.tenants import require_tenant_secret
 
+log = logging.getLogger("agentos.credentials")
+
 SLACK_BOT = "slack_bot"
 NOTION = "notion"
 # The agent's own Google user (D-53): the OAuth refresh token an admin signed in with.
 GOOGLE_USER = "google_user"
 # The same for its calendar: a sign-in of its own, with the calendar scopes only.
 GOOGLE_CALENDAR_USER = "google_calendar_user"
-NOTION_CREATOR_PREFIX = "notion_creator:"
 # The user-ID class of the kind CHECK (migration 038): a Slack user ID, upper-case
 # letters, digits and underscores, 1 to 64 of them. The store boundary refuses an ID
 # outside it, so the row never reaches the database's CHECK as a raw error.
@@ -79,6 +82,17 @@ class CredentialStore(Protocol):
         """
         ...
 
+    async def replace(
+        self, tenant_id: str, kind: str, old: bytes, ciphertext: bytes, key_version: int
+    ) -> bool:
+        """Store the credential over the row whose ciphertext is still ``old``. False, and
+        nothing is stored, when that row was replaced or removed."""
+        ...
+
+    async def take(self, tenant_id: str, kind: str, conn: Any = None) -> Credential | None:
+        """Remove the tenant's row for this kind and return it as it was at that moment."""
+        ...
+
     async def delete(self, tenant_id: str, kind: str, conn: Any = None) -> bool:
         """Remove the tenant's row for this kind. False when there was none."""
         ...
@@ -109,8 +123,20 @@ class InMemoryCredentialStore:
             tenant_id, kind, ciphertext, key_version, self._tick
         )
 
+    async def replace(
+        self, tenant_id: str, kind: str, old: bytes, ciphertext: bytes, key_version: int
+    ) -> bool:
+        row = self._rows.get((tenant_id, kind))
+        if row is None or row.ciphertext != old:
+            return False
+        await self.put(tenant_id, kind, ciphertext, key_version)
+        return True
+
+    async def take(self, tenant_id: str, kind: str, conn: Any = None) -> Credential | None:
+        return self._rows.pop((tenant_id, kind), None)
+
     async def delete(self, tenant_id: str, kind: str, conn: Any = None) -> bool:
-        return self._rows.pop((tenant_id, kind), None) is not None
+        return await self.take(tenant_id, kind) is not None
 
 
 _COLUMNS = "tenant_id, kind, ciphertext, key_version, updated_at"
@@ -142,14 +168,29 @@ class PostgresCredentialStore:
                 (tenant_id, kind, ciphertext, key_version),
             )
 
-    async def delete(self, tenant_id: str, kind: str, conn: Any = None) -> bool:
+    async def replace(
+        self, tenant_id: str, kind: str, old: bytes, ciphertext: bytes, key_version: int
+    ) -> bool:
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                "UPDATE tenant_credentials SET ciphertext = %s, key_version = %s, "
+                "updated_at = now() WHERE tenant_id = %s AND kind = %s AND ciphertext = %s",
+                (ciphertext, key_version, tenant_id, kind, old),
+            )
+            return cur.rowcount > 0
+
+    async def take(self, tenant_id: str, kind: str, conn: Any = None) -> Credential | None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             cur = await db.execute(
                 "DELETE FROM tenant_credentials WHERE tenant_id = %s AND kind = %s "
-                "RETURNING tenant_id",
+                f"RETURNING {_COLUMNS}",
                 (tenant_id, kind),
             )
-            return await cur.fetchone() is not None
+            row = await cur.fetchone()
+        return None if row is None else Credential(*row)
+
+    async def delete(self, tenant_id: str, kind: str, conn: Any = None) -> bool:
+        return await self.take(tenant_id, kind, conn=conn) is not None
 
 
 class TenantCredentials:
@@ -199,29 +240,49 @@ class TenantCredentials:
         store has not loaded triggers one refresh before refusing, as the webhook
         handshake does. The value is never logged.
         """
+        blob, version = await self._encrypt(tenant_id, value)
+        await self._store.put(tenant_id, kind, blob, version, conn=conn)
+
+    async def replace_if_current(self, tenant_id: str, kind: str, used: str, value: str) -> bool:
+        """Store ``value`` over the credential when that is still ``used``. False, and nothing
+        is stored, when it was replaced or removed in the meantime."""
+        row = await self._store.get(tenant_id, kind)
+        if row is None or await self._decrypt(tenant_id, kind, row) != used:
+            return False
+        blob, version = await self._encrypt(tenant_id, value)
+        return await self._store.replace(tenant_id, kind, row.ciphertext, blob, version)
+
+    async def _encrypt(self, tenant_id: str, value: str) -> tuple[bytes, int]:
         try:
-            blob, version = encrypt_for_tenant(self._keys, tenant_id, value.encode())
+            return encrypt_for_tenant(self._keys, tenant_id, value.encode())
         except TenantKeyError:
             await self._keys.refresh()
-            blob, version = encrypt_for_tenant(self._keys, tenant_id, value.encode())
-        await self._store.put(tenant_id, kind, blob, version, conn=conn)
+            return encrypt_for_tenant(self._keys, tenant_id, value.encode())
 
     async def delete(self, tenant_id: str, kind: str, conn: Any = None) -> bool:
         """Remove the tenant's credential and its cached decryption. False when none."""
         self._cache.pop((tenant_id, kind), None)
         return await self._store.delete(tenant_id, kind, conn=conn)
 
+    async def take(self, tenant_id: str, kind: str, conn: Any = None) -> str | None:
+        """Remove the tenant's credential and return what it held; None when there was none, or
+        when it can't be decrypted, which must not keep it from being removed."""
+        self._cache.pop((tenant_id, kind), None)
+        row = await self._store.take(tenant_id, kind, conn=conn)
+        if row is None:
+            return None
+        try:
+            return await self._decrypt(tenant_id, kind, row)
+        except ConfigError as err:
+            log.warning("removed unread: %s", err)
+            return None
+
     def forget(self, tenant_id: str) -> None:
         """Drop the tenant's cached decryptions, as when a sync stops serving the tenant.
 
         The rows themselves stay; the next resolve reads them and decrypts again.
         """
-        for kind in (SLACK_BOT, NOTION, GOOGLE_USER, GOOGLE_CALENDAR_USER):
-            self._cache.pop((tenant_id, kind), None)
-        for key in [
-            k for k in self._cache if k[0] == tenant_id and k[1].startswith(NOTION_CREATOR_PREFIX)
-        ]:
-            del self._cache[key]
+        self._cache = {key: held for key, held in self._cache.items() if key[0] != tenant_id}
 
     async def slack_bot_token(self, config: AgentsConfig) -> str:
         """The tenant's Slack bot token: the credential row first, else its env variable.
@@ -274,6 +335,12 @@ class TenantCredentials:
     async def creator_consent(self, tenant_id: str, user_id: str) -> bool:
         """Whether the creator's Notion sign-in is stored. Reads no token value."""
         return await self._store.get(tenant_id, ids.notion_creator_kind(user_id)) is not None
+
+    async def system_sign_in(self, tenant_id: str, connector: str) -> str | None:
+        """What ``custom_systems`` stored of the sign-in to a system the tenant connected
+        itself, or None when it has none. A row that cannot be decrypted raises
+        ``ConfigError`` naming the tenant and key version, never a value."""
+        return await self._resolve_kind(tenant_id, ids.connector_credential_kind(connector))
 
     async def _resolve(self, config: AgentsConfig, kind: str) -> str | None:
         return await self._resolve_kind(config.tenant_id, kind)

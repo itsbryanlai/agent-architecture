@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% set section, look = "settings", "narrow" %}
+{% from "macros.html" import button, confirm_step, error_box, hidden, person, post_button, state %}
+{% block title %}{{ system.name }}{% endblock %}
+{% block body %}
+{% set broken = connection.status == "broken" %}
+<p class="crumb"><a href="{{ base }}/settings">Settings</a> · {{ system.name | reveal }}</p>
+<div class="head"><h1>{{ system.name | reveal }}</h1><p>{{ system.host }}</p></div>
+{{ error_box(error) }}
+<div class="card">
+  <p>{% if broken %}{{ state("Not working", "bad") }}{% else %}{{ state("Connected", "ok") }}{% endif %}</p>
+  {% if broken %}<p class="gap">{{ system.name | reveal }} no longer accepts this connection. Sign in again to repair it. What agents may do there stays the same.</p>
+  <p class="small muted">Since {{ connection.since | stamp }}. Agents can't change anything there until it works again.</p>{% endif %}
+  <p class="small muted gap">Connected by {{ person(system.connected_by, ctx.names) }}, {{ system.connected_at | stamp }}.</p>
+  {% if system.issuer %}<p class="gap">Agents act as the account you sign in with. Use one made for agents.</p>
+  {% else %}<p class="gap">This system asks for no sign-in, so anyone with its address can use it.</p>{% endif %}
+  <div class="end gap">
+    {% if system.issuer %}{{ post_button(here ~ "/again", ctx.csrf, "Sign in again", {"request_id": new_token()}, look="primary" if broken else "") }}{% endif %}
+    {% call confirm_step("Disconnect", here ~ "/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about=system.name, look="quiet") %}Disconnect {{ system.name | reveal }}? Agents stop using it, and what you chose for it here is deleted.{% endcall %}
+  </div>
+</div>
+<form method="post" action="{{ here }}/rename" class="part">
+  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+  <div class="field"><label for="name">What people see it called</label>
+    <span class="join"><input type="text" name="name" id="name" value="{{ system.name }}" maxlength="{{ max_name }}" autocomplete="off" required>{{ button("Save") }}</span></div>
+</form>
+{% endblock %}

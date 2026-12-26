@@ -48,6 +48,11 @@ _CONNECTOR_DID = {
     "creator_consent": "let the nightly check use their Notion sign-in",
     "creator_consent_revoked": "stopped the nightly check using a Notion sign-in",
 }
+_SYSTEM_DID = {
+    "system_connect": "connected",
+    "system_disconnect": "disconnected",
+    "system_rename": "renamed",
+}
 _AGENT_DID = {
     "agent_create": "created",
     "agent_draft": "started a change to",
@@ -240,6 +245,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
         case "connector_health":
             return f"looked at {system}", "Working" if tool == "healthy" else "Not working"
         case "connector":
+            if tool in _SYSTEM_DID:
+                return f"{_SYSTEM_DID[tool]} the system at {target.partition(' ')[2]}", ""
             return _CONNECTOR_DID.get(tool, "changed a connection"), ""
         case "tenant_settings" if tool == "disable":
             return "stopped serving this workspace", ""

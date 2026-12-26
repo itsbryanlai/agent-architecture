@@ -25,6 +25,8 @@ from cryptography.x509.oid import NameOID
 from agentos.connectors.outside_http import OutsideHttp
 
 HOST = "tools.example.com"
+# Where one signs in for it (``sign_in_site``). The same process answers for both.
+SIGN_IN_HOST = "sign-in.example.org"
 URL = f"https://{HOST}/mcp"
 MODERN = "2026-07-28"
 SESSION = "session-7f3a"
@@ -43,7 +45,9 @@ def _certificate() -> tuple[bytes, bytes]:
         .serial_number(1)
         .not_valid_before(start)
         .not_valid_after(start + datetime.timedelta(days=36500))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(HOST)]), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(h) for h in (HOST, SIGN_IN_HOST)]), False
+        )
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
@@ -164,6 +168,7 @@ class McpServer:
 
     tools: list[dict] = field(default_factory=list)
     versions: tuple[str, ...] = (MODERN,)
+    title: str = ""
     page_size: int = 200
     streams: bool = False
     loses_answers: bool = False
@@ -216,13 +221,24 @@ class McpServer:
         first, *lines = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
         pairs = (line.split(": ", 1) for line in lines if line)
         headers = {name.lower(): value for name, value in pairs}
-        body = await reader.readexactly(int(headers["content-length"]))
-        seen = Seen(headers, json.loads(body), first.split(" ")[1])
+        body = await reader.readexactly(int(headers.get("content-length", 0)))
+        method, target, _ = first.split(" ")
+        if (elsewhere := await self._elsewhere(method, target, headers, body)) is not None:
+            await elsewhere(writer)
+            await writer.drain()
+            return
+        seen = Seen(headers, json.loads(body), target)
         self.seen.append(seen)
         answer = self.instead.get(seen.method) or self._answer(seen)
         if answer is not None:
             await answer(writer)
             await writer.drain()
+
+    async def _elsewhere(
+        self, method: str, target: str, headers: dict[str, str], body: bytes
+    ) -> Answer | None:
+        """The answer to a request that is not one of the protocol's, for ``sign_in_site``."""
+        return reply(404) if method == "GET" else None
 
     def _answer(self, seen: Seen) -> Answer | None:
         old = [version for version in self.versions if version != MODERN]
@@ -230,7 +246,8 @@ class McpServer:
             self._ready = False
             asked = seen.message["params"]["protocolVersion"]
             version = asked if asked in old else old[0]
-            result = {"protocolVersion": version, "capabilities": {"tools": {}}}
+            named = {"serverInfo": {"name": self.title, "version": "1"}} if self.title else {}
+            result = {"protocolVersion": version, "capabilities": {"tools": {}}, **named}
             return self._result(seen, result, {"mcp-session-id": SESSION})
         if seen.headers.get("mcp-session-id") == SESSION and old:
             if seen.headers.get("mcp-protocol-version") not in old:
@@ -259,7 +276,9 @@ class McpServer:
     def _work(self, seen: Seen) -> Answer | None:
         params = seen.message["params"]
         if seen.method == "server/discover":
-            return self._result(seen, {"supportedVersions": list(self.versions)})
+            info = {"io.modelcontextprotocol/serverInfo": {"name": "n", "title": self.title}}
+            named = {"_meta": info} if self.title else {}
+            return self._result(seen, {"supportedVersions": list(self.versions), **named})
         if seen.method == "tools/list":
             start = int(params.get("cursor", 0))
             end = start + self.page_size

@@ -233,6 +233,7 @@ from agentos.connector_health import (
     HEALTHY as CONNECTOR_HEALTHY,
 )
 from agentos.connector_health import (
+    ConnectorHealth,
     ConnectorHealthChecker,
     cause_fix,
     cause_text,
@@ -274,6 +275,15 @@ from agentos.connectors.registry import entry as connector_entry
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, NOTION, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
+from agentos.custom_connectors import CustomConnector, NameTaken, clean_name, is_reserved
+from agentos.custom_systems import (
+    Arrived,
+    CustomSystems,
+    Found,
+    Leaving,
+    SystemGone,
+    SystemRefused,
+)
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
@@ -497,6 +507,30 @@ class ConnectionStatus:
     since: datetime | None = None
 
 
+def _connection_status(
+    tenant_id: str, connector: str, row: ConnectorHealth | None
+) -> ConnectionStatus:
+    """How a connected system is, from its health row. No row means nothing went wrong."""
+    if row is None or row.status != CONNECTOR_BROKEN:
+        return ConnectionStatus(connector, CONNECTOR_HEALTHY)
+    return ConnectionStatus(
+        connector,
+        row.status,
+        row.cause,
+        cause_text(tenant_id, connector, row.cause),
+        cause_fix(tenant_id, connector, row.cause),
+        row.since,
+    )
+
+
+@dataclass(frozen=True)
+class SystemView:
+    """A system the tenant connected itself, and how its connection is."""
+
+    system: CustomConnector
+    connection: ConnectionStatus
+
+
 def automatic_changes(published: dict[str, AgentVersion]) -> list[str]:
     """What turning a default agent off would change about who reaches which agent, in words."""
     changes = []
@@ -564,6 +598,8 @@ class TenantSettingsView:
     # Each connector's own health (D-55), by connector name: healthy, or broken with the
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
+    # The systems the tenant connected itself; None while that is not on here.
+    systems: list[SystemView] | None = None
     automatic_changes: list[str] = field(default_factory=list)
     weekly_findings: bool = True  # whether people get the weekly message about what to fix
     content_full: bool = False  # some content was left out: the workspace's limit is reached
@@ -792,6 +828,7 @@ class ControlPlane:
         assistants: AssistantStore | None = None,
         findings: FindingsStore | None = None,
         catalog: ToolCatalog | None = None,
+        systems: CustomSystems | None = None,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
@@ -849,6 +886,8 @@ class ControlPlane:
         # Connector health (D-55): the settings page reads it; a reconnect marks a broken
         # connector healthy. None leaves the page without connection status.
         self._connector_health = connector_health
+        # The systems a tenant connects itself. None leaves that off.
+        self._systems = systems
         # Agent health is read-only here: the worker's checks write it. None leaves the
         # console without health to show.
         self._health = health
@@ -876,6 +915,7 @@ class ControlPlane:
                 self._test_sets,
                 self._assistants,
                 self._google_addresses,
+                *([] if systems is None else [systems.store]),
                 *settings_stores,
             )
             if unit_of_work is None
@@ -3279,19 +3319,8 @@ class ControlPlane:
                     raise UnknownConnector(f"no connection of '{connector}' is read here")
                 if not is_connected[connector]:
                     connections.append(ConnectionStatus(connector, NOT_CONNECTED))
-                elif row is not None and row.status == CONNECTOR_BROKEN:
-                    connections.append(
-                        ConnectionStatus(
-                            connector,
-                            row.status,
-                            row.cause,
-                            cause_text(tenant_id, connector, row.cause),
-                            cause_fix(tenant_id, connector, row.cause),
-                            row.since,
-                        )
-                    )
                 else:
-                    connections.append(ConnectionStatus(connector, CONNECTOR_HEALTHY))
+                    connections.append(_connection_status(tenant_id, connector, row))
         stored = None if self._tenant_store is None else await self._tenant_store.load(tenant_id)
         return TenantSettingsView(
             default_agent=config.default_agent,
@@ -3324,6 +3353,7 @@ class ControlPlane:
             calendar_problem=calendar_problem,
             calendar_reconnect=calendar_reconnect,
             connections=connections,
+            systems=None if self._systems is None else await self._system_views(tenant_id),
             weekly_findings=stored is None or stored.weekly_findings,
             content_full=any(
                 r.full_at is not None for r in (await self._reads.all(tenant_id)).values()
@@ -3585,6 +3615,139 @@ class ControlPlane:
         if self._connector_health is not None:
             await self._connector_health.forget(tenant_id, NOTION)
         return True
+
+    # --- systems a tenant connects itself -----------------------------------------------
+
+    def _custom_systems(self) -> CustomSystems:
+        if self._systems is None:
+            raise ConfigError("Connecting other systems is not on here")
+        return self._systems
+
+    async def _system_views(self, tenant_id: str) -> list[SystemView]:
+        rows = {}
+        if self._connector_health is not None:
+            rows = {h.connector: h for h in await self._connector_health.store.list(tenant_id)}
+        return [
+            SystemView(s, _connection_status(tenant_id, s.connector, rows.get(s.connector)))
+            for s in await self._custom_systems().store.all(tenant_id)
+        ]
+
+    async def system(self, tenant_id: str, actor: Actor, connector: str) -> SystemView:
+        """One system the tenant connected itself. Only an admin; ``SystemGone`` when none."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        for view in await self._system_views(tenant_id):
+            if view.system.connector == connector:
+                return view
+        raise SystemGone
+
+    async def find_system(self, tenant_id: str, actor: Actor, address: str) -> Found:
+        """What is at ``address`` and where one signs in. Only an admin; stores nothing."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().find(tenant_id, address)
+
+    async def leave_for_system(
+        self, tenant_id: str, actor: Actor, found: Found, callback: str, document: str
+    ) -> Leaving:
+        """Prepare an admin's trip to the sign-in of the system found."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().leave(tenant_id, found, callback, document)
+
+    async def arrive_from_system(
+        self, tenant_id: str, actor: str, trip: Leaving, code: str
+    ) -> CustomConnector:
+        """Trade the code an admin came back with, and connect the system."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        arrived = await self._custom_systems().arrive(tenant_id, trip, code)
+        return await self._keep_system(tenant_id, actor, arrived, None)
+
+    async def connect_open_system(
+        self, tenant_id: str, actor: str, found: Found, request_id: str | None = None
+    ) -> CustomConnector:
+        """Connect a system that asks for no sign-in."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        if found.sign_in is not None:
+            raise SystemRefused("That system asks for a sign-in. Connect it again.")
+        return await self._keep_system(tenant_id, actor, Arrived(found), request_id)
+
+    async def _keep_system(
+        self, tenant_id: str, actor: str, arrived: Arrived, request_id: str | None
+    ) -> CustomConnector:
+        """The rows, the sign-in and the ``connector`` event commit in one unit of work. A
+        sign-in that is not stored after all is ended at its server."""
+        systems = self._custom_systems()
+        try:
+            async with self._uow.begin(tenant_id) as conn:
+                system = await systems.save(tenant_id, actor, arrived, conn)
+                await self._record_system("system_connect", system, actor, request_id, conn)
+        except Exception:
+            await systems.end(tenant_id, arrived)
+            raise
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, system.connector)
+        return system
+
+    async def rename_system(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        name: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Change what people see a system called. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        name = clean_name(name)
+        if not name:
+            raise SystemRefused("Give the system a name.")
+        if is_reserved(name):
+            raise SystemRefused("That is the name of another kind of connection. Choose another.")
+        systems = self._custom_systems()
+        async with self._uow.begin(tenant_id) as conn:
+            system = await systems.store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            if system.name == name:
+                return
+            try:
+                await systems.store.save(replace(system, name=name), conn=conn)
+            except NameTaken:
+                raise SystemRefused(
+                    "Another system here has a name that reads the same. Choose another."
+                ) from None
+            await self._record_system("system_rename", system, actor, request_id, conn)
+
+    async def disconnect_system(
+        self, tenant_id: str, actor: str, connector: str, request_id: str | None = None
+    ) -> bool:
+        """Remove a system, its tools and its sign-in, then end that sign-in at its server when
+        it can be. Only an admin. False, and nothing is recorded, when it is not connected."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        systems = self._custom_systems()
+        async with self._uow.begin(tenant_id) as conn:
+            system = await systems.store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                return False
+            ended = await systems.remove(system, conn)
+            await self._record_system("system_disconnect", system, actor, request_id, conn)
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, connector)
+        if ended is not None:
+            await systems.end(tenant_id, ended)
+        return True
+
+    async def _record_system(
+        self, tool: str, system: CustomConnector, actor: str, request_id: str | None, conn: Any
+    ) -> None:
+        """The event names the host, so it still says which system once that is gone."""
+        await self._record(
+            "connector",
+            system.tenant_id,
+            actor,
+            tool=tool,
+            target=f"{system.connector} {system.host}",
+            request_id=request_id,
+            conn=conn,
+        )
 
     # --- Google connections -------------------------------------------------------------
     # Drive and Calendar connect the same way, each with its own row. The tenant's lock is

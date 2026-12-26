@@ -73,6 +73,10 @@ class ConnectorError(Exception):
     """Base for connector errors that retrying cannot fix."""
 
 
+class SignInLost(ConnectorError):
+    """A system a tenant connected itself no longer accepts the sign-in it has for it."""
+
+
 class GrantDenied(ConnectorError):
     """The call targets a scope outside the agent's grants."""
 

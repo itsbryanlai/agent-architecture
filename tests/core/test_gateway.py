@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from urllib.parse import urlencode
 
+import httpx
 import pytest
 import pytest_asyncio
 from fastapi.testclient import TestClient
@@ -24,6 +25,8 @@ from agentos.credentials import (
     InMemoryCredentialStore,
     TenantCredentials,
 )
+from agentos.custom_connectors import InMemoryCustomConnectorStore
+from agentos.custom_systems import CustomSystems
 from agentos.drive_connections import USER, InMemoryDriveConnectionStore
 from agentos.gateway.app import MAX_WEBHOOK_BODY, DatabaseProbe, create_app
 from agentos.google_connections import (
@@ -40,6 +43,7 @@ from agentos.stores import InMemoryTaskLinkStore
 from agentos.tenant_store import InMemoryTenantStore, TenantDirectory
 from agentos.unit_of_work import InMemoryUnitOfWork
 from tests.conftest import ALICE, TEAM, TENANT
+from tests.helpers.custom_systems import CALLBACK
 from tests.helpers.gateway import (
     FakeTemporalClient,
     deliver_inbound,
@@ -49,6 +53,8 @@ from tests.helpers.gateway import (
     stored_text,
 )
 from tests.helpers.keys import RefreshableKeyStore
+from tests.helpers.mcp_server import URL, tool
+from tests.helpers.sign_in_site import OUR_DOCUMENT, SignInSite
 
 
 @pytest.fixture
@@ -388,6 +394,38 @@ async def test_an_uninstall_deletes_the_workspaces_names_and_setup_conversations
     assert await setup.get(SETUP_THREAD) is None
     assert await setup.messages(SETUP_THREAD) == []
     assert await assistants.of_person(TENANT, "U1", ALLOWED_AT) == []
+
+
+@pytest.mark.parametrize("ending", ["works", "lost answer"])
+async def test_an_uninstall_ends_the_sign_ins_to_the_workspaces_own_systems(
+    uninstall_gateway, secret, ending
+):
+    """Fails if an uninstall leaves a system the workspace connected itself, or its sign-in here
+    or at its server, or a server that doesn't answer keeps the workspace installed."""
+    client, _, _, _, credentials, *_ = uninstall_gateway
+    async with SignInSite([tool()], clients={OUR_DOCUMENT: {"redirect_uris": [CALLBACK]}}) as site:
+        systems = CustomSystems(InMemoryCustomConnectorStore(), credentials, site.http())
+        client.app.state.deps.systems = systems
+        trip = await systems.leave(TENANT, await systems.find(TENANT, URL), CALLBACK, OUR_DOCUMENT)
+        code = site.person_signs_in(trip.url("a-state"))["code"]
+        system = await systems.save(TENANT, "U1", await systems.arrive(TENANT, trip, code), None)
+        theirs = replace(system, tenant_id="globex")
+        await systems.store.save(theirs)
+        site.loses = {"/revoke"} if ending == "lost answer" else set()
+        payload = {
+            "type": "event_callback",
+            "team_id": TEAM,
+            "event_id": "EvU1",
+            "event": {"type": "app_uninstalled"},
+        }
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gateway") as slack:
+            assert (await post_event(slack, secret, payload)).status_code == 200
+
+        assert await systems.store.all(TENANT) == []
+        assert await credentials.system_sign_in(TENANT, system.connector) is None
+        assert await systems.store.all("globex") == [theirs]
+        assert (site.let_in, len(site.requests("/revoke"))) == (set(), 1)
 
 
 @pytest.mark.parametrize(

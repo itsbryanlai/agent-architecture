@@ -142,6 +142,13 @@ SEEDS = {
     "VALUES (%(t)s, 'ag-x@test-project.iam.gserviceaccount.com', 'connected', now())",
     "calendar_connections": "INSERT INTO calendar_connections "
     "(tenant_id, email, kind, status) VALUES (%(t)s, 'a@acme.test', 'service_account', 'connected')",
+    "custom_connectors": "INSERT INTO custom_connectors "
+    "(tenant_id, connector, name, name_key, address, connected_by, connected_at) "
+    "VALUES (%(t)s, 'custom:ab12cd34ef', 'n', 'n', 'https://t.example/', 'u', now())",
+    # After custom_connectors, whose row it belongs to.
+    "custom_tools": "INSERT INTO custom_tools "
+    "(tenant_id, connector, tool_name, action, title, description, input_schema, sha256) "
+    "VALUES (%(t)s, 'custom:ab12cd34ef', 'n', 'x_n', '', '', '{}', 'h')",
     "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
     "VALUES (%(t)s || '@acme.test', %(t)s)",
 }
@@ -209,6 +216,8 @@ PRIVILEGES = {
     "drive_connections": "SELECT INSERT UPDATE DELETE",
     "calendar_connections": "SELECT INSERT UPDATE DELETE",
     "google_user_addresses": "SELECT INSERT DELETE",
+    "custom_connectors": "SELECT INSERT UPDATE DELETE",
+    "custom_tools": "SELECT INSERT UPDATE DELETE",
     "audit_kinds": "",
     "schema_migrations": "SELECT",
 }

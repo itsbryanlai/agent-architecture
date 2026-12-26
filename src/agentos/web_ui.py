@@ -289,6 +289,9 @@ NOTICES = {
     "calendar-user-connected": "Google Calendar connected as the agent's Google account. Share "
     "calendars with the address on this page; calendars shared with the built-in address need "
     "sharing again with this one.",
+    "system-connected": "Connected.",
+    "system-renamed": "Saved.",
+    "system-disconnected": "Disconnected. Agents can't use that system any more.",
     "calendar-disconnected": "Google Calendar disconnected. Agents can't read or change calendars "
     "any more.",
     "drive-picked": "Google Drive grants added to the draft.",
@@ -1120,7 +1123,11 @@ class WebUI:
         return again
 
     def base(self, ctx: Ctx) -> str:
-        return f"/ui/{quote(ctx.tenant_id, safe='')}"
+        return self.base_of(ctx.tenant_id)
+
+    @staticmethod
+    def base_of(tenant_id: str) -> str:
+        return f"/ui/{quote(tenant_id, safe='')}"
 
     def notice(self, request: Request) -> str | None:
         return NOTICES.get(request.query_params.get("done", ""))
@@ -4071,9 +4078,17 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def install_web_ui(app: FastAPI, own_assistant: OwnAssistantConfig | None = None) -> None:
+def install_web_ui(
+    app: FastAPI,
+    own_assistant: OwnAssistantConfig | None = None,
+    custom_systems: bool = False,
+) -> None:
     ui = WebUI(app, own_assistant is not None)
     if own_assistant is not None:
         from agentos.own_assistant_web import install_own_assistant
 
         install_own_assistant(ui, own_assistant)
+    if custom_systems:
+        from agentos.custom_web import install_custom_systems
+
+        install_custom_systems(ui)

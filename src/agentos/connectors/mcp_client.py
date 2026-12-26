@@ -134,6 +134,8 @@ class McpSession:
         limit: NotionLimiter,
     ):
         self.version = MODERN
+        # What the server calls itself, in its own words; empty when it doesn't say.
+        self.server_title = ""
         self._http = http
         self._tenant_id = tenant_id
         self._address = address
@@ -209,7 +211,9 @@ class McpSession:
         self.version = next((v for v in LEGACY if v in supported), LEGACY[0])
         hello = {"protocolVersion": self.version, "capabilities": {}, "clientInfo": CLIENT}
         head, message = await self._exchange(self._request("initialize", hello), until)
-        self.version = _typed(_result(message).get("protocolVersion"), str)
+        hello_back = _result(message)
+        self.server_title = _title(hello_back.get("serverInfo"))
+        self.version = _typed(hello_back.get("protocolVersion"), str)
         if self.version not in LEGACY:
             raise OutsideError(Fault.UNSUPPORTED_VERSION)
         self._session_headers = [("MCP-Protocol-Version", self.version)]
@@ -227,7 +231,11 @@ class McpSession:
         _, message = await self._exchange(call, until, is_probe=True)
         error = message.get("error")
         if error is None:
-            versions = _typed(_result(message).get("supportedVersions"), list)
+            found = _result(message)
+            meta = found.get("_meta")
+            if isinstance(meta, dict):
+                self.server_title = _title(meta.get("io.modelcontextprotocol/serverInfo"))
+            versions = _typed(found.get("supportedVersions"), list)
         elif error["code"] == _UNSUPPORTED_VERSION:
             data = error.get("data")
             versions = data.get("supported") if isinstance(data, dict) else None
@@ -403,6 +411,11 @@ def _typed[T](value: Any, kind: type[T]) -> T:
 
 def _optional[T](value: Any, default: T) -> T:
     return default if value is None else _typed(value, type(default))
+
+
+def _title(info: Any) -> str:
+    said = [info.get("title"), info.get("name")] if isinstance(info, dict) else []
+    return next((text for text in said if isinstance(text, str) and text), "")
 
 
 def _tool(item: Any) -> OutsideTool:

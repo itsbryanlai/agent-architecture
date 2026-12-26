@@ -154,3 +154,8 @@ def has_hidden(value: Any) -> bool:
     if isinstance(value, list | tuple):
         return any(has_hidden(v) for v in value)
     return False
+
+
+def without_hidden(text: str) -> str:
+    """``text`` with every such character taken out, the ones ordinary writing needs too."""
+    return _SUSPECT.sub("", text)

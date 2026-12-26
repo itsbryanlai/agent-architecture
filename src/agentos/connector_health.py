@@ -42,7 +42,13 @@ from psycopg_pool import AsyncConnectionPool
 from agentos import ids
 from agentos.audit import AuditStore, canonical_sha256
 from agentos.connectors import registry as connectors
-from agentos.connectors.base import DEPLOYMENT_SETUP, ITEM, SIGN_IN_LOST, TRANSIENT
+from agentos.connectors.base import (
+    DEPLOYMENT_SETUP,
+    ITEM,
+    SIGN_IN_LOST,
+    TRANSIENT,
+    SignInLost,
+)
 from agentos.connectors.registry import Connections
 from agentos.members import ADMIN, MemberStore
 from agentos.models import AuditEvent
@@ -114,9 +120,11 @@ def classify(connector: str, err: BaseException) -> str:
     Only ``sign_in_lost`` and ``deployment_setup`` mark a connector broken. A transient
     failure (rate limit, server error, timeout) and an item problem (one page or file gone
     or not shared) never change connector health. An error the connector's table does not
-    recognise is transient: it never marks a connection broken on a guess. Nor does one of a
-    connector that has no table.
+    recognise is transient: it never marks a connection broken on a guess. A system a tenant
+    connected itself has no table; its lost sign-in is ``SignInLost``.
     """
+    if isinstance(err, SignInLost):
+        return SIGN_IN_LOST
     found = connectors.find(connector)
     return TRANSIENT if found is None else found.errors.classify(err)
 

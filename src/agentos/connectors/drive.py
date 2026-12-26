@@ -1570,8 +1570,10 @@ class DriveConnector:
     def _listed(
         self, grant: DriveGrant, lookup: Callable[[str], DriveGrant], detail: str = ""
     ) -> str:
+        # A quote or a line break in the name hides where it ends on the listing line.
+        readable = grant.name.isprintable() and '"' not in grant.name
         try:
-            by_name = bool(grant.name) and lookup(grant.name).id == grant.id
+            by_name = bool(grant.name) and readable and lookup(grant.name).id == grant.id
         except GrantDenied:
             by_name = False
         notes = ", ".join(n for n in ("" if by_name else f"id {grant.id}", detail) if n)

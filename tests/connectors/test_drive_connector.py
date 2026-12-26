@@ -218,8 +218,10 @@ LISTINGS = {
         ([" Roster"], [True]),
         ([""], [True]),
         (["Roster", "drive-grant-0001"], [False, True]),
+        (['Roster "final"', "Roster"], [True, False]),
+        (["Ros\nter"], [True]),
     ],
-    ids=["unique", "shared", "space around", "empty", "another grant's ID"],
+    ids=["unique", "shared", "space around", "empty", "another grant's ID", "quote", "line break"],
 )
 def test_a_listing_gives_an_id_only_where_the_name_would_not_reach_the_grant(kind, names, with_id):
     """Fails if a listing hands the model an ID it does not need, or leaves a granted Sheet,
@@ -230,10 +232,10 @@ def test_a_listing_gives_an_id_only_where_the_name_would_not_reach_the_grant(kin
     ]
     conn = DriveConnector(DriveReader(FakeGoogleAccounts(), EMAIL), grants)
     [description] = [t["description"] for t in conn.tools_for_llm() if t["name"] == tool]
-    lines = [line for line in description.splitlines() if line.startswith('- "')]
-    for grant, line, shown in zip(grants, lines, with_id, strict=True):
-        assert line.startswith(f'- "{grant.name}"')
-        assert (grant.id in line.removeprefix(f'- "{grant.name}"')) is shown
+    entries = description.split('\n- "')[1:]  # not by line: a name may hold a line break
+    for grant, entry, shown in zip(grants, entries, with_id, strict=True):
+        assert entry.startswith(f'{grant.name}"')
+        assert (grant.id in entry.removeprefix(f'{grant.name}"')) is shown
         assert getattr(conn, lookup)(grant.id if shown else grant.name).id == grant.id
 
 

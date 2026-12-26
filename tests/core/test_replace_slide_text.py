@@ -352,19 +352,26 @@ async def test_a_deck_edited_at_every_try_gets_nothing(dharness):
     assert len(h.google.deck_write_calls) < 10
 
 
-@pytest.mark.parametrize("then", ["untouched", "edited"])
-async def test_a_change_whose_answer_was_lost_is_found_or_said_to_be_unsure(dharness, then):
+@pytest.mark.parametrize(
+    ("then", "new_text"),
+    [("untouched", "31 May"), ("edited", "8 May")],
+    ids=["untouched", "edited"],
+)
+async def test_a_change_whose_answer_was_lost_is_found_or_said_to_be_unsure(
+    dharness, then, new_text
+):
     """Fails if the retry after a lost answer writes again, or reports that nothing was changed
     when somebody edited the text after our change."""
     h = dharness
-    spec = await drafted(h)
+    # "31 May" has the old text in it, so a second replacement would show.
+    spec = await drafted(h, change("1 May", new_text))
     h.google.fail_after_write("slide")
     with pytest.raises(GoogleError):
         await write(h, spec)
 
     if then == "untouched":
         assert await write(h, spec) == DECK
-        assert date_box(h) == CHANGED
+        assert date_box(h) == "We launch on 31 May.\nBooks are open.\n"
     else:
         h.google.edit_slide(DECK, 2, "date", "We launch in May.\n")
         with pytest.raises(ApplicationError) as unsure:

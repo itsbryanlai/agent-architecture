@@ -3118,6 +3118,8 @@ async def test_a_deck_template_is_read_and_filled_where_slides_serves_it(deploym
     assert [n for n in names if f"{{{{{n}}}}}" not in text] == []
     assert [urlsplit(c.url).path for c in calls()] == [DECK_PATH, f"{DECK_PATH}:batchUpdate"]
     assert all(c.url.startswith("https://slides.googleapis.com/") for c in calls())
+    # Whole pages: a narrower field mask would leave out the speaker notes.
+    assert parse_qs(urlsplit(calls()[0].url).query) == {"fields": ["slides,layouts,masters"]}
 
 
 FORM_BODY = {

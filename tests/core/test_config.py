@@ -202,6 +202,12 @@ BAD_DEFINITIONS = [
     (_set("follow_up.poll_interval_minutes", 0), "'poll_interval_minutes' must be"),
     (_set("follow_up.stale_after_days", 100000), "'stale_after_days' must be"),
     (_set("approval.expires_after_hours", -1), "'expires_after_hours' must be"),
+    (_set("approval.approvers", ["U_DANA"]), "'approvers' must map an action"),
+    (_set("approval.approvers", {"delete_all": "U_DANA"}), "'delete_all' is not a change"),
+    (_set("approval.approvers", {"search_items": "U_DANA"}), "'search_items' is not a change"),
+    (_set("approval.approvers", {"*": "C_HELP"}), "'C_HELP' is not a Slack user ID"),
+    (_set("approval.approvers", {"*": ""}), "'' is not a Slack user ID"),
+    (_set("approval.approvers", {"*": ["U_DANA"]}), "is not a Slack user ID"),
     (_set("follow_up.nudge", "yes"), "'nudge' must be true or false"),
     (_set("follow_up.max_nudges", True), "'max_nudges' must be a whole number"),
     (_set("follow_up.max_nudges", 11), "'max_nudges' must be"),
@@ -248,6 +254,22 @@ def test_a_definition_with_a_stray_key_a_wrong_type_or_a_number_out_of_range_is_
         parse_agent("it-helper", definition, 1)
     assert fragment in str(raised.value)
     assert "it-helper" in str(raised.value)
+
+
+def test_an_actions_own_approver_wins_and_nobody_named_leaves_no_trace():
+    """Fails if the approver of every change is asked for an action that names its own, or a
+    definition without approvers carries the field, which an earlier release refuses."""
+    named = block()
+    named["approval"] = {"approvers": {"*": "U_DANA", "add_comment": "S_LEADS"}}
+    agent = parse_agent("it-helper", named, 1)
+    assert agent.approval.approver("create_item") == "U_DANA"
+    assert agent.approval.approver("add_comment") == "S_LEADS"
+    assert parse_agent("it-helper", agent_definition(agent), 1) == agent
+
+    named["approval"]["approvers"] = {}
+    nobody = parse_agent("it-helper", named, 1)
+    assert nobody.approval.approver("create_item") == ""
+    assert "approvers" not in agent_definition(nobody)["approval"]
 
 
 def test_the_shipped_agent_files_still_parse():

@@ -132,6 +132,14 @@ async def test_content_store_keeps_the_first_inbound_event_it_is_given_twice(con
     assert await content.get_inbound(tenant, "Ev2") is None
 
 
+async def test_content_store_keeps_the_first_reason_for_each_offer(content, tenant: str):
+    """Fails if a retried decline replaces the reason it stored, or an offer reads another's."""
+    await content.put_reason(tenant, "k1", "n1", "U_DANA", "too expensive")
+    await content.put_reason(tenant, "k1", "n1", "U_ERIN", "another reason")
+    assert await content.get_reason(tenant, "k1", "n1") == ("U_DANA", "too expensive")
+    assert await content.get_reason(tenant, "k1", "n2") is None
+
+
 async def test_content_store_counts_the_events_that_wait_since(
     content, tenant: str, other_tenant: str
 ):

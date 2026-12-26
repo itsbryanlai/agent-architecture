@@ -388,6 +388,16 @@ class RoleForbidden(Forbidden):
     log; the console says it in its own words."""
 
 
+class ApproversLocked(Forbidden):
+    """Somebody who is no admin tried to change who else must approve an agent's changes."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Only an admin can change who else must approve this agent's changes. "
+            "Leave the approvers as they are, or ask an admin."
+        )
+
+
 @dataclass(frozen=True)
 class Principal:
     """Who is acting, resolved once per request by ``ControlPlane.principal``.
@@ -613,6 +623,10 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
 
 def _databases(record: AgentVersionRecord) -> set[str]:
     return {normalize_id(g.id) for g in record.agent().grants.notion_databases}
+
+
+def _approvers(record: AgentVersionRecord) -> dict[str, str]:
+    return record.agent().approval.approvers
 
 
 def _require_list_actions(actions: Sequence[str]) -> None:
@@ -1491,7 +1505,7 @@ class ControlPlane:
         the creator chooses it (D-52). ``within`` joins the unit of work, so what it stores is
         kept with the agent or not at all.
         """
-        await self._require_role(tenant_id, actor, ADMIN, CREATOR)
+        role = await self._require_role(tenant_id, actor, ADMIN, CREATOR)
         if agent_id == NEW_AGENT_PATH:
             raise ConfigError(f"The console uses the agent ID '{agent_id}' itself. Choose another.")
         if definition.get("actions") is None:
@@ -1500,6 +1514,8 @@ class ControlPlane:
             record = await self._agents.create_agent(
                 tenant_id, agent_id, definition, actor, conn=conn
             )
+            if role != ADMIN and record.agent().approval.approvers:
+                raise ApproversLocked()
             await self._record(
                 "agent_create", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -1545,8 +1561,11 @@ class ControlPlane:
 
         With a ``request_id`` the call is idempotent: a retry finds the event the first
         attempt recorded and returns that draft, so it never makes a second one.
+
+        A creator's copy of an older version keeps the approvers that are on now: copying is no
+        way around the admin who set them.
         """
-        await self._require_editor(tenant_id, actor, agent_id)
+        role = await self._require_editor(tenant_id, actor, agent_id)
         async with self._uow.begin(tenant_id) as conn:
             if within is not None:
                 await within(conn)
@@ -1572,8 +1591,8 @@ class ControlPlane:
             # The new draft carries the source version's test cases, as it carries its
             # definition. open_draft found a source, so there is one to copy from.
             source = from_version
+            published = await self._agents.published(tenant_id, agent_id, conn=conn)
             if source is None:
-                published = await self._agents.published(tenant_id, agent_id, conn=conn)
                 source = None if published is None else published.version
             if source is not None and live_sha256 is not None:
                 live = await self._agents.get_version(tenant_id, agent_id, source, conn=conn)
@@ -1583,17 +1602,23 @@ class ControlPlane:
                 await self._test_sets.copy_cases(
                     tenant_id, agent_id, source, record.version, conn=conn
                 )
+            definition = dict(record.definition)
             if record.agent().actions is None:
                 # A copy of a version that predates actions: it gets the explicit list of what
                 # that version offers, so editing never drops an ability silently (D-52).
+                definition["actions"] = sorted(effective_actions(record.agent()))
+            on_now = _approvers(record) if published is None else published.approval.approvers
+            if role != ADMIN and on_now != _approvers(record):
+                definition["approval"] = {
+                    **(definition.get("approval") or {}),
+                    "approvers": on_now,
+                }
+            if definition != record.definition:
                 record = await self._agents.replace_draft(
                     tenant_id,
                     agent_id,
                     record.version,
-                    {
-                        **record.definition,
-                        "actions": sorted(effective_actions(record.agent())),
-                    },
+                    definition,
                     conn=conn,
                     changed_by=actor,
                 )
@@ -1667,6 +1692,29 @@ class ControlPlane:
             base_sha256,
         )
 
+    async def set_draft_approvers(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        approvers: dict[str, str],
+        request_id: str | None = None,
+        *,
+        base_sha256: str,
+    ) -> AgentVersionRecord:
+        """Set who else must approve what a draft changes: the whole map of an action, or
+        ``EVERY_CHANGE``, to a Slack user or group ID. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+
+        def named(current: AgentVersionRecord) -> dict[str, Any]:
+            approval = {**(current.definition.get("approval") or {}), "approvers": approvers}
+            return {**current.definition, "approval": approval}
+
+        return await self._change_draft(
+            tenant_id, actor, agent_id, version, named, request_id, base_sha256
+        )
+
     async def _change_draft(
         self,
         tenant_id: str,
@@ -1698,7 +1746,8 @@ class ControlPlane:
         base_sha256: str | None = None,
     ) -> AgentVersionRecord:
         """One change to the draft as it is under the store's lock, with its event. A repeat
-        of a save that already landed writes nothing, so it records nothing."""
+        of a save that already landed writes nothing, so it records nothing. Every way to
+        change a draft comes through here, so only an admin gets past with other approvers."""
         before: list[AgentVersionRecord] = []
 
         def changed(current: AgentVersionRecord) -> dict[str, Any]:
@@ -1714,6 +1763,11 @@ class ControlPlane:
             changed_by=actor,
             base_sha256=base_sha256,
         )
+        if before and _approvers(before[0]) != _approvers(record):
+            config = await self._fresh_config(tenant_id, conn=conn)
+            role = await self._role(tenant_id, actor, config.admins if config else (), conn)
+            if role != ADMIN:
+                raise ApproversLocked()
         if record not in before:
             if before and (gone := _databases(before[0]) - _databases(record)):
                 await self._picks.set_aside(tenant_id, agent_id, gone, conn=conn)

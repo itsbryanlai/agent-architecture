@@ -63,6 +63,7 @@ from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import (
     ApprovalDecision,
+    ApproverDecision,
     AuditEvent,
     ConversationRef,
     EditRequest,
@@ -1025,6 +1026,80 @@ async def task_expired(r: Rig, stored: bool) -> list[Recorded]:
     else:
         handle = await start_legacy_task(r, thread)
     # Advance past the 72-hour expiry so the task closes; then result() returns at once.
+    await r.env.sleep(timedelta(hours=73))
+    assert await handle.result() == "expired"
+    return [await current(r, "", handle.id)]
+
+
+async def _name_approver(r: Rig, approvers: dict) -> None:
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(approval={"approvers": approvers})
+    )
+
+
+async def _at_the_approver(r: Rig, thread: str):
+    """A task whose requester approved; returns (handle, the approver's card's nonce)."""
+    await _name_approver(r, {"*": "U_DANA"})
+    handle, nonce = await stored_task(r, thread)
+    await approve(handle, nonce)
+
+    def asked() -> str | None:
+        for post in r.slack.posts():
+            for block in post.get("blocks") or []:
+                if block["type"] == "actions" and post["channel"] == "D-U_DANA":
+                    return json.loads(block["elements"][0]["value"])["nonce"]
+        return None
+
+    return handle, await eventually(asked, timeout=30)
+
+
+async def approver_none(r: Rig) -> list[Recorded]:
+    """Nobody else must approve: the requester's yes is enough, once that was asked."""
+    handle, nonce = await stored_task(r, thread_ts(300))
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_removed(r: Rig) -> list[Recorded]:
+    """The approver is taken away while the requester's card is open, and the requester
+    submits after the time that was kept for the approver began."""
+    await _name_approver(r, {"*": "U_DANA"})
+    handle, nonce = await stored_task(r, thread_ts(304))
+    await _name_approver(r, {})
+    await r.env.sleep(timedelta(hours=60))
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_approved(r: Rig) -> list[Recorded]:
+    """Both people say yes, and the item is filed."""
+    handle, nonce = await _at_the_approver(r, thread_ts(301))
+    await handle.signal(TaskWorkflow.approver_decision, ApproverDecision(nonce, "U_DANA", True))
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_declined(r: Rig) -> list[Recorded]:
+    """The approver declines with a reason, which the history holds only by its ID."""
+    handle, nonce = await _at_the_approver(r, thread_ts(302))
+    reason_id = ids.decline_event_id("replay302")
+    row = {"kind": "decline", "task_id": handle.id, "user_id": "U_DANA", "text": "Not now."}
+    await r.acts.content.put_inbound(TENANT, reason_id, row, delivered=True)
+    await handle.signal(
+        TaskWorkflow.approver_decision, ApproverDecision(nonce, "U_DANA", False, reason_id)
+    )
+    assert await handle.result() == "cancelled"
+    return [await current(r, "", handle.id)]
+
+
+async def approver_expired(r: Rig) -> list[Recorded]:
+    """The approver is reminded and never answers."""
+    handle, _nonce = await _at_the_approver(r, thread_ts(303))
     await r.env.sleep(timedelta(hours=73))
     assert await handle.result() == "expired"
     return [await current(r, "", handle.id)]
@@ -2516,6 +2591,12 @@ SCENARIOS["test_run_told"] = test_run_told
 SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 # The Drive walk carries references only: one shape, no message or task payload rides in it.
 SCENARIOS["drive_indexing"] = drive_indexing
+# A second person's approval is new: one shape (the stored draft), no legacy inline history.
+SCENARIOS["approver_none"] = approver_none
+SCENARIOS["approver_removed"] = approver_removed
+SCENARIOS["approver_approved"] = approver_approved
+SCENARIOS["approver_declined"] = approver_declined
+SCENARIOS["approver_expired"] = approver_expired
 # A Drive comment task is new: one shape (the stored draft), no legacy inline history exists.
 SCENARIOS["drive_comment"] = drive_comment
 # A Drive sheet append task is new too: one shape (the stored draft), no legacy inline history.

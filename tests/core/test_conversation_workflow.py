@@ -118,6 +118,8 @@ UNKNOWN = "You do not know which"
         ("request", CARD),
         ("comment, default policy", CARD),
         ("comment on own item, approval off", NO_CARD),
+        ("comment on own item, approval off, somebody else must approve", CARD),
+        ("comment on own item, approval off, nobody else can approve", UNKNOWN),
         ("comment on another's item, approval off", CARD),
         ("comment on an item that cannot be resolved, approval off", UNKNOWN),
         ("comment on an item that cannot be resolved, default policy", UNKNOWN),
@@ -128,6 +130,8 @@ UNKNOWN = "You do not know which"
         "request",
         "default",
         "own",
+        "own-second-approver",
+        "own-no-able-approver",
         "not-mine",
         "unresolved",
         "unresolved-default",
@@ -152,9 +156,14 @@ async def test_the_model_is_told_whether_a_drafted_write_needs_approval(dharness
         if case.endswith("writes off"):
             await h.switches.switch_off(TENANT, WRITES, "", "U_ADMIN", datetime.now(UTC))
     elif case != "comment, default policy":
-        if case.endswith("approval off"):
+        if "approval off" in case:
             await h.acts.policies.set(TENANT, "add_comment", NO_APPROVAL)
-        if case == "comment on own item, approval off":
+        if case.endswith(("must approve", "else can approve")):
+            who = BOB if case.endswith("must approve") else ALICE
+            await republish(
+                h.agent_store, "it-helper", lambda d: d.update(approval={"approvers": {"*": who}})
+            )
+        if case.startswith("comment on own item"):
             await seed_filing(h, page["id"], ALICE)
         elif case == "comment on another's item, approval off":
             await seed_filing(h, page["id"], BOB)

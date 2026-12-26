@@ -14,6 +14,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import datetime, timedelta
 
+from agentos.config import is_user_group
 from agentos.slack_client import SlackPoster
 from agentos.slack_directory import InMemorySlackDirectoryStore, SlackDirectoryStore
 
@@ -62,12 +63,14 @@ class SlackNames:
 
 
 class PageNames:
-    """The names one page shows. ``users`` and ``channels`` map an ID to its name and
-    hold only those that have one. All of a page's lookups share one time limit."""
+    """The names one page shows. ``users``, ``channels`` and ``groups`` (user groups) map an
+    ID to its name and hold only those that have one. All of a page's lookups share one time
+    limit."""
 
     def __init__(self, names: SlackNames, tenant_id: str):
         self.users: dict[str, str] = {}
         self.channels: dict[str, str] = {}
+        self.groups: dict[str, str] = {}
         self._names = names
         self._tenant_id = tenant_id
         self._seconds_left = names.seconds
@@ -78,28 +81,43 @@ class PageNames:
             if user_id and (name := self._names.cached(self._tenant_id, user_id)):
                 self.users[user_id] = name
 
+    def approver(self, slack_id: str) -> str:
+        """Who a person or a user group that must approve is, as a sentence names them."""
+        if is_user_group(slack_id):
+            return f"anyone in {self.groups.get(slack_id, slack_id)}"
+        return self.users.get(slack_id, slack_id)
+
+    def said(self, text: str, approvers: Iterable[str]) -> str:
+        """``text`` with these approvers' IDs replaced by who they are."""
+        named = {slack_id: self.approver(slack_id) for slack_id in approvers}
+        return re.sub(r"\w+", lambda word: named.get(word[0], word[0]), text)
+
     async def resolve(
-        self, users: Iterable[str | None] = (), channels: Iterable[str | None] = ()
+        self,
+        users: Iterable[str | None] = (),
+        channels: Iterable[str | None] = (),
+        groups: Iterable[str | None] = (),
     ) -> None:
         """Look up the names of these IDs; one that cannot be named is left out."""
         users = {u for u in users if u and USER_ID.fullmatch(u)}
         self.recall(users)
         users -= self.users.keys()
         channels = {c for c in channels if c and CHANNEL_ID.fullmatch(c)} - self.channels.keys()
-        if not (users or channels):
+        groups = {g for g in groups if g and is_user_group(g)} - self.groups.keys()
+        if not (users or channels or groups):
             return
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
-            await asyncio.wait_for(self._look_up(users, channels), self._seconds_left)
+            await asyncio.wait_for(self._look_up(users, channels, groups), self._seconds_left)
         except Exception as err:  # noqa: BLE001 - a page shows IDs rather than fail
             self._failed(err)
         finally:
             self._seconds_left = max(0.0, self._seconds_left - (loop.time() - started))
 
-    async def _look_up(self, users: set[str], channels: set[str]) -> None:
+    async def _look_up(self, users: set[str], channels: set[str], groups: set[str]) -> None:
         try:
-            await self._read(users | channels)
+            await self._read(users | channels | groups)
         except Exception as err:  # noqa: BLE001 - Slack is asked instead
             self._failed(err)
         users = users - self.users.keys()
@@ -117,6 +135,8 @@ class PageNames:
             if USER_ID.fullmatch(slack_id):
                 self.users[slack_id] = entry.name
                 self._names.remember(self._tenant_id, slack_id, entry.name)
+            elif is_user_group(slack_id):
+                self.groups[slack_id] = entry.name
             elif not entry.is_private:
                 self.channels[slack_id] = entry.name
 

@@ -64,7 +64,8 @@ form records nothing new.
 ## Writes
 
 Written when an approved write is carried out, as the agent. Requester is the person who asked;
-the approver is the same person (only the requester can approve). Tool is the write tool's name
+the approver is the same person, or the second person when an admin named one who must approve
+too: the `write` row then names that person, and each of the two has an `approval` row. Tool is the write tool's name
 (`add_comment` for a Notion comment, `comment_on_file` for a Drive comment (D-47), `suggest_doc_edit` for
 suggested edits in a Doc (D-62), whose target is the Doc's file ID, otherwise the create tool the agent's connector declares). Target is the Notion database ID for a create, the
 page ID for a Notion comment or the Drive file ID for a Drive comment (after a create, the new
@@ -83,11 +84,11 @@ or an expiry), with its own tool, target and approver as its row states.
 
 | Kind | Written when | in / out | Refused or failed | Event key |
 |---|---|---|---|---|
-| `approval` | The approved write starts, before anything is sent. Records the exact payload that was approved. | in: hash of the approved payload; out: - | Also written for a write refused later (switch, audience, idempotency method), because the approval did happen. A write offered again after a lost connection has one `approval` per card approved | `<task>:audit:approval:<approval nonce>` |
+| `approval` | The approved write starts, before anything is sent. With a second approver, the requester's row is written when that person is asked, and theirs when the write starts, each under the nonce of the card it answered. Records the exact payload that was approved. | in: hash of the approved payload; out: - | Also written for a write refused later (switch, audience, idempotency method), because the approval did happen. A write offered again after a lost connection has one `approval` per card approved | `<task>:audit:approval:<approval nonce>` |
 | `write` | The write finished (or a reconciliation found it done): `ok`, or `policy` when it ran under the admin's no-approval policy (D-43). Or it was refused or failed for good: `error`. | in: hash of the payload; out: hash of `{page_id}`, `{comment_id}` or `{ts}` (a nudge DM) on `ok` or `policy`, - on `error` | Written with `error` when a kill switch covers writes or the connector, the agent was turned off, the requester left the audience, the agent no longer has the grant, the connector rejected it, Slack refused the nudge DM for good, or no connector manifest declares the idempotency method. Nothing was changed. `error` is not written when an earlier attempt may have sent the write. A refused policy write has no `approval` row either. | `<task>:<create, comment, append, replace or dm>:audit:write:<outcome>`; an `error` of a write offered again adds `:<approval nonce>`. Such a write can record an `error` and later an `ok` |
-| `approval_closed` | The approval closed without a write: the requester declined it, or it expired. Recorded before the card is updated. Tool is `declined` or `expired` (not the write tool's name); target is the action that was asked for (`create_item`, `append_row`), empty on rows from before it was recorded; the approver is the requester on a decline, empty on an expiry. | in: hash of the proposed payload (the revision the card named); out: - | Not written if the audit store stayed down through the activity's retries, or if the named draft revision is missing (non-retryable); either way the card still closes | `<task>:audit:approval-closed:<approval nonce>` |
+| `approval_closed` | The approval closed without a write: the requester or the second approver declined it, or it expired. Recorded before the card is updated. Tool is `declined` or `expired`, or `declined_by_approver` or `expired_at_approver` once the requester had approved (not the write tool's name); target is the action that was asked for (`create_item`, `append_row`), empty on rows from before it was recorded; the approver is whoever declined, empty on an expiry. Why the second approver declined is in `approval_reasons`, never here. | in: hash of the proposed payload (the revision the card named); out: - | Not written if the audit store stayed down through the activity's retries, or if the named draft revision is missing (non-retryable); either way the card still closes | `<task>:audit:approval-closed:<approval nonce>` |
 
-A write that is never approved (declined, expired) records one `approval_closed` event and no `approval` or `write`: nothing ran. The one exception is a write offered again after a lost connection: its declined or expired card follows an earlier `approval` and `write` `error`.
+A write that is never approved (declined, expired) records one `approval_closed` event and no `approval` or `write`: nothing ran. One that ended at the second approver has the requester's `approval` before it. The one exception is a write offered again after a lost connection: its declined or expired card follows an earlier `approval` and `write` `error`.
 
 ## Agent lifecycle
 
@@ -331,8 +332,8 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
 - Rows are exempt from retention and kept until someone removes them outside the app.
 - A refused control-plane action (wrong role, last admin, stale review) is not audited. The refusals that
   are audited are the ones above: `audience_refused`, a refused write as `approval` + `write` with
-  `error` (a refused policy write as `write` with `error` alone), and a requester's decline as
-  `approval_closed` with tool `declined`.
+  `error` (a refused policy write as `write` with `error` alone), and a decline as
+  `approval_closed` with tool `declined` or `declined_by_approver`.
 
 ## How to read it
 
@@ -348,6 +349,9 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
   requester); the reason stays in `answer_feedback`, not in the log.
 - A request that files a Notion item: `approval`, then `write` (`ok`, target the new page ID). If the
   agent was switched off between approval and write: `approval`, then `write` with `error`.
+- The same with a second approver: `approval` by the requester, `approval` by the approver, then
+  `write`. When the approver declines: the requester's `approval`, then `approval_closed`
+  (`declined_by_approver`).
 - A comment on the requester's own item with the admin's approval policy off: `write` with `policy`
   and no `approval` row; an admin's switch change earlier: `policy_change` (target `none`).
 - A front door that hands off: `hand_off` (front door as the agent, specialist as target), a `notice` (`hand_off`) for the announcement, then the specialist's own `tool_call` and `answer` rows.

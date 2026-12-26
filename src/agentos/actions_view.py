@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from agentos.config import AgentVersion, effective_actions
-from agentos.connectors.manifest import request_list_actions, selectable_actions
+from agentos.config import EVERY_CHANGE, AgentVersion, approvable_actions, effective_actions
+from agentos.connectors.manifest import action_label, request_list_actions, selectable_actions
 from agentos.connectors.registry import held_grant_kinds
 
 
@@ -49,6 +49,29 @@ def action_sections(agent: AgentVersion) -> list[ActionSection]:
         )
         for service, specs in selectable_actions().items()
     ]
+
+
+@dataclass(frozen=True)
+class ApproverRow:
+    action: str  # ``EVERY_CHANGE`` or an action
+    label: str
+    approver: str = ""  # a Slack user or user group ID
+
+
+def _approved_label(action: str) -> str:
+    return "Every change" if action == EVERY_CHANGE else action_label(action)
+
+
+def approver_rows(agent: AgentVersion) -> list[ApproverRow]:
+    """Who else must approve what, every change first."""
+    named = sorted(agent.approval.approvers.items(), key=lambda kv: (kv[0] != EVERY_CHANGE, kv[0]))
+    return [ApproverRow(action, _approved_label(action), who) for action, who in named]
+
+
+def approver_choices(agent: AgentVersion) -> list[ApproverRow]:
+    """What an admin can ask a second person to approve: every change, or one the agent makes."""
+    chosen = sorted(approvable_actions() & effective_actions(agent), key=_approved_label)
+    return [ApproverRow(action, _approved_label(action)) for action in (EVERY_CHANGE, *chosen)]
 
 
 # What an agent with a request list is for: filing a request and finding the ones there.

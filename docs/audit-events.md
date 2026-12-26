@@ -284,7 +284,8 @@ The same kind records the tenant's Google Drive connection (D-45, D-53): `drive_
 deployment's Google service account creates (or finds) the tenant's own service account, or when
 an admin signs in as the agent's own Google user (the user's address in `target`; a new sign-in for
 the same address records again, a repeat of the same sign-in does not), `drive_disconnect` when
-the account is deleted at Google or the agent's Google user is signed out. Written in the same transaction as
+Drive is disconnected: the account is deleted at Google unless Calendar uses it, or the agent's Google
+user is signed out. Written in the same transaction as
 the connection row, after the Google call succeeds. A second click on an already-connected
 tenant, a disconnect with nothing connected, or a refused connect (a non-admin, a deployment
 without the Google settings, a failed Google call) writes nothing. No key is created or
@@ -292,11 +293,16 @@ stored per tenant; the account email in `target` is not a secret. An uninstall d
 connection row with the disable and the account best effort; it records `uninstall`, not a
 connector event.
 
+Google Calendar is recorded the same way: `calendar_connect` and `calendar_disconnect`. The built-in
+address is one account for Drive and Calendar, so a disconnect deletes it at Google only when the
+other one is not connected. No row ever holds an event's title or a guest's address.
+
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
 | `connector` | Notion is connected (or reconnected), or disconnected | the admin / `user:<admin>` | none | `connect` or `disconnect` | the Notion workspace ID on connect; empty on disconnect | `ok` | Control key |
 | `connector` | A creator consents to keep their Notion sign-in (a consented pick replaces it), or the consent is revoked: by the creator, by an unticked re-pick, or by an admin's member change | the creator / `user:<creator>`, or the admin / `user:<admin>` for a member change | none | `creator_consent` or `creator_consent_revoked` | the creator's Slack ID on consent; the member's Slack ID when a member change deletes it; empty on a self-revoke | `ok` | Control key |
 | `connector` | Google Drive is connected (or reconnected after an error), or disconnected (D-45, D-53) | the admin / `user:<admin>` | none | `drive_connect` or `drive_disconnect` | the tenant's service-account email, or the agent's Google user's address | `ok` | Control key |
+| `connector` | Google Calendar is connected or disconnected | the admin / `user:<admin>` | none | `calendar_connect` or `calendar_disconnect` | the tenant's service-account email | `ok` | Control key |
 | `connector` | An editor creates a request list in Notion, or adds missing columns to one (D-60). Once per list made, and once per set of columns added; nothing when no column was missing | the editor / `user:<editor>` | the agent and the version being edited | `create_request_list` or `add_list_columns` | the Notion database ID | `ok` | Control key |
 | `connector` | A person connects their own AI assistant, or disconnects it. Nothing when it ends another way (the member is removed, the workspace is disabled or uninstalled, a copied token) | the person / `user:<person>` | none | `assistant_connect` or `assistant_disconnect` | the connection's ID, never the name the assistant gave itself | `ok` | Control key |
 

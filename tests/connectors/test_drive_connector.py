@@ -202,6 +202,41 @@ def test_a_name_two_grants_share_is_refused_so_the_model_uses_the_id(kind, case,
         assert lookup(ref).id == expected
 
 
+LISTINGS = {
+    "sheet": ("append_row", "sheet_for", {"tab": "Q1"}),
+    "template": ("create_doc_from_template", "template_for", {"folder_id": FOLDER}),
+    "section": ("replace_section", "section_for", {"heading": "Status"}),
+}
+
+
+@pytest.mark.parametrize("kind", LISTINGS)
+@pytest.mark.parametrize(
+    "names, with_id",
+    [
+        (["Roster"], [False]),
+        (["Roster", "Roster"], [True, True]),
+        ([" Roster"], [True]),
+        ([""], [True]),
+        (["Roster", "drive-grant-0001"], [False, True]),
+    ],
+    ids=["unique", "shared", "space around", "empty", "another grant's ID"],
+)
+def test_a_listing_gives_an_id_only_where_the_name_would_not_reach_the_grant(kind, names, with_id):
+    """Fails if a listing hands the model an ID it does not need, or leaves a granted Sheet,
+    template or section that what its line shows cannot reach."""
+    tool, lookup, fields = LISTINGS[kind]
+    grants = [
+        DriveGrant(f"drive-grant-000{n}", name, kind, **fields) for n, name in enumerate(names, 1)
+    ]
+    conn = DriveConnector(DriveReader(FakeGoogleAccounts(), EMAIL), grants)
+    [description] = [t["description"] for t in conn.tools_for_llm() if t["name"] == tool]
+    lines = [line for line in description.splitlines() if line.startswith('- "')]
+    for grant, line, shown in zip(grants, lines, with_id, strict=True):
+        assert line.startswith(f'- "{grant.name}"')
+        assert (grant.id in line.removeprefix(f'- "{grant.name}"')) is shown
+        assert getattr(conn, lookup)(grant.id if shown else grant.name).id == grant.id
+
+
 # --- the section write sequence and the plain-paragraph refusals (D-50) ---------------------
 
 SECTION_DOC = "drive-section-0001"

@@ -879,19 +879,31 @@ async def console_pending(h, name="IT helper", **audience):
 VERSION_URL = f"/ui/{TENANT}/agents/it-helper/versions/1"
 
 
-async def test_the_version_page_shows_the_audience_and_the_people_it_reaches():
-    """Fails if the version page leaves out the audience, the people counts or the counts the confirm form posts."""
-    h, _ = console_world()
-    await console_pending(h, channels=[CHAN], dm="everyone")
+@pytest.mark.parametrize(
+    ("members", "audience", "people", "guests", "external"),
+    [
+        (None, {"dm": "everyone"}, "4 people", "1 guest", 1),
+        (["U_M1"], {}, "1 person", "0 guests", 0),
+    ],
+    ids=["several people", "one person"],
+)
+async def test_the_version_page_shows_the_audience_and_the_people_it_reaches(
+    members, audience, people, guests, external
+):
+    """Fails if the version page leaves out the audience, miscounts or misnames the people, or posts other counts."""
+    slack = None if members is None else FakeSlack(channel_members={CHAN: members})
+    h, _ = console_world(slack)
+    await console_pending(h, channels=[CHAN], **audience)
     c = await h.signed_in(CONSOLE_ADMIN)
     async with using(c):
         page = (await c.get(VERSION_URL)).text
     assert "Where it answers" in page and CHAN in page
     assert "Nobody chose who can use it" not in page
-    assert "4 people" in page and "1 guest" in page and "1 from another workspace" in page
+    assert people in page and "1 people" not in page
+    assert guests in page and f"{external} from another workspace" in page
     assert 'name="confirm"' in page
-    for field in ("guests", "external"):
-        assert f'name="{field}" value="{COUNTS[field]}"' in page
+    assert f'name="guests" value="{external}"' in page
+    assert f'name="external" value="{external}"' in page
 
 
 async def test_a_definition_without_audience_is_marked_as_the_default():

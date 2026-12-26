@@ -1612,8 +1612,9 @@ Good to know:
 - While delivery is paused, `worker_not_listening` and `messages_waiting` are not looked at.
 - A schedule paused by hand and resumed without a restart of the worker counts as missing
   until its next run. A restart of the worker writes every schedule again, which avoids it.
-  For the same reason, a run that was missed before a restart of the worker is not reported;
-  the next one that is missed is.
+  For the same reason, a missed run that was not reported yet stays unreported when its schedule
+  is written again (a restart of the worker, a changed grant). An open alert stays open until the
+  schedule runs.
 - Postgres down can't be alerted from here, because an alert is a row in Postgres. The
   gateway's `/readyz` answers 503 then (within 2 seconds). Point an outside monitor at it.
   Railway's health check stays on `/healthz`, so a short database restart doesn't restart

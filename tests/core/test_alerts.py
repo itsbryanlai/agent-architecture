@@ -374,6 +374,22 @@ async def test_a_nightly_run_that_did_not_start_or_failed_is_raised(schedule, ra
 
 
 @pytest.mark.parametrize(
+    ("next_look", "still_open"),
+    [({"started": -27, "written": -2}, True), ({"started": -3}, False)],
+    ids=["written again", "ran"],
+)
+async def test_a_missing_nightly_run_is_over_only_when_the_schedule_ran(next_look, still_open):
+    """Fails if a worker's restart, which writes every schedule again, ends the alert of a run that never started."""
+    w = AlertWorld()
+    for _ in range(2):
+        await look_at_nightly_runs(w.alerts, Schedules(next_in=21, started=-27), START)
+
+    await look_at_nightly_runs(w.alerts, Schedules(next_in=21, **next_look), START)
+
+    assert await w.rows() == [("acme:retention-schedule", still_open, "nothing")]
+
+
+@pytest.mark.parametrize(
     ("budget", "cap", "cost", "state"),
     [
         (None, None, "500", None),

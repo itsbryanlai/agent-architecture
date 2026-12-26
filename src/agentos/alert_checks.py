@@ -197,7 +197,7 @@ async def look_at_nightly_runs(alerts: Alerts, client: Any, now: datetime) -> No
         f"AND CloseTime > '{(now - FAILED_RUN_WINDOW).isoformat()}'"
     )
     failed_runs = {run.id async for run in client.list_workflows(query)}
-    found, complete = [], True
+    found, unknown = [], []
     async for schedule in await client.list_schedules():
         info = schedule.info
         last = max(info.recent_actions, key=lambda a: a.started_at, default=None)
@@ -217,14 +217,18 @@ async def look_at_nightly_runs(alerts: Alerts, client: Any, now: datetime) -> No
         try:
             described = (await client.get_schedule_handle(schedule.id).describe()).info
         except Exception as err:  # noqa: BLE001 - one schedule never hides the others
-            complete = False
+            unknown.append(schedule.id)
             log.warning(
                 "schedule_id=%s not described error_type=%s", schedule.id, type(err).__name__
             )
             continue
         if (described.last_updated_at or described.created_at) <= due:
             found.append(Found(schedule.id, {"schedule": schedule.id, "state": "missing"}))
-    await alerts.report(NIGHTLY_RUN_MISSING, found, complete)
+        else:
+            # Written since it was due (a worker's start does that): it may be new or have had
+            # another time then, so this says neither that a run is missing nor that it is over.
+            unknown.append(schedule.id)
+    await alerts.report(NIGHTLY_RUN_MISSING, found, unknown=unknown)
 
 
 async def look_at_spend(

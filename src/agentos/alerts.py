@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -307,9 +307,16 @@ class Alerts:
         # kind -> key -> how many looks in a row have seen it
         self._seen: dict[str, dict[str, int]] = {}
 
-    async def report(self, kind: str, found: list[Found], complete: bool = True) -> None:
+    async def report(
+        self,
+        kind: str,
+        found: list[Found],
+        complete: bool = True,
+        unknown: Collection[str] = (),
+    ) -> None:
         """What one look found. ``complete`` is False when it could not look everywhere:
-        then nothing of the kind is closed."""
+        then nothing of the kind is closed. ``unknown`` are the keys it saw but could not
+        judge: those stay as they are."""
         before = self._seen.get(kind, {})
         seen = {f.key: before.get(f.key, 0) + 1 for f in found}
         self._seen[kind] = seen
@@ -327,7 +334,7 @@ class Alerts:
                 tenant_id,
                 kind,
                 [f for f in found if seen[f.key] >= looks],
-                set(seen) if complete else None,
+                {*seen, *unknown} if complete else None,
                 self._clock(),
             )
 

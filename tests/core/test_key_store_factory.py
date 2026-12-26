@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import os
 import secrets
 from types import SimpleNamespace
@@ -96,6 +97,19 @@ async def test_the_temporal_client_encrypts_with_the_key_variable(monkeypatch):
     )
     (encrypted,) = await codec.encode([Payload(metadata={"encoding": b"json/plain"}, data=b'"x"')])
     assert encrypted.metadata["encryption-key-id"] == b"acme/v1"
+
+
+async def test_the_temporal_client_connects_to_the_configured_namespace(monkeypatch):
+    """Fails if the Temporal client connects to a namespace other than the configured one."""
+    captured = {}
+
+    async def fake_connect(address, **kwargs):
+        captured["namespace"] = kwargs.get("namespace")
+        return object()
+
+    monkeypatch.setattr(temporal_client.Client, "connect", fake_connect)
+    await build_temporal_client(dataclasses.replace(ENV_SETTINGS, temporal_namespace="agents-two"))
+    assert captured["namespace"] == "agents-two"
 
 
 async def start_gateway(monkeypatch, settings):

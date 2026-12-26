@@ -33,6 +33,7 @@ from agentos.connectors.manifest import selectable_action_names
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
 DEFAULT_TEMPORAL_ADDRESS = "localhost:7233"
+DEFAULT_TEMPORAL_NAMESPACE = "default"
 DEFAULT_CONFIG_PATH = "config/agents.yaml"
 # Model prices in US dollars per million tokens, used to cost each model call.
 DEFAULT_PRICES_PATH = "config/prices.yaml"
@@ -160,6 +161,9 @@ class Settings:
     # Overrides the cut-off in ``EMBED_MAX_DISTANCE`` for the configured embedding model.
     embed_max_distance: float | None = None
     temporal_address: str = DEFAULT_TEMPORAL_ADDRESS
+    temporal_namespace: str = DEFAULT_TEMPORAL_NAMESPACE
+    # The gateway keeps storing Slack messages but hands none to Temporal (``gateway.relay``).
+    pause_delivery: bool = False
     # The app connects as agentos_app, which cannot bypass row-level security. There is no
     # default: the URL holds the role's password, which the operator exports and no file
     # in the repository carries.
@@ -336,6 +340,8 @@ def load_settings() -> Settings:
         embed_api_key=env.get("EMBED_API_KEY") or None,
         embed_max_distance=_parse_distance(env.get("AGENTOS_EMBED_MAX_DISTANCE")),
         temporal_address=env.get("AGENTOS_TEMPORAL_ADDRESS") or DEFAULT_TEMPORAL_ADDRESS,
+        temporal_namespace=env.get("AGENTOS_TEMPORAL_NAMESPACE") or DEFAULT_TEMPORAL_NAMESPACE,
+        pause_delivery=_parse_flag(env.get("AGENTOS_PAUSE_DELIVERY")),
         database_url=env.get("AGENTOS_DATABASE_URL") or None,
         config_path=env.get("AGENTOS_CONFIG") or DEFAULT_CONFIG_PATH,
         prices_path=env.get("AGENTOS_PRICES") or DEFAULT_PRICES_PATH,

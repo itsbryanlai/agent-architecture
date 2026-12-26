@@ -1691,7 +1691,9 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `POSTGRES_PASSWORD` | postgres | secret: the owner role's password, same as above |
 | `POSTGRES_USER`, `POSTGRES_DB` | postgres | `agentos`, `agentos` |
 | `PGDATA` | postgres | `/var/lib/postgresql/data/pgdata`: a subdirectory, because the volume's root holds `lost+found` and `initdb` refuses a non-empty directory |
-| `AGENTOS_TEMPORAL_ADDRESS` | worker, gateway | `temporal.railway.internal:7233` |
+| `AGENTOS_TEMPORAL_ADDRESS` | worker, gateway, console | `temporal.railway.internal:7233` |
+| `AGENTOS_TEMPORAL_NAMESPACE` | worker, gateway, console | optional, default `default`: the Temporal namespace, which must already exist on the server; the same in all three |
+| `AGENTOS_PAUSE_DELIVERY` | gateway | optional, off unless `1`: hold Slack messages back from the agents |
 | `AGENTOS_EMBED_BASE_URL` | worker | `http://ollama.railway.internal:11434/v1` |
 | `AGENTOS_EMBED_MODEL` | worker | `bge-m3` |
 | `AGENTOS_KEY_SOURCE` | worker, gateway | `db`: tenant payload keys live in the database, wrapped by the master key |
@@ -1712,6 +1714,12 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
 | `OLLAMA_MODELS` | ollama | `/data/models` |
 | `RAILWAY_RUN_UID` | temporal | `0`: the only service that runs as root (see below) |
+
+**Pausing delivery.** While `AGENTOS_PAUSE_DELIVERY` is on, the gateway stores
+Slack messages in Postgres and nobody gets an answer until you remove the
+setting. Then the gateway delivers each stored message once, in order within its
+thread. The pause does not hold back clicks, Notion page events, channel-sharing
+events, or the nightly schedules.
 
 **Payload keys** follow [Payload keys on a host without files](#payload-keys-on-a-host-without-files):
 `AGENTOS_KEY_SOURCE=db` on the worker and the gateway and one shared

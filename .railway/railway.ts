@@ -108,6 +108,8 @@ export default defineRailway(() => {
         "postgresql://agentos:${{shared.AGENTOS_OWNER_DB_PASSWORD}}@postgres.railway.internal:5432/agentos",
       AGENTOS_OWNER_DB_PASSWORD: "${{shared.AGENTOS_OWNER_DB_PASSWORD}}",
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
       AGENTOS_EMBED_BASE_URL: "http://ollama.railway.internal:11434/v1",
       AGENTOS_EMBED_MODEL: "bge-m3",
       // Tenant payload keys live in the database, wrapped by the master key; the same in the gateway
@@ -154,6 +156,10 @@ export default defineRailway(() => {
       AGENTOS_DATABASE_URL: APP_DATABASE_URL,
       AGENTOS_APP_DB_PASSWORD: "${{shared.AGENTOS_APP_DB_PASSWORD}}",
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
+      // Optional: set to 1 to hold Slack messages in Postgres (docs/operations.md, Pausing delivery).
+      AGENTOS_PAUSE_DELIVERY: preserve(),
       // The same payload keys as the worker; the Notion webhook token is
       // encrypted with them in the database, so the gateway needs no volume.
       AGENTOS_KEY_SOURCE: "db",
@@ -190,6 +196,8 @@ export default defineRailway(() => {
       AGENTOS_APP_DB_PASSWORD: "${{shared.AGENTOS_APP_DB_PASSWORD}}",
       // "Run tests" on a version page starts its run on Temporal.
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
       // Sign-in with Slack is required to bind beyond loopback; all three
       // must be set. The console's Host and Origin allowlists are built from
       // AGENTOS_CONSOLE_URL, so it must be the exact public base URL.

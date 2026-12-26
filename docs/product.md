@@ -28,11 +28,11 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 - Typically a team lead or ops person in HR, IT, Sales ops, or Finance. An admin has to grant them the creator role.
 - Configures: name, instructions, **access grants** (which knowledge scopes the agent may use; with the Notion picker configured, only objects the creator's own Notion account can see; the nightly re-check, suspension if they lose access, and the notification are built, D-40), **actions** (every service and action is opt-in per agent: nothing is on until the creator ticks it, for Notion and Google Drive now and for every later connector the same way, and the admin approves the selection at publish, D-52), approval policy, and the **audience** (which channels and groups can reach it).
 - Is accountable for the audience: when deploying, they confirm who will be able to see what the agent can access.
-- Needs: a way to test before publishing, and a list of unanswered or failed questions after launch so they know what to fix.
+- Needs: a way to test before publishing, and a list of unanswered or failed questions after launch so they know what to fix. Once a week they get one Slack message with what often went wrong when people used their agents; the agent's Feedback page lists the same with examples (D-63).
 
 ### 3. Tenant admin (IT/security)
 - Decides whether we get bought at all.
-- Controls: which connectors are installed and the credentials they use, who can be a creator, approval of agents before they're published or given more access, allowed models, which actions may ever run without approval, data retention.
+- Controls: which connectors are installed and the credentials they use, who can be a creator, approval of agents before they're published or given more access, allowed models, which actions may ever run without approval, whether creators get the weekly message about what to fix, data retention.
 - Needs: an audit log (who asked, which agent, which identity was used, what was read or changed, who approved), cost per team, and the ability to turn everything off immediately (a kill switch).
 
 ## Core journeys (v1)

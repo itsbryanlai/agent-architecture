@@ -1283,9 +1283,10 @@ The worker runs up to `AGENTOS_MAX_CONCURRENT_ACTIVITIES` activities at once (de
 model call makes about six queries, so each process keeps a pool of database connections between
 `AGENTOS_DB_POOL_MIN` (default 2) and `AGENTOS_DB_POOL_MAX` (default 32). The worker refuses to
 start with a pool maximum below its activity limit, because activities would wait for a
-connection. The worker, the gateway and the console each hold their own pool, so the three
-defaults together stay under Postgres's default of 100 connections. Raise both numbers together,
-and the server's `max_connections` with them.
+connection. The worker, the gateway and the console each hold their own pool, up to 96
+connections together. The hosted postgres service allows 200 (`deploy/postgres`), which the
+Temporal server on Postgres shares; a local Postgres keeps the default of 100. Raise both
+numbers together, and the server's `max_connections` with them.
 
 Model and embedding calls give up on their own (75 seconds for a model call, 60 for one
 embeddings request) before their activity's timeout, and the provider SDKs never retry: Temporal
@@ -1578,8 +1579,8 @@ checked first, and is not a health transition.
 
 The whole project runs on Railway from code. One app image (the root
 `Dockerfile`, uv-built, non-root, `.venv` baked in) starts as the worker, the
-gateway or the console; three infrastructure images live under `deploy/`.
-`.railway/railway.ts` declares all six services, their volumes and their
+gateway or the console; four infrastructure images live under `deploy/`.
+`.railway/railway.ts` declares all seven services, their volumes and their
 non-secret variables. Apply it with the Railway CLI (`railway config plan`,
 then `railway config apply`); a deploy does not read the file. Secrets are
 never in the file: each is a project shared variable, set once, and a service
@@ -1607,7 +1608,7 @@ that documents it.
    evaluates `.railway/railway.ts` with: `npm install railway`
    ([IaC](https://docs.railway.com/infrastructure-as-code)). Then `railway config
    plan`, read the changes (variable values are redacted), and `railway config
-   apply` ([config](https://docs.railway.com/cli/config)). This creates the six
+   apply` ([config](https://docs.railway.com/cli/config)). This creates the seven
    services and the three volumes, and each service starts its first deploy at
    once from the GitHub source, so set the shared variables (step 3) first:
    they can exist before any service. Volumes are at most 5000 MB on the
@@ -1618,19 +1619,22 @@ that documents it.
    `AGENTOS_MASTER_KEY_V1`: a value from `openssl rand -base64 32` (or `python -m
    agentos.tenant_keys master-value`), made and pasted by the maintainer. Tenant
    keys are created in the database (step 6), never pasted. Database passwords
-   go inside URLs, so make them URL-safe (`openssl rand -hex 24`).
+   go inside URLs, so make them URL-safe (`openssl rand -hex 24`). The Temporal
+   server's database role has its own, `AGENTOS_TEMPORAL_DB_PASSWORD`, made the
+   same way.
 4. **Generate the public domains.** `railway domain --service gateway` and
    `railway domain --service console` each create a fixed `<name>.up.railway.app`
    domain ([domain](https://docs.railway.com/cli/domain)). The console's
    `AGENTOS_CONSOLE_URL` is declared as `https://${{RAILWAY_PUBLIC_DOMAIN}}` and
    resolves to its domain on its own; check it matches the console URL Slack will
    redirect to.
-5. **Deploy in order:** postgres, temporal, ollama (its first start pulls
+5. **Deploy in order:** postgres, temporal, temporal-server (its pre-deploy
+   command needs postgres), ollama (its first start pulls
    `bge-m3`, which takes a few minutes), worker (its pre-deploy command migrates;
    on the empty database it builds the whole schema), gateway, console. Trigger
    each service's deploy from the dashboard, or with `railway up --service
    <name>` from the directory it builds from: the repository root for worker,
-   gateway and console, `deploy/<name>` for the three infrastructure services
+   gateway and console, `deploy/<name>` for the four infrastructure services
    ([up](https://docs.railway.com/cli/up)).
 6. **Create the tenant's key, then import the tenants and agents, once**,
    inside the worker service ([ssh](https://docs.railway.com/cli/ssh)):
@@ -1658,7 +1662,7 @@ that documents it.
    where the tenant's payload key variables are set — inside the worker:
    `railway ssh --service worker -- python -m agentos.notion_webhook show --tenant
    <tenant_id>` (and `confirm`).
-9. **Check.** `scripts/railway-status.sh` prints one line per check — the six
+9. **Check.** `scripts/railway-status.sh` prints one line per check — the seven
    deployments, both `/healthz` endpoints, the schema version inside the worker —
    and the Slack URLs to compare. Exit 0 means every check passed; 2 means the
    CLI is missing or not logged in.
@@ -1667,6 +1671,7 @@ that documents it.
 |---|---|---|---|---|---|
 | postgres | `deploy/postgres` (pgvector/pgvector:0.8.1-pg16) | image default | 5432 | `/var/lib/postgresql/data` | no |
 | temporal | `deploy/temporal` (temporalio/temporal:1.9.1) | `temporal server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db` | 7233 | `/data` | no |
+| temporal-server | `deploy/temporal-server` (temporalio/server:1.32.4, tools from temporalio/admin-tools:1.32.4) | `/bin/sh /etc/temporal/start.sh` (pre-deploy: `/bin/sh /etc/temporal/prepare.sh`) | 7233; health check on 7243 (`PORT`) | none | no |
 | ollama | `deploy/ollama` (ollama/ollama:0.40.16) | entrypoint: serve, then pull `bge-m3` on first start only | 11434 (`PORT`) | `/data` (models in `/data/models`) | no |
 | worker | root `Dockerfile` | `python -m agentos.worker` | none | none | no |
 | gateway | root `Dockerfile` | `uvicorn agentos.gateway.app:app --host 0.0.0.0 --port $PORT` | `$PORT` | none | yes |
@@ -1675,8 +1680,8 @@ that documents it.
 Dockerfile start commands run in exec form, so the gateway's and console's
 commands are wrapped in `/bin/sh -c "exec …"` for `$PORT` to expand. Services
 reach each other at `<service>.railway.internal` over `http://` (the private
-network is encrypted); postgres, temporal, ollama and the worker have no public
-domain. Generate the gateway's and console's domains in the dashboard.
+network is encrypted); postgres, temporal, temporal-server, ollama and the worker have
+no public domain. Generate the gateway's and console's domains in the dashboard.
 
 Variables, by service (names only; a secret is a project shared variable that
 the service references as `${{shared.NAME}}`). `${{VAR}}` is Railway's
@@ -1689,6 +1694,13 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_APP_DB_PASSWORD` | worker, gateway, console | secret: the app role's password, the same in all three |
 | `AGENTOS_OWNER_DATABASE_URL` | worker (pre-deploy only) | `postgresql://agentos:${{AGENTOS_OWNER_DB_PASSWORD}}@postgres.railway.internal:5432/agentos` |
 | `AGENTOS_OWNER_DB_PASSWORD` | worker (pre-deploy only) | secret: the owner role's password |
+| `OWNER_USER`, `OWNER_PWD` | temporal-server (pre-deploy only) | `agentos`, and the owner role's password, same as above |
+| `AGENTOS_TEMPORAL_DB_PASSWORD` | temporal-server (as `POSTGRES_PWD`) | secret: the password of the `temporal` database role, which the pre-deploy command makes |
+| `POSTGRES_USER`, `POSTGRES_SEEDS`, `DB_PORT`, `DB` | temporal-server | `temporal`, `postgres.railway.internal`, `5432`, `postgres12_pgx` |
+| `NUM_HISTORY_SHARDS` | temporal-server | `512`: fixed for the life of the database, never change it |
+| `BIND_ON_IP`, `PORT` | temporal-server | `0.0.0.0`; `7243`, the HTTP port that the health check uses |
+| `SQL_MAX_CONNS`, `SQL_MAX_IDLE_CONNS`, `SQL_VIS_MAX_CONNS`, `SQL_VIS_MAX_IDLE_CONNS` | temporal-server | `10`, `5`, `5`, `2`: smaller connection pools than the image's defaults |
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | temporal-server | `30`: time for the old deployment to hand over |
 | `POSTGRES_PASSWORD` | postgres | secret: the owner role's password, same as above |
 | `POSTGRES_USER`, `POSTGRES_DB` | postgres | `agentos`, `agentos` |
 | `PGDATA` | postgres | `/var/lib/postgresql/data/pgdata`: a subdirectory, because the volume's root holds `lost+found` and `initdb` refuses a non-empty directory |
@@ -1753,6 +1765,23 @@ not answer yet counts as not ready), and do not answer `/healthz` while they wai
 change that adds a migration needs no deploy order and no manual redeploy. If the schema
 is still behind after the wait they exit, naming the missing migrations.
 
+**Temporal server on Postgres.** `temporal-server` is a Temporal server that
+keeps its data in the postgres service, in the databases `temporal` and
+`temporal_visibility`. Nothing uses it until `AGENTOS_TEMPORAL_ADDRESS` points
+at it (`temporal-server.railway.internal:7233`); the `temporal` service is the
+one in use. Its pre-deploy command, `prepare.sh`, connects as the owner role and
+makes the `temporal` role, sets that role's password, makes the two databases
+and brings their schemas to the version of the image. It is safe to repeat, and
+of two copies that run at once one waits for the other. It drops and remakes a
+database that was left half made, but never once a server has written to
+`temporal`. The server makes the namespace `default` (closed work kept 7 days)
+when it starts. To raise the version, change both image tags in
+`deploy/temporal-server/Dockerfile` together, one minor version at a time, right
+after a backup of the `postgres-data` volume: a schema upgrade that is cut off
+does not repair itself, so restore that backup. Do not change
+`AGENTOS_TEMPORAL_DB_PASSWORD` while the server is in use: the pre-deploy
+command sets the new password while the running server still has the old one.
+
 Volumes are declared in `.railway/railway.ts`: `postgres-data`,
 `temporal-data` and `ollama-models`. Railway mounts a volume root-owned. The
 temporal image runs as the non-root `temporal` user, so that service alone
@@ -1808,6 +1837,8 @@ railway ssh --service postgres -- psql -U agentos -d agentos -v ON_ERROR_STOP=1 
 ```
 
 The dump holds tenant data: keep it access-controlled, and never commit it.
+It does not contain the Temporal server's databases (`temporal` and
+`temporal_visibility`); the volume backup of `postgres-data` does.
 
 **Volumes.** Railway backs up mounted volumes: the service settings' Backups tab
 schedules daily (kept 6 days), weekly (27) or monthly (89) backups and lists
@@ -1839,7 +1870,7 @@ projects --project agent-architecture` breaks it down per service (CPU, memory,
 egress, volume, backup) ([usage](https://docs.railway.com/cli/usage); the
 dashboard view: [project usage](https://docs.railway.com/projects/project-usage)).
 What dominates: Ollama's memory (the `bge-m3` model stays loaded), the Postgres
-and Temporal volumes, and six always-on services. A spend alert and a hard
+and Temporal volumes, and seven always-on services. A spend alert and a hard
 limit: `railway usage limit set --target workspace --soft 75 --hard 125`.
 
 ### Local runs

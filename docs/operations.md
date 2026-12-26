@@ -291,7 +291,8 @@ uv run python -m agentos.tenant_store import
   worker no longer runs its activities, and the console refuses its sign-ins
   and sessions. Re-enabling it brings it back the same way.
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
-  served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
+  served tenant's look at the systems it connected itself (02:00 UTC plus up to an
+  hour, only with `AGENTOS_CUSTOM_CONNECTORS=1`), index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
   schedule (04:00 UTC), creator-access schedule (05:00 UTC), Slack directory
   schedule (06:00 UTC plus up to an hour) and findings schedule (07:00 UTC plus up to
@@ -1486,7 +1487,8 @@ again` (after that, the version still waits for approval; its page still turns i
 
 Off unless `AGENTOS_CUSTOM_CONNECTORS=1` is set for the console and the worker; any value but `1`
 or `0` stops them from starting. Off, none of its routes exists and no page mentions it. So far an admin can connect,
-rename and disconnect a system; agents can't use its tools yet. Migration `058_custom_connectors.sql`
+rename and disconnect a system and decide which of its tools agents get, and a creator can tick those;
+a call to one isn't carried out yet. Migration `058_custom_connectors.sql`
 adds its tables; apply it as the owner role before starting the new release. It needs Slack sign-in and
 `AGENTOS_CONSOLE_URL`.
 
@@ -1505,6 +1507,18 @@ console register itself.
   when a call needs it, by one process at a time. When the system refuses to renew it, the
   connection is marked broken, the admins are told once, and **Sign in again** on the system's page repairs it.
   Connecting the same address again does the same: name and tools stay.
+- **Tools.** Connecting ends on the list of the system's tools, each with all the system says about it.
+  Every tool starts off, and as one that changes something: a person approves each use. An admin turns
+  on the ones agents may be given, and can mark one as running without asking. A tool can't be turned on
+  while its text holds characters nobody can see, or while its input is not a plain set of named fields
+  of at most 32 KB written out. A tool with a name over 128 characters is not listed.
+- **A changed tool.** What an admin allowed is one exact definition, kept with its hash. The system's
+  live list is compared with it before a use and once a night (`<tenant>:system-check-schedule`, between 02:00
+  and 03:00 UTC). A tool that is on and was changed, is gone or is offered twice is paused: agents can't
+  use it, the admins are told once, and the system's page shows the old and the new text with **Allow the
+  new version** and **Turn it off**. It stays paused until an admin decides, also when the system changes it back.
+  A tool that is off just follows the system. A system that doesn't answer pauses nothing: the log has
+  `not looked at tonight` with its ID and the reason.
 - **Disconnect** deletes the row, the sign-in and what was decided about the tools, then asks the system's sign-in
   server to end the sign-in, once and only if it offers that. `a sign-in was not ended at <host>` in the log means
   it did not answer; the customer can remove the access in that system.
@@ -1678,7 +1692,7 @@ lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a delete
 Drive service account) marks the connector broken; the worker also re-checks
 **broken** connectors only, at most once every five minutes, with one cheap
 authenticated read (Notion's bot user, Drive's first shared-items page, one
-free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` has no such check yet; a renewed sign-in or a new one marks it healthy. A healthy connector is never polled. While broken, the
+free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` is not among those: the nightly look at its tools, **Look for changes now** on its page, or a new sign-in marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that

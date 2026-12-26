@@ -22,7 +22,7 @@ Employees never open a console. They send the app a direct message, or @mention 
 | Ask a question | The agent answers in the thread from the sources it was given, and lists them as numbered links. |
 | Honest "I don't know" | When its sources don't have the answer, it says so. If it searched but used nothing, it shows what it searched. If a source couldn't be checked, it says that too. |
 | Progress | While it works, the message says what it is doing, such as reading Notion. |
-| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can approve it. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both). |
+| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can submit it. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both; when a second person must approve, their time comes out of the same window). |
 | Second approval | When an admin named somebody else who must approve, that person gets a card after the requester submits, with **Approve** and **Decline**. Nothing is changed until both have approved. A decline comes with a reason, shown to the requester. |
 | Follow-up | After filing a Notion request, the agent watches it and posts in the same thread when it is done. It watches for 30 days by default. |
 | Nudge | If a request hasn't moved for 3 days, the agent offers to nudge the assignee: a comment on the item and a direct message, both shown for approval first. Two nudges per request by default. |

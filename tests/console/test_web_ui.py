@@ -1127,6 +1127,43 @@ async def test_activity_is_newest_first_and_paged_within_the_chosen_agent_and_da
     assert "before=" not in second.text
 
 
+async def test_an_agent_never_turned_on_is_named_only_to_who_may_see_it(h):
+    """Fails if a page shows an agent that was never turned on by its ID, two agents of one
+    name alike, or the name of an agent to a creator who may not see it."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    await h.plane.add_agent(TENANT, OWNER, "it-second", helper_block())
+    theirs = {**helper_block(), "name": "Release check"}
+    await h.plane.add_agent(TENANT, OTHER, "release-test", theirs)
+    admin, creator = await h.signed_in(ROOT), await h.signed_in(OWNER)
+    async with using(admin), using(creator):
+        everything = (await admin.get(f"{UI}/activity")).text
+        budgets = (await admin.get(f"{UI}/usage")).text
+        own = (await creator.get(f"{UI}/usage")).text
+    options = dict(re.findall(r'<option value="([^"]+)"[^>]*>(.*?)</option>', everything))
+    assert options["release-test"] == "Release check"
+    assert options["it-helper"] == "IT helper (it-helper)"
+    assert options["it-second"] == "IT helper (it-second)"
+    assert '<span class="grow">Release check</span>' in budgets
+    assert "IT helper (it-helper)" in own and "Release check" not in own
+
+
+async def test_a_channel_cannot_be_fixed_to_an_agent_never_turned_on_and_says_why(h):
+    """Fails if fixing a channel to an agent that is not published blames who may use it
+    instead of saying it is not published."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        refused = await post(
+            c,
+            f"{UI}/settings/channels",
+            await csrf_token(c),
+            channel="C0OTHER",
+            agent_id="it-helper",
+            request_id="a" * 32,
+        )
+    assert "it-helper isn't published" in html.unescape(refused.text)
+
+
 @pytest.mark.parametrize("old, new", [("members", "people"), ("audit", "activity")])
 async def test_an_old_address_still_leads_to_the_same_page(h, old, new):
     """Fails if a bookmark from before the new menu no longer opens the page it named."""
@@ -1175,8 +1212,8 @@ async def test_people_found_in_slack_are_added_together_and_a_refusal_names_who_
 
 
 async def test_activity_names_who_acted_and_one_publish_is_one_line():
-    """Fails if an event is told as done by someone who only asked for it, or publishing
-    reads as several acts."""
+    """Fails if an event is told as done by someone who only asked for it, publishing reads
+    as several acts, or a tool reads as its function's name."""
     h = await named_harness(directory())
     await make_pending(h)
     await h.plane.publish_version(TENANT, ROOT, "it-helper", 1, acknowledge_widening=True)
@@ -1186,11 +1223,15 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     seed_event(h, "approval_closed", tool="declined", approver=OWNER)
     seed_event(h, "approval_closed", tool="expired")
     seed_event(h, "answer")
+    seed_event(h, "tool_call", tool="read_doc")
+    seed_event(h, "tool_call", tool="tool_since_removed")
     c = await h.signed_in(ADMIN2)
     async with using(c):
         page = html.unescape((await c.get(f"{UI}/activity")).text)
     told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
     assert told == [
+        ("IT helper", f"looked something up for {ASKER}: Tool since removed"),
+        ("IT helper", f"looked something up for {ASKER}: Read a Google Doc"),
         (ASKER, "asked IT helper"),
         ("IT helper", f"stopped waiting for {ASKER} to approve a change"),
         ("Olive Owner", "declined a change by IT helper"),

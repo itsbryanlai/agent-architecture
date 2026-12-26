@@ -693,7 +693,9 @@ async def test_publish_refuses_a_mapped_channel_outside_the_audience():
 
 
 async def test_the_summary_counts_people_per_place_and_overall():
-    *_, inspector = publish_world()
+    """Fails if someone is counted who is no person who can reach the agent there."""
+    *_, slack, inspector = publish_world()
+    slack.users["USLACKBOT"] = SlackUser("USLACKBOT", TEAM)
     config = parse_agents_config(tenant_dict({"channels": [CHAN], "dm": "everyone"}))
     store = seeded_agent_store(config)
     published = await store.published_all(TENANT)

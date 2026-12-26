@@ -16,13 +16,11 @@ from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
+from agentos.tool_names import action_words
 
 CONNECTOR_NAMES = {"notion": "Notion", "drive": "Google Drive"}
-# Tools with no label of their own: they are never a choice on an agent.
 _TOOLS = {
     "search_knowledge": "Search its documents",
-    "read_section": "Read a section of a Doc",
-    "get_item": "Read a Notion item",
     "my_tasks": "List the asker's tasks",
     "nudge": "Nudge the assignee",
     "nudge_comment": "Comment to the assignee",
@@ -111,7 +109,9 @@ def channels_in(event: AuditEvent) -> list[str]:
 def _tool(event: AuditEvent) -> str:
     spec = TOOLS.get(event.tool or "")
     label = _TOOLS.get(event.tool or "") or (spec.label if spec else "")
-    return label or (event.tool or "").replace("_", " ").capitalize()
+    return label or action_words(
+        event.tool or "", (event.tool or "").replace("_", " ").capitalize()
+    )
 
 
 def _who(user_id: str, names: Namer) -> str:

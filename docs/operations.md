@@ -71,9 +71,10 @@ published version, so run these before them. See
 
 Optional settings: `AGENTOS_MODEL` (default depends on the provider; see
 below),
-`AGENTOS_TEMPORAL_ADDRESS` (default `localhost:7233`) and `AGENTOS_CONFIG`
+`AGENTOS_TEMPORAL_ADDRESS` (default `localhost:7233`),
+`AGENTOS_TEMPORAL_NAMESPACE` (default `default`) and `AGENTOS_CONFIG`
 (default `config/agents.yaml`; a file for one tenant, or a directory with one
-`*.yaml` per tenant). Only the two import commands read it.
+`*.yaml` per tenant). Only the two import commands read `AGENTOS_CONFIG`.
 `AGENTOS_DATABASE_URL` is required and has no default; see
 [Database and migrations](#database-and-migrations) (Compose publishes Postgres on host
 port 55432, bound to 127.0.0.1 along with Temporal's 7233 and 8233; Temporal keeps
@@ -1692,7 +1693,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `POSTGRES_USER`, `POSTGRES_DB` | postgres | `agentos`, `agentos` |
 | `PGDATA` | postgres | `/var/lib/postgresql/data/pgdata`: a subdirectory, because the volume's root holds `lost+found` and `initdb` refuses a non-empty directory |
 | `AGENTOS_TEMPORAL_ADDRESS` | worker, gateway, console | `temporal.railway.internal:7233` |
-| `AGENTOS_TEMPORAL_NAMESPACE` | worker, gateway, console | optional, default `default`: the Temporal namespace, which must already exist on the server; the same in all three |
+| `AGENTOS_TEMPORAL_NAMESPACE` | worker, gateway, console | optional, default `default`: the Temporal namespace, which must already exist on the server; the same in all three. Set the same value for a command that you run by hand and that reaches Temporal (index, retention, creator access) |
 | `AGENTOS_PAUSE_DELIVERY` | gateway | optional, off unless `1`: hold Slack messages back from the agents |
 | `AGENTOS_EMBED_BASE_URL` | worker | `http://ollama.railway.internal:11434/v1` |
 | `AGENTOS_EMBED_MODEL` | worker | `bge-m3` |
@@ -1716,8 +1717,10 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `RAILWAY_RUN_UID` | temporal | `0`: the only service that runs as root (see below) |
 
 **Pausing delivery.** While `AGENTOS_PAUSE_DELIVERY` is on, the gateway stores
-Slack messages in Postgres and nobody gets an answer until you remove the
-setting. Then the gateway delivers each stored message once, in order within its
+Slack messages in Postgres and nobody gets an answer. The gateway reads the
+setting when it starts, so delivery resumes when you restart the gateway without
+it. On Railway, removing the variable redeploys the service. The gateway then
+delivers each stored message once, in order within its
 thread. The pause does not hold back clicks, Notion page events, channel-sharing
 events, or the nightly schedules.
 

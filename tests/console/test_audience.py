@@ -880,18 +880,23 @@ VERSION_URL = f"/ui/{TENANT}/agents/it-helper/versions/1"
 
 
 @pytest.mark.parametrize(
-    ("members", "audience", "people", "guests", "external"),
+    ("members", "audience", "people", "guests", "guest_count", "external"),
     [
-        (None, {"dm": "everyone"}, "4 people", "1 guest", 1),
-        (["U_M1"], {}, "1 person", "0 guests", 0),
+        (None, {"dm": "everyone"}, "4 people", "1 guest", 1, 1),
+        (["U_M1"], {}, "1 person", "0 guests", 0, 0),
+        (["U_M1", GUEST.id], {}, "2 people", "1 guest", 1, 0),
     ],
-    ids=["several people", "one person"],
+    ids=["several people", "one person", "a guest and nobody external"],
 )
 async def test_the_version_page_shows_the_audience_and_the_people_it_reaches(
-    members, audience, people, guests, external
+    members, audience, people, guests, guest_count, external
 ):
     """Fails if the version page leaves out the audience, miscounts or misnames the people, or posts other counts."""
-    slack = None if members is None else FakeSlack(channel_members={CHAN: members})
+    slack = (
+        None
+        if members is None
+        else FakeSlack(users={GUEST.id: GUEST}, channel_members={CHAN: members})
+    )
     h, _ = console_world(slack)
     await console_pending(h, channels=[CHAN], **audience)
     c = await h.signed_in(CONSOLE_ADMIN)
@@ -902,7 +907,7 @@ async def test_the_version_page_shows_the_audience_and_the_people_it_reaches(
     assert people in page and "1 people" not in page
     assert guests in page and f"{external} from another workspace" in page
     assert 'name="confirm"' in page
-    assert f'name="guests" value="{external}"' in page
+    assert f'name="guests" value="{guest_count}"' in page
     assert f'name="external" value="{external}"' in page
 
 
@@ -1054,7 +1059,7 @@ async def test_a_missing_confirmation_reads_plainly_in_the_console_and_as_json_i
         refused = await post(c, path, await csrf_token(c), **fields)
     assert refused.status_code == 409
     text = refused.text.replace("&#39;", "'")
-    assert f"Tick '{box}' (4 people: 1 guests, 1 from other workspaces)" in text
+    assert f"Tick '{box}' (4 people: 1 guest, 1 from other workspaces)" in text
     assert "confirm_audience" not in text
 
 

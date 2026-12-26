@@ -76,7 +76,7 @@ from agentos.agent_store import (
     open_version,
 )
 from agentos.assistant import ASSISTANT_NAME
-from agentos.audience import AudienceError, AudienceNotConfirmed
+from agentos.audience import AudienceError, AudienceNotConfirmed, counted
 from agentos.audience_pauses import REASON_TEXT
 from agentos.budgets import PLATFORM as PLATFORM_CAP
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
@@ -3640,7 +3640,10 @@ def _console_refusal(err: Exception, publish: str = "publish") -> str | None:
     if not isinstance(err, AudienceNotConfirmed) or err.counts is None:
         return None
     c = err.counts
-    people = f"{c['total']} people: {c['guests']} guests, {c['external']} from other workspaces"
+    people = (
+        f"{counted(c['total'], 'person', 'people')}: {counted(c['guests'], 'guest', 'guests')}, "
+        f"{c['external']} from other workspaces"
+    )
     if err.place == "channel":
         box = "I confirm these people may see what this agent says here"
         action = "resume"

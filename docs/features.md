@@ -40,6 +40,7 @@ A published agent answers only from what its creator gave it and an admin approv
 | Notion pages | A page and everything under it, including database rows | Read when chosen; then nightly, or within about 30 seconds of an edit when the Notion webhook is set up |
 | Notion databases | Searches items, and lists the asker's own | Live |
 | Google Drive | Docs and Slides as text, Sheets as tables: one file, a folder and everything in it, or a whole shared drive | Read when chosen; then nightly |
+| Google Calendar | When the calendars it was given are free, and what is on them, up to 31 days and 50 events at a time. An event marked private shows as "a private event" | Live |
 
 - Every page or file is checked again before it is cited. One that was deleted, moved out or unshared is left out at once.
 - Other file types, such as PDFs and Word files, are skipped.
@@ -58,14 +59,18 @@ Nothing is on until the creator ticks it, and an admin approves the list when th
 | Create a Doc from a template | A template with `{{blanks}}`, and Content manager access to the shared drive that holds the destination folder | Always |
 | Replace a section of a Doc | Editor access and a section chosen by its heading | Always |
 | Suggest edits in a Google Doc | Commenter access or higher to any Doc the agent can read (not a template). The Doc's owner accepts or rejects them | Always |
+| Create a calendar event | A calendar shared with "Make changes to events" | Always |
+| Move a calendar event | The same. One date of a repeating event, never the whole series. Moving an event with guests also needs the agent to have its own Google Workspace account, because Google emails them | Always |
+| Create a calendar event with guests | The same, and the agent's own Google Workspace account. Up to 20 guests, each shown on the card. Google emails them | Always |
 | Suggest an edit to a section of a Doc (only on agents that already have it) | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
 
-- **What was approved is what runs.** If the Doc, the Sheet's columns or the template changed after the card was sent, nothing is written and the agent says why.
+- **What was approved is what runs.** If the Doc, the Sheet's columns, the template or the calendar event changed after the card was sent, nothing is written and the agent says why.
 - **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
-- Changes appear under the app's name in Notion and under the agent's Google address in Drive, not under the requester's name.
+- Changes appear under the app's name in Notion and under the agent's Google address in Drive and Google Calendar, not under the requester's name.
 - A section can hold text, tables and horizontal lines. One with an image, a chip, a page break,
   an equation or a footnote is refused.
 - Suggested edits mark only the words that change, up to 10 changes on one card. They reach paragraphs, lists and table cells, not headers, footers or footnotes, and not a Doc with several tabs.
+- A card for a calendar event shows the weekday, the time and the time zone. An event can't start in the past. The agent doesn't delete events, change their title or guests, or book rooms.
 - If a connection is lost after approval, the agent offers the same change again once it is back.
 
 ## Building an agent, for creators
@@ -78,6 +83,7 @@ A creator is someone an admin has given the creator role. They work in the web c
 | Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. What they tick is in the draft at once, with no ID to copy. |
 | Request lists | Choose a Notion list and the console works out which column is the status and who asked, asks when it can't tell, and offers to add a column that is missing. The actions a list needs are ticked on the same page. Or it creates a new list from a page and a title. |
 | Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
+| Add a calendar | Paste the address or link of a Google calendar that is shared with the agent's Google address, and tick what the agent may do there. |
 | Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
 | Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |
 | Test cases | Questions with an expected result: cites a source, drafts a change, refuses, or hands off. A run writes nothing and costs at most $0.20. Its questions post nothing to Slack; whoever started it gets one message when it ends. |
@@ -91,7 +97,7 @@ Creators see only their own agents.
 | Feature | What it does |
 |---|---|
 | Install | **Add to Slack** creates the organisation. The person who installs it becomes the first admin. |
-| Connections | Connect Notion or Google Drive with one click each, see whether they work, and reconnect. |
+| Connections | Connect Notion, Google Drive or Google Calendar with one click each, see whether they work, and reconnect. The agent can have its own Google Workspace account instead of the built-in address, for Drive and for Calendar separately. |
 | Find by name | Search the workspace's people, channels and user groups by name. A private channel is shown only to people who are in it. Available through the API; no page uses it yet. |
 | Roles | Add admins and creators, change roles, remove people. |
 | Approval requests | When a creator submits a version, each other admin gets one direct message with a link to it. The creator is told when it is published or rejected. |
@@ -120,7 +126,7 @@ Creators see only their own agents.
 ## Not in v1
 
 - Microsoft Teams, Telegram, email or web chat
-- Jira, Confluence, ServiceNow, Google Calendar or custom connectors
+- Jira, Confluence, ServiceNow or custom connectors
 - PDFs and Office files as sources
 - Approval in more than two steps, or by the requester's own manager, looked up automatically
 - Agents that run on a schedule or start by themselves

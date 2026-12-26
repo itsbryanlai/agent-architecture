@@ -1735,9 +1735,9 @@ class DriveConnector:
             raise ConnectorError(HEADER_CHANGED_TEXT)
         await self.read_checked_sheet(grant, header_only=True)
 
-    async def read(
+    async def read_text(
         self, tool: str, tool_input: dict, requester_email: str | None = None
-    ) -> list[NotionItem]:
+    ) -> str:
         raise ConnectorError(f"Unknown tool '{tool}'.")
 
     async def _live_file(self, file_id: str) -> DriveFile:

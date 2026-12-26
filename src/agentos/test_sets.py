@@ -235,6 +235,9 @@ def run_definition_sha256(agent: AgentVersion) -> str:
         for entry in definition["grants"].get("drive", {}).get(key, []):
             for name in fields:
                 entry.pop(name, None)
+    for entry in definition["grants"].get("calendar", {}).get("calendars", []):
+        entry.pop("name")
+        entry.pop("time_zone", None)
     return canonical_sha256(definition)
 
 

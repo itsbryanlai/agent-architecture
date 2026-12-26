@@ -176,6 +176,16 @@ def _drive_section(**overrides):
     return apply
 
 
+def _calendar(*more, **overrides):
+    """A definition with a calendar grant that carries the given fields, and ``more`` grants."""
+
+    def apply(definition: dict) -> None:
+        calendar = {"id": "team@acme.test", "name": "Team"} | overrides
+        definition["grants"]["calendar"] = {"calendars": [calendar, *more]}
+
+    return apply
+
+
 DB = "grants.notion.databases.0"
 BAD_DEFINITIONS = [
     # An unknown key at the top, inside a grant, and three levels down.
@@ -237,6 +247,13 @@ BAD_DEFINITIONS = [
     (_drive_template(colours=["name"]), "unknown field 'colours'"),
     # A section grant's doc_id is the same Doc as its id: the write names the granted Doc.
     (_drive_section(doc_id="drive-other-0001"), "'doc_id' must be the same Doc as 'id'"),
+    # A calendar grant's ID is an address in small letters: it is sent to Google in a URL.
+    (_calendar(id="primary"), "'id' must be the calendar's address"),
+    (_calendar(id="Team@acme.test"), "'id' must be the calendar's address"),
+    (_calendar(id="team@acme.test/../x"), "'id' must be the calendar's address"),
+    (_calendar(time_zone="Berlin; now"), "'time_zone' must be a time zone's name"),
+    (_calendar(colour="red"), "unknown field 'colour'"),
+    (_calendar({"id": "team@acme.test", "name": "Again"}), "granted more than once"),
 ]
 
 

@@ -55,7 +55,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol
 from urllib.parse import quote
 
 import requests
@@ -63,6 +63,19 @@ from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
+from agentos.connectors.google_calendar import (
+    TASK_PROPERTY,
+    Busy,
+    CalendarError,
+    CalendarEvent,
+    CalendarInfo,
+    DeletedEvent,
+    EventPage,
+    NewEvent,
+    parse_busy,
+    parse_event,
+    parse_found,
+)
 from agentos.connectors.notion import Hang
 from agentos.usage import utcnow
 
@@ -73,6 +86,7 @@ IAM_CREDENTIALS = "https://iamcredentials.googleapis.com/v1"
 DRIVE = "https://www.googleapis.com/drive/v3"
 SHEETS = "https://sheets.googleapis.com/v4"
 DOCS = "https://docs.googleapis.com/v1"
+CALENDAR = "https://www.googleapis.com/calendar/v3"
 CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform"
 # The agent's own Google user (D-53): its stored refresh token is traded here for an access
 # token, and revoked here when the connection is replaced or removed.
@@ -92,6 +106,15 @@ EXPORTABLE = (MIME_DOC, MIME_SHEET, MIME_SLIDES)
 # The full Drive scope: the comment write (D-47) needs it, and it covers every read too
 # (the Sheets tab export included). One constant, so a minted token serves reads and writes.
 DRIVE_SCOPES = ("https://www.googleapis.com/auth/drive",)
+# Reading and changing events, and asking when a calendar is free. Nothing else of Calendar.
+CALENDAR_SCOPES = (
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar.freebusy",
+)
+# Every call names its connector, and the connector names the scopes of its tokens.
+DRIVE_CONNECTOR = "drive"
+CALENDAR_CONNECTOR = "calendar"
+SCOPES = {DRIVE_CONNECTOR: DRIVE_SCOPES, CALENDAR_CONNECTOR: CALENDAR_SCOPES}
 TOKEN_LIFETIME = "3600s"
 # A cached token is reused until this close to its expiry, then minted again.
 TOKEN_MARGIN = timedelta(seconds=60)
@@ -543,10 +566,70 @@ class GoogleAccounts(Protocol):
         still deletes the old account. False when it is already gone at Google (404)."""
         ...
 
+    async def check_sign_in(self, connector: str, email: str, refresh_token: str) -> None:
+        """Trade a new sign-in's refresh token once. ``reconnect_needed`` when Google has ended
+        it since."""
+        ...
+
     async def revoke_user(self, email: str, refresh_token: str) -> None:
-        """Revoke the agent user's refresh token at Google and forget the access token
-        minted from it. Best effort: a refusal or a lost connection is logged by code
-        and never raised, because the caller's change must stand."""
+        """Revoke the agent user's refresh token at Google, which ends every sign-in of that
+        user here, and forget its access tokens. Only ``google_connections.revoke_unless_held``
+        calls it. Best effort: a refusal or a lost connection is logged by code and never
+        raised, because the caller's change must stand."""
+        ...
+
+    # Google Calendar. These raise ``CalendarError``, a sign-in problem included.
+
+    async def read_calendar(self, email: str, calendar_id: str) -> CalendarInfo:
+        """One calendar's name, time zone and the account's access to it."""
+        ...
+
+    async def list_events(
+        self, email: str, calendar_id: str, start: datetime, end: datetime, limit: int
+    ) -> EventPage:
+        """The first ``limit`` events that touch the time from ``start`` to ``end``, by start,
+        each date of a repeated event on its own."""
+        ...
+
+    async def busy_times(
+        self, email: str, calendar_ids: list[str], start: datetime, end: datetime
+    ) -> list[Busy]:
+        """When any of the calendars (at most 50) is busy. One that Google could not read
+        raises: it is never left out as if it were free."""
+        ...
+
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        """One event by its ID, or None when Google does not know it."""
+        ...
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        """Create an event under the ID it names, in one request. Its guests, if any, are
+        emailed. An ID already used raises with status 409."""
+        ...
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        """Give an event other times and leave ``key`` on it, in one request that Google makes
+        only while the event is at ``etag``: otherwise it raises with status 412. ``notify``
+        emails the guests."""
+        ...
+
+    async def check_calendar_access(self, email: str) -> None:
+        """Ask Calendar one question about the account's own address, to see that the sign-in
+        and the API work. It needs no shared calendar."""
         ...
 
     async def list_shared(self, email: str) -> DriveListing:
@@ -768,6 +851,48 @@ def _drive_reason(response: requests.Response) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
+# What is read of one event: enough to show it, and to tell whether and how it may be changed.
+EVENT_FIELDS = (
+    "id,status,summary,start,end,htmlLink,visibility,etag,recurrence,attendees(email),"
+    "attendeesOmitted,organizer(self),guestsCanModify,extendedProperties(private)"
+)
+
+
+def _event_path(calendar_id: str, event_id: str) -> str:
+    return f"{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
+
+
+def _free_busy_error(errors: Any) -> CalendarError:
+    """Why Google could not say when one calendar is busy, from an answer that is itself 200."""
+    try:
+        reason = errors[0]["reason"]
+    except (KeyError, TypeError, IndexError):
+        reason = None
+    if reason == "notFound":
+        return CalendarError("not_found", status=404, reason=reason)
+    if reason in DRIVE_QUOTA_REASONS:
+        return CalendarError("rate_limited", status=429, reason=reason)
+    if reason in ("forbidden", "insufficientPermissions"):
+        return CalendarError("permission_denied", status=403, reason=reason)
+    return CalendarError("unavailable", status=503)
+
+
+class TokenKey(NamedTuple):
+    """What an access token was minted for. ``sign_in`` is a hash of the agent user's refresh
+    token, empty for a service account."""
+
+    email: str
+    scopes: tuple[str, ...]
+    sign_in: str = ""
+
+    @classmethod
+    def of(cls, connector: str, email: str, refresh_token: str | None) -> TokenKey:
+        sign_in = (
+            "" if refresh_token is None else hashlib.sha256(refresh_token.encode()).hexdigest()
+        )
+        return cls(email, SCOPES[connector], sign_in)
+
+
 class RealGoogleAccounts:
     def __init__(
         self,
@@ -794,11 +919,13 @@ class RealGoogleAccounts:
         # call; a test injects its mocked session here.
         self._drive_session = drive_session
         self._clock = clock
-        self._tokens: dict[str, tuple[str, datetime]] = {}
-        # The agent user's refresh token for an email (D-53), None for a service account.
-        # Set once the stores exist; unset, every email is a service account.
+        # By address, scopes and sign-in (a hash of the refresh token, "" for a service
+        # account), so no call is served another connector's token or an earlier sign-in's.
+        self._tokens: dict[TokenKey, tuple[str, datetime]] = {}
+        # The agent user's refresh token for a connector and an address (D-53). Set once the
+        # stores exist; unset, every email is a service account.
         self._oauth_client = (oauth_client_id, oauth_client_secret)
-        self._user_refresh_token: Callable[[str], Awaitable[str | None]] | None = None
+        self._user_refresh_token: Callable[[str, str], Awaitable[str | None]] | None = None
         # The deployment session and the token cache are shared: the IAM calls (create,
         # delete, mint) serialize on this lock. Drive pages never take it.
         self._iam_lock = asyncio.Lock()
@@ -806,10 +933,12 @@ class RealGoogleAccounts:
     def account_email(self, account_id: str) -> str:
         return f"{account_id}@{self._project}.iam.gserviceaccount.com"
 
-    def use_user_tokens(self, refresh_token_for: Callable[[str], Awaitable[str | None]]) -> None:
-        """Give the client the lookup of an agent user's refresh token by its email: the
-        token the tenant stored when an admin signed in as that user, None for an email
-        that is a service account."""
+    def use_user_tokens(
+        self, refresh_token_for: Callable[[str, str], Awaitable[str | None]]
+    ) -> None:
+        """Give the client the lookup of an agent user's refresh token by connector and
+        address: the token the tenant stored for that connection when an admin signed in as
+        that user, None when there is no such connection."""
         self._user_refresh_token = refresh_token_for
 
     def _send(
@@ -890,7 +1019,7 @@ class RealGoogleAccounts:
                 raise GoogleError("unavailable") from err
             if created:
                 # A re-created account is a new identity: the old token is stale.
-                self._tokens.pop(email, None)
+                self._forget_tokens(email)
             return found
 
         async with self._iam_lock:
@@ -911,36 +1040,27 @@ class RealGoogleAccounts:
         async with self._iam_lock:
             gone = await asyncio.to_thread(call)
             # Deleted or already gone: a cached token for the account is stale either way.
-            self._tokens.pop(email, None)
+            self._forget_tokens(email)
             return gone
 
-    def _cached_token(self, key: str) -> str | None:
+    def _forget_tokens(self, email: str) -> None:
+        for key in list(self._tokens):
+            if key.email == email:
+                self._tokens.pop(key, None)
+
+    def _token_for(self, connector: str, email: str, refresh_token: str | None = None) -> str:
+        """An access token of the account with the connector's scopes: minted for the service
+        account, or traded from the agent user's refresh token."""
+        key = TokenKey.of(connector, email, refresh_token)
         cached = self._tokens.get(key)
         if cached is not None and cached[1] - TOKEN_MARGIN > self._clock():
             return cached[0]
-        return None
-
-    @staticmethod
-    def _token_key(email: str, refresh_token: str | None) -> str:
-        """The cache key: the address, plus a hash of the refresh token for an agent user,
-        so a replaced sign-in never serves the access token minted from the old one."""
-        if refresh_token is None:
-            return email
-        return f"{email}\n{hashlib.sha256(refresh_token.encode()).hexdigest()}"
-
-    def _token_for(self, email: str, refresh_token: str | None = None) -> str:
-        """A Drive access token for the account: minted for the service account, or
-        traded from the agent user's refresh token."""
-        key = self._token_key(email, refresh_token)
-        cached = self._cached_token(key)
-        if cached is not None:
-            return cached
         if refresh_token is not None:
             return self._mint_user_token(key, refresh_token)
         response = self._request(
             "POST",
             f"{IAM_CREDENTIALS}/projects/-/serviceAccounts/{email}:generateAccessToken",
-            json={"scope": list(DRIVE_SCOPES), "lifetime": TOKEN_LIFETIME},
+            json={"scope": list(key.scopes), "lifetime": TOKEN_LIFETIME},
         )
         if response.status_code == 404:
             # The account is gone at Google: a lost sign-in, final like a rejected one.
@@ -952,10 +1072,12 @@ class RealGoogleAccounts:
             expires = datetime.fromisoformat(body["expireTime"])
         except (KeyError, ValueError, TypeError) as err:
             raise GoogleError("unavailable") from err
-        self._tokens[email] = (token, expires)
+        self._tokens[key] = (token, expires)
         return token
 
-    def _mint_user_token(self, key: str, refresh_token: str) -> str:
+    def _mint_user_token(
+        self, key: TokenKey, refresh_token: str, timeout: int = REQUEST_TIMEOUT
+    ) -> str:
         client_id, client_secret = self._oauth_client
         if not client_id or not client_secret:
             # This process has no OAuth client: a deployment fault, not a lost sign-in.
@@ -971,7 +1093,9 @@ class RealGoogleAccounts:
                     "refresh_token": refresh_token,
                     "client_id": client_id,
                     "client_secret": client_secret,
+                    "scope": " ".join(key.scopes),
                 },
+                timeout=timeout,
             )
         finally:
             if self._drive_session is None:
@@ -999,12 +1123,20 @@ class RealGoogleAccounts:
         self._tokens[key] = (token, expires)
         return token
 
+    async def check_sign_in(self, connector: str, email: str, refresh_token: str) -> None:
+        key = TokenKey.of(connector, email, refresh_token)
+        await asyncio.to_thread(self._mint_user_token, key, refresh_token, IAM_TIMEOUT)
+
     async def revoke_user(self, email: str, refresh_token: str) -> None:
         def call() -> None:
             session = self._drive_session_for_call()
             try:
                 response = self._send(
-                    session, "POST", OAUTH_REVOKE_URL, data={"token": refresh_token}
+                    session,
+                    "POST",
+                    OAUTH_REVOKE_URL,
+                    timeout=IAM_TIMEOUT,
+                    data={"token": refresh_token},
                 )
                 if response.status_code >= 400:
                     log.warning("google user token not revoked status=%s", response.status_code)
@@ -1014,8 +1146,212 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        self._tokens.pop(self._token_key(email, refresh_token), None)
+        self._forget_tokens(email)
         await asyncio.to_thread(call)
+
+    # --- Google Calendar --------------------------------------------------------------------
+
+    async def _calendar[T](self, email: str, call: Callable[[requests.Session, dict], T]) -> T:
+        """One calendar read with the account's token. Whatever goes wrong, the sign-in
+        included, is a ``CalendarError``."""
+
+        def run(token: str) -> T:
+            session = self._drive_session_for_call()
+            try:
+                return call(session, {"Authorization": f"Bearer {token}"})
+            except (KeyError, ValueError, TypeError, AttributeError) as err:
+                # An answer that is not what Google documents.
+                raise GoogleError("unavailable") from err
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        try:
+            return await self._with_token(CALENDAR_CONNECTOR, email, run)
+        except GoogleError as err:
+            raise CalendarError(
+                err.code, str(err), err.status, err.retry_after, err.reason
+            ) from err
+
+    def _events(
+        self, session: requests.Session, headers: dict, calendar_id: str, params: dict
+    ) -> dict:
+        response = self._send(
+            session,
+            "GET",
+            f"{CALENDAR}/calendars/{quote(calendar_id, safe='')}/events",
+            headers=headers,
+            params=params,
+        )
+        self._check_drive(response)
+        return _json_object(response)
+
+    async def read_calendar(self, email: str, calendar_id: str) -> CalendarInfo:
+        def call(session: requests.Session, headers: dict) -> CalendarInfo:
+            params = {"maxResults": "1", "fields": "summary,timeZone,accessRole"}
+            body = self._events(session, headers, calendar_id, params)
+            return CalendarInfo(
+                calendar_id,
+                body.get("summary") or calendar_id,
+                body.get("timeZone") or "",
+                body.get("accessRole") or "",
+            )
+
+        return await self._calendar(email, call)
+
+    async def list_events(
+        self, email: str, calendar_id: str, start: datetime, end: datetime, limit: int
+    ) -> EventPage:
+        def call(session: requests.Session, headers: dict) -> EventPage:
+            events: list[CalendarEvent] = []
+            page_token = None
+            while True:
+                params = {
+                    "timeMin": start.isoformat(),
+                    "timeMax": end.isoformat(),
+                    "singleEvents": "true",
+                    "orderBy": "startTime",
+                    "maxResults": str(limit),
+                    "fields": "nextPageToken,timeZone,accessRole,"
+                    "items(id,summary,start,end,htmlLink,visibility,attendees(email),etag)",
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                body = self._events(session, headers, calendar_id, params)
+                zone, role = body.get("timeZone") or "", body.get("accessRole") or ""
+                events += [parse_event(raw, zone, role) for raw in body.get("items") or ()]
+                # A page may hold fewer than asked, even none, with more to come.
+                page_token = body.get("nextPageToken")
+                if not page_token or len(events) > limit:
+                    return EventPage(events[:limit], len(events) > limit, zone)
+
+        return await self._calendar(email, call)
+
+    async def _one_event(
+        self,
+        email: str,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        params: dict | None = None,
+        etag: str | None = None,
+    ) -> CalendarEvent | DeletedEvent:
+        """One request that Google answers with one event. ``path`` follows ``/calendars/``."""
+
+        def call(session: requests.Session, headers: dict) -> CalendarEvent | DeletedEvent:
+            response = self._send(
+                session,
+                method,
+                f"{CALENDAR}/calendars/{path}",
+                headers=headers if etag is None else headers | {"If-Match": etag},
+                params={"fields": EVENT_FIELDS} | (params or {}),
+                json=body,
+            )
+            self._check_drive(response)
+            return parse_found(_json_object(response))
+
+        return await self._calendar(email, call)
+
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        try:
+            return await self._one_event(email, "GET", _event_path(calendar_id, event_id))
+        except CalendarError as err:
+            if err.status == 410:
+                return DeletedEvent(event_id)
+            if err.status == 404:
+                return None
+            raise
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        body: dict[str, Any] = {
+            "id": event.id,
+            "summary": event.title,
+            "start": {"dateTime": event.start.isoformat(), "timeZone": event.zone},
+            "end": {"dateTime": event.end.isoformat(), "timeZone": event.zone},
+            "extendedProperties": {"private": {TASK_PROPERTY: event.key}},
+        }
+        if event.place:
+            body["location"] = event.place
+        if event.description:
+            body["description"] = event.description
+        if event.guests:
+            body["attendees"] = [{"email": g} for g in event.guests]
+        made = await self._one_event(
+            email,
+            "POST",
+            f"{quote(calendar_id, safe='')}/events",
+            body,
+            params={"sendUpdates": "all" if event.guests else "none"},
+        )
+        if isinstance(made, DeletedEvent):
+            raise CalendarError("unavailable")
+        return made
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        body = {
+            "start": {"dateTime": start.isoformat(), "timeZone": zone},
+            "end": {"dateTime": end.isoformat(), "timeZone": zone},
+            "extendedProperties": {"private": {TASK_PROPERTY: key}},
+        }
+        params = {"sendUpdates": "all" if notify else "none"}
+        path = _event_path(calendar_id, event_id)
+        return await self._one_event(email, "PATCH", path, body, params=params, etag=etag)
+
+    async def _free_busy(
+        self, email: str, calendar_ids: list[str], start: datetime, end: datetime
+    ) -> dict[str, dict]:
+        def call(session: requests.Session, headers: dict) -> dict[str, dict]:
+            response = self._send(
+                session,
+                "POST",
+                f"{CALENDAR}/freeBusy",
+                headers=headers,
+                json={
+                    "timeMin": start.isoformat(),
+                    "timeMax": end.isoformat(),
+                    "items": [{"id": i} for i in calendar_ids],
+                },
+            )
+            self._check_drive(response)
+            return dict(_json_object(response)["calendars"])
+
+        return await self._calendar(email, call)
+
+    async def busy_times(
+        self, email: str, calendar_ids: list[str], start: datetime, end: datetime
+    ) -> list[Busy]:
+        answers = await self._free_busy(email, calendar_ids, start, end)
+        busy: list[Busy] = []
+        for calendar_id in calendar_ids:
+            answer = answers.get(calendar_id)
+            if not isinstance(answer, dict):
+                raise CalendarError("unavailable")
+            if answer.get("errors"):
+                raise _free_busy_error(answer["errors"])
+            try:
+                busy += [parse_busy(raw) for raw in answer["busy"]]
+            except (KeyError, ValueError, TypeError, AttributeError) as err:
+                raise CalendarError("unavailable") from err
+        return busy
+
+    async def check_calendar_access(self, email: str) -> None:
+        now = self._clock()
+        await self._free_busy(email, [email], now, now + timedelta(minutes=1))
 
     async def list_shared(self, email: str) -> DriveListing:
         def call(token: str) -> DriveListing:
@@ -1089,20 +1425,20 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     # --- the Drive read surface (knowledge) -------------------------------------------
     # These carry the TENANT account's minted token, like list_shared, and run on a
     # session per call. Errors carry the HTTP status so ``drive_errors`` can classify
     # them for retry; a 404/403 is the tenant account's lost access to the file.
 
-    async def _with_token[T](self, email: str, call: Callable[[str], T]) -> T:
-        """Run one Drive call with the account's token. A token Google refuses (401) is
+    async def _with_token[T](self, connector: str, email: str, call: Callable[[str], T]) -> T:
+        """Run one call of a connector with the account's token. A token Google refuses (401) is
         forgotten and the call runs once more with a new one: a cached token outlives an
         account deleted and made again by another process. Only a 401 is repeated, since a
         refused request wrote nothing; after a timeout or a 5xx a write may have landed.
         Each ``call`` makes at most one write request."""
-        token = await self._drive_token(email)
+        token = await self._access_token(connector, email)
         try:
             return await asyncio.to_thread(call, token)
         except GoogleError as err:
@@ -1112,22 +1448,22 @@ class RealGoogleAccounts:
         for key, (cached, _) in list(self._tokens.items()):
             if cached == token:
                 self._tokens.pop(key, None)
-        token = await self._drive_token(email)
+        token = await self._access_token(connector, email)
         return await asyncio.to_thread(call, token)
 
-    async def _drive_token(self, email: str) -> str:
+    async def _access_token(self, connector: str, email: str) -> str:
         if self._user_refresh_token is not None and not email.endswith(SERVICE_ACCOUNT_SUFFIX):
             # An agent user (D-53): the connection (row and credential) gates every token,
             # before the cache, so a disconnect or a switch in any process takes effect on
             # this process's next call, even for a reader built earlier. A row with no
             # credential never falls through to impersonating a service account. The read
             # is a store read, outside the IAM lock.
-            refresh = await self._user_refresh_token(email)
+            refresh = await self._user_refresh_token(connector, email)
             if refresh is None:
                 raise GoogleError("reconnect_needed", status=401)
-            return await asyncio.to_thread(self._token_for, email, refresh)
+            return await asyncio.to_thread(self._token_for, connector, email, refresh)
         async with self._iam_lock:
-            return await asyncio.to_thread(self._token_for, email)
+            return await asyncio.to_thread(self._token_for, connector, email)
 
     def _drive_session_for_call(self) -> requests.Session:
         return self._drive_session if self._drive_session is not None else requests.Session()
@@ -1198,7 +1534,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
         def call(token: str) -> list[DriveFile]:
@@ -1235,7 +1571,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def get_file(self, email: str, file_id: str) -> DriveFile:
         def call(token: str) -> DriveFile:
@@ -1262,7 +1598,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def export_file(self, email: str, file_id: str, mime_type: str) -> list[DriveSection]:
         def call(token: str) -> list[DriveSection]:
@@ -1284,7 +1620,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     def _export_sheet(
         self, session: requests.Session, headers: dict, file_id: str
@@ -1347,7 +1683,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def list_drive_children(self, email: str, drive_id: str) -> list[DriveFile]:
         def call(token: str) -> list[DriveFile]:
@@ -1388,7 +1724,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     # --- the comment write surface (D-47) ----------------------------------------------
     # These carry the TENANT account's minted token, like the reads, so a comment is
@@ -1437,7 +1773,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def create_comment(self, email: str, file_id: str, content: str) -> str:
         def call(token: str) -> str:
@@ -1460,7 +1796,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     # --- the Sheet append write surface (D-48) -----------------------------------------
     # These carry the TENANT account's minted token, like the reads and the comment, so a
@@ -1511,7 +1847,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def list_sheet_tabs(self, email: str, file_id: str) -> list[str]:
         def call(token: str) -> list[str]:
@@ -1534,7 +1870,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def search_sheet_metadata(
         self, email: str, file_id: str, key: str, value: str
@@ -1580,7 +1916,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def append_sheet_row(
         self,
@@ -1659,7 +1995,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     # --- the create-from-template write surface (D-49) ---------------------------------
     # These carry the TENANT account's minted token, like the reads and the other writes, so
@@ -1694,7 +2030,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def search_app_properties(
         self, email: str, folder_id: str, drive_id: str, key: str, value: str
@@ -1738,7 +2074,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def fill_doc(self, email: str, file_id: str, replacements: list[tuple[str, str]]) -> None:
         def call(token: str) -> None:
@@ -1775,7 +2111,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def read_template_text(self, email: str, file_id: str) -> str:
         def call(token: str) -> str:
@@ -1798,7 +2134,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     async def read_doc(
         self, email: str, file_id: str, *, suggestions: bool = False, count_tabs: bool = False
@@ -1866,7 +2202,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
     def _check_view_only(
         self,
@@ -2012,7 +2348,7 @@ class RealGoogleAccounts:
                 if self._drive_session is None:
                     session.close()
 
-        return await self._with_token(email, call)
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
 
 
 SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."
@@ -2888,6 +3224,10 @@ class FakeGoogleAccounts:
         self.picker_calls: list[tuple[str, str]] = []
         # The (email, refresh token) of every revoke of an agent user's sign-in (D-53).
         self.revoke_calls: list[tuple[str, str]] = []
+        # The refresh tokens Google issued per user, and the ones it has ended. A revoke ends
+        # every one the user has, as Google's does.
+        self._issued: dict[str, set[str]] = {}
+        self._ended: set[str] = set()
         self._fail_after_write = {
             "create": 0,
             "delete": 0,
@@ -2897,6 +3237,7 @@ class FakeGoogleAccounts:
             "fill": 0,
             "replace": 0,
             "suggest": 0,
+            "event": 0,
             "revoke": 0,
         }
         self._hang_after_write: dict[str, list[Hang]] = {
@@ -2907,8 +3248,12 @@ class FakeGoogleAccounts:
             "copy": [],
             "replace": [],
             "suggest": [],
+            "event": [],
+            "revoke": [],
         }
+        self._check_error: Exception | None = None
         self._visibility_delay = 0
+        self._etags = 0
         self._hidden_comments: dict[str, int] = {}
         self._hidden_metadata: dict[int, int] = {}
         self._hidden_copies: dict[str, int] = {}
@@ -2916,6 +3261,16 @@ class FakeGoogleAccounts:
         self._doc_read_hangs: list[Hang] = []
         self._list_error: Exception | None = None
         self._delete_error: Exception | None = None
+        # The calendars shared with the account, by ID, with their events; a calendar in
+        # ``calendar_errors`` answers with that error. ``calendar_calls`` records the
+        # (method, email, calendar IDs) of every call.
+        self.calendars: dict[str, tuple[CalendarInfo, list[CalendarEvent]]] = {}
+        self.calendar_errors: dict[str, Exception] = {}
+        self.calendar_access_error: Exception | None = None
+        self.calendar_calls: list[tuple[str, str, tuple[str, ...]]] = []
+        # What each created event was sent with, by ID, and the guests Google emailed, in order.
+        self.new_events: dict[str, NewEvent] = {}
+        self.guest_emails: list[tuple[str, tuple[str, ...]]] = []
         # The Drive tree the read surface serves: metadata by ID, a folder's child IDs,
         # and each exportable file's text sections. ``get_calls``, ``export_calls`` and
         # ``list_calls`` record the (email, ID) production asked with, so a test can see
@@ -2994,13 +3349,13 @@ class FakeGoogleAccounts:
 
     def fail_after_write(self, kind: str = "create", times: int = 1) -> None:
         """The next ``times`` writes of ``kind`` ("create", "delete", "comment", "append",
-        "copy", "fill", "replace", "suggest" or "revoke") take effect and then raise, as
+        "copy", "fill", "replace", "suggest", "event" or "revoke") take effect and then raise, as
         when the response is lost."""
         self._fail_after_write[kind] = times
 
     def hang_after_write(self, kind: str = "create") -> Hang:
         """The next write of ``kind`` ("create", "delete", "comment", "append", "copy",
-        "replace" or "suggest") takes effect, then waits until the returned ``Hang`` is released. Another
+        "replace", "suggest", "event" or "revoke") takes effect, then waits until the returned ``Hang`` is released. Another
         attempt meanwhile runs normally: this is how two overlap."""
         hang = Hang()
         self._hang_after_write[kind].append(hang)
@@ -3066,8 +3421,28 @@ class FakeGoogleAccounts:
         await self._after_write("delete")
         return True
 
+    def issue_sign_in(self, email: str, refresh_token: str) -> None:
+        """Google issued this refresh token to the user."""
+        self._issued.setdefault(email.lower(), set()).add(refresh_token)
+
+    def sign_in_works(self, refresh_token: str) -> bool:
+        return refresh_token not in self._ended
+
+    def fail_next_check(self, error: Exception) -> None:
+        """Make the next check_sign_in raise ``error``."""
+        self._check_error = error
+
+    async def check_sign_in(self, connector: str, email: str, refresh_token: str) -> None:
+        if self._check_error is not None:
+            error, self._check_error = self._check_error, None
+            raise error
+        self.issue_sign_in(email, refresh_token)
+        if not self.sign_in_works(refresh_token):
+            raise GoogleError("reconnect_needed", status=401)
+
     async def revoke_user(self, email: str, refresh_token: str) -> None:
         self.revoke_calls.append((email, refresh_token))
+        self._ended |= self._issued.pop(email.lower(), set()) | {refresh_token}
         await self._after_write("revoke")
 
     async def _after_write(self, kind: str) -> None:
@@ -3085,6 +3460,157 @@ class FakeGoogleAccounts:
             raise error
         shared = self.shared.get(email, [])
         return DriveListing(list(shared[:LIST_CAP]), len(shared) > LIST_CAP)
+
+    # --- calendars ---------------------------------------------------------------------
+
+    def add_calendar(
+        self,
+        calendar_id: str,
+        name: str,
+        time_zone: str = "Europe/Berlin",
+        role: str = "reader",
+        events: list[CalendarEvent] | None = None,
+    ) -> None:
+        """Share a calendar with the account."""
+        info = CalendarInfo(calendar_id, name, time_zone, role)
+        self.calendars[calendar_id] = (info, list(events or []))
+
+    def _shared_calendar(
+        self, method: str, email: str, *calendar_ids: str
+    ) -> list[tuple[CalendarInfo, list[CalendarEvent]]]:
+        self.calendar_calls.append((method, email, calendar_ids))
+        for calendar_id in calendar_ids:
+            if calendar_id in self.calendar_errors:
+                raise self.calendar_errors[calendar_id]
+            if calendar_id not in self.calendars:
+                raise CalendarError("not_found", status=404)
+        return [self.calendars[calendar_id] for calendar_id in calendar_ids]
+
+    async def read_calendar(self, email: str, calendar_id: str) -> CalendarInfo:
+        return self._shared_calendar("read_calendar", email, calendar_id)[0][0]
+
+    @staticmethod
+    def _within(
+        events: list[CalendarEvent], start: datetime, end: datetime
+    ) -> list[tuple[CalendarEvent, Busy]]:
+        def moment(at) -> datetime:
+            if isinstance(at, datetime):
+                return at
+            return datetime(at.year, at.month, at.day, tzinfo=start.tzinfo)
+
+        there = [e for e in events if isinstance(e, CalendarEvent)]
+        spans = [(e, Busy(moment(e.start), moment(e.end))) for e in there]
+        return [(e, s) for e, s in spans if s.start < end and s.end > start]
+
+    async def list_events(
+        self, email: str, calendar_id: str, start: datetime, end: datetime, limit: int
+    ) -> EventPage:
+        info, events = self._shared_calendar("list_events", email, calendar_id)[0]
+        found = [e for e, _ in self._within(events, start, end)]
+        return EventPage(found[:limit], len(found) > limit, info.time_zone)
+
+    async def busy_times(
+        self, email: str, calendar_ids: list[str], start: datetime, end: datetime
+    ) -> list[Busy]:
+        shared = self._shared_calendar("busy_times", email, *calendar_ids)
+        return [span for _, events in shared for _, span in self._within(events, start, end)]
+
+    # An event is changed like at Google: an ID is used once for good, every change gives a new
+    # ``etag``, and a move names the one it was approved on.
+
+    def change_event(self, calendar_id: str, event_id: str, **changes: Any) -> None:
+        """Somebody changed the event in Google Calendar."""
+        self._put_event(calendar_id, replace(self.event(calendar_id, event_id), **changes))
+
+    def delete_event(self, calendar_id: str, event_id: str) -> None:
+        """Somebody deleted the event in Google Calendar. Google keeps the ID and the key."""
+        found = self.event(calendar_id, event_id)
+        self._put_event(calendar_id, DeletedEvent(event_id, found.task_key))
+
+    def event(self, calendar_id: str, event_id: str) -> CalendarEvent | DeletedEvent | None:
+        return next((e for e in self.calendars[calendar_id][1] if e.id == event_id), None)
+
+    def _put_event(
+        self, calendar_id: str, event: CalendarEvent | DeletedEvent
+    ) -> CalendarEvent | DeletedEvent:
+        events = self.calendars[calendar_id][1]
+        if isinstance(event, CalendarEvent):
+            self._etags += 1
+            event = replace(event, etag=f'"{self._etags}"')
+        events[:] = [e for e in events if e.id != event.id] + [event]
+        return event
+
+    def _writable(self, method: str, email: str, calendar_id: str) -> CalendarInfo:
+        info, _ = self._shared_calendar(method, email, calendar_id)[0]
+        if info.role not in ("writer", "owner"):
+            raise CalendarError("permission_denied", status=403, reason="requiredAccessLevel")
+        return info
+
+    async def _written(self, event: CalendarEvent, guests: tuple[str, ...]) -> CalendarEvent:
+        if guests:
+            self.guest_emails.append((event.id, guests))
+        try:
+            await self._after_write("event")
+        except GoogleError as err:
+            raise CalendarError(err.code) from err
+        return event
+
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        self._shared_calendar("get_event", email, calendar_id)
+        return self.event(calendar_id, event_id)
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        info = self._writable("insert_event", email, calendar_id)
+        if event.guests and email.endswith(SERVICE_ACCOUNT_SUFFIX):
+            raise CalendarError(
+                "permission_denied", status=403, reason="forbiddenForServiceAccounts"
+            )
+        if self.event(calendar_id, event.id) is not None:
+            raise CalendarError("unavailable", status=409)
+        self.new_events[event.id] = event
+        url = f"https://www.google.com/calendar/event?eid={event.id[:12]}"
+        made = CalendarEvent(
+            event.id,
+            event.title,
+            event.start,
+            event.end,
+            info.time_zone,
+            url,
+            event.guests,
+            task_key=event.key,
+        )
+        return await self._written(self._put_event(calendar_id, made), event.guests)
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        self._writable("move_event", email, calendar_id)
+        found = self.event(calendar_id, event_id)
+        if found is None:
+            raise CalendarError("not_found", status=404)
+        if isinstance(found, DeletedEvent) or found.etag != etag:
+            raise CalendarError("unavailable", status=412)
+        moved = replace(found, start=start, end=end, task_key=key)
+        return await self._written(
+            self._put_event(calendar_id, moved), found.guests if notify else ()
+        )
+
+    async def check_calendar_access(self, email: str) -> None:
+        self.calendar_calls.append(("check_calendar_access", email, ()))
+        if self.calendar_access_error is not None:
+            raise self.calendar_access_error
 
     # --- the Drive tree, for the read surface -----------------------------------------
 

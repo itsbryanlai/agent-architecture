@@ -591,12 +591,15 @@ agent's built-in Google address." The user's refresh token is stored encrypted
 per tenant (the `google_user` credential, migration `043`); the connection
 row's kind is `user` and its email column holds the user's address. A user
 address belongs to one tenant (a second tenant's attempt is refused in plain
-words and its sign-in revoked). Reconnecting as the same address replaces the
-stored token, records a `drive_connect` event again and revokes the old token.
+words and nothing is stored). Reconnecting as the same address replaces the
+stored token and records a `drive_connect` event again. The old token is not
+revoked: Google ends every sign-in of a user at once, the new one with it. A sign-in is
+revoked only when no tenant holds the user's address any more
+(`google_user_addresses`, migration `056`).
 The connection gates every call made as that user: a disconnect or switch takes
 effect on the next Drive call in every process. (The built-in service account is
-stopped by Google instead: a disconnect deletes the account.) Files shared with
-the built-in address must be shared again with the user's address; grants are
+stopped by Google too: the account is deleted once neither Drive nor Calendar
+runs as it.) Files shared with the built-in address must be shared again with the user's address; grants are
 file IDs and survive. If
 Google stops accepting the sign-in (the user was removed or the token
 revoked) the settings page says "The agent's Google account needs to sign in
@@ -614,7 +617,7 @@ lists at most the **first 100 items** shared with the address (files and
 shared drives together) and says so when more are shared. Service accounts
 created after 2025-04-15 cannot own Drive files: create-from-template (D-49)
 works only in Workspace shared drives. Disconnect deletes
-the account at Google and the row (for the agent as a Workspace user: the row,
+the account at Google (unless Google Calendar runs as it) and the row (for the agent as a Workspace user: the row,
 the stored sign-in revoked at Google, and the service account kept from
 before, if any); files shared with the address keep their
 sharing until their owners remove it. A reconnect right after a disconnect
@@ -904,6 +907,55 @@ style-only suggestion is not seen) is refused, for a suggestion and for a replac
 "'<heading>' in '<doc>' already has a suggestion waiting for its owner. Ask them to accept
 or reject it first." A retry that finds the owner already accepted the suggestion is done,
 and the thread says the section already reads as approved.
+
+## Google Calendar
+
+An admin presses **Connect Google Calendar** on Settings. It uses the same built-in Google
+address as Drive, so it needs no setting of its own. People share a calendar with that address
+and choose "See all event details". A creator then pastes the calendar's address or link on the
+agent's page. The connection is a row in `calendar_connections` (migration `056`), never a
+credential.
+
+**Maintainer setup (once per deployment).** Enable the **Google Calendar API** on the same Google
+Cloud project as Drive. Without it, connecting works, and Settings then says that Google refused the
+account's access.
+
+- **What agents may read.** `find_free_times` says when the calendars it was given are
+  free; `list_events` lists the events of one. Both look at 31 days at most and list at most 50.
+  Nothing is stored, except the answer in the conversation's own history.
+- **Private events.** An event marked private, and every event of a calendar shared for free and
+  busy times only, is called "a private event", without a link.
+- **An error is never "free".** When Google can't read one of the calendars, the agent says so.
+- **The nightly check** also reads each calendar an agent was given. An agent whose calendar is
+  no longer shared is unavailable until it is shared again or removed. A lost
+  connection shows on Settings instead.
+- **Disconnect** deletes the address at Google only when Drive does not run as it, and the other way
+  round. The agent's own Google user is signed out only when Drive does not run as the same user. After it was deleted, calendars have to be shared again.
+- **Scopes.** Tokens for Calendar carry `calendar.events` and `calendar.freebusy`, and tokens for
+  Drive only `drive`.
+- The connector switch (Console, Switches) stops all calendar reads and changes while it is off.
+
+**Changes.** `create_event`, `move_event` and `invite_to_event` always wait for the requester's
+approval. The calendar must be shared with "Make changes to events".
+
+- **Never twice.** A new event carries an ID made from its task, so Google refuses a second one. A
+  moved event carries a private mark of its task (`agentosTask`), and is moved only while it is the
+  version the card showed. An event changed, deleted or started since is left alone, and the thread
+  says so.
+- **Not confirmed.** When the answer is lost and Google can't be asked, the thread says that the
+  change could not be confirmed. Look at the calendar before asking again.
+- **Guests.** Google lets a service account email nobody. An admin therefore signs in as the agent's
+  own Google user on Settings, under Google Calendar. Until then the agent does not offer to
+  invite people or to move an event that has guests, and its page says why.
+- **The sign-in** is one of its own, beside Drive's, and asks only for calendars. It uses the OAuth
+  client that Drive's uses (see "The agent as a user in the customer's Workspace"). **Maintainer, once:** add the scopes
+  `https://www.googleapis.com/auth/calendar.events` and
+  `https://www.googleapis.com/auth/calendar.freebusy` to its consent screen.
+
+**Releasing migration `056`.** The release before it does not know calendar grants: a version that has
+one does not load there. So don't give an agent a calendar until every process runs the new release,
+and take the calendars out before going back. The old release also writes no row in
+`google_user_addresses`, so nobody should sign in as the agent's own Google user while both run.
 
 ## Encrypted workflow data
 
@@ -1361,7 +1413,7 @@ setup for the organisation, because what was spent is then not known: add the pr
 `builtin-setup`.
 
 `AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Only an admin can try a draft with
-Notion or Google Drive content that the published version does not have, and for a Notion page or
+Notion, Google Drive or Google Calendar content that the published version does not have, and for a Notion page or
 list it must be that admin's own pick. The flag still decides, on the console, whether a version can
 be submitted, or its test cases run, with Notion pages or lists nobody picked.
 

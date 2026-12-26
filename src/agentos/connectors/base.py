@@ -46,6 +46,18 @@ from agentos.models import NotionItem
 MAX_WALK_DEPTH = 100
 
 
+# What a connector's error means for the connection itself (D-55). The first two mark it
+# broken; a transient one and one about a single page or file never do.
+SIGN_IN_LOST = "sign_in_lost"
+DEPLOYMENT_SETUP = "deployment_setup"
+TRANSIENT = "transient"
+ITEM = "item"
+
+
+class UnknownConnector(Exception):
+    """No connector is registered under this name. Never answered as if it were another one."""
+
+
 class ConnectorError(Exception):
     """Base for connector errors that retrying cannot fix."""
 
@@ -91,6 +103,11 @@ class ConnectorErrors(Protocol):
         """The failure carrying the wait the connector named (Retry-After), or None."""
         ...
 
+    def classify(self, err: BaseException) -> str:
+        """What the error means for the connection: ``SIGN_IN_LOST``, ``DEPLOYMENT_SETUP``,
+        ``ITEM`` or ``TRANSIENT``, which is also the answer for an error it does not know."""
+        ...
+
 
 class Grant(Protocol):
     """One scope the agent was granted: its ID and the name people see."""
@@ -131,10 +148,11 @@ class Connector(Protocol):
         """The grant for a target, or raise before any API call."""
         ...
 
-    async def read(
+    async def read_text(
         self, tool: str, tool_input: dict, requester_email: str | None = None
-    ) -> list[NotionItem]:
-        """Run a manifest read tool by name.
+    ) -> str:
+        """Run a manifest read tool by name. Returns what the model reads: other people's
+        text in it is escaped and sits between tags.
 
         ``requester_email`` is the asker's, from the runtime; a requester-scoped
         tool reads it and ignores any person field in ``tool_input``.

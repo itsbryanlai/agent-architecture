@@ -327,7 +327,8 @@ class TaskSpec:
     # "replace_section" or "nudge" — what the workflow routes on and the editable fields
     # are keyed by. A Drive comment is an "add_comment" task too; a Drive sheet append is
     # an "append_row" task; a Drive section replace is a "replace_section" task; suggested
-    # edits anywhere in a Doc are a "suggest_doc_edit" task.
+    # edits anywhere in a Doc are a "suggest_doc_edit" task. A calendar change is a task of its
+    # own kind (``EVENT_KINDS``).
     tool_name: str
     # Empty on a task made now: the payload is a revision of ``task_drafts`` (``draft_ref``,
     # ``revision``). A task recorded before that carries its frozen payload here.
@@ -371,6 +372,14 @@ class TaskSpec:
 
 
 @dataclass
+class EventOutcome:
+    """How a calendar write ended, without anything of the event itself. ``deleted`` means it
+    was made and somebody has deleted the event since."""
+
+    deleted: bool = False
+
+
+@dataclass
 class NotionItem:
     page_id: str
     url: str
@@ -396,6 +405,13 @@ NUDGE_NAME_MAX = 80
 # The new text a section replace inserts: bounded so the Edit form always fits. The card
 # shows it, and the before text read from the Doc, whole and spread over blocks.
 SECTION_TEXT_MAX = 2000
+
+# The kinds of task that change a Google calendar, each named like its tool.
+CREATE_EVENT, INVITE_TO_EVENT, MOVE_EVENT = "create_event", "invite_to_event", "move_event"
+EVENT_KINDS = frozenset({CREATE_EVENT, INVITE_TO_EVENT, MOVE_EVENT})
+MAX_GUESTS = 20
+_EVENT_TIMES = {"start": 16, "end": 16}
+_EVENT_FIELDS = {"title": 150, **_EVENT_TIMES, "place": 300, "description": 2000}
 
 # The fields a requester may edit on an approval card, per tool, with the
 # longest value each may hold. Every path that accepts a value (the model's
@@ -423,6 +439,11 @@ EDITABLE_FIELDS = {
     # The editable fields are the new text of each suggested change, named by the stored
     # draft (``doc_edit_fields``). The empty map marks suggest_doc_edit a write kind.
     "suggest_doc_edit": {},
+    # Times are the calendar's local ones, written YYYY-MM-DD HH:MM. The guests are one address
+    # on each line; together they fit one block of the card, so no address is ever cut.
+    CREATE_EVENT: _EVENT_FIELDS,
+    INVITE_TO_EVENT: {**_EVENT_FIELDS, "guests": 2900},
+    MOVE_EVENT: _EVENT_TIMES,
 }
 
 # Suggested edits anywhere in a Doc (D-62): how many one card holds, the longest text to find
@@ -493,6 +514,9 @@ def _field_problem(tool_name: str, name: str, value: str) -> tuple[str, str] | N
     elif tool_name in ("replace_section", "suggest_doc_edit"):
         # Shown as plain text spread over blocks, so nothing is encoded and any text has room.
         limit = SECTION_TEXT_MAX if tool_name == "replace_section" else DOC_EDIT_TEXT_MAX
+        room = 5 * limit
+    elif tool_name in EVENT_KINDS:
+        limit = EDITABLE_FIELDS[tool_name][name]
         room = 5 * limit
     else:
         limit = EDITABLE_FIELDS[tool_name][name]

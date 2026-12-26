@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 import httpx
 import pytest
+from psycopg.errors import UniqueViolation
 from slack_sdk.signature import SignatureVerifier
 
 from agentos import ids
@@ -67,6 +68,12 @@ from agentos.feedback import (
     feedback_blocks,
 )
 from agentos.gateway.app import create_app
+from agentos.google_connections import (
+    InMemoryCalendarConnectionStore,
+    InMemoryGoogleAddressStore,
+    PostgresCalendarConnectionStore,
+    PostgresGoogleAddressStore,
+)
 from agentos.grant_picks import InMemoryGrantPickStore, PickedObject, PostgresGrantPickStore
 from agentos.knowledge.reads import (
     FAILED,
@@ -878,23 +885,26 @@ async def test_the_policy_reads_back_what_was_set_per_tenant_and_defaults_to_app
 # --- drive connections -------------------------------------------------------------------
 
 
-@pytest.fixture
-def drive_connections(store_pool):
+@pytest.fixture(params=["drive", "calendar"])
+def google_connections(store_pool, request):
+    """The rows of either Google connection."""
+    if request.param == "calendar":
+        return twin(store_pool, InMemoryCalendarConnectionStore, PostgresCalendarConnectionStore)
     return twin(store_pool, InMemoryDriveConnectionStore, PostgresDriveConnectionStore)
 
 
-async def test_a_drive_connection_reads_back_its_account_and_last_check_per_tenant(
-    drive_connections, tenant: str, other_tenant: str
+async def test_a_google_connection_reads_back_its_account_and_last_check_per_tenant(
+    google_connections, tenant: str, other_tenant: str
 ):
     """Fails if a connect does not store the account, a reconnect moves connected_at or
     keeps an error, a check's outcome is lost, a delete leaves the row, or one tenant
     reads another's connection."""
     email = "ag-abcdefghijklmnopqrstuvwx@test-project.iam.gserviceaccount.com"
     at = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
-    assert await drive_connections.get(tenant) is None
+    assert await google_connections.get(tenant) is None
 
-    await drive_connections.connect(tenant, email, at)
-    row = await drive_connections.get(tenant)
+    await google_connections.connect(tenant, email, at)
+    row = await google_connections.get(tenant)
     assert (row.service_account_email, row.status, row.last_error, row.connected_at) == (
         email,
         CONNECTED,
@@ -904,50 +914,74 @@ async def test_a_drive_connection_reads_back_its_account_and_last_check_per_tena
     assert row.checked_at is None
 
     checked = at + timedelta(minutes=1)
-    await drive_connections.record_check(tenant, ERROR, "permission_denied", checked)
-    row = await drive_connections.get(tenant)
+    await google_connections.record_check(tenant, ERROR, "permission_denied", checked)
+    row = await google_connections.get(tenant)
     assert (row.status, row.last_error, row.checked_at) == (ERROR, "permission_denied", checked)
 
-    await drive_connections.connect(tenant, email, at + timedelta(minutes=2))
-    row = await drive_connections.get(tenant)
+    await google_connections.connect(tenant, email, at + timedelta(minutes=2))
+    row = await google_connections.get(tenant)
     assert (row.status, row.last_error, row.connected_at) == (CONNECTED, None, at)
-    assert await drive_connections.get(other_tenant) is None
+    assert await google_connections.get(other_tenant) is None
 
-    assert await drive_connections.delete(tenant) is True
-    assert await drive_connections.delete(tenant) is False
-    assert await drive_connections.get(tenant) is None
+    assert await google_connections.delete(tenant) is True
+    assert await google_connections.delete(tenant) is False
+    assert await google_connections.get(tenant) is None
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["plain connect", "any letter case", "service account address", "replaced", "deleted"],
-)
-async def test_a_user_connection_is_found_by_its_address_only_while_it_is_one(
-    drive_connections, tenant: str, other_tenant: str, case: str
+async def test_a_google_connection_says_which_kind_of_account_it_is(
+    google_connections, tenant: str
 ):
-    """Fails if a connect without a kind is not a service account, a user connection is not
-    found by its address in any letter case, a service account's address is found as a user's,
-    or a replaced or deleted user connection is still found."""
+    """Fails if a connect without a kind is not a service account, or a replaced connection
+    keeps the kind of the one before."""
     at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
-    service = "ag-abcdefghijklmnopqrstuvwx@test-project.iam.gserviceaccount.com"
-    agent = f"it-helper-{tenant}@acme.test"  # one address per tenant: the database is shared
-    if case == "plain connect":
-        await drive_connections.connect(tenant, service, at)
-        assert (await drive_connections.get(tenant)).kind == SERVICE_ACCOUNT
-    elif case == "service account address":
-        await drive_connections.connect(other_tenant, service, at)
-        assert await drive_connections.tenant_for_user_email(service) is None
-    else:
-        await drive_connections.connect(tenant, agent.title(), at, kind=USER)
-        if case == "any letter case":
-            assert (await drive_connections.get(tenant)).kind == USER
-            assert await drive_connections.tenant_for_user_email(agent.upper()) == tenant
-        elif case == "replaced":
-            await drive_connections.connect(tenant, service, at)
-            assert await drive_connections.tenant_for_user_email(agent) is None
-        else:
-            assert await drive_connections.delete(tenant) is True
-            assert await drive_connections.tenant_for_user_email(agent) is None
+    kinds = []
+    for email, kind in (("ag-x@test.test", {}), (f"u-{tenant}@acme.test", {"kind": USER})) * 2:
+        await google_connections.connect(tenant, email, at, **kind)
+        kinds.append((await google_connections.get(tenant)).kind)
+    assert kinds == [SERVICE_ACCOUNT, USER] * 2
+
+
+# --- who holds a Google user's address ------------------------------------------------------
+
+
+@pytest.fixture
+def google_addresses(store_pool):
+    return twin(store_pool, InMemoryGoogleAddressStore, PostgresGoogleAddressStore)
+
+
+async def test_an_address_belongs_to_the_one_tenant_that_keeps_it(
+    google_addresses, tenant: str, other_tenant: str
+):
+    """Fails if an address is not found in any letter case, one no longer kept still is, keeping
+    it again fails, or a second tenant can keep it too."""
+    agent, second = f"IT-{tenant}@acme.test", f"two-{tenant}@acme.test"
+    await google_addresses.keep(tenant, [agent, second])
+    await google_addresses.keep(tenant, [agent])
+    assert await google_addresses.tenant_for(agent.upper()) == tenant
+    assert await google_addresses.tenant_for(second) is None
+    with pytest.raises(UniqueViolation):
+        await google_addresses.keep(other_tenant, [agent.lower()])
+    await google_addresses.keep(tenant, [])
+    await google_addresses.keep(other_tenant, [agent])
+    assert await google_addresses.tenant_for(agent) == other_tenant
+
+
+async def test_an_address_is_held_by_one_at_a_time_in_any_letter_case(google_addresses, tenant):
+    """Fails if a sign-in and a revoke of the same user can run at the same time, which lets the
+    revoke end a sign-in that was just saved."""
+    order = []
+
+    async def second():
+        async with google_addresses.hold(f"A-{tenant}@acme.test"):
+            order.append("second in")
+
+    async with google_addresses.hold(f"a-{tenant}@acme.test"):
+        waiting = asyncio.create_task(second())
+        async with google_addresses.hold(f"other-{tenant}@acme.test"):
+            pass  # a different address does not wait
+        order.append("first out")
+    await waiting
+    assert order == ["first out", "second in"]
 
 
 # --- test sets ---------------------------------------------------------------------

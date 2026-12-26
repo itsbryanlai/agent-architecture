@@ -25,7 +25,7 @@ from datetime import timedelta
 
 from temporalio.exceptions import ApplicationError
 
-from agentos.connectors.base import Entry
+from agentos.connectors.base import DEPLOYMENT_SETUP, ITEM, SIGN_IN_LOST, TRANSIENT, Entry
 from agentos.connectors.google_iam import (
     DRIVE_DISABLED_REASONS,
     DRIVE_QUOTA_REASONS,
@@ -107,3 +107,32 @@ def retry_failure(err: BaseException) -> ApplicationError | None:
     return ApplicationError(
         str(err), type=type(err).__name__, next_retry_delay=timedelta(seconds=seconds)
     )
+
+
+def classify(err: BaseException) -> str:
+    """What a Drive error means for the connection."""
+    if not isinstance(err, GoogleError):
+        return TRANSIENT
+    return google_cause(err, entry_for(err))
+
+
+def google_cause(err: GoogleError, entry: Entry | None) -> str:
+    """What a failed Google call means for the tenant's connection to that service. ``entry``
+    is the row of the service's own error table."""
+    if err.code == "reconnect_needed":
+        return SIGN_IN_LOST
+    if err.code in ("invalid_key", "not_configured", "oauth_client_rejected"):
+        return DEPLOYMENT_SETUP
+    if err.status is None:
+        # An IAM or settings error (no read status): a refused mint means the deployment's
+        # service account lacks a role; not_found means Google could not find the account or
+        # the project. A mint for a missing account is not here: it carries status 401.
+        if err.code == "permission_denied":
+            return DEPLOYMENT_SETUP
+        return SIGN_IN_LOST if err.code == "not_found" else TRANSIENT
+    if err.status == 401:
+        # Google no longer accepts the token it minted for this account.
+        return SIGN_IN_LOST
+    if err.status == 403 and err.reason in DRIVE_DISABLED_REASONS:
+        return DEPLOYMENT_SETUP
+    return TRANSIENT if entry is not None and entry.retryable else ITEM

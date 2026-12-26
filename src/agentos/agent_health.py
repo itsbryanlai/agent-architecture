@@ -1,8 +1,8 @@
 """Agent health: a broken grant disables one agent, never the worker.
 
-A published agent whose Notion grant check fails (a database or page that is
+A published agent whose grant check fails (a Notion database or page that is
 missing or not shared, a property mapping that does not match the live schema,
-a missing property ID) is marked **unavailable** with the reason, and the worker
+a missing property ID, a Google calendar that is no longer shared with the agent's address) is marked **unavailable** with the reason, and the worker
 starts and serves every other agent and tenant. A message routed to an
 unavailable agent gets one fixed reply, with no model call and no Notion call;
 a write waiting for approval is refused at Submit with the same reason. This is
@@ -56,7 +56,11 @@ from agentos.agent_store import AgentStore
 from agentos.audit import AuditStore, canonical_sha256
 from agentos.config import AgentVersion
 from agentos.connector_health import HEALTHY, ConnectorHealthStore
+from agentos.connectors import calendar_errors
+from agentos.connectors.base import TRANSIENT
+from agentos.connectors.google_calendar import CalendarError
 from agentos.connectors.notion import ConnectorError, normalize_id
+from agentos.connectors.registry import NO_CONNECTIONS, Connections
 from agentos.creator_access import LOST, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import TenantCredentials
 from agentos.grant_checker import GrantCheckUnavailable, NotionGrantChecker
@@ -285,7 +289,7 @@ def unavailable_notice_text(agent_name: str, reason: str) -> str:
 
 def recovered_notice_text(agent_name: str) -> str:
     """What the creator is told when an agent's access checks pass again."""
-    return f"{escape_slack(agent_name)} is available again: its Notion access checks passed."
+    return f"{escape_slack(agent_name)} is available again: its access checks passed."
 
 
 def _is_user_id(value: str) -> bool:
@@ -313,6 +317,7 @@ class AgentHealthChecker:
         uow: UnitOfWork | None = None,
         clock: Callable[[], datetime] = utcnow,
         creator_access: CreatorAccessStore | None = None,
+        connections: Connections = NO_CONNECTIONS,
     ):
         self._registry = registry
         self._agents = agents
@@ -325,6 +330,7 @@ class AgentHealthChecker:
         self._creator_access = (
             InMemoryCreatorAccessStore() if creator_access is None else creator_access
         )
+        self._connections = connections
         # The checks that have not recorded a result: (tenant, agent) to (version, start).
         self._unrecorded: dict[tuple[str, str], tuple[int, datetime]] = {}
 
@@ -369,8 +375,9 @@ class AgentHealthChecker:
             return
         try:
             reports = await checker.check(tenant_id, agent)
+            calendar_reason = await self._calendar_reason(tenant_id, agent)
         except GrantCheckUnavailable as err:
-            # Notion could not be read: no statement about the grants, no change.
+            # Notion or Calendar could not be read: no statement about the grants, no change.
             log.warning(
                 "tenant_id=%s agent_id=%s health not checked: %s",
                 tenant_id,
@@ -402,15 +409,33 @@ class AgentHealthChecker:
                     note,
                 )
         creator_reason = await self._creator_lost_reason(tenant_id, agent)
-        if any(report.problems for report in reports):
-            reason = unavailable_reason(reports)
-            if creator_reason:
-                reason = f"{reason}; {creator_reason}"
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, reason, at)
-        elif creator_reason:
-            await self._record(tenant_id, runtime, agent, UNAVAILABLE, creator_reason, at)
-        else:
-            await self._record(tenant_id, runtime, agent, AVAILABLE, None, at)
+        reasons = [r for r in (unavailable_reason(reports), calendar_reason, creator_reason) if r]
+        status = UNAVAILABLE if reasons else AVAILABLE
+        await self._record(tenant_id, runtime, agent, status, "; ".join(reasons) or None, at)
+
+    async def _calendar_reason(self, tenant_id: str, agent: AgentVersion) -> str | None:
+        """What is wrong with the agent's calendars, or None. A sign-in or a deployment that
+        no longer works is the connection's health, not a grant's, so it is not told here."""
+        google, rows = self._connections.google, self._connections.calendar
+        if not agent.grants.calendars or google is None or rows is None:
+            return None
+        row = await rows.get(tenant_id)
+        if row is None:
+            return "Google Calendar is not connected; connect it or remove the calendars"
+        problems = []
+        for grant in agent.grants.calendars:
+            try:
+                await google.read_calendar(row.service_account_email, grant.id)
+            except CalendarError as err:
+                if calendar_errors.is_gone(err):
+                    problems.append(
+                        f"calendar '{grant.name}': it is no longer shared with the agent's address"
+                    )
+                elif calendar_errors.classify(err) == TRANSIENT:
+                    raise GrantCheckUnavailable("could not read a granted calendar") from err
+                else:
+                    break
+        return "; ".join(problems) or None
 
     async def _creator_lost_reason(self, tenant_id: str, agent: AgentVersion) -> str | None:
         """One line per granted object the nightly check found its creator can no longer read.

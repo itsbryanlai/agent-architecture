@@ -44,6 +44,8 @@ SLACK_BOT = "slack_bot"
 NOTION = "notion"
 # The agent's own Google user (D-53): the OAuth refresh token an admin signed in with.
 GOOGLE_USER = "google_user"
+# The same for its calendar: a sign-in of its own, with the calendar scopes only.
+GOOGLE_CALENDAR_USER = "google_calendar_user"
 NOTION_CREATOR_PREFIX = "notion_creator:"
 # The user-ID class of the kind CHECK (migration 038): a Slack user ID, upper-case
 # letters, digits and underscores, 1 to 64 of them. The store boundary refuses an ID
@@ -214,7 +216,7 @@ class TenantCredentials:
 
         The rows themselves stay; the next resolve reads them and decrypts again.
         """
-        for kind in (SLACK_BOT, NOTION, GOOGLE_USER):
+        for kind in (SLACK_BOT, NOTION, GOOGLE_USER, GOOGLE_CALENDAR_USER):
             self._cache.pop((tenant_id, kind), None)
         for key in [
             k for k in self._cache if k[0] == tenant_id and k[1].startswith(NOTION_CREATOR_PREFIX)
@@ -253,11 +255,12 @@ class TenantCredentials:
         row = await self._store.get(tenant_id, NOTION)
         return None if row is None else row.updated_at
 
-    async def google_user_token(self, tenant_id: str) -> str | None:
-        """The agent's Google user refresh token, or None when the tenant uses the
-        deployment-created service account. A row that cannot be decrypted raises
+    async def google_user_token(self, tenant_id: str, kind: str = GOOGLE_USER) -> str | None:
+        """The refresh token of the agent's Google user for one connection (``GOOGLE_USER`` or
+        ``GOOGLE_CALENDAR_USER``), or None when that uses the deployment-created service
+        account. A row that cannot be decrypted raises
         ``ConfigError`` naming the tenant and key version, never a value."""
-        return await self._resolve_kind(tenant_id, GOOGLE_USER)
+        return await self._resolve_kind(tenant_id, kind)
 
     async def creator_notion_token(self, tenant_id: str, user_id: str) -> str | None:
         """The creator's kept Notion sign-in, or None when they never consented.

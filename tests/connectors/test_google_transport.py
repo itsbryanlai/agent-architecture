@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 
-from agentos.config import DriveGrant
+from agentos.config import CalendarGrant, DriveGrant
 from agentos.connectors import calendar_errors, drive_errors
 from agentos.connectors.base import (
     DEPLOYMENT_SETUP,
@@ -24,8 +24,9 @@ from agentos.connectors.base import (
     TRANSIENT,
     ConnectorError,
 )
+from agentos.connectors.calendar import CalendarConnector
 from agentos.connectors.drive import DriveConnector, DriveReader
-from agentos.connectors.google_calendar import CalendarError
+from agentos.connectors.google_calendar import CalendarError, DeletedEvent, NewEvent
 from agentos.connectors.google_iam import (
     CLOUD_PLATFORM,
     DRIVE_SCOPES,
@@ -2795,7 +2796,29 @@ async def test_a_free_busy_answer_with_an_error_inside_is_never_free(
     assert raised.value.status == status
 
 
+NEW_EVENT = NewEvent(
+    "abc123",
+    "Team lunch",
+    FROM,
+    UNTIL,
+    "Europe/Berlin",
+    "the-key",
+    "Canteen",
+    "Bring cake",
+    ("dana@other.test",),
+)
+
+
+async def move_calendar_event(client):
+    where = (EMAIL, TEAM_CALENDAR, "abc123")
+    return await client.move_event(
+        *where, '"7"', FROM, UNTIL, "Europe/Berlin", "the-key", notify=True
+    )
+
+
 CALENDAR_CALLS = {
+    "insert_event": lambda c: c.insert_event(EMAIL, TEAM_CALENDAR, NEW_EVENT),
+    "move_event": move_calendar_event,
     "read_calendar": lambda c: c.read_calendar(EMAIL, TEAM_CALENDAR),
     "list_events": lambda c: c.list_events(EMAIL, TEAM_CALENDAR, FROM, UNTIL, 50),
     "busy_times": lambda c: c.busy_times(EMAIL, [TEAM_CALENDAR], FROM, UNTIL),
@@ -2832,3 +2855,124 @@ async def test_each_calendar_refusal_is_a_calendar_error_told_apart(
     assert "Drive" not in str(err) and "secret" not in str(err)
     if status == 429:
         assert calendar_errors.retry_failure(err).next_retry_delay == timedelta(seconds=7)
+
+
+MADE = raw_event(
+    "abc123",
+    attendees=[{"email": "dana@other.test"}],
+    organizer={"self": True},
+    extendedProperties={"private": {"agentosTask": "the-key"}},
+)
+
+
+async def test_a_new_event_is_sent_whole_under_its_own_id(deployment_key):
+    """Fails if an event is created without its ID or key, at another time, or its guests are
+    left out or not told."""
+    client, calls = calendar_client([(200, MADE)], deployment_key)
+    made = await client.insert_event(EMAIL, TEAM_CALENDAR, NEW_EVENT)
+    [sent] = calls()
+    assert (sent.method, urlsplit(sent.url).path) == ("POST", EVENTS_PATH)
+    assert parse_qs(urlsplit(sent.url).query)["sendUpdates"] == ["all"]
+    assert json.loads(sent.body) == {
+        "id": "abc123",
+        "summary": "Team lunch",
+        "start": {"dateTime": "2026-12-01T09:00:00+01:00", "timeZone": "Europe/Berlin"},
+        "end": {"dateTime": "2026-12-01T17:00:00+01:00", "timeZone": "Europe/Berlin"},
+        "location": "Canteen",
+        "description": "Bring cake",
+        "attendees": [{"email": "dana@other.test"}],
+        "extendedProperties": {"private": {"agentosTask": "the-key"}},
+    }
+    assert (made.id, made.task_key, made.guests) == ("abc123", "the-key", ("dana@other.test",))
+
+
+async def test_a_move_changes_the_times_only_while_the_event_is_as_approved(deployment_key):
+    """Fails if a move is sent without the version it was approved on, or changes more than the
+    times and our key."""
+    client, calls = calendar_client([(200, MADE)], deployment_key)
+    await move_calendar_event(client)
+    [sent] = calls()
+    assert (sent.method, urlsplit(sent.url).path) == ("PATCH", f"{EVENTS_PATH}/abc123")
+    assert sent.headers["If-Match"] == '"7"'
+    assert parse_qs(urlsplit(sent.url).query)["sendUpdates"] == ["all"]
+    assert set(json.loads(sent.body)) == {"start", "end", "extendedProperties"}
+
+
+GONE = {"id": "abc123", "status": "cancelled"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "found"),
+    [
+        ((404, {}), None),
+        ((410, {}), DeletedEvent("abc123")),
+        ((200, GONE), DeletedEvent("abc123")),
+        (
+            (200, GONE | {"extendedProperties": MADE["extendedProperties"]}),
+            DeletedEvent("abc123", "the-key"),
+        ),
+    ],
+    ids=["never there", "gone", "cancelled", "cancelled, ours"],
+)
+async def test_a_deleted_event_is_told_from_one_that_never_was(answer, found, deployment_key):
+    """Fails if a deleted event reads as one that is there or never was: a retry would then make
+    it again."""
+    client, _ = calendar_client([answer], deployment_key)
+    assert await client.get_event(EMAIL, TEAM_CALENDAR, "abc123") == found
+
+
+@pytest.mark.parametrize(
+    ("more", "expected"),
+    [
+        ({}, (False, False, True)),
+        ({"recurrence": ["RRULE:FREQ=WEEKLY"]}, (True, False, True)),
+        ({"attendeesOmitted": True}, (False, True, True)),
+        ({"attendees": [{"displayName": "Hidden"}]}, (False, True, True)),
+        ({"organizer": {"email": "boss@acme.test"}}, (False, False, False)),
+        ({"organizer": {}, "guestsCanModify": True}, (False, False, True)),
+    ],
+    ids=["ours", "series", "guests left out", "guest without address", "theirs", "open to guests"],
+)
+async def test_what_forbids_a_move_is_read_from_the_event(more, expected, deployment_key):
+    """Fails if a whole series, an event with guests Google does not name, or somebody else's
+    event looks like one the agent may move."""
+    client, _ = calendar_client([(200, MADE | more)], deployment_key)
+    event = await client.get_event(EMAIL, TEAM_CALENDAR, "abc123")
+    assert (event.series, event.guests_hidden, event.movable) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "answers", "requests"),
+    [
+        ("create_event", [(409, {}), (200, MADE)], ["POST", "GET"]),
+        ("move_event", [(412, {}), (200, MADE)], ["PATCH", "GET"]),
+    ],
+)
+async def test_a_change_google_says_is_there_already_is_looked_up_and_not_repeated(
+    kind, answers, requests, deployment_key
+):
+    """Fails if Google's 409 or 412 about our own earlier change sends it again or ends as a
+    failure."""
+    client, calls = calendar_client(answers, deployment_key)
+
+    async def account():
+        return EMAIL
+
+    grant = CalendarGrant(TEAM_CALENDAR, "Team", "Europe/Berlin")
+    draft = {
+        "calendar_id": TEAM_CALENDAR,
+        "account": EMAIL,
+        "event_id": "abc123",
+        "time_zone": "Europe/Berlin",
+        "start": FROM.isoformat(),
+        "end": UNTIL.isoformat(),
+        "title": "Team lunch",
+        "place": "",
+        "description": "",
+        "guests": [],
+        "etag": '"7"',
+    }
+    connector = CalendarConnector(client, account, [grant])
+    made = await connector.write_event(kind, draft, "the-key", FROM - timedelta(days=1))
+    assert (made.event_id, made.deleted) == ("abc123", False)
+    assert [r.method for r in calls()] == requests

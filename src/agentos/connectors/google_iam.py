@@ -64,13 +64,17 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
 from agentos.connectors.google_calendar import (
+    TASK_PROPERTY,
     Busy,
     CalendarError,
     CalendarEvent,
     CalendarInfo,
+    DeletedEvent,
     EventPage,
+    NewEvent,
     parse_busy,
     parse_event,
+    parse_found,
 )
 from agentos.connectors.notion import Hang
 from agentos.usage import utcnow
@@ -594,6 +598,35 @@ class GoogleAccounts(Protocol):
         raises: it is never left out as if it were free."""
         ...
 
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        """One event by its ID, or None when Google does not know it."""
+        ...
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        """Create an event under the ID it names, in one request. Its guests, if any, are
+        emailed. An ID already used raises with status 409."""
+        ...
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        """Give an event other times and leave ``key`` on it, in one request that Google makes
+        only while the event is at ``etag``: otherwise it raises with status 412. ``notify``
+        emails the guests."""
+        ...
+
     async def check_calendar_access(self, email: str) -> None:
         """Ask Calendar one question about the account's own address, to see that the sign-in
         and the API work. It needs no shared calendar."""
@@ -816,6 +849,17 @@ def _drive_reason(response: requests.Response) -> str | None:
     except (ValueError, KeyError, TypeError, IndexError):
         return None
     return reason if isinstance(reason, str) else None
+
+
+# What is read of one event: enough to show it, and to tell whether and how it may be changed.
+EVENT_FIELDS = (
+    "id,status,summary,start,end,htmlLink,visibility,etag,recurrence,attendees(email),"
+    "attendeesOmitted,organizer(self),guestsCanModify,extendedProperties(private)"
+)
+
+
+def _event_path(calendar_id: str, event_id: str) -> str:
+    return f"{quote(calendar_id, safe='')}/events/{quote(event_id, safe='')}"
 
 
 def _free_busy_error(errors: Any) -> CalendarError:
@@ -1182,6 +1226,91 @@ class RealGoogleAccounts:
                     return EventPage(events[:limit], len(events) > limit, zone)
 
         return await self._calendar(email, call)
+
+    async def _one_event(
+        self,
+        email: str,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        params: dict | None = None,
+        etag: str | None = None,
+    ) -> CalendarEvent | DeletedEvent:
+        """One request that Google answers with one event. ``path`` follows ``/calendars/``."""
+
+        def call(session: requests.Session, headers: dict) -> CalendarEvent | DeletedEvent:
+            response = self._send(
+                session,
+                method,
+                f"{CALENDAR}/calendars/{path}",
+                headers=headers if etag is None else headers | {"If-Match": etag},
+                params={"fields": EVENT_FIELDS} | (params or {}),
+                json=body,
+            )
+            self._check_drive(response)
+            return parse_found(_json_object(response))
+
+        return await self._calendar(email, call)
+
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        try:
+            return await self._one_event(email, "GET", _event_path(calendar_id, event_id))
+        except CalendarError as err:
+            if err.status == 410:
+                return DeletedEvent(event_id)
+            if err.status == 404:
+                return None
+            raise
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        body: dict[str, Any] = {
+            "id": event.id,
+            "summary": event.title,
+            "start": {"dateTime": event.start.isoformat(), "timeZone": event.zone},
+            "end": {"dateTime": event.end.isoformat(), "timeZone": event.zone},
+            "extendedProperties": {"private": {TASK_PROPERTY: event.key}},
+        }
+        if event.place:
+            body["location"] = event.place
+        if event.description:
+            body["description"] = event.description
+        if event.guests:
+            body["attendees"] = [{"email": g} for g in event.guests]
+        made = await self._one_event(
+            email,
+            "POST",
+            f"{quote(calendar_id, safe='')}/events",
+            body,
+            params={"sendUpdates": "all" if event.guests else "none"},
+        )
+        if isinstance(made, DeletedEvent):
+            raise CalendarError("unavailable")
+        return made
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        body = {
+            "start": {"dateTime": start.isoformat(), "timeZone": zone},
+            "end": {"dateTime": end.isoformat(), "timeZone": zone},
+            "extendedProperties": {"private": {TASK_PROPERTY: key}},
+        }
+        params = {"sendUpdates": "all" if notify else "none"}
+        path = _event_path(calendar_id, event_id)
+        return await self._one_event(email, "PATCH", path, body, params=params, etag=etag)
 
     async def _free_busy(
         self, email: str, calendar_ids: list[str], start: datetime, end: datetime
@@ -3108,6 +3237,7 @@ class FakeGoogleAccounts:
             "fill": 0,
             "replace": 0,
             "suggest": 0,
+            "event": 0,
             "revoke": 0,
         }
         self._hang_after_write: dict[str, list[Hang]] = {
@@ -3118,10 +3248,12 @@ class FakeGoogleAccounts:
             "copy": [],
             "replace": [],
             "suggest": [],
+            "event": [],
             "revoke": [],
         }
         self._check_error: Exception | None = None
         self._visibility_delay = 0
+        self._etags = 0
         self._hidden_comments: dict[str, int] = {}
         self._hidden_metadata: dict[int, int] = {}
         self._hidden_copies: dict[str, int] = {}
@@ -3136,6 +3268,9 @@ class FakeGoogleAccounts:
         self.calendar_errors: dict[str, Exception] = {}
         self.calendar_access_error: Exception | None = None
         self.calendar_calls: list[tuple[str, str, tuple[str, ...]]] = []
+        # What each created event was sent with, by ID, and the guests Google emailed, in order.
+        self.new_events: dict[str, NewEvent] = {}
+        self.guest_emails: list[tuple[str, tuple[str, ...]]] = []
         # The Drive tree the read surface serves: metadata by ID, a folder's child IDs,
         # and each exportable file's text sections. ``get_calls``, ``export_calls`` and
         # ``list_calls`` record the (email, ID) production asked with, so a test can see
@@ -3214,13 +3349,13 @@ class FakeGoogleAccounts:
 
     def fail_after_write(self, kind: str = "create", times: int = 1) -> None:
         """The next ``times`` writes of ``kind`` ("create", "delete", "comment", "append",
-        "copy", "fill", "replace", "suggest" or "revoke") take effect and then raise, as
+        "copy", "fill", "replace", "suggest", "event" or "revoke") take effect and then raise, as
         when the response is lost."""
         self._fail_after_write[kind] = times
 
     def hang_after_write(self, kind: str = "create") -> Hang:
         """The next write of ``kind`` ("create", "delete", "comment", "append", "copy",
-        "replace", "suggest" or "revoke") takes effect, then waits until the returned ``Hang`` is released. Another
+        "replace", "suggest", "event" or "revoke") takes effect, then waits until the returned ``Hang`` is released. Another
         attempt meanwhile runs normally: this is how two overlap."""
         hang = Hang()
         self._hang_after_write[kind].append(hang)
@@ -3363,7 +3498,8 @@ class FakeGoogleAccounts:
                 return at
             return datetime(at.year, at.month, at.day, tzinfo=start.tzinfo)
 
-        spans = [(e, Busy(moment(e.start), moment(e.end))) for e in events]
+        there = [e for e in events if isinstance(e, CalendarEvent)]
+        spans = [(e, Busy(moment(e.start), moment(e.end))) for e in there]
         return [(e, s) for e, s in spans if s.start < end and s.end > start]
 
     async def list_events(
@@ -3378,6 +3514,98 @@ class FakeGoogleAccounts:
     ) -> list[Busy]:
         shared = self._shared_calendar("busy_times", email, *calendar_ids)
         return [span for _, events in shared for _, span in self._within(events, start, end)]
+
+    # An event is changed like at Google: an ID is used once for good, every change gives a new
+    # ``etag``, and a move names the one it was approved on.
+
+    def change_event(self, calendar_id: str, event_id: str, **changes: Any) -> None:
+        """Somebody changed the event in Google Calendar."""
+        self._put_event(calendar_id, replace(self.event(calendar_id, event_id), **changes))
+
+    def delete_event(self, calendar_id: str, event_id: str) -> None:
+        """Somebody deleted the event in Google Calendar. Google keeps the ID and the key."""
+        found = self.event(calendar_id, event_id)
+        self._put_event(calendar_id, DeletedEvent(event_id, found.task_key))
+
+    def event(self, calendar_id: str, event_id: str) -> CalendarEvent | DeletedEvent | None:
+        return next((e for e in self.calendars[calendar_id][1] if e.id == event_id), None)
+
+    def _put_event(
+        self, calendar_id: str, event: CalendarEvent | DeletedEvent
+    ) -> CalendarEvent | DeletedEvent:
+        events = self.calendars[calendar_id][1]
+        if isinstance(event, CalendarEvent):
+            self._etags += 1
+            event = replace(event, etag=f'"{self._etags}"')
+        events[:] = [e for e in events if e.id != event.id] + [event]
+        return event
+
+    def _writable(self, method: str, email: str, calendar_id: str) -> CalendarInfo:
+        info, _ = self._shared_calendar(method, email, calendar_id)[0]
+        if info.role not in ("writer", "owner"):
+            raise CalendarError("permission_denied", status=403, reason="requiredAccessLevel")
+        return info
+
+    async def _written(self, event: CalendarEvent, guests: tuple[str, ...]) -> CalendarEvent:
+        if guests:
+            self.guest_emails.append((event.id, guests))
+        try:
+            await self._after_write("event")
+        except GoogleError as err:
+            raise CalendarError(err.code) from err
+        return event
+
+    async def get_event(
+        self, email: str, calendar_id: str, event_id: str
+    ) -> CalendarEvent | DeletedEvent | None:
+        self._shared_calendar("get_event", email, calendar_id)
+        return self.event(calendar_id, event_id)
+
+    async def insert_event(self, email: str, calendar_id: str, event: NewEvent) -> CalendarEvent:
+        info = self._writable("insert_event", email, calendar_id)
+        if event.guests and email.endswith(SERVICE_ACCOUNT_SUFFIX):
+            raise CalendarError(
+                "permission_denied", status=403, reason="forbiddenForServiceAccounts"
+            )
+        if self.event(calendar_id, event.id) is not None:
+            raise CalendarError("unavailable", status=409)
+        self.new_events[event.id] = event
+        url = f"https://www.google.com/calendar/event?eid={event.id[:12]}"
+        made = CalendarEvent(
+            event.id,
+            event.title,
+            event.start,
+            event.end,
+            info.time_zone,
+            url,
+            event.guests,
+            task_key=event.key,
+        )
+        return await self._written(self._put_event(calendar_id, made), event.guests)
+
+    async def move_event(
+        self,
+        email: str,
+        calendar_id: str,
+        event_id: str,
+        etag: str,
+        start: datetime,
+        end: datetime,
+        zone: str,
+        key: str,
+        *,
+        notify: bool,
+    ) -> CalendarEvent | DeletedEvent:
+        self._writable("move_event", email, calendar_id)
+        found = self.event(calendar_id, event_id)
+        if found is None:
+            raise CalendarError("not_found", status=404)
+        if isinstance(found, DeletedEvent) or found.etag != etag:
+            raise CalendarError("unavailable", status=412)
+        moved = replace(found, start=start, end=end, task_key=key)
+        return await self._written(
+            self._put_event(calendar_id, moved), found.guests if notify else ()
+        )
 
     async def check_calendar_access(self, email: str) -> None:
         self.calendar_calls.append(("check_calendar_access", email, ()))

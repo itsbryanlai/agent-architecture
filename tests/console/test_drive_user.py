@@ -221,6 +221,7 @@ async def test_the_settings_page_shows_each_kind_of_drive_connection(case):
     c = await h.signed_in(ROOT)
     async with using(c):
         page = html.unescape((await c.get(SETTINGS)).text)
+    page = page.partition('<li id="drive">')[2].partition('<li id="calendar">')[0]
     button = "Sign in as the agent's Google account"
     assert (button in page) == (case == "service account")
     if case in ("agent user", "reconnect needed"):

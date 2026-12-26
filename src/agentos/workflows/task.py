@@ -63,6 +63,8 @@ with workflow.unsafe.imports_passed_through():
     from agentos.connectors.notion import normalize_id
     from agentos.models import (
         EDITABLE_FIELDS,
+        EVENT_KINDS,
+        MOVE_EVENT,
         VIEW_ONLY_ERROR,
         ApprovalDecision,
         ApproverCard,
@@ -71,6 +73,7 @@ with workflow.unsafe.imports_passed_through():
         DraftOutcome,
         DraftView,
         EditRequest,
+        EventOutcome,
         ExternalUpdate,
         NotionItem,
         NudgeDone,
@@ -1003,6 +1006,8 @@ class TaskWorkflow:
             return await self._run_replace_section(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "nudge":
             return await self._run_nudge(spec, task_id, card_ts, agent.name)
+        if spec.tool_name in EVENT_KINDS:
+            return await self._run_event(spec, task_id, card_ts, agent.name)
         if spec.tool_name != "create_item":
             # No write of this release: refused, never run as a new Notion item.
             line = "Failed: this change is of a kind I can't make."
@@ -1737,6 +1742,54 @@ class TaskWorkflow:
         self._state = "done"
         await self._record()
         return self._state
+
+    async def _run_event(self, spec: TaskSpec, task_id: str, card_ts: str, agent_name: str) -> str:
+        """Make the approved change to the calendar once. Nothing to watch after."""
+        self._state = "executing"
+        await self._record()
+        outcome: EventOutcome | None
+        try:
+            outcome = await self._act_write(AgentActivities.write_calendar_event, spec, task_id)
+        except ActivityError as err:
+            if is_tenant_disabled(err):
+                return await self._stop_for_tenant_disabled(spec, task_id)
+            if _is_agent_off(err):
+                return await self._stop_for_agent_off(spec, task_id, card_ts, agent_name)
+            if _is_agent_unavailable(err):
+                return await self._stop_for_agent_unavailable(spec, task_id, card_ts, agent_name)
+            await self._raise_if_broken(spec, err)
+            if _is_permanent(err):
+                reason = self._closing(_reason(err))
+                return await self._end_event(
+                    task_id, card_ts, f"Failed: {reason}", task_notices.FAILED_EVENT, reason
+                )
+            outcome = await self._reconcile(AgentActivities.reconcile_calendar_event, spec, task_id)
+            if outcome is None:
+                return await self._end_event(
+                    task_id, card_ts, "Not confirmed", task_notices.NOT_CONFIRMED_EVENT
+                )
+        return await self._end_event(
+            task_id,
+            card_ts,
+            "Moved" if spec.tool_name == MOVE_EVENT else "Created",
+            task_notices.EVENT_SINCE_DELETED if outcome.deleted else task_notices.EVENT_WRITTEN,
+            state="done",
+        )
+
+    async def _end_event(
+        self,
+        task_id: str,
+        card_ts: str,
+        card: str,
+        notice: str,
+        reason: str = "",
+        state: str = "failed",
+    ) -> str:
+        await self._try(AgentActivities.update_card, self._spec, task_id, card_ts, card)
+        await self._notice(notice, f"{task_id}:{state}", task_id, reason=reason)
+        self._state = state
+        await self._record()
+        return state
 
     async def _run_comment_under_policy(self, spec: TaskSpec, task_id: str, agent_name: str) -> str:
         """Post the comment the tenant's policy allows, without a card (D-43).

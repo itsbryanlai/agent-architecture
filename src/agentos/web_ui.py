@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode
@@ -109,6 +110,7 @@ from agentos.control import (
 )
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
+from agentos.drive_connections import USER
 from agentos.findings import WINDOW, sentence
 from agentos.google_signin import (
     ACCESS_MISSING,
@@ -188,6 +190,7 @@ from agentos.slack_signin import (
     return_cookie_value,
     session_cookie_value,
 )
+from agentos.switches import CALENDAR, DRIVE
 from agentos.test_sets import (
     EXPECT_LABELS,
     FAILED,
@@ -273,15 +276,20 @@ NOTICES = {
     "and files with the address on this page; files shared with the built-in address need "
     "sharing again with this one.",
     "drive-disconnected": "Google Drive disconnected. Agents can't read or change anything there.",
-    "drive-user-disconnected": "Google Drive disconnected. The agent's Google account was signed "
-    "out.",
+    "drive-user-disconnected": "Google Drive disconnected. Agents can't read or change anything there.",
     "calendar-connected": "Google Calendar connected. Share calendars with the address on this page.",
-    "calendar-disconnected": "Google Calendar disconnected. Agents can't read calendars any more.",
+    "calendar-user-connected": "Google Calendar connected as the agent's Google account. Share "
+    "calendars with the address on this page; calendars shared with the built-in address need "
+    "sharing again with this one.",
+    "calendar-disconnected": "Google Calendar disconnected. Agents can't read or change calendars "
+    "any more.",
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
     "calendar-added": "Calendar added.",
     "calendar-busy-only": "Calendar added. It is shared with the agent for free and busy times only: "
     "the agent sees when it is free, and no titles.",
+    "calendar-look-only": "Calendar added. It is shared with the agent only to look. To let it "
+    "create or move events, choose “Make changes to events” in Google Calendar.",
     "calendar-removed": "Calendar removed.",
     "actions-saved": "Actions saved.",
     "approver-saved": "Saved. It applies once this change is on.",
@@ -908,7 +916,12 @@ class WebUI:
         self.route("POST", base + "/settings/notion/start", self.notion_connect_start)
         self.route("POST", base + "/settings/notion/disconnect", self.notion_disconnect)
         self.route("POST", base + "/settings/drive/connect", self.drive_connect)
-        self.route("POST", base + "/settings/drive/google/start", self.google_connect_start)
+        for connector in (DRIVE, CALENDAR):
+            self.route(
+                "POST",
+                f"{base}/settings/{connector}/google/start",
+                partial(self.google_connect_start, connector),
+            )
         self.route("POST", base + "/settings/drive/disconnect", self.drive_disconnect)
         self.route("POST", base + "/settings/calendar/connect", self.calendar_connect)
         self.route("POST", base + "/settings/calendar/disconnect", self.calendar_disconnect)
@@ -1841,14 +1854,16 @@ class WebUI:
             # it is submitted from its own page, not from beside what was typed.
             can_submit=text is None and actions is None and not stale,
             actions_base=record.base_sha256 if actions is None else typed_base,
-            action_hints=action_hints(record.agent()),
+            action_hints=action_hints(
+                record.agent(), own_user=None if calendar is None else calendar.kind == USER
+            ),
             drive_configured=drive_configured,
             drive_connected=drive_connected,
             calendar_grants=[(g, twins.get(("calendar", g.id))) for g in agent.grants.calendars],
             calendar_configured=calendar_configured,
             calendar_address=None if calendar is None else calendar.service_account_email,
             calendar_actions=[
-                (a.name, a.label)
+                (a.name, a.label, not a.is_write)
                 for a in selectable_actions()[TOOLS["list_events"].service]
                 if a.name not in effective_actions(agent)
             ],
@@ -2980,7 +2995,12 @@ class WebUI:
                 )
 
             return await self.failure(request, ctx, err, rerender=again)
-        done = "calendar-busy-only" if info.role == "freeBusyReader" else "calendar-added"
+        ticked = [TOOLS[name] for name in ctx.getlist("action") if name in TOOLS]
+        done = "calendar-added"
+        if info.role == "freeBusyReader":
+            done = "calendar-busy-only"
+        elif info.role == "reader" and any(spec.is_write for spec in ticked):
+            done = "calendar-look-only"
         return _redirect(self.version_url(ctx, agent_id, version, done))
 
     async def calendar_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
@@ -3605,9 +3625,10 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.base(ctx) + "/settings?done=drive-connected")
 
-    async def google_connect_start(self, request: Request, ctx: Ctx) -> Response:
-        """Begin the sign-in as the agent's Google account: the picker's state mechanism,
-        bound to this admin's console session and tenant."""
+    async def google_connect_start(self, connector: str, request: Request, ctx: Ctx) -> Response:
+        """Begin the sign-in as the agent's Google account for one connection: the picker's
+        state mechanism, bound to this admin's console session and tenant. The state is what
+        says which connection the answer is for."""
         signin = self.deps.google_signin
         if signin is None:
             return _message(
@@ -3619,10 +3640,11 @@ class WebUI:
         await ctx.plane.require_settings_admin(ctx.tenant_id, ctx.principal)
         parsed = read_session_cookie(request.cookies.get(SESSION_COOKIE))
         token = parsed[1] if parsed else ""
-        flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose="google")
+        flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose=connector)
         state = signin.sessions.begin(flow, ctx.now)
         return _forward(
-            google_authorize_url(signin.config, self.deps.console.sign_in, state), "Google"
+            google_authorize_url(signin.config, self.deps.console.sign_in, state, connector),
+            "Google",
         )
 
     async def google_callback(self, request: Request) -> Response:
@@ -3651,7 +3673,7 @@ class WebUI:
             return _redirect(back)
         try:
             grant = await signin.oauth.connect_user(
-                code, signin.config.redirect_uri(self.deps.console.sign_in)
+                code, signin.config.redirect_uri(self.deps.console.sign_in), flow.purpose
             )
         except GoogleSignInError as err:
             await self.deps.plane.refuse_google_sign_in(err.refused)
@@ -3667,7 +3689,13 @@ class WebUI:
                 back=back,
             )
         try:
-            await self.deps.plane.connect_drive_user(flow.tenant_id, flow.user_id, grant)
+            plane = self.deps.plane
+            connect = (
+                plane.connect_calendar_user
+                if flow.purpose == CALENDAR
+                else plane.connect_drive_user
+            )
+            await connect(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
             return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
         except (ConfigError, GoogleError) as err:
@@ -3680,7 +3708,7 @@ class WebUI:
                 503,
                 back=back,
             )
-        return _redirect(back + "?done=drive-user-connected")
+        return _redirect(back + f"?done={flow.purpose}-user-connected")
 
     async def drive_disconnect(self, request: Request, ctx: Ctx) -> Response:
         try:

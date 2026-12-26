@@ -137,6 +137,7 @@ from tests.conftest import (
     make_fake_notion,
 )
 from tests.helpers.agents import republish
+from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -1661,6 +1662,60 @@ async def drive_create_doc(r: Rig) -> list[Recorded]:
     ]
 
 
+async def _calendar_change(r: Rig, number: int, kind: str, ends: str, change=None):
+    """A calendar change from the question on: the model drafts it, ``change`` happens in Google
+    Calendar while the card waits, and the requester approves."""
+    thread = thread_ts(number)
+    google = await give_calendar(r)
+    r.llm.queue(tool_turn(ToolCall("tu_cal", kind, INPUTS[kind])), answer("Sent you a card."))
+    await start_conversation(r, "it-helper", thread, "please do it", stored=True)
+    [card] = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    task_id, nonce = card_ref(card)
+    handle = r.client.get_workflow_handle(task_id)
+    await wait_state(handle, "awaiting_approval")
+    if change:
+        change(google)
+    await approve(handle, nonce)
+    assert await handle.result() == ends
+    recorded = [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+    return google, recorded
+
+
+async def calendar_created(r: Rig) -> list[Recorded]:
+    """An approved event is created once, and nothing is watched after it."""
+    google, recorded = await _calendar_change(r, 331, "create_event", "done")
+    assert len(google.new_events) == 1 and google.guest_emails == []
+    return recorded
+
+
+async def calendar_moved(r: Rig) -> list[Recorded]:
+    """An approved move of an event with guests, whom Google emails."""
+    google, recorded = await _calendar_change(r, 332, "move_event", "done")
+    assert len(google.guest_emails) == 1
+    return recorded
+
+
+async def calendar_changed_meanwhile(r: Rig) -> list[Recorded]:
+    """An event somebody changed while its card waited is not moved."""
+
+    def renamed(google) -> None:
+        google.change_event(TEAM_CALENDAR, "ev-there", title="Something else")
+
+    google, recorded = await _calendar_change(r, 333, "move_event", "failed", renamed)
+    assert google.guest_emails == []
+    return recorded
+
+
+async def calendar_invited(r: Rig) -> list[Recorded]:
+    """An approved event with guests is created, and Google emails them once."""
+    google, recorded = await _calendar_change(r, 334, "invite_to_event", "done")
+    assert len(google.new_events) == len(google.guest_emails) == 1
+    return recorded
+
+
 async def drive_replace_section(r: Rig) -> list[Recorded]:
     """A Drive section-replace task (D-50): the model drafts replace_section on a granted Doc
     section, the requester approves the card, and the section's content is replaced once at the
@@ -2617,6 +2672,11 @@ SCENARIOS["drive_suggest_doc_edit"] = drive_suggest_doc_edit
 SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).
 SCENARIOS["drive_read_label"] = drive_read_label
+# Changes to Google Calendar: created, moved, changed while the card waited, with guests.
+SCENARIOS["calendar_created"] = calendar_created
+SCENARIOS["calendar_moved"] = calendar_moved
+SCENARIOS["calendar_changed_meanwhile"] = calendar_changed_meanwhile
+SCENARIOS["calendar_invited"] = calendar_invited
 
 
 # --- files --------------------------------------------------------------------------------

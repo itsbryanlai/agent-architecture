@@ -21,8 +21,8 @@ from agentos.connectors.google_iam import DRIVE_DISABLED_REASONS, DRIVE_QUOTA_RE
 _NOT_AVAILABLE = (
     "That calendar is not available to me right now. It may no longer be shared with my address."
 )
-_ACCESS_REFUSED = "Google Calendar refused this account's access, so I can't read it right now."
-_BAD_REQUEST = "Google Calendar could not process that request, so I can't read it right now."
+_ACCESS_REFUSED = "Google Calendar refused this account's access, so I can't use it right now."
+_BAD_REQUEST = "Google Calendar could not process that request."
 
 # What a final refusal reads as; any other 4xx is a request Google could not process.
 _FINAL = {401: _ACCESS_REFUSED, 403: _NOT_AVAILABLE, 404: _NOT_AVAILABLE, 410: _NOT_AVAILABLE}
@@ -32,7 +32,8 @@ def entry_for(err: BaseException) -> Entry | None:
     """What to do about a calendar error, or None when ``err`` is not one Google answered."""
     if not isinstance(err, CalendarError) or err.status is None:
         return None
-    if err.status in (408, 429) or err.status >= 500:
+    # 409 and 412: somebody else got there first. The caller looks, then decides again.
+    if err.status in (408, 409, 412, 429) or err.status >= 500:
         return Entry(True, "")
     if err.status == 403 and err.reason in DRIVE_QUOTA_REASONS:
         return Entry(True, "")

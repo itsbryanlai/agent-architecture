@@ -3,10 +3,25 @@
 {% from "macros.html" import button, confirm_step, error_box, hidden, pager, person, post_button, search_field, state %}
 {% block title %}Settings{% endblock %}
 {% macro agent_options(chosen) %}{% for a in view.published %}<option value="{{ a.agent_id }}"{% if a.agent_id == chosen %} selected{% endif %}>{{ ctx.agent(a.agent_id) }}</option>{% endfor %}{% endmacro %}
-{% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. {% if health.connector == "calendar" %}Agents can't read calendars until it works again.{% else %}Agents can't change anything there until it works again.{% endif %}</p>{% endmacro %}
-{% macro google_signin(label) %}
-<div class="gap">{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, label) }}</div>
+{% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. Agents can't change anything there until it works again.</p>{% endmacro %}
+{% macro google_signin(label, connector) %}
+<div class="gap">{{ post_button(base ~ "/settings/" ~ connector ~ "/google/start", ctx.csrf, label) }}</div>
 <p class="small muted">Sign in as the agent's account, not as yourself.</p>
+{% endmacro %}
+{# The agent's Google user stays signed in while the other connection runs as the same one. #}
+{% macro signs_out(row, other) %}{{ "yes" if row.kind == "user" and not (other and other.kind == "user" and other.service_account_email | lower == row.service_account_email | lower) else "" }}{% endmacro %}
+{% macro letting_go(row, other, other_name) %}{% set kept = other and other.kind == "service_account" %}{% if row.kind == "user" %}{% if signs_out(row, other) %}This signs the agent out of its Google account{% if not kept %}, deletes its built-in address if it had one{% endif %}{% else %}This deletes the agent's built-in address if it had one. The agent stays signed in to its Google account, because {{ other_name }} uses it{% endif %},{% elif kept %}The address stays, because {{ other_name }} uses it,{% else %}This deletes the address at Google{% endif %}{% endmacro %}
+{% macro other_account(row, other, other_name, connector, things, reconnect) %}
+<details class="gap"><summary class="small muted">Use a different account</summary>
+  {% if row.kind == "user" %}
+  {% if google_signin_enabled and not reconnect %}{{ google_signin("Sign in as a different Google account", connector) }}{% endif %}
+  <p class="small muted gap">Switching back {% if signs_out(row, other) %}signs the agent out of this Google account and {% endif %}uses the built-in address again. Share the same {{ things }} with that address. What each agent may use stays the same.{% if connector == "calendar" %} Agents can't invite guests from the built-in address.{% endif %}</p>
+  <div class="gap">{{ post_button(base ~ "/settings/" ~ connector ~ "/connect", ctx.csrf, "Switch back to the built-in address", {"request_id": new_token()}) }}</div>
+  {% else %}
+  <p class="small muted gap">The agent can be a user in your own Google Workspace.{% if connector == "calendar" %} It needs that to invite guests.{% endif %} Create that user, such as <code>it-helper@yourcompany.com</code>, allow this app in your Workspace admin console, then sign in once as that user. Share the same {{ things }} with the new address. What each agent may use stays the same.</p>
+  {{ google_signin("Sign in as the agent's Google account", connector) }}
+  {% endif %}
+</details>
 {% endmacro %}
 {% block body %}
 <div class="head"><h1>Settings</h1><p>For the whole organisation. Each change is recorded in Activity.</p></div>
@@ -99,7 +114,7 @@
     {% if google_signin_enabled %}
     <details class="gap"><summary class="small muted">Use an account in your own Google Workspace instead</summary>
       <p class="small muted gap">Your Workspace admin first creates a user for the agent, such as <code>it-helper@yourcompany.com</code>, and allows this app.</p>
-      {{ google_signin("Sign in as the agent's Google account") }}
+      {{ google_signin("Sign in as the agent's Google account", "drive") }}
     </details>
     {% endif %}
     {% else %}
@@ -108,7 +123,7 @@
     <div class="copy"><code id="drive-address">{{ view.drive.service_account_email }}</code><button type="button" class="btn" data-copy="drive-address">Copy address</button></div>
     <p class="small muted gap">Every agent creator here can use what is shared with it. An admin still approves each agent before anyone can use that content.</p>
     <p class="small muted">Connected {{ view.drive.connected_at | stamp }}.{% if view.drive.checked_at %} Last checked {{ view.drive.checked_at | stamp }}.{% endif %}</p>
-    {% if view.drive.kind == "user" and google_signin_enabled and view.drive_reconnect %}{{ google_signin("Sign in again as the agent's Google account") }}{% endif %}
+    {% if view.drive.kind == "user" and google_signin_enabled and view.drive_reconnect %}{{ google_signin("Sign in again as the agent's Google account", "drive") }}{% endif %}
     {% if view.drive_items is not none %}
     {% if view.drive_items %}
     <details class="gap"><summary class="small muted">What is shared with it now ({{ view.drive_items | length }}{{ " or more" if view.drive_more }})</summary>
@@ -120,18 +135,9 @@
     {% endif %}
     {% endif %}
     {% if view.drive.kind == "user" or google_signin_enabled %}
-    <details class="gap"><summary class="small muted">Use a different account</summary>
-      {% if view.drive.kind == "user" %}
-      {% if google_signin_enabled and not view.drive_reconnect %}{{ google_signin("Sign in as a different Google account") }}{% endif %}
-      <p class="small muted gap">Switching back signs the agent out of this Google account and uses the built-in address again. Share the same files with that address. What each agent may use stays the same.</p>
-      <div class="gap">{{ post_button(base ~ "/settings/drive/connect", ctx.csrf, "Switch back to the built-in address", {"request_id": new_token()}) }}</div>
-      {% else %}
-      <p class="small muted gap">The agent can be a user in your own Google Workspace. Create that user, such as <code>it-helper@yourcompany.com</code>, allow this app in your Workspace admin console, then sign in once as that user. Share the same files with the new address. What each agent may use stays the same.</p>
-      {{ google_signin("Sign in as the agent's Google account") }}
-      {% endif %}
-    </details>
+    {{ other_account(view.drive, view.calendar, "Google Calendar", "drive", "files", view.drive_reconnect) }}
     {% endif %}
-    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/drive/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Drive") %}Disconnect Google Drive? {% if view.drive.kind == "user" %}This signs the agent out of its Google account{% elif view.calendar %}The address stays, because Google Calendar uses it,{% else %}This deletes the address at Google{% endif %} and agents stop reading Drive. Files stay shared with the address until their owners remove it.{% endcall %}</div>
+    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/drive/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Drive") %}Disconnect Google Drive? {{ letting_go(view.drive, view.calendar, "Google Calendar") }} and agents stop reading Drive. Files stay shared with the address until their owners remove it.{% endcall %}</div>
     {% endif %}
   </li>
 
@@ -143,16 +149,24 @@
     {% if not view.calendar_configured %}
     <p class="muted">Google Calendar isn't set up here. It uses the same Google settings as Google Drive.</p>
     {% elif view.calendar is none %}
-    <p class="muted">Agents can say when a calendar is free and list its events. You get an address to share calendars with.</p>
+    <p class="muted">Agents can say when a calendar is free, list its events, and create or move them once the person who asked approves. You get an address to share calendars with.</p>
     <div class="gap">{{ post_button(base ~ "/settings/calendar/connect", ctx.csrf, "Connect Google Calendar", {"request_id": new_token()}, look="primary") }}</div>
+    {% if google_signin_enabled %}
+    <details class="gap"><summary class="small muted">Let agents invite guests too</summary>
+      <p class="small muted gap">Google lets only an account in your own Google Workspace email guests. Your Workspace admin first creates a user for the agent, such as <code>it-helper@yourcompany.com</code>, and allows this app.</p>
+      {{ google_signin("Sign in as the agent's Google account", "calendar") }}
+    </details>
+    {% endif %}
     {% else %}
     {% if view.calendar_problem and not calendar_broken %}<p class="error gap">{{ view.calendar_problem }}</p>{% endif %}
-    {% if calendar_broken or view.calendar_problem %}<div class="gap">{{ post_button(base ~ "/settings/calendar/connect", ctx.csrf, "Connect again", {"request_id": new_token()}) }}</div>{% endif %}
-    <p class="gap">Share the calendars your agents should use with this address, and choose “See all event details”:</p>
+    {% if view.calendar.kind == "user" and google_signin_enabled and view.calendar_reconnect %}{{ google_signin("Sign in again as the agent's Google account", "calendar") }}
+    {% elif view.calendar.kind != "user" and (calendar_broken or view.calendar_problem) %}<div class="gap">{{ post_button(base ~ "/settings/calendar/connect", ctx.csrf, "Connect again", {"request_id": new_token()}) }}</div>{% endif %}
+    <p class="gap">{% if view.calendar.kind == "user" %}The agent signs in to Google as this Workspace user. {% endif %}Share the calendars your agents should use with this address, and choose “See all event details”, or “Make changes to events” if agents should also create and move them:</p>
     <div class="copy"><code id="calendar-address">{{ view.calendar.service_account_email }}</code><button type="button" class="btn" data-copy="calendar-address">Copy address</button></div>
     <p class="small muted gap">Then add each calendar on the agent's page. Every agent creator here can add a calendar shared with this address. An admin still approves each agent.</p>
-    <p class="small muted">Connected {{ view.calendar.connected_at | stamp }}.</p>
-    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/calendar/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Calendar") %}Disconnect Google Calendar? {% if view.drive %}The address stays, because Google Drive uses it,{% else %}This deletes the address at Google{% endif %} and agents stop reading calendars.{% endcall %}</div>
+    <p class="small muted">{% if view.calendar.kind == "user" %}Agents can invite guests from this account. {% endif %}Connected {{ view.calendar.connected_at | stamp }}.</p>
+    {% if view.calendar.kind == "user" or google_signin_enabled %}{{ other_account(view.calendar, view.drive, "Google Drive", "calendar", "calendars", view.calendar_reconnect) }}{% endif %}
+    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/calendar/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Calendar") %}Disconnect Google Calendar? {{ letting_go(view.calendar, view.drive, "Google Drive") }} and agents stop reading and changing calendars.{% endcall %}</div>
     {% endif %}
   </li>
 </ul>

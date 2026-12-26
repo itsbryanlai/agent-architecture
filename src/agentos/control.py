@@ -545,6 +545,8 @@ class TenantSettingsView:
     drive_more: bool = False
     drive_problem: str | None = None
     drive_reconnect: bool = False
+    # The agent's own Google user must sign in to Calendar again.
+    calendar_reconnect: bool = False
     # Google Calendar the same way: set up on this deployment, the row, and why it can't be read.
     calendar_configured: bool = False
     calendar: DriveConnection | None = None
@@ -3186,11 +3188,13 @@ class ControlPlane:
             drive_problem = problem_text(drive_row.last_error)
         calendar_row = None if self._calendar is None else await self._calendar.get(tenant_id)
         calendar_problem: str | None = None
+        calendar_reconnect = False
         if calendar_row is not None and self._google is not None:
             try:
                 await self._google.check_calendar_access(calendar_row.service_account_email)
             except CalendarError as err:
                 calendar_problem = str(err)
+                calendar_reconnect = err.code == "reconnect_needed"
         connections: list[ConnectionStatus] = []
         if self._connector_health is not None:
             # A tenant running on its Notion variable is connected too.
@@ -3248,6 +3252,7 @@ class ControlPlane:
             calendar_configured=self._calendar is not None and self._google is not None,
             calendar=calendar_row,
             calendar_problem=calendar_problem,
+            calendar_reconnect=calendar_reconnect,
             connections=connections,
             weekly_findings=stored is None or stored.weekly_findings,
             content_full=any(
@@ -3601,8 +3606,8 @@ class ControlPlane:
     async def _disconnect_google(
         self, tenant_id: str, actor: str, connector: str, request_id: str | None
     ) -> bool:
-        """Remove a Google connection and, with the tenant's last one, its service account at
-        Google. Only an admin.
+        """Remove a Google connection and, unless the other one runs as it, the tenant's service
+        account at Google. Only an admin.
 
         False, and nothing is recorded, when it is not connected; an account no connection
         uses is still deleted at Google, so one left by a connect whose row write failed
@@ -3619,8 +3624,9 @@ class ControlPlane:
         async with self._uow.begin(tenant_id) as conn:
             row = await service.connections.get(tenant_id, conn=conn)
             others = [s for s in self._google_services.values() if s is not service]
-            shared = any([await s.connections.get(tenant_id, conn=conn) for s in others])
-            if not shared:
+            rows = [await s.connections.get(tenant_id, conn=conn) for s in others]
+            # A connection that runs as the agent's own Google user does not use the account.
+            if not any(r is not None and r.kind == SERVICE_ACCOUNT for r in rows):
                 await google.delete_account(
                     row.service_account_email
                     if row is not None and row.kind == SERVICE_ACCOUNT
@@ -3677,11 +3683,32 @@ class ControlPlane:
         grant: GoogleUserGrant,
         request_id: str | None = None,
     ) -> None:
-        """Connect Drive as the agent's own Google user (D-53). Only an admin.
+        """Connect Drive as the agent's own Google user (D-53)."""
+        await self._connect_user(tenant_id, actor, DRIVE, grant, request_id)
 
-        The refresh token (stored encrypted as the ``google_user`` credential), the
+    async def connect_calendar_user(
+        self,
+        tenant_id: str,
+        actor: str,
+        grant: GoogleUserGrant,
+        request_id: str | None = None,
+    ) -> None:
+        """Connect Google Calendar as the agent's own Google user, which can invite people."""
+        await self._connect_user(tenant_id, actor, CALENDAR, grant, request_id)
+
+    async def _connect_user(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        grant: GoogleUserGrant,
+        request_id: str | None,
+    ) -> None:
+        """Connect a Google service as the agent's own Google user. Only an admin.
+
+        The refresh token (stored encrypted as the service's own credential), the
         connection row (kind ``user``, the user's address), the address and the ``connector``
-        event (``drive_connect``, the address as target) commit in one unit of work. The same
+        event (``<connector>_connect``, the address as target) commit in one unit of work. The same
         sign-in again (a retry after a lost response, or an overlapping callback) leaves one
         credential and one row and records nothing again; a new sign-in for the same address
         replaces the token and records again (it is a credential change), as does a
@@ -3693,7 +3720,7 @@ class ControlPlane:
         a revoke that ran since the sign-in ended it, and then nothing is stored.
         """
         await self._require_role(tenant_id, actor, ADMIN)
-        service = self._google_services.get(DRIVE)
+        service = self._google_services.get(connector)
         if service is None or self._google is None or self._credentials is None:
             raise ConfigError("Signing in as the agent's Google account is not set up")
         released = None
@@ -3705,7 +3732,7 @@ class ControlPlane:
             ):
                 if await addresses.tenant_for(grant.email, conn) not in (None, tenant_id):
                     raise _AddressTaken
-                await self._google.check_sign_in(DRIVE, grant.email, grant.refresh_token)
+                await self._google.check_sign_in(connector, grant.email, grant.refresh_token)
                 existing = await service.connections.get(tenant_id, conn=conn)
                 old = (
                     await stored_sign_in(self._credentials, tenant_id, service)
@@ -3733,7 +3760,7 @@ class ControlPlane:
                         "connector",
                         tenant_id,
                         actor,
-                        tool="drive_connect",
+                        tool=f"{connector}_connect",
                         target=grant.email,
                         request_id=request_id,
                         conn=conn,
@@ -3754,7 +3781,7 @@ class ControlPlane:
         await self._end_sign_in(released)
         # A new sign-in fixes a broken connection: mark it healthy at once (D-55).
         if self._connector_health is not None:
-            await self._connector_health.mark_healthy(tenant_id, DRIVE)
+            await self._connector_health.mark_healthy(tenant_id, connector)
 
     # --- Drive grants (the picker) ----------------------------------------------------
     # A creator picks any folder or file shared with the workspace's Drive address; the

@@ -33,6 +33,7 @@ class Gateway:
             slack_for=self._slack_for,
             agents=h.agent_store,
             content=h.acts.content,
+            clock=lambda: h.acts.clock(),
         )
         self.relay = InboundRelay(h.acts.content, self.app.state.deps.tenants, h.client)
         self.http = httpx.AsyncClient(

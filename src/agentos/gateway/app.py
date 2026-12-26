@@ -78,6 +78,12 @@ from agentos.config import (
     TenantsConfig,
     read_secret,
 )
+from agentos.connectors.calendar_drafts import (
+    OPTIONAL_FIELDS,
+    DraftProblem,
+    edited_event,
+    event_fields,
+)
 from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
@@ -105,6 +111,7 @@ from agentos.models import (
     DECLINE_REASON_MAX,
     DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
+    EVENT_KINDS,
     ApprovalDecision,
     ApproverDecision,
     AudienceEvent,
@@ -158,8 +165,18 @@ NUDGE_ACTION = "task_nudge"
 STALE_EDIT = "This request changed after you opened the form. Close it and click Edit again."
 # Fixed-field labels. "text" is the section replace's new text only: a dynamic form's column
 # or blank named "text" keeps its own name (the label is chosen per tool in ``_edit_view``).
-FIELD_LABELS = {"title": "Title", "details": "Details", "comment": "Comment", "text": "New text"}
-MULTILINE_FIELDS = {"details", "comment", "text"}
+FIELD_LABELS = {
+    "title": "Title",
+    "details": "Details",
+    "comment": "Comment",
+    "text": "New text",
+    "start": "Start, like 2027-01-31 14:30",
+    "end": "End, like 2027-01-31 15:00",
+    "place": "Where",
+    "description": "Description",
+    "guests": "Guests, one email address on each line",
+}
+MULTILINE_FIELDS = {"details", "comment", "text", "description", "guests"}
 # Slack wants an answer to a click within 3 seconds and does not repeat it. The click's work
 # gets this long, and the "try again" notice a little less than what is left.
 CLICK_TIMEOUT_SECONDS = 2.0
@@ -1099,6 +1116,8 @@ async def _stored_fields(d: GatewayDeps, tenant: str, task_id: str, draft: Draft
         return {column: str(row.get(column, "")) for column in stored.get("columns", [])}
     if draft.tool_name == "suggest_doc_edit":
         return doc_edit_fields(stored.get("edits", []))
+    if draft.tool_name in EVENT_KINDS and stored:
+        return event_fields(draft.tool_name, stored)
     if draft.tool_name == "create_doc":
         # A create-from-template's editable fields are the title and its draft's blanks —
         # one input each, empty for a blank the values left out — the same set apply_edit
@@ -1163,6 +1182,8 @@ def _edit_view(task_id: str, draft: DraftView, fields: dict) -> dict:
                 },
             }
         )
+        if draft.tool_name in EVENT_KINDS:
+            blocks[-1]["optional"] = name in OPTIONAL_FIELDS
         if draft.tool_name == "suggest_doc_edit":
             # An empty new text deletes the old one; Slack refuses an empty required input.
             blocks[-1]["optional"] = True
@@ -1211,6 +1232,16 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
         errors = {next(iter(fields), ""): STALE_EDIT}
     elif not draft.editable:
         errors = {next(iter(fields), ""): "This request can no longer be edited."}
+    elif draft.tool_name in EVENT_KINDS:
+        if d.content is None:
+            raise RuntimeError("the gateway has no content store to read a draft from")
+        stored = await d.content.get_draft(tenant, task_id, draft.revision)
+        try:
+            if stored is None:
+                raise DraftProblem(next(iter(fields), ""), "This request is no longer open.")
+            edited_event(draft.tool_name, stored, fields, d.clock())
+        except DraftProblem as err:
+            errors = {err.field: str(err)}
     else:
         # The workflow checks every field again; this is the same check, shown here.
         dynamic = draft.tool_name in ("append_row", "create_doc", "suggest_doc_edit")

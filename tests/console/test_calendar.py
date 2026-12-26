@@ -98,7 +98,11 @@ async def test_settings_say_why_calendars_can_not_be_read():
 
 @pytest.mark.parametrize(
     ("role", "said"),
-    [("reader", "Calendar added."), ("freeBusyReader", "free and busy times only")],
+    [
+        ("writer", "Calendar added."),
+        ("reader", "shared with the agent only to look"),
+        ("freeBusyReader", "free and busy times only"),
+    ],
 )
 @pytest.mark.parametrize("pasted", [TEAM, LINK], ids=["address", "link"])
 async def test_a_creator_pastes_a_calendar_and_takes_it_out_again(pasted, role, said):
@@ -114,7 +118,7 @@ async def test_a_creator_pastes_a_calendar_and_takes_it_out_again(pasted, role, 
             f"{VERSION}/calendar/add",
             csrf_in(page),
             calendar=pasted,
-            action=["find_free_times", "list_events"],
+            action=["list_events", "create_event"],
         )
         assert added.status_code == 303
         page = (await client.get(added.headers["location"])).text
@@ -122,7 +126,7 @@ async def test_a_creator_pastes_a_calendar_and_takes_it_out_again(pasted, role, 
         agent = await draft_of(h)
         [grant] = agent.grants.calendars
         assert (grant.id, grant.name, grant.time_zone) == (TEAM, "Team calendar", "Europe/Berlin")
-        assert agent.actions == {"search_items", "find_free_times", "list_events"}
+        assert agent.actions == {"search_items", "list_events", "create_event"}
         gone = await post(client, f"{VERSION}/calendar/remove", csrf_in(page), grant_id=TEAM)
     assert gone.status_code == 303
     assert (await draft_of(h)).grants.calendars == []

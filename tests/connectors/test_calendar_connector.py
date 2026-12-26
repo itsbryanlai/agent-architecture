@@ -72,42 +72,42 @@ async def test_a_question_outside_the_grants_or_limits_never_reaches_google(
         (
             event("Lunch <b> & co"),
             (
-                '<event start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30" '
+                '<event id="e1" start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30" '
                 'url="https://calendar.google.com/event?eid=1">Lunch &lt;b&gt; &amp; co</event>'
             ),
         ),
         (
             event("Layoffs", private=True),
             (
-                '<event start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30">'
+                '<event id="e1" start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30">'
                 "a private event</event>"
             ),
         ),
         (
             event("Holiday", "2026-12-01", "2026-12-02"),
             (
-                '<event all_day="yes" first_day="Tue 2026-12-01" last_day="Tue 2026-12-01" '
+                '<event id="e1" all_day="yes" first_day="Tue 2026-12-01" last_day="Tue 2026-12-01" '
                 'url="https://calendar.google.com/event?eid=1">Holiday</event>'
             ),
         ),
         (
             event("Fair", "2026-11-30", "2026-12-04"),
             (
-                '<event all_day="yes" first_day="Mon 2026-11-30" last_day="Thu 2026-12-03" '
+                '<event id="e1" all_day="yes" first_day="Mon 2026-11-30" last_day="Thu 2026-12-03" '
                 'url="https://calendar.google.com/event?eid=1">Fair</event>'
             ),
         ),
         (
             event("Night shift", "2026-11-30T22:00", "2026-12-01T10:00"),
             (
-                '<event start="Mon 2026-11-30 22:00" end="Tue 2026-12-01 10:00" '
+                '<event id="e1" start="Mon 2026-11-30 22:00" end="Tue 2026-12-01 10:00" '
                 'url="https://calendar.google.com/event?eid=1">Night shift</event>'
             ),
         ),
         (
             event(""),
             (
-                '<event start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30" '
+                '<event id="e1" start="Tue 2026-12-01 10:00" end="Tue 2026-12-01 10:30" '
                 'url="https://calendar.google.com/event?eid=1">(no title)</event>'
             ),
         ),

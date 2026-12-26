@@ -64,7 +64,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, NoReturn, TypeVar, cast
@@ -147,7 +147,8 @@ from agentos.connectors.base import (
     GrantDenied,
     UnknownConnector,
 )
-from agentos.connectors.calendar import EVENT_RULES, today_line
+from agentos.connectors.calendar import EVENT_RULES, WrittenEvent, today_line
+from agentos.connectors.calendar_drafts import DraftProblem, edited_event, when_text
 from agentos.connectors.drive import (
     SECTION_SHAPE_CHANGED_TEXT,
     DriveReader,
@@ -207,8 +208,12 @@ from agentos.models import (
     APPROVAL_CARD,
     APPROVAL_NO_CARD,
     APPROVAL_UNKNOWN,
+    CREATE_EVENT,
     CUT_SHORT,
     EDITABLE_FIELDS,
+    EVENT_KINDS,
+    INVITE_TO_EVENT,
+    MOVE_EVENT,
     NO_ANSWER,
     NUDGE_NAME_MAX,
     VIEW_ONLY_ERROR,
@@ -217,6 +222,7 @@ from agentos.models import (
     AuditEvent,
     Citation,
     DraftOutcome,
+    EventOutcome,
     LLMResponse,
     NotionItem,
     NudgePrepared,
@@ -259,6 +265,7 @@ from agentos.stores import (
     WriteClaim,
 )
 from agentos.switches import (
+    CALENDAR,
     DRIVE,
     NOTION,
     SWITCHED_OFF,
@@ -339,6 +346,12 @@ SUGGEST_EDIT_TOOL = "suggest_edit"
 # needs, offered exactly when it is (D-62).
 SUGGEST_DOC_EDIT_TOOL = "suggest_doc_edit"
 READ_DOC_TOOL = "read_doc"
+# How each calendar write is made once; the manifest names the same methods.
+EVENT_METHODS = {
+    CREATE_EVENT: "event_id",
+    INVITE_TO_EVENT: "event_id_guests",
+    MOVE_EVENT: "event_etag",
+}
 # The task kinds that write in a Doc already there, on one activity path (D-50, D-62).
 DOC_WRITE_KINDS = ("replace_section", SUGGEST_DOC_EDIT_TOOL)
 # The actions an agent's creator chooses (D-52), and the writes among them.
@@ -441,6 +454,14 @@ def _section_result(page_id: str, ref: str, suggest: bool) -> dict:
     if not suggest:
         return {"page_id": ref}
     return {"page_id": page_id, "suggestion_id": ref} if ref else {"page_id": page_id}
+
+
+def _event_ref(made: WrittenEvent) -> str:
+    return json.dumps(asdict(made))
+
+
+def _event_from_ref(ref: str) -> WrittenEvent:
+    return WrittenEvent(**json.loads(ref))
 
 
 def _write_ref(made: NotionItem | str) -> str:
@@ -704,6 +725,8 @@ class AgentActivities:
             self.prepare_stored_create_doc,
             self.create_drive_doc,
             self.reconcile_drive_doc,
+            self.write_calendar_event,
+            self.reconcile_calendar_event,
             self.prepare_stored_replace_section,
             self.replace_doc_section,
             self.reconcile_drive_section,
@@ -1630,9 +1653,15 @@ class AgentActivities:
         ]
         tools = [t for t in tools if t["name"] in actions or t["name"] not in SELECTABLE]
         offers_write = any(t["name"] in WRITE_ACTIONS for t in tools)
-        if (agent.grants.notion_databases or agent.grants.drive) and offers_write:
-            # Only an agent with a write grant (a Notion database or a Drive scope) that is
-            # offered a write action starts tasks, so only it has any to list.
+        if any(TOOLS[t["name"]].own_user for t in tools) and not await self._has_own_user(
+            ctx.tenant_id
+        ):
+            tools = [t for t in tools if not TOOLS[t["name"]].own_user]
+        if (
+            agent.grants.notion_databases or agent.grants.drive or agent.grants.calendars
+        ) and offers_write:
+            # Only an agent with a grant it can write to (a Notion database, a Drive scope or a
+            # calendar) that is offered a write action starts tasks, so only it has any to list.
             tools = tools + [TOOLS[MY_TASKS_TOOL].llm_definition()]
         if not SECTION_WRITE_TOOLS & {t["name"] for t in tools}:
             # The section read follows the section write, as the task list follows a write.
@@ -1663,6 +1692,13 @@ class AgentActivities:
             if specialists:
                 tools = tools + [hand_off_tool(specialists)]
         return system, tools
+
+    async def _has_own_user(self, tenant_id: str) -> bool:
+        """Whether Google Calendar is connected as the agent's own user in the customer's
+        Workspace. Google lets no other account of ours invite people."""
+        account = connector_entry(CALENDAR).account
+        row = None if account is None else await account(tenant_id, self._connections)
+        return row is not None and row.kind != SERVICE_ACCOUNT
 
     @staticmethod
     def _screened(call: ToolCall) -> ToolCall:
@@ -3097,6 +3133,9 @@ class AgentActivities:
         connector = _spec_connector(spec)
         if connector == DRIVE:
             return ""
+        if connector == CALENDAR:
+            calendar = self._connector_for(tenant_id, agent, CALENDAR)
+            return calendar.grant_for(payload["calendar_id"]).name
         if connector != NOTION:
             raise UnknownConnector(f"no card names a grant of '{connector}'")
         return self._connector_for(tenant_id, agent, NOTION).grant_for(payload["database_id"]).name
@@ -3105,13 +3144,14 @@ class AgentActivities:
         self, spec: TaskSpec, task_id: str, agent: AgentVersion
     ) -> str | None:
         """The body line the card must show, or None for a comment, an append, a nudge, a
-        create-from-template, a section replace or a matched requester."""
+        create-from-template, a section replace, a calendar change or a matched requester."""
         if spec.tool_name in (
             "add_comment",
             "append_row",
             "nudge",
             "create_doc",
             *DOC_WRITE_KINDS,
+            *EVENT_KINDS,
         ):
             return None
         return (await self._requester(spec, task_id, agent))["line"]
@@ -3669,7 +3709,24 @@ class AgentActivities:
                     return DraftOutcome(error=str(err))
                 _reraise(err)
             payload = {"file": checked["page_id"], "edits": clean_edits}
-        elif kind in EDITABLE_FIELDS:
+        elif kind in EVENT_KINDS:
+            read_refusal = await self._gate_refusal(
+                ctx.tenant_id, ctx.agent_id, Effect.READ, CALENDAR
+            )
+            if read_refusal is not None:
+                return DraftOutcome(error=str(read_refusal))
+            connector = self._connector_for(ctx.tenant_id, agent, CALENDAR)
+            new_id = ids.calendar_event_id(ctx.tenant_id, task_id)
+            try:
+                payload = await connector.draft_event(kind, tool_input, new_id, self.clock())
+            except ConnectorError as err:
+                return DraftOutcome(error=str(err))
+            except Exception as err:  # noqa: BLE001 - a client error answers the model, the rest retries
+                await self._note_connector_error(ctx.tenant_id, CALENDAR, err)
+                if _is_client_error(err):
+                    return DraftOutcome(error=str(err))
+                _reraise(err)
+        elif kind == "create_item":
             title, details = tool_input.get("title"), tool_input.get("details")
             if not isinstance(title, str) or not title.strip():
                 return DraftOutcome(error=f"{kind} needs a non-empty 'title'.")
@@ -3735,6 +3792,15 @@ class AgentActivities:
                 "ignored edit: fields are not the editable ones tenant_id=%s", ctx.tenant_id
             )
             return False
+        if spec.tool_name in EVENT_KINDS:
+            try:
+                updated = edited_event(spec.tool_name, current, fields, self.clock())
+            except DraftProblem:
+                log.warning("ignored edit: invalid value for a field tenant_id=%s", ctx.tenant_id)
+                return False
+            await self.content.put_draft(ctx.tenant_id, spec.draft_ref, spec.revision + 1, updated)
+            await self._consume(ctx.tenant_id, edit_id, row, True)
+            return True
         clean: dict = {}
         for key, value in fields.items():
             text = value.strip() if isinstance(value, str) else ""
@@ -3821,6 +3887,10 @@ class AgentActivities:
             if stored is not None:
                 item = _item_from_ref(stored)
                 subject, url = item.title, item.url
+        if kind == task_notices.EVENT_WRITTEN:
+            stored = await self.writes.result(ctx.tenant_id, f"{task_id}:event")
+            # Found by the task's own look: nothing is stored, and only a move knew the link.
+            url = payload.get("event_url", "") if stored is None else _event_from_ref(stored).url
         if kind == task_notices.NUDGE_NO_DM:
             kind = await self._failed_dm_notice(spec, task_id, payload)
         text = task_notices.notice_text(
@@ -3832,8 +3902,9 @@ class AgentActivities:
             requester=ctx.requester_user_id,
             days=days,
             write_started=spec.no_edit,
-            count=len(payload.get("edits") or []),
+            count=len(payload.get("edits") or payload.get("guests") or []),
             approver=approver,
+            task_kind=spec.tool_name,
         )
         return await self._post_once(ctx.tenant_id, idem_key, ctx.channel, text, ctx.thread_ts)
 
@@ -3996,6 +4067,71 @@ class AgentActivities:
             {"page_id": item.page_id},
         )
         return _without_content(spec, item)
+
+    @activity.defn(name="write_calendar_event")
+    async def write_calendar_event(self, spec: TaskSpec, task_id: str) -> EventOutcome:
+        """Create or move the approved event once.
+
+        An event is created under an ID made from the task, and a move leaves the task's key on
+        the event it changed, so a second attempt finds what the first one did. The event's ID
+        is the audited target: a calendar's own ID can be somebody's address.
+        """
+        ctx = spec.ctx
+        idem_key = f"{task_id}:event"
+        await self._gate_write(spec, task_id, idem_key, "event_id")
+        self._log("write_calendar_event", ctx.tenant_id, ctx.agent_id)
+        payload = await self._spec_payload(spec)
+        kind, event_id = spec.tool_name, payload["event_id"]
+        await self._check_method(spec, payload, task_id, event_id, idem_key, EVENT_METHODS[kind])
+        _, connector = await self._writer(spec, idem_key)
+        await self._record_approval(spec, payload, task_id, event_id)
+        key = ids.calendar_task_key(ctx.tenant_id, task_id)
+        async with self._write_failures(spec, payload, task_id, idem_key, event_id) as on_claim:
+            made = await self._write_once(
+                ctx.tenant_id,
+                idem_key,
+                find=lambda: connector.find_event(kind, payload, key),
+                write=lambda: connector.write_event(kind, payload, key, self.clock()),
+                to_ref=_event_ref,
+                from_ref=_event_from_ref,
+                on_claim=on_claim,
+            )
+        await self._record_event(spec, payload, task_id, made)
+        return EventOutcome(made.deleted)
+
+    async def _record_event(
+        self, spec: TaskSpec, payload: dict, task_id: str, made: WrittenEvent
+    ) -> None:
+        await self._record_write(
+            spec,
+            payload,
+            task_id,
+            f"{task_id}:event",
+            made.event_id,
+            "ok",
+            {"event_id": made.event_id},
+        )
+
+    @activity.defn(name="reconcile_calendar_event")
+    async def reconcile_calendar_event(self, spec: TaskSpec, task_id: str) -> EventOutcome | None:
+        """Whether the event was created or moved after all, or None for "not seen". Reads
+        only, one look."""
+        ctx = spec.ctx
+        await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, CALENDAR)
+        self._log("reconcile_calendar_event", ctx.tenant_id, ctx.agent_id)
+        payload = await self._spec_payload(spec)
+        ref = await self.writes.result(ctx.tenant_id, f"{task_id}:event")
+        if ref is not None:
+            made = _event_from_ref(ref)
+        else:
+            agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+            connector = self._connector_for(ctx.tenant_id, agent, CALENDAR)
+            key = ids.calendar_task_key(ctx.tenant_id, task_id)
+            made = await connector.find_event(spec.tool_name, payload, key)
+        if made is None:
+            return None
+        await self._record_event(spec, payload, task_id, made)
+        return EventOutcome(made.deleted)
 
     @activity.defn(name="replace_doc_section")
     async def replace_doc_section(self, spec: TaskSpec, task_id: str) -> str:
@@ -4666,6 +4802,10 @@ class AgentActivities:
         if stored is not None:
             item = _item_from_ref(stored)
             return item.title, item.url, item.page_id
+        if spec.tool_name in EVENT_KINDS:
+            stored = await self.writes.result(spec.ctx.tenant_id, f"{task_id}:event")
+            url = payload.get("event_url", "") if stored is None else _event_from_ref(stored).url
+            return payload["title"], url, ""
         return payload.get("title", ""), "", ""
 
     @activity.defn(name="task_in_thread")
@@ -5233,6 +5373,8 @@ def _write_target(spec: TaskSpec, payload: dict, task_id: str) -> tuple[str, str
         return payload["page_id"], f"{task_id}:create"
     if spec.tool_name in DOC_WRITE_KINDS:
         return payload["page_id"], f"{task_id}:replace"
+    if spec.tool_name in EVENT_KINDS:
+        return payload["event_id"], f"{task_id}:event"
     if spec.tool_name != "create_item":
         raise UnknownConnector(f"no write is known for '{spec.tool_name}'")
     return payload["database_id"], f"{task_id}:create"
@@ -5367,6 +5509,9 @@ def _card_text(spec: TaskSpec, payload: dict, db_name: str) -> str:
         return escape_slack(f"Approve section replace in {payload['item_title']}")
     if spec.tool_name == SUGGEST_DOC_EDIT_TOOL:
         return escape_slack(f"Approve suggested edits in {payload['item_title']}")
+    if spec.tool_name in EVENT_KINDS:
+        what = "new time for the event" if spec.tool_name == MOVE_EVENT else "new event"
+        return escape_slack(f"Approve {what} in {db_name}: {payload['title']}")
     if spec.tool_name == "nudge":
         return escape_slack(f"Approve nudge on {payload['item_title']}")
     return escape_slack(f"Approve new item in {db_name}: {payload['title']}")
@@ -5456,6 +5601,36 @@ def _literal_blocks(text: str, title: str) -> list[dict]:
         for chunk in chunks[1:]
     ]
     return blocks
+
+
+def _event_card(agent_name: str, calendar: str, kind: str, draft: dict) -> tuple[dict, list, str]:
+    """The head, body and note of a calendar change's card. ``agent_name`` and ``calendar`` are
+    escaped. What people wrote and every guest's address is shown as plain text, in full."""
+
+    def section(text: str) -> dict:
+        return {"type": "section", "text": {"type": "mrkdwn", "text": text}}
+
+    guests, zone = draft["guests"], draft["time_zone"]
+    when = when_text(draft["start"], draft["end"], zone)
+    body = _literal_blocks(draft["title"], "Title")
+    if kind == MOVE_EVENT:
+        head = f"*{agent_name}* wants to move an event in the calendar *{calendar}*."
+        if draft["event_url"]:
+            body.append(section(f"<{draft['event_url']}|Open it in Google Calendar>"))
+        body.append(section(f"*Now*\n{when_text(draft['old_start'], draft['old_end'], zone)}"))
+        body.append(section(f"*New time*\n{when}"))
+        note = "Nothing is moved until you click Submit."
+    else:
+        head = f"*{agent_name}* wants to create an event in the calendar *{calendar}*."
+        body.append(section(f"*When*\n{when}"))
+        for field, label in (("place", "Where"), ("description", "Description")):
+            if draft[field]:
+                body += _literal_blocks(draft[field], label)
+        note = "Nothing is created until you click Submit."
+    if guests:
+        body += _literal_blocks("\n".join(guests), f"Guests ({len(guests)})")
+        note += " Google then emails every guest. A group's address reaches all its members."
+    return section(head), body, note
 
 
 def approver_card_blocks(
@@ -5685,6 +5860,8 @@ def approval_card_blocks(
             else:
                 body += _literal_blocks("—", f"After{number} (removed)")
         note = "Nothing is suggested until you click Submit. The Doc's owner accepts or rejects it."
+    elif spec.tool_name in EVENT_KINDS:
+        head, body, note = _event_card(agent_name, db_name, spec.tool_name, shown)
     elif spec.tool_name == "create_item":
         head = {
             "type": "section",

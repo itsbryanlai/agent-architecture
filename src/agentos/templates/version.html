@@ -157,13 +157,13 @@
   {% elif is_draft %}
   <form method="post" action="{{ version_url }}/calendar/add" class="gap">
     {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(along)) }}
-    <p class="small">First share the calendar in Google Calendar with this address, and choose “See all event details”:</p>
+    <p class="small">First share the calendar in Google Calendar with this address, and choose “See all event details”, or “Make changes to events” if it should also create and move them:</p>
     <div class="copy"><code id="calendar-address">{{ calendar_address }}</code><button type="button" class="btn" data-copy="calendar-address">Copy address</button></div>
     <div class="field gap"><label for="calendar">Address or link of the calendar</label>
     <input type="text" id="calendar" name="calendar" value="{{ pasted_calendar }}" autocomplete="off" required>
     <p class="small muted">In the calendar's settings in Google Calendar, under “Integrate calendar”.</p></div>
     {% if calendar_actions %}<fieldset class="gap"><legend>What it may do there</legend>
-      {% for name, label in calendar_actions %}<label class="opt"><input type="checkbox" name="action" value="{{ name }}" checked><span>{{ label }}</span></label>{% endfor %}
+      {% for name, label, reads in calendar_actions %}<label class="opt"><input type="checkbox" name="action" value="{{ name }}"{% if reads %} checked{% endif %}><span>{{ label }}</span></label>{% endfor %}
     </fieldset>{% endif %}
     <div class="actions gap">{{ button("Add calendar") }}</div>
   </form>

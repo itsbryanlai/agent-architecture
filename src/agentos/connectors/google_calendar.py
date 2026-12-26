@@ -11,7 +11,7 @@ import base64
 import binascii
 import itertools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, tzinfo
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
@@ -86,6 +86,14 @@ class CalendarEvent:
     private: bool = False
     etag: str = ""
     role: str = ""
+    # Set where one event is read to be changed. ``task_key`` is what our last change of it left
+    # there; ``series`` is a repeated event as a whole, not one of its dates.
+    task_key: str = ""
+    series: bool = False
+    # Google leaves out some or all guests of a large event, or of one that hides them.
+    guests_hidden: bool = False
+    # False for the copy of somebody else's event that only its organizer can move.
+    movable: bool = True
 
     @property
     def all_day(self) -> bool:
@@ -95,6 +103,29 @@ class CalendarEvent:
     def shown_title(self) -> str:
         """The title as anybody may see it."""
         return PRIVATE_TITLE if self.private else (self.title.strip() or NO_TITLE)
+
+
+@dataclass(frozen=True)
+class DeletedEvent:
+    """An event that was deleted. Google keeps its ID, and mostly what else it carried."""
+
+    id: str
+    task_key: str = ""
+
+
+@dataclass(frozen=True)
+class NewEvent:
+    """An event to create, exactly as it was approved. ``key`` is kept on the event."""
+
+    id: str
+    title: str = field(repr=False)
+    start: datetime
+    end: datetime
+    zone: str
+    key: str
+    place: str = field(default="", repr=False)
+    description: str = field(default="", repr=False)
+    guests: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -135,6 +166,27 @@ def parse_event(raw: dict, zone: str, role: str) -> CalendarEvent:
         private=raw.get("visibility") in ("private", "confidential") or role == "freeBusyReader",
         etag=raw.get("etag") or "",
         role=role,
+    )
+
+
+# The private property that holds the key of the task that last changed the event.
+TASK_PROPERTY = "agentosTask"
+
+
+def parse_found(raw: dict) -> CalendarEvent | DeletedEvent:
+    """One event read by its ID, with what decides whether and how it may be changed."""
+    private = (raw.get("extendedProperties") or {}).get("private") or {}
+    key = private.get(TASK_PROPERTY) or ""
+    if raw.get("status") == "cancelled":
+        return DeletedEvent(raw["id"], key)
+    guests = raw.get("attendees") or ()
+    ours = (raw.get("organizer") or {"self": True}).get("self", False)
+    return replace(
+        parse_event(raw, raw["start"].get("timeZone") or "", ""),
+        task_key=key,
+        series=bool(raw.get("recurrence")),
+        guests_hidden=bool(raw.get("attendeesOmitted")) or any(not g.get("email") for g in guests),
+        movable=bool(ours or raw.get("guestsCanModify")),
     )
 
 
@@ -187,6 +239,25 @@ def _from_base64(value: str) -> str:
         return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode()
     except (binascii.Error, ValueError):
         return ""
+
+
+_EVENT_ID = re.compile(r"[A-Za-z0-9_-]{5,1024}")
+
+
+def event_id(ref: str) -> str | None:
+    """The ID a pasted event ID or Google Calendar event link names, or None. A link's ``eid``
+    is the base64 of the event's ID and its calendar."""
+    ref = ref.strip()
+    if "://" in ref:
+        try:
+            link = urlsplit(ref)
+        except ValueError:
+            return None
+        if link.hostname not in _HOSTS:
+            return None
+        eid = parse_qs(link.query).get("eid", [""])[0] or link.path.rsplit("/", 1)[-1]
+        ref = _from_base64(eid).partition(" ")[0]
+    return ref if _EVENT_ID.fullmatch(ref) else None
 
 
 def calendar_id(ref: str) -> str | None:

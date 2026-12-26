@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 
 from agentos.config import is_user_group
+from agentos.models import MOVE_EVENT
 from agentos.slack_format import escape_slack
 
 # Notice kinds. The ones with a stored item (a filed item the watch follows) read it from the
@@ -57,6 +58,11 @@ NOT_CONFIRMED_SUGGEST_EDIT = "not_confirmed_suggest_edit"
 # Suggested edits anywhere in a Doc (D-62); a failure uses the suggested edit's lines above.
 SUGGESTED_IN_DOC = "suggested_in_doc"
 SUGGEST_IN_DOC_ALREADY_ACCEPTED = "suggest_in_doc_already_accepted"
+# The lines of a change to a calendar, whichever it is: ``notice_text`` takes the kind of task.
+EVENT_WRITTEN = "event_written"
+EVENT_SINCE_DELETED = "event_since_deleted"
+FAILED_EVENT = "failed_event"
+NOT_CONFIRMED_EVENT = "not_confirmed_event"
 # The fixed line a card shows when a write is stopped before it runs; a policy write
 # has no card, so the line goes to the thread as it is.
 STOPPED_COMMENT = "stopped_comment"
@@ -86,6 +92,24 @@ def after_write_started(line: str) -> str:
     return f"{kept}. Please check first: {MAY_BE_WRITTEN}."
 
 
+def _event_line(kind: str, name: str, reason: str, url: str, guests: int, moved: bool) -> str:
+    do, done = ("move", "moved") if moved else ("create", "created")
+    if kind == FAILED_EVENT:
+        return f"I couldn't {do} the event '{name}': {reason}"
+    if kind == NOT_CONFIRMED_EVENT:
+        return (
+            f"I couldn't confirm whether the event '{name}' was {done}. "
+            "Please check the calendar before you ask again."
+        )
+    if kind == EVENT_SINCE_DELETED:
+        return f"The event '{name}' was {done} and has since been deleted."
+    link = f" ({url})" if url else ""
+    told = ""
+    if guests:
+        told = f" Google emails its {guests} guest{'' if guests == 1 else 's'}."
+    return f"{done.capitalize()} the event '{name}'{link}.{told}"
+
+
 # Kinds about the item a create made, not about the draft.
 ITEM_NOTICES = (FILED, STOPPED_WATCH, STOPPED_UNREADABLE, DONE, STALE, CREATED)
 
@@ -109,8 +133,10 @@ def notice_text(
     write_started: bool = False,
     count: int = 0,
     approver: str = "",
+    task_kind: str = "",
 ) -> str:
     """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped.
+    ``count`` is how many edits a suggestion has, or how many guests an event.
     ``approver`` is the Slack ID of who must approve, or of who declined."""
     name = escape_slack(subject)
     check_first = f" Please check first: {MAY_BE_WRITTEN}." if write_started else ""
@@ -203,6 +229,8 @@ def notice_text(
         return f"I couldn't suggest an edit in '{name}': {escape_slack(reason)}"
     if kind == NOT_CONFIRMED_SUGGEST_EDIT:
         return f"I couldn't confirm whether the edit was suggested; please check {url}"
+    if kind in (EVENT_WRITTEN, EVENT_SINCE_DELETED, FAILED_EVENT, NOT_CONFIRMED_EVENT):
+        return _event_line(kind, name, escape_slack(reason), url, count, task_kind == MOVE_EVENT)
     if kind == STOPPED_COMMENT:
         return reason
     if kind == NUDGED:

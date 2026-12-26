@@ -1,5 +1,6 @@
-"""Sign in as the agent's Google account (D-53): connect Drive as a user in the customer's
-Workspace instead of the deployment-created service account.
+"""Sign in as the agent's Google account (D-53): connect Drive or Calendar as a user in the
+customer's Workspace instead of the deployment-created service account. Each connection has its
+own sign-in, which asks for that connection's scopes only.
 
 One OAuth client (``GOOGLE_OAUTH_CLIENT_ID`` / ``GOOGLE_OAUTH_CLIENT_SECRET``) serves every
 tenant. The flow mirrors Connect Notion (``notion_picker``):
@@ -16,7 +17,7 @@ tenant. The flow mirrors Connect Notion (``notion_picker``):
    Gmail, not the Workspace's agent user, and is refused. So is an answer that does not grant
    every scope asked for, because Google lets a person untick one.
 3. The control plane stores the refresh token encrypted as the tenant's ``google_user``
-   credential, with the connection row and its audit event. The token lives only in that
+   credential (``google_calendar_user`` for Calendar), with the connection row and its audit event. The token lives only in that
    request and the encrypted row; it is never logged.
 
 A refused sign-in is not revoked here. Revoking one ends all of that user's sign-ins, and only
@@ -36,6 +37,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from agentos.connectors.google_iam import SCOPES
 from agentos.notion_picker import PickerSessions
 from agentos.slack_signin import SignInConfig
 from agentos.usage import utcnow
@@ -43,7 +45,6 @@ from agentos.usage import utcnow
 AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_CALLBACK_PATH = "/auth/google/callback"
-SCOPES = ("openid", "email", "https://www.googleapis.com/auth/drive")
 # Google answers the short name of this scope with its long one.
 _LONG_NAMES = {"email": "https://www.googleapis.com/auth/userinfo.email"}
 ISSUERS = ("https://accounts.google.com", "accounts.google.com")
@@ -91,8 +92,9 @@ class GoogleSignInConfig:
 
 
 class GoogleOAuth(Protocol):
-    async def connect_user(self, code: str, redirect_uri: str) -> GoogleUserGrant:
-        """Trade the code for the signed-in user's refresh token and verified address.
+    async def connect_user(self, code: str, redirect_uri: str, connector: str) -> GoogleUserGrant:
+        """Trade the code for the signed-in user's refresh token and verified address, when it
+        grants all that ``connector`` needs.
         A refusal after the token was issued carries it (``GoogleSignInError.refused``)."""
         ...
 
@@ -108,7 +110,7 @@ class HttpGoogleOAuth:
         self._transport = transport
         self._clock = clock
 
-    async def connect_user(self, code: str, redirect_uri: str) -> GoogleUserGrant:
+    async def connect_user(self, code: str, redirect_uri: str, connector: str) -> GoogleUserGrant:
         try:
             async with httpx.AsyncClient(timeout=15.0, transport=self._transport) as http:
                 response = await http.post(
@@ -139,7 +141,7 @@ class HttpGoogleOAuth:
         grant = GoogleUserGrant(email=email, refresh_token=refresh)
         try:
             self._check_claims(claims)
-            if not _grants_all(body.get("scope")):
+            if not _grants_all(body.get("scope"), connector):
                 raise AccessMissing("the sign-in does not grant every scope asked for")
         except GoogleSignInError as err:
             err.refused = grant
@@ -173,19 +175,26 @@ class HttpGoogleOAuth:
             raise NotWorkspaceAccount("the account has no hosted domain")
 
 
-def _grants_all(granted: object) -> bool:
+def _scopes(connector: str) -> tuple[str, ...]:
+    """What the sign-in for a connection asks for."""
+    return ("openid", "email", *SCOPES[connector])
+
+
+def _grants_all(granted: object, connector: str) -> bool:
     """Whether the token answer's ``scope`` holds every scope asked for. One that is missing
     says nothing was granted."""
     held = set(granted.split()) if isinstance(granted, str) else set()
-    return all(scope in held or _LONG_NAMES.get(scope) in held for scope in SCOPES)
+    return all(scope in held or _LONG_NAMES.get(scope) in held for scope in _scopes(connector))
 
 
-def authorize_url(config: GoogleSignInConfig, sign_in: SignInConfig, state: str) -> str:
+def authorize_url(
+    config: GoogleSignInConfig, sign_in: SignInConfig, state: str, connector: str
+) -> str:
     query = {
         "client_id": config.client_id,
         "response_type": "code",
         "redirect_uri": config.redirect_uri(sign_in),
-        "scope": " ".join(SCOPES),
+        "scope": " ".join(_scopes(connector)),
         "access_type": "offline",
         "prompt": "consent",
         "state": state,

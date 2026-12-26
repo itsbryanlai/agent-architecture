@@ -1127,6 +1127,43 @@ async def test_activity_is_newest_first_and_paged_within_the_chosen_agent_and_da
     assert "before=" not in second.text
 
 
+async def test_an_agent_never_turned_on_is_named_only_to_who_may_see_it(h):
+    """Fails if a page shows an agent that was never turned on by its ID, two agents of one
+    name alike, or the name of an agent to a creator who may not see it."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    await h.plane.add_agent(TENANT, OWNER, "it-second", helper_block())
+    theirs = {**helper_block(), "name": "Release check"}
+    await h.plane.add_agent(TENANT, OTHER, "release-test", theirs)
+    admin, creator = await h.signed_in(ROOT), await h.signed_in(OWNER)
+    async with using(admin), using(creator):
+        everything = (await admin.get(f"{UI}/activity")).text
+        budgets = (await admin.get(f"{UI}/usage")).text
+        own = (await creator.get(f"{UI}/usage")).text
+    options = dict(re.findall(r'<option value="([^"]+)"[^>]*>(.*?)</option>', everything))
+    assert options["release-test"] == "Release check"
+    assert options["it-helper"] == "IT helper (it-helper)"
+    assert options["it-second"] == "IT helper (it-second)"
+    assert '<span class="grow">Release check</span>' in budgets
+    assert "IT helper (it-helper)" in own and "Release check" not in own
+
+
+async def test_a_channel_cannot_be_fixed_to_an_agent_never_turned_on_and_says_why(h):
+    """Fails if fixing a channel to an agent that is not published blames who may use it
+    instead of saying it is not published."""
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", helper_block())
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        refused = await post(
+            c,
+            f"{UI}/settings/channels",
+            await csrf_token(c),
+            channel="C0OTHER",
+            agent_id="it-helper",
+            request_id="a" * 32,
+        )
+    assert "it-helper isn't published" in html.unescape(refused.text)
+
+
 @pytest.mark.parametrize("old, new", [("members", "people"), ("audit", "activity")])
 async def test_an_old_address_still_leads_to_the_same_page(h, old, new):
     """Fails if a bookmark from before the new menu no longer opens the page it named."""

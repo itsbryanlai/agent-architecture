@@ -963,7 +963,7 @@ class ControlPlane:
         return [a for a in await self._agents.summaries(tenant_id) if who.sees(a.agent_id)]
 
     async def agent_names(self, tenant_id: str, actor: Actor) -> dict[str, str]:
-        """The name of each published agent this person may see, by agent ID.
+        """The name of each agent this person may see, on or not, by agent ID.
 
         Two agents may share a name; those carry their ID too, so a page never makes one
         look like the other.
@@ -972,7 +972,7 @@ class ControlPlane:
         names = {
             a.agent_id: a.name
             for a in await self._agents.summaries(tenant_id)
-            if a.live_version is not None and who.sees(a.agent_id)
+            if who.sees(a.agent_id)
         }
         shared = Counter(names.values())
         return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}

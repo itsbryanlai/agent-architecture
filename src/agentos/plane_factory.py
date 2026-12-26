@@ -32,6 +32,7 @@ from agentos.creator_access import PostgresCreatorAccessStore
 from agentos.credentials import TenantCredentials
 from agentos.crypto_keys import KeyStore
 from agentos.drive_connections import PostgresDriveConnectionStore
+from agentos.findings import PostgresFindingsStore
 from agentos.grant_checker import NotionGrantChecker
 from agentos.grant_picks import PostgresGrantPickStore
 from agentos.knowledge.reads import PostgresKnowledgeReadStore
@@ -198,6 +199,7 @@ def build_plane(
         request_lists=RequestLists(notion_for, PostgresExternalWriteStore(pool)),
         console_url=console_url,
         assistants=assistants,
+        findings=PostgresFindingsStore(pool),
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)

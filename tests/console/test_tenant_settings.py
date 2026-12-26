@@ -498,6 +498,30 @@ async def test_the_approvals_switch_is_admin_only_validated_and_audited(case, st
 
 
 @pytest.mark.parametrize(
+    ("actor", "sent", "status", "events"),
+    [
+        (ROOT, ["off", "off"], 303, ["off"]),
+        (ROOT, ["off", "on"], 303, ["off", "on"]),
+        (ROOT, ["maybe"], 422, []),
+        (OWNER, ["off"], 403, []),
+    ],
+    ids=["off twice", "off and on", "unknown", "a creator"],
+)
+async def test_only_an_admin_switches_the_weekly_message(actor, sent, status, events):
+    """Fails if a creator or an unknown value switches it, or a change is lost or recorded twice."""
+    h = await build_harness({})
+    c, admin = await h.signed_in(actor), await h.signed_in(ROOT)
+    async with using(c), using(admin):
+        for value in sent:
+            response = await post(c, f"{SETTINGS}/findings", await csrf_token(c), weekly=value)
+            assert response.status_code == status
+        page = (await admin.get(SETTINGS)).text
+
+    assert [e.target for e in h.audit.events if e.tool == "weekly_findings"] == events
+    assert f'<option value="{(events or ["on"])[-1]}" selected>' in page
+
+
+@pytest.mark.parametrize(
     ("case", "shown"),
     [
         ("available", ">Working</span>"),

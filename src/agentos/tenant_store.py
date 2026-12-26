@@ -86,6 +86,7 @@ class TenantRow:
     updated_at: datetime
     platform_cap: Decimal | None = None  # the platform's monthly dollars; None is no such limit
     max_chunks: int | None = None  # the platform's limit on stored pieces of content
+    weekly_findings: bool = True  # whether people get the weekly message about what to fix
 
 
 class TenantStore(Protocol):
@@ -141,6 +142,10 @@ class TenantStore(Protocol):
         ``conn`` joins the change to a unit of work, as ``insert`` does. The directory
         notices the moved change time on its next refresh, with no restart.
         """
+        ...
+
+    async def set_weekly_findings(self, tenant_id: str, on: bool, conn: Any = None) -> None:
+        """Store whether the tenant's people get the weekly message about what to fix."""
         ...
 
     async def set_notion_workspace(
@@ -218,7 +223,7 @@ class PostgresTenantStore:
                 """
                 SELECT tenant_id, slack_team_id, default_agent, notion_workspace_id,
                        notion_workspace_name, channels, admins, secret_env, enabled, updated_at,
-                       platform_cap_usd, platform_max_chunks
+                       platform_cap_usd, platform_max_chunks, weekly_findings
                 FROM tenants WHERE tenant_id = %s
                 """,
                 (tenant_id,),
@@ -314,6 +319,12 @@ class PostgresTenantStore:
                 (default_agent, Jsonb(channels), tenant_id),
             )
 
+    async def set_weekly_findings(self, tenant_id: str, on: bool, conn: Any = None) -> None:
+        async with joined_transaction(self._pool, tenant_id, conn) as db:
+            await db.execute(
+                "UPDATE tenants SET weekly_findings = %s WHERE tenant_id = %s", (on, tenant_id)
+            )
+
     async def set_notion_workspace(
         self,
         tenant_id: str,
@@ -366,6 +377,7 @@ class InMemoryTenantStore:
             self._tick,
             None if held is None else held.platform_cap,
             None if held is None else held.max_chunks,
+            True if held is None else held.weekly_findings,
         )
 
     async def ref_for_slack_team(self, team_id: str) -> TenantRef | None:
@@ -452,6 +464,9 @@ class InMemoryTenantStore:
             ),
             row.enabled,
         )
+
+    async def set_weekly_findings(self, tenant_id: str, on: bool, conn: Any = None) -> None:
+        self._rows[tenant_id] = replace(self._rows[tenant_id], weekly_findings=on)
 
     def replace_config(self, config: AgentsConfig) -> None:
         """Test hook: change a stored tenant's settings, as an admin tool will."""

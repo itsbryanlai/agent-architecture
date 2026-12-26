@@ -47,10 +47,13 @@ from agentos.config import SETUP_TASK_QUEUE, TASK_QUEUE, Settings, parse_agents_
 from agentos.connector_health import BROKEN, HEALTHY, SIGN_IN_LOST, ConnectorHealth
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import normalize_id
+from agentos.content_store import InMemoryContentStore
 from agentos.creator_access import CreatorAccessActivities, InMemoryCreatorAccessStore
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.crypto_keys import LocalKeyStore
 from agentos.drive_connections import InMemoryDriveConnectionStore
+from agentos.feedback import InMemoryFeedbackStore
+from agentos.findings import InMemoryFindingsStore, week_of
 from agentos.grant_picks import InMemoryGrantPickStore, PickedObject
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import FakeEmbedder
@@ -60,6 +63,7 @@ from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import (
     ApprovalDecision,
+    AuditEvent,
     ConversationRef,
     EditRequest,
     InboundMessage,
@@ -83,6 +87,7 @@ from agentos.stores import (
 )
 from agentos.switches import NOTION, InMemorySwitchStore
 from agentos.temporal_client import tenant_data_converter
+from agentos.tenant_store import InMemoryTenantStore
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.test_sets import (
     CITE,
@@ -95,6 +100,8 @@ from agentos.test_sets import (
     case_set_sha256,
 )
 from agentos.usage import InMemoryUsageStore, PriceEntry, Prices, UsageEvent, UsageRecorder
+from agentos.weekly_findings import FindingsRun, WeeklyFindingsActivities
+from agentos.workflows import RETRY
 from agentos.workflows.conversation import (
     EMPTY_MESSAGE_REPLY,
     OUT_OF_STEPS,
@@ -105,6 +112,7 @@ from agentos.workflows.conversation import (
 )
 from agentos.workflows.creator_access import CreatorAccessWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
+from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
@@ -149,6 +157,7 @@ from tests.helpers.health import FlipsAfterReads
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
 from tests.helpers.setup_chat import says, setup_harness, uses
+from tests.helpers.slack import slack_error
 from tests.helpers.test_runs import busy
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "replay"
@@ -309,6 +318,15 @@ async def rig(key_dir: Path, *, workflows=None):
         switches=switches,
         budgets=BudgetGuard(budgets, usage, ttl_seconds=0),
     )
+    findings_acts = WeeklyFindingsActivities(
+        registry,
+        InMemoryTenantStore(dataclasses.replace(cfg, admins=(ALICE, BOB))),
+        InMemoryFindingsStore(acts.audit, InMemoryFeedbackStore(), history, InMemoryContentStore()),
+        agent_store,
+        InMemoryMemberStore(),
+        InMemorySlackDirectoryStore(),
+        acts,
+    )
     worker = Worker(
         env.client,
         task_queue=TASK_QUEUE,
@@ -322,12 +340,14 @@ async def rig(key_dir: Path, *, workflows=None):
             TestRunWorkflow,
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
+            FindingsWorkflow,
         ],
         activities=acts.all()
         + index.all()
         + creator_access_acts.all()
         + drive_index.all()
-        + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all(),
+        + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
+        + findings_acts.all(),
     )
     async with worker:
         try:
@@ -2159,6 +2179,34 @@ async def slack_directory(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.slack_directory_workflow_id(TENANT))]
 
 
+async def findings(r: Rig) -> list[Recorded]:
+    """One daily run: the week is composed for both admins, one's message fails through every
+    attempt, and the run goes on to the other's."""
+    for number in range(5):
+        await r.acts.audit.record(
+            AuditEvent(
+                tenant_id=TENANT,
+                event_key=f"failed:{number}",
+                kind="notice",
+                agent_id="it-helper",
+                agent_version=1,
+                requester_user_id=ALICE,
+                identity="agent:it-helper",
+                conversation_id=f"failed:{number}",
+                tool="failure",
+            )
+        )
+    r.slack.fail_next_open_dm(slack_error("internal_error"), times=RETRY.maximum_attempts)
+    done = await r.client.execute_workflow(
+        FindingsWorkflow.run,
+        TENANT,
+        id=ids.findings_workflow_id(TENANT),
+        task_queue=TASK_QUEUE,
+    )
+    assert done == FindingsRun(week_of(datetime.now(UTC)), done=1, failed=1)
+    return [await current(r, "", ids.findings_workflow_id(TENANT))]
+
+
 async def setup_turn(r: Rig) -> list[Recorded]:
     """Two turns of one setup conversation: one that uses a tool and answers, and one whose
     model call fails twice, so the turn closes as failed."""
@@ -2457,6 +2505,8 @@ SCENARIOS["creator_access_lost"] = creator_access_lost
 SCENARIOS["creator_access_tenant_disabled"] = creator_access_tenant_disabled
 # The daily Slack directory run carries kinds and counts only: one shape.
 SCENARIOS["slack_directory"] = slack_directory
+# The daily findings run carries the week, user IDs and counts only: one shape.
+SCENARIOS["findings"] = findings
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -2531,6 +2581,7 @@ async def replay(path: Path, key_dir: Path):
             TestRunWorkflow,
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
+            FindingsWorkflow,
             SetupTurnWorkflow,
         ],
         # An old file was recorded with the default converter; a new one with the encrypting one.

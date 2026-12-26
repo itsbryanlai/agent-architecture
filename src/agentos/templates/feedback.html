@@ -1,10 +1,27 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import button, post_button %}
+{% from "macros.html" import button, hidden, post_button %}
 {% block title %}Feedback on {{ ctx.agent(agent_id) | reveal | striptags }}{% endblock %}
 {% block body %}
 <p class="crumb"><a href="{{ base }}/agents">Agents</a> · <a href="{{ agent_url }}">{{ ctx.agent(agent_id) | reveal }}</a> · Feedback</p>
 <div class="head"><h1>Feedback</h1><p>What went wrong with this agent's answers, newest first. A question's words are shown only while they are kept; after that the row keeps its date. Who asked and who voted are never shown.</p></div>
+<section class="card part" id="fix"><h2>What to fix</h2>
+<p class="muted">What went wrong often in the last {{ fix_weeks }} weeks.</p>
+<ul class="rows">
+  {% for f in view.findings %}
+  {% set words = sentence(f) %}
+  <li class="line"><div class="grow"><p>{{ words | reveal }}</p>
+    {% if f.versions %}<p class="small muted">Version{{ "" if f.versions | length == 1 else "s" }} {{ f.versions | join(", ") }}</p>{% endif %}
+    <details><summary class="small">Examples<span class="sr">: {{ words | reveal }}</span></summary><ul class="rows">
+      {% for e in f.examples %}<li>{% if e.question %}<p>{{ e.question | truncate(200, True) | reveal }}</p>{% endif %}<p class="small muted">{{ e.at | stamp }}{% if e.version %}, version {{ e.version }}{% endif %}</p></li>{% endfor %}
+    </ul></details></div>
+    <details class="confirm"><summary class="btn">Close<span class="sr">: {{ words | reveal }}</span></summary>
+    <form method="post" action="{{ agent_url }}/findings/close">{{ hidden(ctx.csrf, {"request_id": new_token(), "kind": f.kind, "subject": f.subject}) }}
+      <p>If you fixed it, only what goes wrong from now on counts. If it is not a problem, it is listed again once it happens twice as often.</p>
+      <div class="actions"><button type="submit" class="btn" name="why" value="fixed">I fixed it<span class="sr">: {{ words | reveal }}</span></button><button type="submit" class="btn" name="why" value="not_a_problem">Not a problem<span class="sr">: {{ words | reveal }}</span></button></div>
+    </form></details></li>
+  {% else %}<li class="muted">Nothing has gone wrong often enough to list here.</li>{% endfor %}
+</ul></section>
 <form method="get" action="{{ agent_url }}/feedback" class="filters">
   <div class="field"><label for="days">Show</label><select id="days" name="days">
     {% for d in days_choices %}<option value="{{ d }}"{% if d == days %} selected{% endif %}>the last {{ d }} days</option>{% endfor %}

@@ -1596,6 +1596,57 @@ CREATE POLICY tenant_isolation ON alerts
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- What goes wrong in an agent's use: what its maker was told and what was closed. Counts and
+-- names of fields only. Same as migration 054.
+CREATE TABLE IF NOT EXISTS agent_findings (
+  tenant_id     text        NOT NULL,
+  agent_id      text        NOT NULL,
+  kind          text        NOT NULL,
+  subject       text        NOT NULL,   -- which action, and for an edited card which field
+  told_count    integer,                -- the count named in the last message; null: never told
+  told_at       timestamptz,
+  closed_why    text        CONSTRAINT agent_findings_why_check
+    CHECK (closed_why IN ('fixed', 'not_a_problem')),
+  closed_count  integer,
+  closed_at     timestamptz,
+  closed_by     text,
+  PRIMARY KEY (tenant_id, agent_id, kind, subject)
+);
+
+-- One message to one person about one week. The row with person '' says the week was composed.
+CREATE TABLE IF NOT EXISTS finding_messages (
+  tenant_id   text        NOT NULL,
+  week        text        NOT NULL,     -- the ISO week in UTC, such as 2026-W53
+  person      text        NOT NULL,
+  items       jsonb       NOT NULL,     -- agent, kind, subject and counts of what it names
+  state       text        NOT NULL CONSTRAINT finding_messages_state_check
+    CHECK (state IN ('waiting', 'sent', 'refused', 'nothing_left')),
+  created_at  timestamptz NOT NULL,
+  PRIMARY KEY (tenant_id, week, person)
+);
+
+REVOKE ALL ON agent_findings, finding_messages FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE ON agent_findings TO agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON finding_messages TO agentos_app;
+
+ALTER TABLE agent_findings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE agent_findings FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON agent_findings;
+CREATE POLICY tenant_isolation ON agent_findings
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE finding_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE finding_messages FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON finding_messages;
+CREATE POLICY tenant_isolation ON finding_messages
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS weekly_findings boolean NOT NULL DEFAULT true;
+
+INSERT INTO audit_kinds (kind) VALUES ('finding_close') ON CONFLICT DO NOTHING;
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1607,5 +1658,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054')
 ON CONFLICT DO NOTHING;

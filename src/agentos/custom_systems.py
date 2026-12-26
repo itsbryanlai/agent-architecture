@@ -40,7 +40,7 @@ log = logging.getLogger("agentos.custom_systems")
 LOOK_SECONDS = 10.0  # for each of: what the system speaks, its tools, where one signs in
 SIGN_IN_SECONDS = 10.0  # for one request to the sign-in server
 LEASE_SECONDS = 20.0  # longer than a renewal takes, so nobody starts a second one beside it
-WAIT_SECONDS, WAITS = 0.5, 10  # for somebody else's renewal
+WAIT_SECONDS, WAITS = 0.5, 24  # for somebody else's renewal: a little longer than one takes
 RENEW_BEFORE = timedelta(seconds=60)
 
 _NO_ANSWER = "{host} didn't answer. Try again in a few minutes."

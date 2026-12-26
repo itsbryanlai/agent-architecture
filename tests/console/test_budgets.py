@@ -447,8 +447,8 @@ async def h():
     harness = ConsoleHarness()
     await harness.seed_members()
     harness.usage.events.clear()
-    await harness.plane.add_agent(TENANT, OWNER, "mine", block("IT"))
-    await harness.plane.add_agent(TENANT, OTHER, "theirs", block("HR"))
+    await harness.plane.add_agent(TENANT, OWNER, "mine", block("IT") | {"name": "mine"})
+    await harness.plane.add_agent(TENANT, OTHER, "theirs", block("HR") | {"name": "theirs"})
     harness.audit.events.clear()
     return harness
 
@@ -806,7 +806,7 @@ async def test_the_agent_page_shows_its_budget_warning_to_its_creator(h):
 
     text = text_of(await page(h, OWNER, f"{UI}/agents/mine"))
 
-    assert "IT helper has used 80% of its monthly budget" in text
+    assert "mine has used 80% of its monthly budget" in text
     assert "$8.00 of $10.00" in text and "Model $8.00" in text
 
 

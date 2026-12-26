@@ -3308,7 +3308,8 @@ class WebUI:
         if not CHANNEL_ID.fullmatch(channel) or not agent_id:
             return "Choose a channel and its agent."
         await ctx.name_agents()
-        if agent_id not in ctx.agent_names:
+        agents = await ctx.plane.agent_summaries(ctx.tenant_id, ctx.principal)
+        if not any(a.agent_id == agent_id and a.live_version is not None for a in agents):
             return f"{agent_id} isn't published, so it can't answer in a channel yet."
         await ctx.names.resolve(channels=[channel])
         name = ctx.names.channels.get(channel)

@@ -46,7 +46,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import date
@@ -1567,10 +1567,23 @@ class DriveConnector:
                 tools.append(spec.llm_definition())
         return tools
 
-    @staticmethod
-    def _append_row_definition(spec: ToolSpec, sheets: list[DriveGrant]) -> dict:
+    def _listed(
+        self, grant: DriveGrant, lookup: Callable[[str], DriveGrant], detail: str = ""
+    ) -> str:
+        # A quote or a line break in the name hides where it ends on the listing line.
+        readable = grant.name.isprintable() and '"' not in grant.name
+        try:
+            by_name = bool(grant.name) and readable and lookup(grant.name).id == grant.id
+        except GrantDenied:
+            by_name = False
+        notes = ", ".join(n for n in ("" if by_name else f"id {grant.id}", detail) if n)
+        return f'"{grant.name}"' + (f" ({notes})" if notes else "")
+
+    def _append_row_definition(self, spec: ToolSpec, sheets: list[DriveGrant]) -> dict:
         listing = "\n".join(
-            f'- "{g.name}" (id {g.id}, tab "{g.tab}"): columns '
+            "- "
+            + self._listed(g, self.sheet_for, f'tab "{g.tab}"')
+            + ": columns "
             + (", ".join(g.columns) if g.columns else "(none recorded)")
             for g in sheets
         )
@@ -1578,10 +1591,9 @@ class DriveConnector:
         definition["description"] = f"{spec.description}\nGranted sheets:\n{listing}"
         return definition
 
-    @staticmethod
-    def _create_doc_definition(spec: ToolSpec, templates: list[DriveGrant]) -> dict:
+    def _create_doc_definition(self, spec: ToolSpec, templates: list[DriveGrant]) -> dict:
         listing = "\n".join(
-            f'- "{g.name}" (id {g.id}): blanks '
+            f"- {self._listed(g, self.template_for)}: blanks "
             + (", ".join(g.blanks) if g.blanks else "(none recorded)")
             for g in templates
         )
@@ -1589,9 +1601,10 @@ class DriveConnector:
         definition["description"] = f"{spec.description}\nGranted templates:\n{listing}"
         return definition
 
-    @staticmethod
-    def _replace_section_definition(spec: ToolSpec, sections: list[DriveGrant]) -> dict:
-        listing = "\n".join(f'- "{g.name}" (id {g.id}, heading "{g.heading}")' for g in sections)
+    def _replace_section_definition(self, spec: ToolSpec, sections: list[DriveGrant]) -> dict:
+        listing = "\n".join(
+            "- " + self._listed(g, self.section_for, f'heading "{g.heading}"') for g in sections
+        )
         definition = spec.llm_definition()
         definition["description"] = f"{spec.description}\nGranted sections:\n{listing}"
         return definition

@@ -53,7 +53,7 @@ from temporalio.exceptions import ApplicationError
 
 from agentos import ids
 from agentos.config import SLACK_DIRECTORY_TASK_QUEUE
-from agentos.slack_client import SlackLookupError, SlackPoster
+from agentos.slack_client import SLACKBOT, SlackLookupError, SlackPoster
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.tenants import TenantDisabled, UnknownTenant
 from agentos.usage import utcnow
@@ -72,8 +72,6 @@ PAGE_SIZE = 10
 # How long, and for how many people, the private channels a person is in are remembered.
 MEMBERSHIP_SECONDS = 30
 MEMBERSHIP_CACHE_SIZE = 5000
-# Slack's own user: ``users.list`` does not mark it as a bot.
-SLACKBOT = "USLACKBOT"
 HEARTBEAT_SECONDS = 10.0
 # Every tenant's daily run is due at the same hour; each starts at its own moment within it.
 SCHEDULE_JITTER = timedelta(hours=1)

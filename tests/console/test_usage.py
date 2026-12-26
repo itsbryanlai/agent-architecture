@@ -883,8 +883,8 @@ async def h():
     harness = ConsoleHarness()
     await harness.seed_members()
     harness.usage.events.clear()
-    await harness.plane.add_agent(TENANT, OWNER, "mine", block("IT"))
-    await harness.plane.add_agent(TENANT, OTHER, "theirs", block("=HR"))
+    await harness.plane.add_agent(TENANT, OWNER, "mine", block("IT") | {"name": "mine"})
+    await harness.plane.add_agent(TENANT, OTHER, "theirs", block("=HR") | {"name": "theirs"})
     for n, agent in enumerate(["mine", "theirs"]):
         await harness.usage.record(event(f"k{n}", agent, cost=str(2**n)))
     await harness.usage.record(event("emb", kind="embedding", model="bge", cost="0.5"))

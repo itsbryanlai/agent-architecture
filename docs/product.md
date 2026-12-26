@@ -28,7 +28,7 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 - Typically a team lead or ops person in HR, IT, Sales ops, or Finance. An admin has to grant them the creator role.
 - Configures: name, instructions, **access grants** (which knowledge scopes the agent may use; with the Notion picker configured, only objects the creator's own Notion account can see; the nightly re-check, suspension if they lose access, and the notification are built, D-40), **actions** (every service and action is opt-in per agent: nothing is on until the creator ticks it, for Notion and Google Drive now and for every later connector the same way, and the admin approves the selection at publish, D-52), approval policy, and the **audience** (which channels and groups can reach it).
 - Is accountable for the audience: when deploying, they confirm who will be able to see what the agent can access.
-- Needs: a way to test before publishing, and a list of unanswered or failed questions after launch so they know what to fix. When something new often goes wrong, they get one Slack message about it, at most once a week, unless an admin switched it off; the agent's Feedback page lists the same with examples (D-63).
+- Needs: a way to test before publishing, and a list of unanswered or failed questions after launch so they know what to fix. When something often goes wrong, or twice as often as they were last told, a Slack message says so, at most once a week, unless an admin switched it off; the agent's Feedback page lists everything that often goes wrong, with examples (D-63).
 
 ### 3. Tenant admin (IT/security)
 - Decides whether we get bought at all.

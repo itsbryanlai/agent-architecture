@@ -94,6 +94,8 @@ class SignInSite(McpServer):
             found = {RESOURCE_DOCUMENT: self.resource, SERVER_DOCUMENT: self.server}
             if path in self.loses:
                 return raw(b"")
+            if path in self.fails:
+                return reply(503)
             document = found.get(f"https://{host}{path}")
             return reply(404) if document is None else _json(document)
         if host == HOST:

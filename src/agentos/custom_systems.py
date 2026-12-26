@@ -85,7 +85,6 @@ _WORDS = {
         _NO_ANSWER,
     ),
 }
-_MAY_ANSWER_NEXT_TIME = (Fault.UNREACHABLE, Fault.TIMEOUT, Fault.BROKEN)
 _NOT_USABLE = "{host} answered, but not in a way agents can use. Check the address."
 _MOVED = "{host} has moved. If you know this address, connect it instead: {moved}"
 _UNUSABLE = {
@@ -282,7 +281,8 @@ class CustomSystems:
                     self._http, address, None, until=_from_now(LOOK_SECONDS)
                 )
             except (OutsideError, SignInError) as err:
-                if isinstance(err, OutsideError) and err.fault in _MAY_ANSWER_NEXT_TIME:
+                describes_none = isinstance(err, SignInError) and err.reason is Unusable.ONLY_A_KEY
+                if not describes_none:
                     raise self._refused(tenant_id, address.host, err) from None
                 return Found(address, session.server_title, None, tools)
             return Found(address, "", server)

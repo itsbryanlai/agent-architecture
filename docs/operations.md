@@ -598,8 +598,8 @@ revoked only when no tenant holds the user's address any more
 (`google_user_addresses`, migration `056`).
 The connection gates every call made as that user: a disconnect or switch takes
 effect on the next Drive call in every process. (The built-in service account is
-stopped by Google too: the account is deleted with the last of its two
-connections, Drive and Calendar.) Files shared with the built-in address must be shared again with the user's address; grants are
+stopped by Google too: the account is deleted once neither Drive nor Calendar
+runs as it.) Files shared with the built-in address must be shared again with the user's address; grants are
 file IDs and survive. If
 Google stops accepting the sign-in (the user was removed or the token
 revoked) the settings page says "The agent's Google account needs to sign in
@@ -617,7 +617,7 @@ lists at most the **first 100 items** shared with the address (files and
 shared drives together) and says so when more are shared. Service accounts
 created after 2025-04-15 cannot own Drive files: create-from-template (D-49)
 works only in Workspace shared drives. Disconnect deletes
-the account at Google (unless Google Calendar is connected with it) and the row (for the agent as a Workspace user: the row,
+the account at Google (unless Google Calendar runs as it) and the row (for the agent as a Workspace user: the row,
 the stored sign-in revoked at Google, and the service account kept from
 before, if any); files shared with the address keep their
 sharing until their owners remove it. A reconnect right after a disconnect
@@ -920,7 +920,7 @@ credential.
 Cloud project as Drive. Without it, connecting works, and Settings then says that Google refused the
 account's access.
 
-- **What agents may do.** They read. `find_free_times` says when the calendars it was given are
+- **What agents may read.** `find_free_times` says when the calendars it was given are
   free; `list_events` lists the events of one. Both look at 31 days at most and list at most 50.
   Nothing is stored, except the answer in the conversation's own history.
 - **Private events.** An event marked private, and every event of a calendar shared for free and
@@ -929,11 +929,28 @@ account's access.
 - **The nightly check** also reads each calendar an agent was given. An agent whose calendar is
   no longer shared is unavailable until it is shared again or removed. A lost
   connection shows on Settings instead.
-- **Disconnect** deletes the address at Google only when Drive is not connected, and the other way
-  round. After it was deleted, calendars have to be shared again.
+- **Disconnect** deletes the address at Google only when Drive does not run as it, and the other way
+  round. The agent's own Google user is signed out only when Drive does not run as the same user. After it was deleted, calendars have to be shared again.
 - **Scopes.** Tokens for Calendar carry `calendar.events` and `calendar.freebusy`, and tokens for
   Drive only `drive`.
-- The connector switch (Console, Switches) stops all calendar reads while it is off.
+- The connector switch (Console, Switches) stops all calendar reads and changes while it is off.
+
+**Changes.** `create_event`, `move_event` and `invite_to_event` always wait for the requester's
+approval. The calendar must be shared with "Make changes to events".
+
+- **Never twice.** A new event carries an ID made from its task, so Google refuses a second one. A
+  moved event carries a private mark of its task (`agentosTask`), and is moved only while it is the
+  version the card showed. An event changed, deleted or started since is left alone, and the thread
+  says so.
+- **Not confirmed.** When the answer is lost and Google can't be asked, the thread says that the
+  change could not be confirmed. Look at the calendar before asking again.
+- **Guests.** Google lets a service account email nobody. An admin therefore signs in as the agent's
+  own Google user on Settings, under Google Calendar. Until then the agent does not offer to
+  invite people or to move an event that has guests, and its page says why.
+- **The sign-in** is one of its own, beside Drive's, and asks only for calendars. It uses the OAuth
+  client that Drive's uses (see "The agent as a user in the customer's Workspace"). **Maintainer, once:** add the scopes
+  `https://www.googleapis.com/auth/calendar.events` and
+  `https://www.googleapis.com/auth/calendar.freebusy` to its consent screen.
 
 **Releasing migration `056`.** The release before it does not know calendar grants: a version that has
 one does not load there. So don't give an agent a calendar until every process runs the new release,

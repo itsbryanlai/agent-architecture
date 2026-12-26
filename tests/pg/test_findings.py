@@ -443,6 +443,25 @@ async def test_a_post_nobody_can_look_up_is_not_made_again_that_week(run):
     assert (in_the_first_week, len(run.said)) == (1, 2)
 
 
+async def test_a_post_known_to_have_arrived_is_told_though_a_crash_followed(run, monkeypatch):
+    """Fails if a crash right after the post makes the person hear the same again a week later."""
+    await run.agent("helper")
+    await run.goes_wrong("helper", 5)
+    run.slack.history_refused = "missing_scope"
+    with monkeypatch.context() as crash:
+
+        async def down(*_):
+            raise ConnectionError("the database is gone")
+
+        crash.setattr(run.post_results, "put_if_absent", down)
+        await run.day()
+    for days in (1, 6):
+        run.later(days=days)
+        await run.day()
+
+    assert len(run.said) == 1
+
+
 async def test_a_message_slack_could_not_take_is_sent_the_next_day(run):
     """Fails if a passing Slack fault loses the week's message."""
     await run.agent("helper")

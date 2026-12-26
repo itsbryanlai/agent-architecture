@@ -2272,7 +2272,8 @@ Slack has no idempotency key, so a retried post could appear twice. Each post ca
 Without a scope the worker still posts: a retry that cannot look the message up posts it again
 and logs `possible duplicate Slack post` with the tenant ID and key, and the log names the
 missing scope once per tenant. A public channel the bot has not joined refuses the lookup the
-same way. `slack/app-manifest.yaml` lists the same scopes.
+same way. `slack/app-manifest.yaml` lists the same scopes. The weekly message about what to fix is
+the exception: it is not posted again that week, and the log says `findings may have been sent`.
 
 ## Where is my request? (my_tasks)
 

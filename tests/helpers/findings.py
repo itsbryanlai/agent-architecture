@@ -168,6 +168,7 @@ class WeeklyRun:
         registry = TenantRegistry({self.tenant: runtime_for(config, poster, FakeNotionAPI())})
         acts.registry, acts.clock, acts.visibility_interval = registry, lambda: self.now, 0
         acts.writes = InMemoryExternalWriteStore(clock=lambda: self.now)
+        self.post_results = acts.idem
         self.agents, self.members = InMemoryAgentStore(), InMemoryMemberStore()
         self.tenants = InMemoryTenantStore(config)
         self.directory = InMemorySlackDirectoryStore()

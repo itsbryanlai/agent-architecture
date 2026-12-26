@@ -1311,9 +1311,10 @@ class AgentActivities:
         """Whether an earlier attempt already posted this. Slack is asked only when one may
         have. Raises ``SlackHistoryUnavailable`` where Slack refuses to show its history, so
         nobody can tell."""
-        if await self.idem.get(tenant_id, idem_key) is not None:
+        write_key = ids.slack_post_write_key(idem_key)
+        if await self.writes.result(tenant_id, write_key) is not None:
             return True
-        if not await self.writes.may_be_sent(tenant_id, ids.slack_post_write_key(idem_key)):
+        if not await self.writes.may_be_sent(tenant_id, write_key):
             return False
         marker = ids.slack_post_marker(tenant_id, idem_key)
         slack = self._runtime(tenant_id).slack

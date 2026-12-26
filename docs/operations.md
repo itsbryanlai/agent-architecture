@@ -1487,20 +1487,22 @@ again` (after that, the version still waits for approval; its page still turns i
 
 Off unless `AGENTOS_CUSTOM_CONNECTORS=1` is set for the console and the worker; any value but `1`
 or `0` stops them from starting. Off, none of its routes exists and no page mentions it. So far an admin can connect,
-rename and disconnect a system and decide which of its tools agents get, and a creator can tick those;
-a call to one isn't carried out yet. Migration `058_custom_connectors.sql`
+rename and disconnect a system and decide which of its tools agents get, a creator can tick those,
+and an agent reads with the ones marked as only reading. A call to any other is refused in plain
+words and nothing is sent. Migration `058_custom_connectors.sql`
 adds its tables; apply it as the owner role before starting the new release. It needs Slack sign-in and
 `AGENTOS_CONSOLE_URL`.
 
 An admin opens **Settings**, **Connect another system**, and pastes the address the system gives for
 AI assistants. A page shows the system's host and the host where they sign in; they go there, sign
-in, and are back on the system's page. A system without a sign-in is connected at once. Nobody
+in, and are back on the system's page. A system without a sign-in is connected at once; one that
+shows anybody its tools but describes a sign-in is signed in to. Nobody
 registers an app or copies a key: the system's sign-in reads the console's own description at
 `<console URL>/auth/systems/client.json`, which must be reachable from the internet, or lets the
 console register itself.
 
 - **Refused:** an address that is not public `https` on port 443; one that has moved (the page names
-  the new address); a system that only accepts a key; a sign-in that is described for another address
+  the new address); a system that only accepts a key; a sign-in that is described for another address (not this one, nor one above it on the same host)
   than the one pasted, doesn't protect its codes (PKCE with S256), or doesn't let the console in as a
   client. The console logs the host and a short code, never the address, which can hold a secret.
 - **The sign-in** is one encrypted row of `tenant_credentials`, kind `connector:<id>`. It is renewed
@@ -1519,6 +1521,11 @@ console register itself.
   new version** and **Turn it off**. It stays paused until an admin decides, also when the system changes it back.
   A tool that is off just follows the system. A system that doesn't answer pauses nothing: the log has
   `not looked at tonight` with its ID and the reason.
+- **A read** first compares the live list, then sends one call and waits at most 30 seconds for its
+  answer. It is never sent twice, also when a worker stops halfway: the agent then says it isn't known what
+  the call did, and the person can ask again. A system that refuses the sign-in at the call is marked broken as
+  above. The agent gets at most 30,000 characters of an answer, as text; a picture, recording or file in it is
+  named, not shown. Test runs and **Try** read the same way, so they reach the real system too.
 - **Disconnect** deletes the row, the sign-in and what was decided about the tools, then asks the system's sign-in
   server to end the sign-in, once and only if it offers that. `a sign-in was not ended at <host>` in the log means
   it did not answer; the customer can remove the access in that system.
@@ -1692,7 +1699,7 @@ lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a delete
 Drive service account) marks the connector broken; the worker also re-checks
 **broken** connectors only, at most once every five minutes, with one cheap
 authenticated read (Notion's bot user, Drive's first shared-items page, one
-free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` is not among those: the nightly look at its tools, **Look for changes now** on its page, or a new sign-in marks it healthy. A healthy connector is never polled. While broken, the
+free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` is not among those: the nightly look at its tools, **Look for changes now** on its page, a new sign-in, or an agent's read that gets as far as its list marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that

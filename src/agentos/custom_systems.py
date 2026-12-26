@@ -19,7 +19,6 @@ comparison without a call to make.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import secrets
@@ -86,6 +85,7 @@ _WORDS = {
         _NO_ANSWER,
     ),
 }
+_MAY_ANSWER_NEXT_TIME = (Fault.UNREACHABLE, Fault.TIMEOUT, Fault.BROKEN)
 _NOT_USABLE = "{host} answered, but not in a way agents can use. Check the address."
 _MOVED = "{host} has moved. If you know this address, connect it instead: {moved}"
 _UNUSABLE = {
@@ -277,12 +277,15 @@ class CustomSystems:
             challenge = err.challenge
         else:
             # Some show anybody their tools and ask for a sign-in only when one is used.
-            with contextlib.suppress(OutsideError, SignInError):
+            try:
                 server = await sign_in.find_sign_in(
                     self._http, address, None, until=_from_now(LOOK_SECONDS)
                 )
-                return Found(address, "", server)
-            return Found(address, session.server_title, None, tools)
+            except (OutsideError, SignInError) as err:
+                if isinstance(err, OutsideError) and err.fault in _MAY_ANSWER_NEXT_TIME:
+                    raise self._refused(tenant_id, address.host, err) from None
+                return Found(address, session.server_title, None, tools)
+            return Found(address, "", server)
         try:
             server = await sign_in.find_sign_in(
                 self._http, address, challenge, until=_from_now(LOOK_SECONDS)

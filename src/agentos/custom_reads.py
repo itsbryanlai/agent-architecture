@@ -84,7 +84,10 @@ class CustomReads:
         try:
             answer = await self._ask(tenant_id, spec, arguments, ids.sent_once_key(call_key))
         except _NotRead as err:
-            log.info("tenant=%s: %s not read: %s", tenant_id, spec.name, err.__cause__ or err)
+            # Only an ``OutsideError`` never quotes the system.
+            why = err.__cause__ or err
+            said = why if isinstance(why, OutsideError) else type(why).__name__
+            log.info("tenant=%s: %s not read: %s", tenant_id, spec.name, said)
             return str(err), True
         return answer_text(spec, answer), answer.is_error
 

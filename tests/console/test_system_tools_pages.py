@@ -178,7 +178,7 @@ async def test_an_approver_reads_which_tool_of_which_system_an_agent_gets():
     [
         ("paused", "add_note (Notes), which is paused until an admin has looked at it"),
         ("off", "add_note (Notes), which is turned off by an admin"),
-        ("disconnected", "An action of a system that is no longer connected"),
+        ("disconnected", "An action of a connected system that is no longer available"),
     ],
 )
 async def test_an_agents_page_says_why_a_tool_can_not_be_used(what, said):

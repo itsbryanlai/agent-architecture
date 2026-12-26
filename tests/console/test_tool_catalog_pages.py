@@ -84,7 +84,7 @@ async def test_a_draft_with_a_gone_action_still_loads_and_changes(h):
     h.plane.catalog.gone(LOOK_UP)
     async with using(await h.signed_in(OWNER)) as client:
         shown = html.unescape((await client.get(PAGE)).text)
-    assert f"An action that is no longer available ({LOOK_UP})" in shown
+    assert "An action of a connected system that is no longer available" in shown
 
     kept = await tick(h, [LOOK_UP, "my_items"])
     assert kept.agent().actions == {"my_items", LOOK_UP}

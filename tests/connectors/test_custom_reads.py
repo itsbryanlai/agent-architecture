@@ -4,6 +4,7 @@ the real client against a server on this Mac."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -262,9 +263,10 @@ STOPS = {
 
 
 @pytest.mark.parametrize("case", STOPS)
-async def test_a_read_that_may_not_run_is_never_sent(harness, case):
-    """Fails if the system is asked although something since the model's call forbids it, or the
-    person can't be told what it was."""
+async def test_a_read_that_may_not_run_is_never_sent(harness, case, caplog):
+    """Fails if the system is asked although something since the model's call forbids it, the
+    person can't be told what it was, or what the system calls its tool is in the log."""
+    caplog.set_level(logging.DEBUG, "agentos.custom_reads")
     happens, said = STOPS[case]
     async with reader(harness, McpServer()) as r:
         ref = await r.ask()
@@ -274,6 +276,7 @@ async def test_a_read_that_may_not_run_is_never_sent(harness, case):
 
         assert said in answer and is_error
         assert r.calls() == 0
+        assert "Search notes" not in caplog.text
 
 
 FAULTS = {

@@ -32,11 +32,13 @@ async def build_temporal_client(
     settings: Settings,
     keys: KeyStore | None = None,
     pool: AsyncConnectionPool | None = None,
+    lazy: bool = False,
 ) -> Client:
     """Connect with the encrypting converter.
 
     Pass the process's key store to share one cache; otherwise the factory
-    builds one, and the ``db`` source then needs the database pool.
+    builds one, and the ``db`` source then needs the database pool. ``lazy`` connects at
+    the first call instead of now, so the process starts while Temporal is unreachable.
     """
     if keys is None:
         keys = await build_key_store(settings, pool)
@@ -46,4 +48,5 @@ async def build_temporal_client(
         data_converter=tenant_data_converter(
             keys, allow_plaintext=settings.allow_plaintext_payloads
         ),
+        lazy=lazy,
     )

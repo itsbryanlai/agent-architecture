@@ -67,6 +67,7 @@ SIGN_IN_LOST = "sign_in_lost"
 DEPLOYMENT_SETUP = "deployment_setup"
 TRANSIENT = "transient"
 ITEM = "item"
+BREAKING_CAUSES = (SIGN_IN_LOST, DEPLOYMENT_SETUP)  # the causes that mark a connector broken
 
 IDENTITY = "system:connector-health"
 
@@ -224,9 +225,12 @@ class ConnectorHealthStore(Protocol):
         """
         ...
 
-    async def touch_broken(self, tenant_id: str, connector: str, checked_at: datetime) -> bool:
-        """Move ``checked_at`` of a row that is still broken; False when it no longer is
-        (a reconnect landed first), so a failed re-check never undoes a reconnect."""
+    async def touch_broken(
+        self, tenant_id: str, connector: str, checked_at: datetime, cause: str | None = None
+    ) -> bool:
+        """Set ``checked_at``, and the cause when one is given, of a row that is still broken;
+        False when it no longer is (a reconnect landed first), so a failed re-check never
+        undoes a reconnect."""
         ...
 
 
@@ -256,12 +260,14 @@ class InMemoryConnectorHealthStore:
         self._rows[key] = health
         return (old.status if old is not None else HEALTHY) != health.status
 
-    async def touch_broken(self, tenant_id: str, connector: str, checked_at: datetime) -> bool:
+    async def touch_broken(
+        self, tenant_id: str, connector: str, checked_at: datetime, cause: str | None = None
+    ) -> bool:
         key = (tenant_id, connector)
         old = self._rows.get(key)
         if old is None or old.status != BROKEN:
             return False
-        self._rows[key] = replace(old, checked_at=checked_at)
+        self._rows[key] = replace(old, checked_at=checked_at, cause=cause or old.cause)
         return True
 
 
@@ -328,12 +334,14 @@ class PostgresConnectorHealthStore:
             )
         return (prev[0] if prev is not None else HEALTHY) != health.status
 
-    async def touch_broken(self, tenant_id: str, connector: str, checked_at: datetime) -> bool:
+    async def touch_broken(
+        self, tenant_id: str, connector: str, checked_at: datetime, cause: str | None = None
+    ) -> bool:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
-                "UPDATE connector_health SET checked_at = %s "
+                "UPDATE connector_health SET checked_at = %s, cause = COALESCE(%s, cause) "
                 "WHERE tenant_id = %s AND connector = %s AND status = 'broken'",
-                (checked_at, tenant_id, connector),
+                (checked_at, cause, tenant_id, connector),
             )
             return cur.rowcount > 0
 
@@ -378,13 +386,15 @@ class ConnectorHealthChecker:
     async def note_error(self, tenant_id: str, connector: str, err: BaseException) -> None:
         """Mark the connector broken when a real call's error is a lost sign-in or a
         deployment fault. One write per transition: an already-broken connector records
-        nothing new. A transient or item error changes no health."""
+        only a changed cause, and nobody is told again. A transient or item error changes no
+        health."""
         cause = classify(connector, err)
-        if cause not in (SIGN_IN_LOST, DEPLOYMENT_SETUP):
+        if cause not in BREAKING_CAUSES:
             return
         try:
             row = await self.store.get(tenant_id, connector)
-            if row is not None and row.status == BROKEN:
+            broken = row is not None and row.status == BROKEN
+            if broken and row.cause == cause:
                 return
             if cause == DEPLOYMENT_SETUP:
                 log.error(
@@ -393,6 +403,10 @@ class ConnectorHealthChecker:
                     connector,
                     cause,
                 )
+            if broken:
+                # The re-check keeps its own time, however often real calls find a new cause.
+                await self.store.touch_broken(tenant_id, connector, row.checked_at, cause)
+                return
             await self._record(tenant_id, connector, BROKEN, cause, row)
         except Exception as record_err:  # noqa: BLE001 - the call that found the error must stand
             log.warning(
@@ -437,11 +451,13 @@ class ConnectorHealthChecker:
                 type(err).__name__,
             )
 
-    async def record_recheck(self, tenant_id: str, connector: str) -> None:
+    async def record_recheck(self, tenant_id: str, connector: str, cause: str) -> None:
         """A background re-check that still fails: move checked_at so the next re-check is
-        bounded, keeping the cause. The write only lands on a row that is still broken, so a
-        reconnect that came first stands. No transition, so no audit event and no notice."""
-        await self.store.touch_broken(tenant_id, connector, self._clock())
+        bounded, and store the cause it found when that explains a break. The write only lands
+        on a row that is still broken, so a reconnect that came first stands. No transition, so
+        no audit event and no notice."""
+        found = cause if cause in BREAKING_CAUSES else None
+        await self.store.touch_broken(tenant_id, connector, self._clock(), found)
 
     async def _record(
         self, tenant_id: str, connector: str, status: str, cause: str | None, old
@@ -576,7 +592,7 @@ async def _recheck_one(
             connector,
             cause,
         )
-        await checker.record_recheck(tenant_id, connector)
+        await checker.record_recheck(tenant_id, connector, cause)
         return
     await checker.mark_healthy(tenant_id, connector)
 

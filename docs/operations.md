@@ -1575,6 +1575,52 @@ sign-in); the next re-check or real call marks the connector healthy again. A
 connector switch an admin turns off is separate: it is the admin's intent,
 checked first, and is not a health transition.
 
+## Alerts
+
+The gateway and the worker look for faults that somebody who runs this deployment must fix.
+A fault is one message in one Slack channel. "This is over." comes in its thread when it has
+been gone for 10 minutes, and "Back again." in the same thread when it returns within a day.
+A message holds IDs and counts only. Customers see none of this.
+
+To turn it on:
+
+1. Invite the app to the channel, in the workspace whose people run the deployment.
+2. Set `AGENTOS_ALERT_CHANNEL` to `<tenant ID>:<channel ID>` on the gateway and the worker,
+   for example `t-t0123abcdef:C0123ABCDEF`. The tenant is that workspace's. A malformed value
+   stops the start. Restart both.
+3. Look in the gateway's log. `alerts can't be posted (AGENTOS_ALERT_CHANNEL)` means that the
+   app is not in the channel, the channel is archived, or the tenant is gone. A post that
+   fails later is logged as `alert not posted` and tried again every 2 minutes.
+
+While it is unset, a fault is one log line (`alert tenant_id=None kind=...`) and nothing is
+stored. To turn alerts off, unset it.
+
+| Kind | What it means | What to do first |
+|---|---|---|
+| `temporal_unreachable` | No queue got an answer from Temporal in 3 looks, a minute apart. Slack messages are stored and wait | Look at the Temporal service and its log, then at `AGENTOS_TEMPORAL_ADDRESS` and `AGENTOS_TEMPORAL_NAMESPACE` |
+| `worker_not_listening` | For 5 minutes no worker asked for work from this queue | Look at the worker's deployment and its log: it names what stopped its start |
+| `queue_waiting` | The oldest work on this queue has waited for over 10 minutes | If `worker_not_listening` is open too, start there. If not, the worker is busy or stuck: read its log |
+| `messages_waiting` | Slack messages were stored over 10 minutes ago and the gateway has not handed them to Temporal | Read the gateway's log for `delivery failed` |
+| `connector_fault` | Our own setup of this connector is broken, for that many organisations. They can't fix it | Read the worker's log for `cause=deployment_setup`, then check the Google settings |
+| `nightly_run_missing` | A nightly run failed, timed out, or did not start within 2 hours | Open the schedule by its ID in the Temporal web UI and read its last run |
+| `spend_near_limit` | An organisation has used 80% of its own monthly limit or of ours, or is stopped | See [Monthly budgets](#monthly-budgets). A stop for an unknown cost needs a price (see [Usage and cost](#usage-and-cost)) |
+
+Good to know:
+
+- One look is never enough: a fault is raised when two looks in a row see it, so the hourly
+  checks (nightly runs, spend) need up to two hours. A restart starts the count again.
+- While delivery is paused, `worker_not_listening` and `messages_waiting` are not looked at.
+- A schedule paused by hand and resumed without a restart of the worker counts as missing
+  until its next run. A restart of the worker writes every schedule again, which avoids it.
+- Postgres down can't be alerted from here, because an alert is a row in Postgres. The
+  gateway's `/readyz` answers 503 then (within 2 seconds). Point an outside monitor at it.
+  Railway's health check stays on `/healthz`, so a short database restart doesn't restart
+  the gateway.
+- Not seen: work that is picked up and fails every time, and a nightly run that finishes
+  without having done anything.
+
+Alerts need migration `053` (a new install gets the table from `scripts/init_db.sql`).
+
 ## Railway (hosted)
 
 The whole project runs on Railway from code. One app image (the root
@@ -1707,6 +1753,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_TEMPORAL_ADDRESS` | worker, gateway, console | `temporal.railway.internal:7233` |
 | `AGENTOS_TEMPORAL_NAMESPACE` | worker, gateway, console | optional, default `default`: the Temporal namespace, which must already exist on the server; the same in all three. Set the same value for a command that you run by hand and that reaches Temporal (index, retention, creator access) |
 | `AGENTOS_PAUSE_DELIVERY` | gateway | optional, off unless `1`: hold Slack messages back from the agents |
+| `AGENTOS_ALERT_CHANNEL` | worker, gateway | optional, off when unset: `<tenant ID>:<channel ID>`, the Slack channel that is told about faults, the same in both (see [Alerts](#alerts)) |
 | `AGENTOS_EMBED_BASE_URL` | worker | `http://ollama.railway.internal:11434/v1` |
 | `AGENTOS_EMBED_MODEL` | worker | `bge-m3` |
 | `AGENTOS_KEY_SOURCE` | worker, gateway | `db`: tenant payload keys live in the database, wrapped by the master key |

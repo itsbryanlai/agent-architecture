@@ -119,6 +119,8 @@ SEEDS = {
     "connector_health": "INSERT INTO connector_health "
     "(tenant_id, connector, status, cause, since, checked_at) "
     "VALUES (%(t)s, 'notion', 'broken', 'sign_in_lost', now(), now())",
+    "alerts": "INSERT INTO alerts (tenant_id, kind, key, ids, is_open, changed_at, opened_at) "
+    "VALUES (%(t)s, 'k', 'k', '{}', true, now(), now())",
     "creator_access": "INSERT INTO creator_access "
     "(tenant_id, agent_id, notion_id, status, checked_at) "
     "VALUES (%(t)s, 'aa', 'n', 'verified', now())",
@@ -185,6 +187,7 @@ PRIVILEGES = {
     "tenant_credentials": "SELECT INSERT UPDATE DELETE",
     "agent_health": "SELECT INSERT UPDATE",
     "connector_health": "SELECT INSERT UPDATE",
+    "alerts": "SELECT INSERT UPDATE DELETE",
     "creator_access": "SELECT INSERT UPDATE DELETE",
     "answer_feedback": "SELECT INSERT UPDATE DELETE",
     "approval_policies": "SELECT INSERT UPDATE",

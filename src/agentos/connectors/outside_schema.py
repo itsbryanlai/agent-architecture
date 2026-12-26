@@ -64,7 +64,6 @@ _PLAIN: dict[str, Callable[[Any], bool]] = {
     "title": _is_text,
     "description": _is_text,
     "format": _is_text,
-    "required": _is_names,
     "enum": lambda value: isinstance(value, list) and len(value) > 0,
     "const": lambda _: True,
     "default": lambda _: True,
@@ -82,7 +81,6 @@ _PLAIN: dict[str, Callable[[Any], bool]] = {
     "maxProperties": _is_count,
     "uniqueItems": lambda value: isinstance(value, bool),
 }
-_ONE_SCHEMA = ("additionalProperties", "items")
 _CHOICES = ("anyOf", "oneOf", "allOf")
 # These say something about a field and change nothing of what fits it.
 _REMARKS = frozenset({"title", "description", "default", "examples"})
@@ -151,16 +149,36 @@ class _Copy:
                 if not _FIELD.fullmatch(name):
                     raise SchemaRefused(FIELD_NAME)
                 self._spend(len(name))
-                copy["properties"][name] = self.of(inner, inside, depth + 1)
-        for word in _ONE_SCHEMA:
-            if isinstance(schema.get(word), dict | bool):
-                self._spend(len(word))
-                copy[word] = self.of(schema[word], inside, depth + 1)
+                if (field := self._object(inner, inside, depth)) is not None:
+                    copy["properties"][name] = field
+        # The provider takes no name here that isn't one of the fields.
+        if _is_names(schema.get("required")):
+            fields = copy.get("properties", {})
+            if needed := [name for name in schema["required"] if name in fields]:
+                copy["required"] = needed
+        if isinstance(schema.get("additionalProperties"), dict | bool):
+            copy["additionalProperties"] = self.of(
+                schema["additionalProperties"], inside, depth + 1
+            )
+        if isinstance(schema.get("items"), dict | bool):
+            item = self._object(schema["items"], inside, depth)
+            if item is not None:
+                copy["items"] = item
         for word in _CHOICES:
             choices = schema.get(word)
             if isinstance(choices, list) and choices:
                 self._spend(len(word))
-                copy[word] = [self.of(choice, inside, depth + 1) for choice in choices]
+                copies = [self._object(choice, inside, depth) for choice in choices]
+                if None not in copies:
+                    copy[word] = copies
+        return copy
+
+    def _object(self, schema: Any, inside: tuple[str, ...], depth: int) -> dict[str, Any] | None:
+        """The copy where the provider takes no bare yes or no: anything fits an empty one, and
+        None stands for the one nothing fits."""
+        copy = self.of(schema, inside, depth + 1)
+        if isinstance(copy, bool):
+            return {} if copy else None
         return copy
 
     def _find(self, ref: Any) -> Any:

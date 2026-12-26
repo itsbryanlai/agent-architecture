@@ -54,7 +54,7 @@ HIDDEN = "it holds characters nobody can see"
 
 
 def definition_sha256(tool: OutsideTool) -> str:
-    """The hash of all the system says about a tool."""
+    """The hash of all that is shown to an admin or given to the model of a tool."""
     return canonical_sha256(
         {
             "name": tool.name,

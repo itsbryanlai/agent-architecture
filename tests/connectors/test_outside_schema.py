@@ -54,8 +54,35 @@ def takes(schema, **defs) -> dict:
             {"type": "object", "properties": {"it": {"type": "string"}}},
         ),
         ({"type": "object"}, {"type": "object", "properties": {}}),
+        (
+            {**takes({"type": "string"}), "required": ["it", "not a field"]},
+            {"type": "object", "properties": {"it": {"type": "string"}}, "required": ["it"]},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"it": True, "never": False, "list": {"items": True}},
+                "required": ["never"],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {"it": {}, "list": {"items": {}}},
+                "additionalProperties": False,
+            },
+        ),
     ],
-    ids=["ref on top", "remark", "narrowed", "unknown words", "choices", "choice on top", "none"],
+    ids=[
+        "ref on top",
+        "remark",
+        "narrowed",
+        "unknown words",
+        "choices",
+        "choice on top",
+        "none",
+        "needs no field",
+        "yes and no",
+    ],
 )
 def test_the_model_gets_only_words_we_know_written_out(given, copy):
     """Fails if a word we don't know, or a bad value of one we do, reaches the model's provider,

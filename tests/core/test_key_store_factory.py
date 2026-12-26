@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import dataclasses
 import os
 import secrets
 from types import SimpleNamespace
@@ -13,9 +15,11 @@ from temporalio.converter import WorkflowSerializationContext
 
 import agentos.gateway.app as gateway_app
 from agentos import ids, temporal_client, worker
-from agentos.config import Settings
+from agentos.config import Settings, load_settings
+from agentos.content_store import InMemoryContentStore
 from agentos.crypto_keys import key_var_name
 from agentos.gateway.app import _real_lifespan, create_app
+from agentos.gateway.relay import InboundRelay
 from agentos.temporal_client import build_temporal_client
 
 
@@ -98,17 +102,81 @@ async def test_the_temporal_client_encrypts_with_the_key_variable(monkeypatch):
     assert encrypted.metadata["encryption-key-id"] == b"acme/v1"
 
 
-async def start_gateway(monkeypatch, settings):
+async def test_the_temporal_client_connects_to_the_configured_namespace(monkeypatch):
+    """Fails if the Temporal client connects to a namespace other than the configured one."""
+    captured = {}
+
+    async def fake_connect(address, **kwargs):
+        captured["namespace"] = kwargs.get("namespace")
+        return object()
+
+    monkeypatch.setattr(temporal_client.Client, "connect", fake_connect)
+    await build_temporal_client(dataclasses.replace(ENV_SETTINGS, temporal_namespace="agents-two"))
+    assert captured["namespace"] == "agents-two"
+
+
+async def start_gateway(
+    monkeypatch, settings, relay=FakeRelay, tenants=acme_tenant, connect=fake_client, running=noop
+):
     monkeypatch.setattr("agentos.config.load_settings", lambda: settings)
     monkeypatch.setattr("psycopg_pool.AsyncConnectionPool", FakePool)
     monkeypatch.setattr("agentos.schema_version.wait_for_current_schema", noop)
-    monkeypatch.setattr("agentos.tenant_store.startup_tenants", acme_tenant)
+    monkeypatch.setattr("agentos.tenant_store.startup_tenants", tenants)
     monkeypatch.setattr(gateway_app, "startup_agent_failure", noop)
-    monkeypatch.setattr("agentos.gateway.relay.InboundRelay", FakeRelay)
-    monkeypatch.setattr(temporal_client, "build_temporal_client", fake_client)
+    monkeypatch.setattr("agentos.gateway.relay.InboundRelay", relay)
+    monkeypatch.setattr(temporal_client, "build_temporal_client", connect)
     app = create_app(None, None, None, None, None, lifespan=_real_lifespan)
     async with _real_lifespan(app):
-        pass
+        await running()
+
+
+@pytest.mark.parametrize(
+    ("value", "handed_over"), [(None, ["Ev1"]), ("1", [])], ids=["unset", "paused"]
+)
+async def test_the_running_gateway_hands_stored_messages_to_temporal_unless_delivery_is_paused(
+    value, handed_over, monkeypatch, caplog
+):
+    """Fails if a gateway started with AGENTOS_PAUSE_DELIVERY=1 hands a stored message to Temporal."""
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "x")
+    monkeypatch.setenv("AGENTOS_DATABASE_URL", "postgresql://unused")
+    monkeypatch.setenv("AGENTOS_KEY_SOURCE", "env")
+    monkeypatch.delenv("AGENTOS_PAUSE_DELIVERY", raising=False)
+    if value:
+        monkeypatch.setenv("AGENTOS_PAUSE_DELIVERY", value)
+    content = InMemoryContentStore()
+    message = {"agent_id": "it-helper", "user_id": "U1", "channel": "D1", "thread_ts": "1.0"}
+    await content.put_inbound("acme", "Ev1", {**message, "channel_kind": "im"})
+    monkeypatch.setattr("agentos.content_store.PostgresContentStore", lambda pool: content)
+    monkeypatch.setattr(
+        "agentos.tenant_store.TenantDirectory", lambda store: SimpleNamespace(snapshot=acme_tenant)
+    )
+    delivered = []
+
+    class Temporal:
+        async def start_workflow(self, *args, **kwargs):
+            delivered.extend(message.event_id for message in kwargs["start_signal_args"])
+
+    async def connect(*args, **kwargs):
+        return Temporal()
+
+    async def no_tenants(*args, **kwargs):
+        # No tenant has a key or a Slack token to check; the relay reads the directory.
+        return SimpleNamespace(tenants={})
+
+    async def until_the_relay_has_acted():
+        async with asyncio.timeout(5):
+            while not delivered and "delivery is paused" not in caplog.text:
+                await asyncio.sleep(0)
+
+    await start_gateway(
+        monkeypatch,
+        load_settings(),
+        relay=InboundRelay,
+        tenants=no_tenants,
+        connect=connect,
+        running=until_the_relay_has_acted,
+    )
+    assert delivered == handed_over
 
 
 async def start_worker(monkeypatch, settings):

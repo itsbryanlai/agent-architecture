@@ -31,11 +31,13 @@ def test_prefixed_infra_vars_are_read(monkeypatch):
     """Fails if the AGENTOS_-prefixed database and Temporal variables are not read."""
     monkeypatch.setenv("AGENTOS_DATABASE_URL", "postgresql://u:p@db.example:6543/agentos")
     monkeypatch.setenv("AGENTOS_TEMPORAL_ADDRESS", "temporal.example:7234")
+    monkeypatch.setenv("AGENTOS_TEMPORAL_NAMESPACE", "agents-two")
 
     settings = load_settings()
 
     assert settings.require("database_url") == "postgresql://u:p@db.example:6543/agentos"
     assert settings.temporal_address == "temporal.example:7234"
+    assert settings.temporal_namespace == "agents-two"
 
 
 @pytest.mark.parametrize(

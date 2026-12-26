@@ -42,6 +42,7 @@ async def build_temporal_client(
         keys = await build_key_store(settings, pool)
     return await Client.connect(
         settings.temporal_address,
+        namespace=settings.temporal_namespace,
         data_converter=tenant_data_converter(
             keys, allow_plaintext=settings.allow_plaintext_payloads
         ),

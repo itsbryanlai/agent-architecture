@@ -879,19 +879,36 @@ async def console_pending(h, name="IT helper", **audience):
 VERSION_URL = f"/ui/{TENANT}/agents/it-helper/versions/1"
 
 
-async def test_the_version_page_shows_the_audience_and_the_people_it_reaches():
-    """Fails if the version page leaves out the audience, the people counts or the counts the confirm form posts."""
-    h, _ = console_world()
-    await console_pending(h, channels=[CHAN], dm="everyone")
+@pytest.mark.parametrize(
+    ("members", "audience", "people", "guests", "guest_count", "external"),
+    [
+        (None, {"dm": "everyone"}, "4 people", "1 guest", 1, 1),
+        (["U_M1"], {}, "1 person", "0 guests", 0, 0),
+        (["U_M1", GUEST.id], {}, "2 people", "1 guest", 1, 0),
+    ],
+    ids=["several people", "one person", "a guest and nobody external"],
+)
+async def test_the_version_page_shows_the_audience_and_the_people_it_reaches(
+    members, audience, people, guests, guest_count, external
+):
+    """Fails if the version page leaves out the audience, miscounts or misnames the people, or posts other counts."""
+    slack = (
+        None
+        if members is None
+        else FakeSlack(users={GUEST.id: GUEST}, channel_members={CHAN: members})
+    )
+    h, _ = console_world(slack)
+    await console_pending(h, channels=[CHAN], **audience)
     c = await h.signed_in(CONSOLE_ADMIN)
     async with using(c):
         page = (await c.get(VERSION_URL)).text
     assert "Where it answers" in page and CHAN in page
     assert "Nobody chose who can use it" not in page
-    assert "4 people" in page and "1 guest" in page and "1 from another workspace" in page
+    assert people in page and "1 people" not in page
+    assert guests in page and f"{external} from another workspace" in page
     assert 'name="confirm"' in page
-    for field in ("guests", "external"):
-        assert f'name="{field}" value="{COUNTS[field]}"' in page
+    assert f'name="guests" value="{guest_count}"' in page
+    assert f'name="external" value="{external}"' in page
 
 
 async def test_a_definition_without_audience_is_marked_as_the_default():
@@ -1042,7 +1059,7 @@ async def test_a_missing_confirmation_reads_plainly_in_the_console_and_as_json_i
         refused = await post(c, path, await csrf_token(c), **fields)
     assert refused.status_code == 409
     text = refused.text.replace("&#39;", "'")
-    assert f"Tick '{box}' (4 people: 1 guests, 1 from other workspaces)" in text
+    assert f"Tick '{box}' (4 people: 1 guest, 1 from other workspaces)" in text
     assert "confirm_audience" not in text
 
 

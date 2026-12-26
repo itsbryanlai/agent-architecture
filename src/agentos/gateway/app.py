@@ -1446,7 +1446,7 @@ async def _real_lifespan(app: FastAPI):
             raise SystemExit(str(err)) from err
         drive = None if google is None else PostgresDriveConnectionStore(pool)
         content = PostgresContentStore(pool)
-        relay = InboundRelay(content, directory, client)
+        relay = InboundRelay(content, directory, client, paused=settings.pause_delivery)
         app.state.deps = GatewayDeps(
             settings,
             directory,

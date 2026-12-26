@@ -426,6 +426,11 @@ class PlaceCount:
     external: int
 
 
+def counted(n: int, one: str, many: str) -> str:
+    """A count with its noun, for a sentence a person reads."""
+    return f"{n} {one if n == 1 else many}"
+
+
 @dataclass
 class AudienceSummary:
     """Who can reach an agent, computed live from Slack.

@@ -189,6 +189,7 @@ from agentos.audience import (
     AudienceSummary,
     ChannelOutsideAudience,
     EffectiveAudience,
+    counted,
     effective_audience,
 )
 from agentos.audience_pauses import InMemoryPauseStore, NotPaused, PauseRecord, PauseStore
@@ -1313,7 +1314,8 @@ class ControlPlane:
             ) from err
         now = summary.confirmation()
         said = (
-            f"{now['total']} people are in this channel ({now['guests']} guests, "
+            f"{counted(now['total'], 'person is', 'people are')} in this channel "
+            f"({counted(now['guests'], 'guest', 'guests')}, "
             f"{now['external']} from other workspaces)"
         )
         if confirm is None:
@@ -1366,7 +1368,8 @@ class ControlPlane:
             ) from err
         now = summary.confirmation()
         said = (
-            f"{now['total']} people can reach this agent ({now['guests']} guests, "
+            f"{counted(now['total'], 'person', 'people')} can reach this agent "
+            f"({counted(now['guests'], 'guest', 'guests')}, "
             f"{now['external']} from other workspaces)"
         )
         if confirm is None:

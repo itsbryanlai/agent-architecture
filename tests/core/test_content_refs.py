@@ -257,6 +257,50 @@ async def test_slack_is_answered_while_temporal_is_down_and_the_message_arrives_
     assert call["start_signal_args"][0].text == ""
 
 
+async def test_a_paused_relay_holds_stored_messages_and_delivers_each_once_in_order_later(agents):
+    """Fails if a paused relay delivers or alters a stored message, or loses, reorders or repeats one after."""
+    secret = "s3cret"
+    temporal = FakeTemporalClient()
+    client = gateway_client(agents, temporal, secret)
+    d = client.app.state.deps
+    first_ts, other_ts = "1700000000.000200", "1700000000.000300"
+    for event_id, message in (
+        ("Ev1", {"ts": first_ts}),
+        ("Ev2", {"ts": other_ts}),
+        ("Ev3", {"ts": "1700000000.000400", "thread_ts": first_ts}),
+    ):
+        post_event(client, secret, {**im_event(**message), "event_id": event_id})
+
+    async def stored():
+        return [
+            (row.event_id, row.attempts, row.next_attempt_at)
+            for row in await d.content.undelivered(TENANT, 10)
+        ]
+
+    before = await stored()
+    assert [(event_id, attempts) for event_id, attempts, _ in before] == [
+        ("Ev1", 0),
+        ("Ev2", 0),
+        ("Ev3", 0),
+    ]
+    assert await InboundRelay(d.content, d.tenants, temporal, paused=True).deliver_once() == 0
+    assert temporal.signal_with_starts == []
+    assert await stored() == before
+
+    relay = InboundRelay(d.content, d.tenants, temporal)
+    assert await relay.deliver_once() == 3
+    assert await relay.deliver_once() == 0
+    delivered = [
+        (call["id"], call["start_signal_args"][0].event_id) for call in temporal.signal_with_starts
+    ]
+    thread = ids.conversation_id(TENANT, "D123", first_ts)
+    assert [event_id for workflow_id, event_id in delivered if workflow_id == thread] == [
+        "Ev1",
+        "Ev3",
+    ]
+    assert sorted(event_id for _, event_id in delivered) == ["Ev1", "Ev2", "Ev3"]
+
+
 async def test_a_slack_retry_of_an_event_gives_one_turn(harness):
     """Fails if the same Slack event, sent twice, runs two turns."""
     h = harness

@@ -10,6 +10,9 @@ Delivery is at least once: a crash between the signal and the mark delivers the 
 again, and the workflow drops an event ID it has seen. A message that cannot be delivered
 is retried with a growing delay (``backoff``), and the messages after it in the same thread
 wait, so a thread's messages are never delivered out of order. Other threads go on.
+
+A paused relay (``AGENTOS_PAUSE_DELIVERY``) reads and changes no row, so everything stored is
+delivered in order once the setting is removed.
 """
 
 from __future__ import annotations
@@ -32,6 +35,8 @@ BATCH = 100
 # The longest the loop sleeps when nothing woke it: a delivery that failed, or a message another
 # gateway process stored, is found within this.
 IDLE_SECONDS = 5.0
+# How often a paused relay says so again in the log.
+PAUSE_REMINDER_SECONDS = 600.0
 
 
 def _utcnow() -> datetime:
@@ -45,11 +50,13 @@ class InboundRelay:
         tenants: TenantSource,
         temporal_client: Any,
         clock: Callable[[], datetime] = _utcnow,
+        paused: bool = False,
     ):
         self._content = content
         self._tenants = tenants
         self._client = temporal_client
         self._clock = clock
+        self._paused = paused
         self._wake = asyncio.Event()
 
     def wake(self) -> None:
@@ -58,6 +65,8 @@ class InboundRelay:
 
     async def deliver_once(self) -> int:
         """Deliver every message that is due, oldest first; return how many were delivered."""
+        if self._paused:
+            return 0
         delivered = 0
         for tenant in (await self._tenants.snapshot()).tenants:
             blocked: set[tuple[str, str]] = set()
@@ -121,6 +130,12 @@ class InboundRelay:
 
     async def run(self) -> None:
         """Deliver until cancelled. A failure of the database or of Temporal is logged and waited out."""
+        while self._paused:
+            log.warning(
+                "slack message delivery is paused (AGENTOS_PAUSE_DELIVERY): "
+                "messages are stored and wait"
+            )
+            await asyncio.sleep(PAUSE_REMINDER_SECONDS)
         while True:
             try:
                 delivered = await self.deliver_once()

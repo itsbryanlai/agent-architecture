@@ -1031,13 +1031,15 @@ async def task_expired(r: Rig, stored: bool) -> list[Recorded]:
     return [await current(r, "", handle.id)]
 
 
+async def _name_approver(r: Rig, approvers: dict) -> None:
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(approval={"approvers": approvers})
+    )
+
+
 async def _at_the_approver(r: Rig, thread: str):
     """A task whose requester approved; returns (handle, the approver's card's nonce)."""
-
-    def name_dana(definition: dict) -> None:
-        definition["approval"] = {"approvers": {"*": "U_DANA"}}
-
-    await republish(r.acts.agents, "it-helper", name_dana)
+    await _name_approver(r, {"*": "U_DANA"})
     handle, nonce = await stored_task(r, thread)
     await approve(handle, nonce)
 
@@ -1054,6 +1056,19 @@ async def _at_the_approver(r: Rig, thread: str):
 async def approver_none(r: Rig) -> list[Recorded]:
     """Nobody else must approve: the requester's yes is enough, once that was asked."""
     handle, nonce = await stored_task(r, thread_ts(300))
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_removed(r: Rig) -> list[Recorded]:
+    """The approver is taken away while the requester's card is open, and the requester
+    submits after the time that was kept for the approver began."""
+    await _name_approver(r, {"*": "U_DANA"})
+    handle, nonce = await stored_task(r, thread_ts(304))
+    await _name_approver(r, {})
+    await r.env.sleep(timedelta(hours=60))
     await approve(handle, nonce)
     await wait_state(handle, "watching")
     await finish_watch(r, handle)
@@ -2578,6 +2593,7 @@ SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 SCENARIOS["drive_indexing"] = drive_indexing
 # A second person's approval is new: one shape (the stored draft), no legacy inline history.
 SCENARIOS["approver_none"] = approver_none
+SCENARIOS["approver_removed"] = approver_removed
 SCENARIOS["approver_approved"] = approver_approved
 SCENARIOS["approver_declined"] = approver_declined
 SCENARIOS["approver_expired"] = approver_expired

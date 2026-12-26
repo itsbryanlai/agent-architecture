@@ -977,6 +977,7 @@ class TaskWorkflow:
 
     async def _stop_approval(self, task_id: str, card_ts: str, line: str) -> bool:
         """Nobody can give the second approval: say why, on the card and in the thread."""
+        self._approver_asked = False
         line = self._closing(line)
         await self._try(AgentActivities.update_card_line, self._spec, task_id, card_ts, line)
         await self._try(AgentActivities.post_in_thread, self._spec.ctx, line, f"{task_id}:failed")

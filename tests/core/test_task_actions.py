@@ -530,6 +530,7 @@ def test_a_decline_that_comes_too_late_says_so(agents, now):
 
     assert "nothing was sent" in answer["errors"]["reason"]
     assert temporal.signals == []
+    assert client.app.state.deps.content.inbound == {}
 
 
 async def test_edit_replaces_draft_and_requires_new_approval(harness):

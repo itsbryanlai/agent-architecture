@@ -8,9 +8,16 @@ phrase a person knows the action by.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 
-from agentos.connectors.manifest import CUSTOM_ACTION, TOOLS, is_custom_action
+from agentos.connectors.manifest import (
+    CUSTOM_ACTION,
+    TOOLS,
+    ToolSpec,
+    is_custom_action,
+    stopped_tools,
+)
 from agentos.models import LLMResponse
 from agentos.setup_assistant import SETUP_TOOLS
 
@@ -85,12 +92,16 @@ def _named(mention: re.Match[str]) -> str:
     return (mention["name"] or "").replace("\\", "").lower()
 
 
-def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
-    """``resp`` with our function names in its text replaced by what a person calls them.
+def without_tool_names(
+    resp: LLMResponse, asked: str, tools: Mapping[str, ToolSpec] = TOOLS
+) -> LLMResponse:
+    """``resp`` with our function names in its text replaced by what a person calls them; for
+    an action of a system the tenant connected itself that is its label in ``tools``.
 
     A name in ``asked``, the person's own latest message, is their word and stays. Tool calls
     and thinking are never changed.
     """
+    labels = {name.lower(): t.label for name, t in (*stopped_tools(tools).items(), *tools.items())}
     theirs = {_named(m) for m in _MENTION.finditer(asked)}
 
     def shown(mention: re.Match[str]) -> str:
@@ -98,7 +109,7 @@ def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
         if not name or name in theirs:
             return mention[0]
         emphasis = mention["emphasis"] or ""
-        return f"{emphasis}“{_SHOWN.get(name, _CUSTOM)}”{emphasis}"
+        return f"{emphasis}“{_SHOWN.get(name) or labels.get(name, _CUSTOM)}”{emphasis}"
 
     return replace(
         resp,

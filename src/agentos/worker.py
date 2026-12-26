@@ -84,7 +84,6 @@ from agentos.crypto_keys import (
 )
 from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
 from agentos.custom_systems import CustomSystems, custom_systems_on
-from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -491,7 +490,7 @@ async def main() -> None:
             connector_health=connector_health,
             connector_checker=connector_checker,
             members=members,
-            catalog=None if systems is None else CustomCatalog(systems.store),
+            systems=systems,
         )
         watch = AudienceWatchActivities(
             registry,

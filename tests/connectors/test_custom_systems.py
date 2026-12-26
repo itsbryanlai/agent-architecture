@@ -53,6 +53,19 @@ async def test_a_system_without_a_sign_in_is_connected_at_once():
         assert not any("authorization" in seen.headers for seen in site.seen)
 
 
+@pytest.mark.parametrize("describes", [True, False])
+async def test_a_system_that_lists_its_tools_openly_is_still_signed_in_to(describes):
+    """Fails if a system that asks for a sign-in only when a tool is used is connected without
+    one, or one that describes none is refused."""
+    async with SignInSite([tool()], lists_openly=True) as site:
+        if not describes:
+            site.resource = None
+        d = await desk(site)
+        system = await d.connect()
+        token = await d.token(system)
+        assert (token in site.let_in) if describes else (token is None)
+
+
 @pytest.mark.parametrize(
     ("url", "answer", "said"),
     [

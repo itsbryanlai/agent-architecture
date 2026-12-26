@@ -189,6 +189,11 @@ def audit_tool_call_key(conversation_id: str, tool_use_id: str) -> str:
     return f"{conversation_id}:audit:tool:{tool_use_id}"
 
 
+def sent_once_key(call_key: str) -> str:
+    """The record that a call to a tenant's own system was sent. ``call_key`` names the call."""
+    return f"{call_key}:sent"
+
+
 def audit_answer_key(conversation_id: str, placeholder_ts: str) -> str:
     return f"{conversation_id}:audit:answer:{placeholder_ts}"
 

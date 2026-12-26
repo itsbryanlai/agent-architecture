@@ -131,6 +131,7 @@ with workflow.unsafe.imports_passed_through():
         RETRY,
         TENANT_DISABLED_PATCH,
         is_tenant_disabled,
+        read_timeout,
     )
     from agentos.workflows.task import TaskWorkflow
 
@@ -1279,7 +1280,7 @@ class ConversationWorkflow:
                 if isinstance(call, ToolCallRef)
                 else AgentActivities.run_read_tool,
                 args=[ctx, conv_id, call, first_marker],
-                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                start_to_close_timeout=read_timeout(call.name),
                 retry_policy=RETRY,
             )
         if kind in EDITABLE_FIELDS:

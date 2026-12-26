@@ -167,12 +167,20 @@ from agentos.connectors.drive import (
 )
 from agentos.connectors.google_iam import GoogleAccounts, GoogleError
 from agentos.connectors.google_slides import AUTO_TEXT, SLIDES, DeckRead
-from agentos.connectors.manifest import ToolSpec, require_idempotency, screen
+from agentos.connectors.manifest import (
+    ToolSpec,
+    is_custom_action,
+    require_idempotency,
+    screen,
+)
 from agentos.connectors.notion import is_unreachable, normalize_id, nudge_comment_text
 from agentos.connectors.registry import CONNECTORS, Connections, connector_for, error_classes
 from agentos.connectors.registry import entry as connector_entry
 from agentos.connectors.registry import find as find_connector
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
+from agentos.custom_reads import SYSTEM_RULES, CustomReads
+from agentos.custom_systems import CustomSystems
+from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
 from agentos.hidden_text import mark_hidden
@@ -321,7 +329,13 @@ from agentos.threads import (
     OwnerPingStore,
     ThreadStore,
 )
-from agentos.tool_catalog import ManifestCatalog, ToolCatalog, may_use, not_allowed_text
+from agentos.tool_catalog import (
+    ManifestCatalog,
+    ToolCatalog,
+    may_use,
+    not_allowed_text,
+    not_yet_text,
+)
 from agentos.tool_names import HAND_OFF_TOOL, without_tool_names
 from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, WRITE_LEASE_SECONDS
@@ -613,11 +627,16 @@ class AgentActivities:
         connector_checker: ConnectorHealthChecker | None = None,
         members: MemberStore | None = None,
         catalog: ToolCatalog | None = None,
+        systems: CustomSystems | None = None,
     ):
         self.settings = settings
         # Which tools exist for an agent: the one answer that offering, a call, a read, a
         # draft and the look before a write share.
-        self.catalog = catalog or ManifestCatalog()
+        if catalog is None:
+            catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
+        self.catalog = catalog
+        # None where no tenant can connect a system of its own: then no such tool exists.
+        self.custom_reads = None if systems is None else CustomReads(systems, idem)
         self.google = google
         self.drive_connections = drive_connections
         self.calendar_connections = calendar_connections
@@ -1609,7 +1628,9 @@ class AgentActivities:
                 )
                 raise _non_retryable(err) from err
             raise
-        resp = without_tool_names(resp, _asked(stored))
+        resp = without_tool_names(
+            resp, _asked(stored), await self.catalog.tools(ctx.tenant_id, agent)
+        )
         if choices is not None:
             _hide_unoffered(resp, {c.agent_id for c in choices})
         for call in resp.tool_calls:
@@ -1675,11 +1696,12 @@ class AgentActivities:
             for tool in self._connector_for(ctx.tenant_id, agent, name).tools_for_llm()
         ]
         # A tool of a system of the tenant's own works on no grant: its tick is enough.
-        tools += [
+        custom = [
             spec.llm_definition()
             for name, spec in catalog.items()
             if spec.connector not in CONNECTORS and name in effective_actions(agent)
         ]
+        tools += custom
         tools = [t for t in tools if may_use(catalog, agent, t["name"])]
         offers_write = any(catalog[t["name"]].is_write for t in tools)
         if any(catalog[t["name"]].own_user for t in tools) and not await self._has_own_user(
@@ -1708,6 +1730,8 @@ class AgentActivities:
             system = f"{system}\n\n{KNOWLEDGE_RULES}"
         if agent.grants.forms:
             system = f"{system}\n\n{FORM_RULES}"
+        if custom:
+            system = f"{system}\n\n{SYSTEM_RULES}"
         if agent.grants.calendars:
             # The date is last, so the prompt before it stays the same from day to day.
             today = today_line(agent.grants.calendars, self.clock())
@@ -1733,8 +1757,10 @@ class AgentActivities:
         the agent may not use is refused like input that does not fit (D-52)."""
         tools = await self.catalog.tools(tenant_id, agent)
         kind, problem = screen(tools, name, tool_input)
-        if kind and not may_use(tools, agent, name):
+        if (kind or is_custom_action(name)) and not may_use(tools, agent, name):
             problem = not_allowed_text(tools, name)
+        elif not kind and is_custom_action(name):
+            problem = not_yet_text(tools[name])
         return kind, problem
 
     async def _call_ref(self, tenant_id: str, agent: AgentVersion, block: dict) -> ToolCallRef:
@@ -2353,13 +2379,17 @@ class AgentActivities:
         """Reads with the grants of the gated version: the live published version, or a test run's
         draft. ``audit=False`` keeps a test run's reads out of
         the audit log the feedback page reads — the run's own row records them."""
-        text, is_error, citations = await self._read(ctx, call, first_marker, gated)
+        call_key = ids.audit_tool_call_key(conversation_id, call.id)
+        text, is_error, citations = await self._read(ctx, call, first_marker, gated, call_key)
         await self.tool_outputs.put(ctx.tenant_id, conversation_id, call.id, text, is_error)
+        # What an earlier attempt stored stands, and is what the model gets.
+        stored = await self.tool_outputs.get_many(ctx.tenant_id, conversation_id, [call.id])
+        text, is_error = stored[call.id]
         if audit:
             await self._record(
                 ctx,
                 "tool_call",
-                ids.audit_tool_call_key(conversation_id, call.id),
+                call_key,
                 outcome="error" if is_error else "ok",
                 conversation_id=conversation_id,
                 tool=call.name,
@@ -2374,8 +2404,10 @@ class AgentActivities:
         call: ToolCall,
         first_marker: int,
         gated: _GatedRead,
+        call_key: str,
     ) -> tuple[str, bool, list[Citation]]:
-        """What one read tool returns, whether it is an error, and its citations. Stores nothing.
+        """What one read tool returns, whether it is an error, and its citations. ``call_key``
+        names the call, the same in every attempt.
 
         A tool that does not exist (a name the model made up, or a tool since gone) is refused
         before any connector is built."""
@@ -2391,7 +2423,7 @@ class AgentActivities:
         elif refusal is not None:
             # A connector switch: the refusal names the connector the tool reads through.
             text, is_error = str(refusal), True
-        elif spec is None or not spec.offer_to_llm:
+        elif (spec is None or not spec.offer_to_llm) and not is_custom_action(call.name):
             text, is_error = f"Unknown tool '{call.name}'.", True
         elif not may_use(tools, agent, call.name):
             # An action its creator did not choose (D-52): no connector is called.
@@ -2406,6 +2438,10 @@ class AgentActivities:
             text, is_error = await self._read_doc(ctx, call, agent)
         elif call.name == READ_SLIDES_TOOL:
             text, is_error = await self._read_slides(ctx, call, agent)
+        elif self.custom_reads is not None and is_custom_action(call.name):
+            text, is_error = await self.custom_reads.read(
+                ctx.tenant_id, tools[call.name], call.input, call_key
+            )
         else:
             text, is_error = await self._read_tool_output(ctx, call, agent)
         return text, is_error, citations
@@ -2431,7 +2467,7 @@ class AgentActivities:
         caller checked, not one read again. The caller keeps the text. The audit event names no
         conversation, which keeps it off the agent's feedback page."""
         gated = await self._gate_read(ctx, call.name, agent)
-        text, is_error, citations = await self._read(ctx, call, first_marker, gated)
+        text, is_error, citations = await self._read(ctx, call, first_marker, gated, audit_key)
         await self._record(
             ctx,
             "tool_call",

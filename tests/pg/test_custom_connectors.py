@@ -214,3 +214,41 @@ async def test_two_looks_at_once_pause_a_tool_once(store, store_pool, tenant: st
     assert [type(one) for one in got] == [ToolStopped, ToolStopped]
     events = await log.list(tenant)
     assert [event.tool for event in events] == ["system_tool_paused"]
+
+
+async def test_a_pause_and_its_record_are_stored_together_or_not_at_all(
+    store, store_pool, tenant: str, monkeypatch
+):
+    """Fails if a tool is paused without a record of it, or recorded as paused while it can be
+    called, when the database gives up between the two."""
+    log = InMemoryAuditStore() if store_pool is None else PostgresAuditStore(store_pool)
+    uow = InMemoryUnitOfWork(store, log) if store_pool is None else PostgresUnitOfWork(store_pool)
+    keys = RefreshableKeyStore({(tenant, 1): secrets.token_bytes(32)})
+    await keys.refresh()
+    credentials = TenantCredentials(InMemoryCredentialStore(), keys)
+    system = dataclasses.replace(
+        a_system(tenant), address=URL, issuer=None, token_endpoint=None, client_id=None
+    )
+    await store.save(system)
+    await store.save_tool(a_tool(system))
+    record = log.record
+
+    async def recorded_and_lost(event, conn=None):
+        await record(event, conn=conn)
+        raise ConnectionError("the database went away")
+
+    async with McpServer([tool()]) as site:
+        systems = CustomSystems(store, credentials, site.http(), audit=log, uow=uow)
+        look = (tenant, system.connector, a_tool(system).action)
+        monkeypatch.setattr(log, "record", recorded_and_lost)
+        with pytest.raises(ConnectionError):
+            await systems.check(*look)
+        [row] = await store.tools(tenant, system.connector)
+        assert (row.paused, await log.list(tenant)) == (None, [])
+
+        monkeypatch.setattr(log, "record", record)
+        with pytest.raises(ToolStopped):
+            await systems.check(*look)
+        [row] = await store.tools(tenant, system.connector)
+        events = [event.tool for event in await log.list(tenant)]
+        assert (row.paused.why, events) == (Why.CHANGED, ["system_tool_paused"])

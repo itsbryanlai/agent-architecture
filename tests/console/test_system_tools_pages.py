@@ -1,7 +1,6 @@
 """An admin reviews what a connected system offers, and what the rest of the console says of it:
 over HTTP and against a server on this Mac."""
 
-import html
 import re
 
 import pytest
@@ -175,25 +174,31 @@ async def test_an_approver_reads_which_tool_of_which_system_an_agent_gets():
 
 
 @pytest.mark.parametrize(
-    ("paused", "why"),
-    [(True, "is paused until an admin has looked at it"), (False, "is turned off by an admin")],
+    ("what", "said"),
+    [
+        ("paused", "add_note (Notes), which is paused until an admin has looked at it"),
+        ("off", "add_note (Notes), which is turned off by an admin"),
+        ("disconnected", "An action of a system that is no longer connected"),
+    ],
 )
-async def test_an_agents_page_says_why_a_tool_can_not_be_used(paused, why):
-    """Fails if a creator can't tell a tool an admin turned off from one that is paused, or
-    reads a made-up name instead of the tool's."""
+async def test_an_agents_page_says_why_a_tool_can_not_be_used(what, said):
+    """Fails if a creator can't tell a tool an admin turned off from one that is paused or whose
+    system is gone, or reads a made-up name instead of words."""
     async with McpServer([tool("add_note")], title="Notes") as site:
         d = await desk(site)
         system = await d.connect()
         await d.turn_on(system, "add_note")
         await helper(d, (await d.tools(system))["add_note"].action)
-        if paused:
+        if what == "paused":
             site.tools = []
             await d.systems.look(TENANT, system.connector)
-        else:
+        elif what == "off":
             await d.turn_on(system)
+        else:
+            await d.h.plane.disconnect_system(TENANT, ROOT, system.connector)
         async with using(await d.h.signed_in(OWNER)) as client:
-            said = html.unescape((await client.get(VERSION)).text)
-        assert f"add_note (Notes), which {why}" in said
+            page = (await client.get(VERSION)).text
+        assert said in words_in(page)
 
 
 async def test_a_system_is_called_by_its_name_wherever_it_is_spoken_of():

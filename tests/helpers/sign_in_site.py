@@ -59,6 +59,7 @@ class SignInSite(McpServer):
     # Each client that may sign in, with the addresses it is sent back to and its secret.
     clients: dict[str, dict] = field(default_factory=dict)
     gives_refresh: bool = True
+    lists_openly: bool = False  # it shows anybody its tools
     loses: set[str] = field(default_factory=set)
     fails: set[str] = field(default_factory=set)
     before: dict[str, Callable[[], Awaitable[None]]] = field(default_factory=dict)
@@ -95,7 +96,8 @@ class SignInSite(McpServer):
             return reply(404) if document is None else _json(document)
         if host == HOST:
             token = headers.get("authorization", "").removeprefix("Bearer ")
-            if token in self.let_in:
+            asks = json.loads(body)["method"]
+            if token in self.let_in or (self.lists_openly and asks != "tools/call"):
                 return None
             said = {} if self.challenge is None else {"www-authenticate": self.challenge}
             return reply(401, said)

@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -34,6 +34,7 @@ from agentos.activities import (
 )
 from agentos.agent_health import AgentUnavailable, agent_unavailable_text
 from agentos.config import SETUP_ID, AgentVersion
+from agentos.connectors.manifest import ToolSpec
 from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
@@ -270,6 +271,7 @@ class SetupActivities:
             said,
             [tool.definition(tools) for tool in SETUP_TOOLS.values()],
             last,
+            tools,
         )
         if content == [{"type": "text", "text": NO_ANSWER}] and any(
             m.body.get("card") for m in self._this_turn(said)
@@ -286,7 +288,8 @@ class SetupActivities:
         last = step >= min(MAX_STEPS, agent.max_steps) - 1
         if last:
             system = f"{system}\n\n{TRY_LAST_STEP}"
-        content = await self._ask(turn, system, mine, tools, last)
+        catalog = await self._agents.catalog.tools(ctx.tenant_id, agent)
+        content = await self._ask(turn, system, mine, tools, last, catalog)
         body: dict[str, Any] = {"content": content, "offered": [t["name"] for t in tools]}
         if not any(b.get("type") == "tool_use" for b in content):
             text = "\n".join(b["text"] for b in content if b.get("type") == "text")
@@ -313,6 +316,7 @@ class SetupActivities:
         said: list[SetupMessage],
         tools: list[dict],
         last: bool,
+        catalog: Mapping[str, ToolSpec],
     ) -> list[dict[str, Any]]:
         """One model call, its cost recorded before its reply is used. A call that may have been
         billed without a reply counts as the most it can have cost."""
@@ -328,7 +332,7 @@ class SetupActivities:
             raise
         await self._count(turn, resp.usage)
         asked = next((m.body["text"] for m in reversed(said) if m.role == PERSON), "")
-        resp = without_tool_names(resp, asked)
+        resp = without_tool_names(resp, asked, catalog)
         if last:
             resp.tool_calls = []
             resp.content = [b for b in resp.content if b.get("type") != "tool_use"]

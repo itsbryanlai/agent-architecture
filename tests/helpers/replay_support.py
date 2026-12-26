@@ -18,7 +18,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -59,8 +59,10 @@ from agentos.content_store import InMemoryContentStore
 from agentos.creator_access import CreatorAccessActivities, InMemoryCreatorAccessStore
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.crypto_keys import LocalKeyStore
-from agentos.custom_connectors import InMemoryCustomConnectorStore
+from agentos.custom_connectors import READ, InMemoryCustomConnectorStore
+from agentos.custom_reads import CustomReads
 from agentos.custom_systems import CustomSystems
+from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore, week_of
@@ -150,7 +152,7 @@ from tests.conftest import (
 )
 from tests.helpers.agents import republish
 from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
-from tests.helpers.custom_systems import a_system
+from tests.helpers.custom_systems import a_system, a_tool
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -2087,6 +2089,28 @@ async def drive_read_label(r: Rig) -> list[Recorded]:
     return [await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread))]
 
 
+async def system_read(r: Rig) -> list[Recorded]:
+    """A turn that reads in a system the tenant connected itself, which can't be reached, and is
+    told that a change there can't be made yet. It answers all the same."""
+    thread = thread_ts(327)
+    systems = await _silent_systems(r.credentials)
+    system = (await systems.store.all(TENANT))[0]
+    rows = [replace(a_tool(system, "search_notes"), effect=READ), a_tool(system)]
+    for row in rows:
+        await systems.store.save_tool(row)
+    r.acts.catalog = CustomCatalog(systems.store)
+    r.acts.custom_reads = CustomReads(systems, r.acts.idem)
+    names = [row.action for row in rows]
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=names))
+    r.llm.queue(
+        tool_turn(*(ToolCall(f"tu_{n}", name, {}) for n, name in enumerate(names))),
+        answer("Notes can't be reached."),
+    )
+    await start_conversation(r, "it-helper", thread, "what do the notes say?", stored=True)
+    assert await replies(r, 1) == ["Notes can't be reached."]
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
 def _slack_update_error() -> SlackApiError:
     """A chat.update refusal as the SDK raises it: Slack's error code in the response."""
     return SlackApiError(
@@ -2787,6 +2811,8 @@ SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 SCENARIOS["drive_read_label"] = drive_read_label
 # The same turn, and a nudge, since a call carries its service and a task its connector.
 SCENARIOS["drive_read_label_carried"] = drive_read_label
+# A read, and a change that is refused, in a tenant's own system: new, one shape (stored).
+SCENARIOS["system_read"] = system_read
 SCENARIOS["task_nudge_carried"] = lambda r: task_nudge(r, stored=True)
 # Changes to Google Calendar: created, moved, changed while the card waited, with guests.
 SCENARIOS["calendar_created"] = calendar_created

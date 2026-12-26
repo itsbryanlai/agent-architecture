@@ -10,14 +10,16 @@ sign-in server it was made for and is used for no other. A refresh token works o
 process at a time renews it, under a lease on the system's row and outside any transaction; the
 renewal finishes when its caller is cancelled, and lands only over the sign-in it started from.
 
-``check`` is the only way to a tool that can be called. It reads what the system offers now and
-hands out the tool only when that is, to the letter, what an admin reviewed; otherwise the tool is
-paused and the admins are told. ``look`` is the same comparison without a call to make.
+``check`` is the only way to a tool that can be called, and ``send`` the way to call it. ``check``
+reads what the system offers now and hands out the tool only when that is, to the letter, what an
+admin reviewed; otherwise the tool is paused and the admins are told. ``look`` is the same
+comparison without a call to make.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import secrets
@@ -33,7 +35,14 @@ from agentos.config import ConfigError, Settings
 from agentos.connector_health import ConnectorHealthChecker
 from agentos.connectors import outside_sign_in as sign_in
 from agentos.connectors.base import SignInLost, UnknownConnector
-from agentos.connectors.mcp_client import McpClient, McpSession, OutsideTool, ToolList
+from agentos.connectors.mcp_client import (
+    McpClient,
+    McpSession,
+    OutsideTool,
+    PreparedCall,
+    ToolAnswer,
+    ToolList,
+)
 from agentos.connectors.outside_http import Address, Fault, OutsideError, OutsideHttp
 from agentos.connectors.outside_sign_in import Client, SignInError, SignInServer, Tokens, Unusable
 from agentos.credentials import TenantCredentials
@@ -219,6 +228,7 @@ class Checked:
     tool: CustomTool
     live: OutsideTool
     session: McpSession
+    sign_in: str = field(repr=False)  # as stored when the check passed; empty for none
 
 
 @dataclass(frozen=True)
@@ -261,11 +271,18 @@ class CustomSystems:
             raise SystemRefused(_WORDS[err.fault]) from None
         try:
             session, tools = await self._ask(tenant_id, address, None)
-            return Found(address, session.server_title, None, tools)
         except OutsideError as err:
             if err.fault is not Fault.UNAUTHORIZED:
                 raise self._refused(tenant_id, address.host, err) from None
             challenge = err.challenge
+        else:
+            # Some show anybody their tools and ask for a sign-in only when one is used.
+            with contextlib.suppress(OutsideError, SignInError):
+                server = await sign_in.find_sign_in(
+                    self._http, address, None, until=_from_now(LOOK_SECONDS)
+                )
+                return Found(address, "", server)
+            return Found(address, session.server_title, None, tools)
         try:
             server = await sign_in.find_sign_in(
                 self._http, address, challenge, until=_from_now(LOOK_SECONDS)
@@ -389,7 +406,7 @@ class CustomSystems:
         Otherwise what ``access_token`` raises, and ``OutsideError`` when the system didn't
         answer, which pauses nothing.
         """
-        system, session, live = await self._live(tenant_id, connector)
+        system, session, live, sign_in = await self._live(tenant_id, connector)
         rows = await self._keep_up(system, live)
         tool = next((row for row in rows if row.action == action), None)
         if tool is None or not tool.is_on:
@@ -400,11 +417,23 @@ class CustomSystems:
                 "at it."
             )
         same = next(one for one in live.tools if one.name == tool.reviewed.name)
-        return Checked(system, tool, same, session)
+        return Checked(system, tool, same, session, sign_in)
+
+    async def send(self, checked: Checked, call: PreparedCall, *, deadline: float) -> ToolAnswer:
+        """Send ``call``, prepared in the checked session, once. A sign-in turned down only now
+        is lost as it is in ``check``: ``SignInLost`` or ``SystemBusy``. Everything else that
+        goes wrong is ``OutsideError``, whose ``sent`` says what is known."""
+        try:
+            return await checked.session.send(call, deadline=deadline)
+        except OutsideError as err:
+            if err.fault is not Fault.UNAUTHORIZED:
+                raise
+        system = checked.system
+        raise await self._lost(system.tenant_id, system.connector, checked.sign_in)
 
     async def look(self, tenant_id: str, connector: str) -> None:
         """Compare what the system offers now with what is stored. Raises as ``check`` does."""
-        system, _, live = await self._live(tenant_id, connector)
+        system, _, live, _ = await self._live(tenant_id, connector)
         await self._keep_up(system, live)
 
     async def look_for_admin(self, tenant_id: str, connector: str) -> None:
@@ -427,8 +456,9 @@ class CustomSystems:
 
     async def _live(
         self, tenant_id: str, connector: str
-    ) -> tuple[CustomConnector, McpSession, ToolList]:
-        """What the system offers now. A token it refuses is renewed once, before its time."""
+    ) -> tuple[CustomConnector, McpSession, ToolList, str]:
+        """What the system offers now, and the stored sign-in it was asked with. A token it
+        refuses is renewed once, before its time."""
         refused = None
         while True:
             token = await self.access_token(tenant_id, connector, refused)
@@ -444,7 +474,7 @@ class CustomSystems:
                 continue
             if self._health is not None:
                 await self._health.mark_healthy(tenant_id, connector)
-            return system, session, live
+            return system, session, live, text
 
     async def _keep_up(self, system: CustomConnector, live: ToolList) -> list[CustomTool]:
         """The system's tools as stored, once they say what it offers now."""

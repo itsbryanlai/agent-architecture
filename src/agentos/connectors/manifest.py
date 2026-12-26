@@ -243,6 +243,8 @@ def tool_label(tools: Mapping[str, ToolSpec], name: str) -> str:
     if spec is None:
         if stopped := stopped_tools(tools).get(name):
             return f"{stopped.label} ({stopped.service}), which {stopped.why}"
+        if is_custom_action(name):
+            return "An action of a system that is no longer connected, or no longer offers it"
         return f"An action that is no longer available ({name})"
     if spec.host:
         return f"{spec.label} ({spec.service})"

@@ -8,7 +8,6 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
-from agentos.connectors.base import UnknownConnector
 from agentos.models import LLMResponse, TaskSpec, ToolCall, ToolCallRef, TurnContext
 from tests.conftest import ALICE, DB_ID, TENANT
 from tests.helpers.agents import republish
@@ -75,20 +74,13 @@ async def test_a_call_is_judged_by_its_tick(harness, ctx, name, tool_input, kind
         ("my_items", "This agent isn't set up to"),
         ("my_tasks", "no "),
         ("made_up", "Unknown tool"),
-        (LOOK_UP, UnknownConnector),
         (SEARCH_TICKETS, "This agent isn't set up to search tickets."),
     ],
-    ids=["ticked", "unticked", "helper", "unknown", "custom ticked", "custom unticked"],
+    ids=["ticked", "unticked", "helper", "unknown", "custom unticked"],
 )
 async def test_the_read_gate_checks_the_tick_again(harness, ctx, name, said):
-    """Fails if a read the agent may not use runs because the call came that far. A ticked
-    custom read gets past the gate; no connector of that name can be built yet."""
-    run = harness.acts.run_read_tool(ctx, CONV, ToolCall("tu_1", name, {"query": "x"}), 1)
-    if said is UnknownConnector:
-        with pytest.raises(UnknownConnector):
-            await run
-        return
-    await run
+    """Fails if a read the agent may not use runs because the call came that far."""
+    await harness.acts.run_read_tool(ctx, CONV, ToolCall("tu_1", name, {"query": "x"}), 1)
 
     text, _ = (await harness.tool_outputs.get_many(TENANT, CONV, ["tu_1"]))["tu_1"]
     assert said.lower() in text.lower()

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from agentos.config import EVERY_CHANGE, AgentVersion, effective_actions
 from agentos.connectors.manifest import (
     ToolSpec,
+    is_custom_action,
     request_list_actions,
     selectable_actions,
     stopped_tools,
@@ -43,7 +44,7 @@ class ActionHint:
 
 # The section of the actions a version names and no tool answers to, for good or, as its label
 # says, until an admin looks at it. They stay ticked, so all one can do here is untick them.
-GONE = "No longer available"
+GONE = "Can't be used now"
 
 
 def action_sections(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> list[ActionSection]:
@@ -63,7 +64,11 @@ def action_sections(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> list[
     ]
     stopped = stopped_tools(tools)
     gone = [
-        ActionRow(name, tool_label(tools, name) if name in stopped else name, True)
+        ActionRow(
+            name,
+            tool_label(tools, name) if name in stopped or is_custom_action(name) else name,
+            True,
+        )
         for name in sorted(chosen - tools.keys())
     ]
     return [*sections, ActionSection(GONE, gone)] if gone else sections

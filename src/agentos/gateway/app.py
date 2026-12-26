@@ -74,7 +74,6 @@ from agentos.config import (
     ASSISTANT_ID,
     TASK_QUEUE,
     TENANT_ID_PATTERN,
-    ConfigError,
     Settings,
     TenantsConfig,
     read_secret,
@@ -83,7 +82,7 @@ from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
-from agentos.credentials import GOOGLE_USER, SLACK_BOT, TenantCredentials
+from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
 from agentos.drive_connections import USER, DriveConnectionStore
 from agentos.feedback import (
@@ -96,6 +95,12 @@ from agentos.feedback import (
     voted_blocks,
 )
 from agentos.gateway.notion_signature import verify_notion_signature
+from agentos.google_connections import (
+    GoogleAddressStore,
+    google_services,
+    revoke_unless_held,
+    stored_sign_in,
+)
 from agentos.models import (
     DECLINE_REASON_MAX,
     DOC_EDIT_TEXT_MAX,
@@ -207,11 +212,13 @@ class GatewayDeps:
     feedback: FeedbackStore | None = None
     # When a vote is recorded; tests inject a fixed clock.
     clock: Callable[[], datetime] = _utcnow
-    # The uninstall flow's Drive stores (D-45): the connection row is deleted with the
+    # The uninstall flow's Google stores (D-45): the connection rows are deleted with the
     # disable, the tenant's Google account best effort under the same tenant lock, row
-    # or no row. None (a gateway without Drive configured) leaves uninstall as it was.
+    # or no row. None (a gateway without Google configured) leaves uninstall as it was.
     drive: DriveConnectionStore | None = None
     google: GoogleAccounts | None = None
+    calendar: DriveConnectionStore | None = None
+    google_addresses: GoogleAddressStore | None = None
     # The workspace's names, deleted with the disable. None leaves them to the worker's run.
     slack_directory: SlackDirectoryStore | None = None
     setup: SetupStore | None = None
@@ -272,6 +279,8 @@ def create_app(
     credentials: TenantCredentials | None = None,
     drive: DriveConnectionStore | None = None,
     google: GoogleAccounts | None = None,
+    calendar: DriveConnectionStore | None = None,
+    google_addresses: GoogleAddressStore | None = None,
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
     assistants: AssistantStore | None = None,
@@ -305,6 +314,8 @@ def create_app(
             credentials=credentials,
             drive=drive,
             google=google,
+            calendar=calendar,
+            google_addresses=google_addresses,
             slack_directory=slack_directory,
             setup=setup,
             assistants=assistants,
@@ -589,10 +600,12 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
     """Disable the workspace's tenant and delete its Slack credential, once per event.
 
     In one unit of work: the tenant row disabled, its ``slack_bot`` credential deleted,
-    its Drive connection row deleted (D-45), the workspace's names and its
+    its Google connections (Drive, D-45, and Calendar) with their stored sign-ins and
+    addresses deleted, the workspace's names and its
     conversations about setting agents up deleted and one ``uninstall`` audit event (the event
     type in ``tool``, the team ID in ``target``, never a token). The Notion credential is
-    kept: a reinstall resumes the tenant with its data. The tenant's Google service
+    kept: a reinstall resumes the tenant with its data. A Google sign-in is revoked after the
+    commit, unless another tenant holds its address. The tenant's Google service
     account is deleted at Google under the same tenant lock, best effort: a refusal is
     logged with the tenant ID and never blocks the uninstall (a reconnect finds the same
     account by its deterministic ID). The delete is tried whenever Google is configured,
@@ -648,19 +661,23 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
             await d.setup.delete_tenant(tenant, conn=conn)
         if d.assistants is not None:
             await d.assistants.delete_tenant(tenant, conn=conn)
-        drive_row = None if d.drive is None else await d.drive.get(tenant, conn=conn)
-        user_token = None
-        if drive_row is not None:
-            if drive_row.kind == USER:
+        accounts: set[str] = set()
+        sign_ins: list[tuple[str, str]] = []
+        for service in google_services(d.drive, d.calendar).values():
+            google_row = await service.connections.get(tenant, conn=conn)
+            if google_row is None:
+                continue
+            if google_row.kind == USER:
                 # The agent's own Google user (D-53): its stored sign-in goes with the row.
-                try:
-                    user_token = await d.credentials.google_user_token(tenant)
-                except ConfigError:
-                    # Stored but not decryptable (its key is gone): the row is deleted
-                    # below and the token is only not revoked.
-                    user_token = None
-                await d.credentials.delete(tenant, GOOGLE_USER, conn=conn)
-            await d.drive.delete(tenant, conn=conn)
+                token = await stored_sign_in(d.credentials, tenant, service)
+                if token is not None:
+                    sign_ins.append((google_row.service_account_email, token))
+                await d.credentials.delete(tenant, service.credential, conn=conn)
+            else:
+                accounts.add(google_row.service_account_email)
+            await service.connections.delete(tenant, conn=conn)
+        if d.google_addresses is not None:
+            await d.google_addresses.keep(tenant, (), conn=conn)
         await d.audit.record(
             AuditEvent(
                 tenant_id=tenant,
@@ -678,30 +695,21 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
         if d.google is not None:
             # A user connection's row names the user, never an account to delete: the
             # service account kept from before is the derived one.
-            email = (
-                drive_row.service_account_email
-                if drive_row is not None and drive_row.kind != USER
-                else d.google.account_email(ids.drive_account_id(tenant))
-            )
-            if user_token is not None:
+            for email in accounts or {d.google.account_email(ids.drive_account_id(tenant))}:
                 try:
-                    await d.google.revoke_user(drive_row.service_account_email, user_token)
-                except Exception as err:  # noqa: BLE001 - the uninstall stands
+                    await d.google.delete_account(email)
+                except Exception as err:  # noqa: BLE001 - the uninstall stands without Google
                     log.warning(
-                        "tenant_id=%s google user token not revoked error_type=%s",
+                        "tenant_id=%s google account not deleted at Google error_type=%s",
                         tenant,
                         type(err).__name__,
                     )
-            try:
-                await d.google.delete_account(email)
-            except Exception as err:  # noqa: BLE001 - the uninstall stands even if Google refuses
-                log.warning(
-                    "tenant_id=%s drive account not deleted at Google error_type=%s",
-                    tenant,
-                    type(err).__name__,
-                )
-            else:
-                log.info("tenant_id=%s drive account deleted at Google", tenant)
+                else:
+                    log.info("tenant_id=%s google account deleted at Google", tenant)
+    if d.google is not None and d.google_addresses is not None:
+        # After the commit, so that the look sees that this tenant let go of the address.
+        for address, token in sign_ins:
+            await revoke_unless_held(d.google_addresses, d.google, address, token)
     log.info("tenant_id=%s team_id=%s uninstalled event=%s", tenant, team_id, kind)
 
 
@@ -1542,6 +1550,10 @@ async def _real_lifespan(app: FastAPI):
     from agentos.drive_connections import PostgresDriveConnectionStore
     from agentos.feedback import PostgresFeedbackStore
     from agentos.gateway.relay import InboundRelay
+    from agentos.google_connections import (
+        PostgresCalendarConnectionStore,
+        PostgresGoogleAddressStore,
+    )
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
     from agentos.own_assistant_store import PostgresAssistantStore
     from agentos.schema_version import wait_for_current_schema
@@ -1633,6 +1645,8 @@ async def _real_lifespan(app: FastAPI):
             uow=PostgresUnitOfWork(pool),
             drive=drive,
             google=google,
+            calendar=None if google is None else PostgresCalendarConnectionStore(pool),
+            google_addresses=None if google is None else PostgresGoogleAddressStore(pool),
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),

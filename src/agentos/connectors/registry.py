@@ -14,7 +14,14 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 
 from agentos.config import AgentVersion, Grants
-from agentos.connectors import drive, drive_errors, notion, notion_errors
+from agentos.connectors import (
+    calendar,
+    calendar_errors,
+    drive,
+    drive_errors,
+    notion,
+    notion_errors,
+)
 from agentos.connectors.base import (
     DEPLOYMENT_SETUP,
     SIGN_IN_LOST,
@@ -22,6 +29,7 @@ from agentos.connectors.base import (
     ConnectorErrors,
     UnknownConnector,
 )
+from agentos.connectors.calendar import CalendarConnector
 from agentos.connectors.drive import DriveConnector
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import NotionConnector
@@ -36,6 +44,7 @@ class Connections:
 
     google: GoogleAccounts | None = field(default=None, repr=False)
     drive: DriveConnectionStore | None = None
+    calendar: DriveConnectionStore | None = None
 
 
 NO_CONNECTIONS = Connections()
@@ -116,6 +125,35 @@ async def _drive_recheck(runtime: TenantRuntime, connections: Connections) -> bo
     return True
 
 
+# --- Google Calendar --------------------------------------------------------------------
+
+
+def _calendar(runtime: TenantRuntime, agent: AgentVersion, connections: Connections) -> Connector:
+    async def address() -> str | None:
+        row = await _calendar_account(runtime.config.tenant_id, connections)
+        return None if row is None else row.service_account_email
+
+    return CalendarConnector(connections.google, address, agent.grants.calendars)
+
+
+async def _calendar_account(tenant_id: str, connections: Connections) -> DriveConnection | None:
+    return None if connections.calendar is None else await connections.calendar.get(tenant_id)
+
+
+async def _calendar_connected(runtime: TenantRuntime, connections: Connections) -> bool:
+    if connections.calendar is None:
+        return True
+    return await connections.calendar.get(runtime.config.tenant_id) is not None
+
+
+async def _calendar_recheck(runtime: TenantRuntime, connections: Connections) -> bool:
+    row = await _calendar_account(runtime.config.tenant_id, connections)
+    if row is None or connections.google is None:
+        return False
+    await connections.google.check_calendar_access(row.service_account_email)
+    return True
+
+
 _ENTRIES: dict[str, ConnectorEntry] = {
     entry.name: entry
     for entry in (
@@ -152,6 +190,24 @@ _ENTRIES: dict[str, ConnectorEntry] = {
             connected=_drive_connected,
             recheck=_drive_recheck,
             account=_drive_account,
+        ),
+        ConnectorEntry(
+            name="calendar",
+            label="Google Calendar",
+            short="Calendar",
+            build=_calendar,
+            errors=calendar_errors,
+            grant_kinds=calendar.grant_kinds,
+            cause_words={
+                SIGN_IN_LOST: (
+                    "Google no longer accepts this organisation's Calendar connection.",
+                    "An admin can reconnect Calendar on Settings.",
+                ),
+                DEPLOYMENT_SETUP: _GOOGLE_SETUP,
+            },
+            connected=_calendar_connected,
+            recheck=_calendar_recheck,
+            account=_calendar_account,
         ),
     )
 }

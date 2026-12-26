@@ -218,6 +218,7 @@ async def test_a_write_the_manifest_declares_needs_approval_whatever_it_is_calle
         description="File a ticket.",
         input_schema=create_spec.input_schema,
         idempotency=create_spec.idempotency,
+        connector=create_spec.connector,
     )
     monkeypatch.setitem(manifest.TOOLS, "file_ticket", ticket)
     call = ToolCall("tu_t", "file_ticket", {"title": "Printer", "details": "Jams."})

@@ -1010,14 +1010,14 @@ CREATE POLICY key_insert ON tenant_payload_keys FOR INSERT
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
 -- Per-tenant connector credentials, encrypted with the tenant's payload key. Same as
--- migrations 032, 034, 038 and 043: the kinds are 'slack_bot', 'notion', the agent's
--- Google user ('google_user') and a creator's kept Notion sign-in
--- ('notion_creator:<Slack user ID>'), and Disconnect or a consent revoke removes a row,
--- so the app role may DELETE too.
+-- migrations 032, 034, 038, 043 and 056: the kinds are 'slack_bot', 'notion', the agent's
+-- Google user ('google_user', for its calendar 'google_calendar_user') and a creator's
+-- kept Notion sign-in ('notion_creator:<Slack user ID>'), and Disconnect or a consent
+-- revoke removes a row, so the app role may DELETE too.
 CREATE TABLE IF NOT EXISTS tenant_credentials (
   tenant_id   text        NOT NULL,
   kind        text        NOT NULL CHECK (
-    kind IN ('slack_bot', 'notion', 'google_user')
+    kind IN ('slack_bot', 'notion', 'google_user', 'google_calendar_user')
     OR kind ~ '^notion_creator:[A-Z0-9_]{1,64}$'),
   ciphertext  bytea       NOT NULL,
   key_version integer     NOT NULL CHECK (key_version >= 1),
@@ -1285,7 +1285,7 @@ GRANT EXECUTE ON FUNCTION drive_user_tenant(text) TO agentos_app;
 -- tenant and connector. Same as migration 044.
 CREATE TABLE IF NOT EXISTS connector_health (
   tenant_id  text        NOT NULL,
-  connector  text        NOT NULL CHECK (connector IN ('notion', 'drive')),
+  connector  text        NOT NULL CHECK (connector IN ('notion', 'drive', 'calendar')),
   status     text        NOT NULL CHECK (status IN ('healthy', 'broken')),
   cause      text,
   since      timestamptz,
@@ -1671,6 +1671,64 @@ CREATE POLICY tenant_isolation ON approval_reasons
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Which tenant holds the address of an agent's own Google user, and the Google account an agent
+-- reads Calendar as. Same as migration 056.
+CREATE TABLE IF NOT EXISTS google_user_addresses (
+  address    text NOT NULL PRIMARY KEY CHECK (address = lower(address)),
+  tenant_id  text NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS google_user_addresses_tenant ON google_user_addresses (tenant_id);
+
+REVOKE ALL ON google_user_addresses FROM agentos_app;
+GRANT SELECT, INSERT, DELETE ON google_user_addresses TO agentos_app;
+
+ALTER TABLE google_user_addresses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE google_user_addresses FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON google_user_addresses;
+CREATE POLICY tenant_isolation ON google_user_addresses
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+REVOKE ALL ON google_user_addresses FROM agentos_directory;
+GRANT SELECT ON google_user_addresses TO agentos_directory;
+DROP POLICY IF EXISTS tenant_directory ON google_user_addresses;
+CREATE POLICY tenant_directory ON google_user_addresses FOR SELECT TO agentos_directory
+  USING (true);
+
+CREATE OR REPLACE FUNCTION google_user_tenant(account text)
+RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+  SELECT a.tenant_id FROM google_user_addresses a WHERE a.address = lower(account)
+$$;
+
+ALTER FUNCTION google_user_tenant(text) OWNER TO agentos_directory;
+REVOKE ALL ON FUNCTION google_user_tenant(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION google_user_tenant(text) TO agentos_app;
+
+CREATE TABLE IF NOT EXISTS calendar_connections (
+  tenant_id     text        NOT NULL PRIMARY KEY,
+  email         text        NOT NULL,
+  kind          text        NOT NULL CONSTRAINT calendar_connections_kind_check
+    CHECK (kind IN ('service_account', 'user')),
+  status        text        NOT NULL CHECK (status IN ('connected', 'error')),
+  last_error    text,
+  connected_at  timestamptz NOT NULL DEFAULT now(),
+  checked_at    timestamptz,
+  CONSTRAINT calendar_connections_error_matches_status CHECK (
+    (status = 'error') = (last_error IS NOT NULL))
+);
+
+REVOKE ALL ON calendar_connections FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON calendar_connections TO agentos_app;
+
+ALTER TABLE calendar_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE calendar_connections FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON calendar_connections;
+CREATE POLICY tenant_isolation ON calendar_connections
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1682,5 +1740,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056')
 ON CONFLICT DO NOTHING;

@@ -1,0 +1,54 @@
+# Google Calendar connector manifest. The runtime reads it (see agentos.connectors.manifest).
+#
+# Both tools read. An agent's creator chooses them like every action (D-52); the console offers
+# them ticked where a calendar is added.
+connector: calendar
+service: Google Calendar
+tools:
+  find_free_times:
+    label: Find free times in calendars
+    needs: calendar
+    needs_text: a calendar
+    risk: read
+    description: >-
+      Find when the granted calendars are free, for example for a meeting. Returns the
+      stretches in which every asked calendar is free, never what is on them. Times are
+      local to the calendar.
+    input_schema:
+      type: object
+      properties:
+        from:
+          type: string
+          description: Start of the time to look at, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        to:
+          type: string
+          description: End of the time to look at, written the same way, at most 31 days later.
+        minutes:
+          type: integer
+          description: The shortest free time to list, in minutes. 30 when left out.
+        calendar:
+          type: string
+          description: Name or address of one granted calendar. Left out, all of them are asked.
+      required: [from, to]
+
+  list_events:
+    label: List calendar events
+    needs: calendar
+    needs_text: a calendar
+    risk: read
+    description: >-
+      List the events on one granted calendar, by start, with title, start, end and link.
+      Gives at most 50 events and says when there are more.
+    input_schema:
+      type: object
+      properties:
+        from:
+          type: string
+          description: Start of the time to look at, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        to:
+          type: string
+          description: End of the time to look at, written the same way, at most 31 days later.
+        calendar:
+          type: string
+          description: Name or address of the calendar. Needed when more than one is granted.
+      required: [from, to]

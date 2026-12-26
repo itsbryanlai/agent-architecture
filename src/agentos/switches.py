@@ -5,7 +5,7 @@ deletes the row (the audit log keeps the history). There are four scopes:
 
 * ``agent``: one agent answers every turn with a fixed text and calls no model.
 * ``all_agents``: the same for every agent of the tenant.
-* ``connector``: one connector (Notion or Drive) is unavailable to the tenant. Its own
+* ``connector``: one connector (such as Notion or Drive) is unavailable to the tenant. Its own
   tool calls return an error the model passes on, knowledge search leaves out its
   scopes, indexing and follow-up polling do nothing until it is back on. The platform's
   own reads (``my_tasks``) answer to no connector switch; an agent switch still stops them.
@@ -72,6 +72,7 @@ SCOPES = (AGENT, ALL_AGENTS, CONNECTOR, WRITES)
 
 NOTION = "notion"
 DRIVE = "drive"
+CALENDAR = "calendar"
 
 # Knowledge search reads through both Notion and Drive, so its connector switch is checked
 # per scope inside the search activity (a Notion scope answers to the Notion switch, a Drive

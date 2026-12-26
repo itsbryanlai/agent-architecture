@@ -5,10 +5,9 @@ from __future__ import annotations
 
 import json
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import pytest
 import requests
 from cryptography.hazmat.primitives import serialization
@@ -17,9 +16,16 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 
 from agentos.config import DriveGrant
-from agentos.connectors import drive_errors
-from agentos.connectors.base import ConnectorError
+from agentos.connectors import calendar_errors, drive_errors
+from agentos.connectors.base import (
+    DEPLOYMENT_SETUP,
+    ITEM,
+    SIGN_IN_LOST,
+    TRANSIENT,
+    ConnectorError,
+)
 from agentos.connectors.drive import DriveConnector, DriveReader
+from agentos.connectors.google_calendar import CalendarError
 from agentos.connectors.google_iam import (
     CLOUD_PLATFORM,
     DRIVE_SCOPES,
@@ -28,6 +34,7 @@ from agentos.connectors.google_iam import (
     MIME_FOLDER,
     MIME_SHEET,
     MIME_SLIDES,
+    OAUTH_REVOKE_URL,
     OAUTH_TOKEN_URL,
     DocEdit,
     DriveFile,
@@ -39,13 +46,22 @@ from agentos.connectors.google_iam import (
     SheetMetadata,
     SheetTab,
 )
-from agentos.credentials import GOOGLE_USER, InMemoryCredentialStore, TenantCredentials
-from agentos.drive_connections import USER, InMemoryDriveConnectionStore, user_refresh_tokens
-from agentos.google_signin import GoogleSignInConfig, HttpGoogleOAuth
+from agentos.credentials import (
+    GOOGLE_CALENDAR_USER,
+    GOOGLE_USER,
+    InMemoryCredentialStore,
+    TenantCredentials,
+)
+from agentos.drive_connections import USER, InMemoryDriveConnectionStore
+from agentos.google_connections import (
+    InMemoryCalendarConnectionStore,
+    InMemoryGoogleAddressStore,
+    google_services,
+    user_refresh_tokens,
+)
 from tests.conftest import GLOBEX, TENANT
 from tests.helpers.console_harness import Clock
 from tests.helpers.google_docs import GoogleDoc, Refused
-from tests.helpers.google_oauth import CLIENT_ID
 from tests.helpers.keys import RefreshableKeyStore
 
 PROJECT = "test-project"
@@ -2236,7 +2252,7 @@ def user_client_with(handler, deployment_key, clock, *, oauth=True, stored=None)
     )
     tokens = {USER_EMAIL: USER_REFRESH} if stored is None else stored
 
-    async def refresh_token_for(email: str) -> str | None:
+    async def refresh_token_for(connector: str, email: str) -> str | None:
         return tokens.get(email)
 
     client.use_user_tokens(refresh_token_for)
@@ -2308,6 +2324,7 @@ async def test_an_agent_users_token_is_traded_from_its_refresh_token_until_googl
         "refresh_token": [USER_REFRESH],
         "client_id": ["oauth-client"],
         "client_secret": ["oauth-secret"],
+        "scope": ["https://www.googleapis.com/auth/drive"],
     }
     clock.advance(minutes=2)
     await client.list_shared(USER_EMAIL)
@@ -2382,11 +2399,12 @@ async def test_two_tenants_agent_users_each_read_with_their_own_stored_token(dep
     )
     await keys.refresh()
     credentials = TenantCredentials(InMemoryCredentialStore(), keys)
-    drive = InMemoryDriveConnectionStore()
+    drive, addresses = InMemoryDriveConnectionStore(), InMemoryGoogleAddressStore()
     at = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     people = {TENANT: ("it-helper@acme.test", "1//acme"), GLOBEX: ("bot@globex.test", "1//globex")}
     for tenant, (email, refresh) in people.items():
         await drive.connect(tenant, email, at, kind=USER)
+        await addresses.keep(tenant, [email])
         await credentials.store_with_current_key(tenant, GOOGLE_USER, refresh)
 
     def handler(request):
@@ -2398,7 +2416,9 @@ async def test_two_tenants_agent_users_each_read_with_their_own_stored_token(dep
     clock = Clock()
     clock.now = at
     client, sent = user_client_with(handler, deployment_key, clock)
-    client.use_user_tokens(user_refresh_tokens(drive, credentials))
+    client.use_user_tokens(
+        user_refresh_tokens(addresses, google_services(drive, None), credentials)
+    )
     for email, _ in people.values():
         await DriveReader(client, email).get_file("f1")
     gets = [r for r in sent if r.path_url.startswith("/drive/v3/files/f1")]
@@ -2408,27 +2428,75 @@ async def test_two_tenants_agent_users_each_read_with_their_own_stored_token(dep
     ]
 
 
+async def test_each_connector_calls_with_a_token_of_its_own_scopes_and_sign_in(deployment_key):
+    """Fails if a calendar call is served the token cached for Drive (or the other way round),
+    is minted with Drive's scopes, or trades the sign-in stored for the other connection."""
+    keys = RefreshableKeyStore({(TENANT, 1): secrets.token_bytes(32)})
+    await keys.refresh()
+    credentials = TenantCredentials(InMemoryCredentialStore(), keys)
+    drive, calendar = InMemoryDriveConnectionStore(), InMemoryCalendarConnectionStore()
+    addresses = InMemoryGoogleAddressStore()
+    clock = Clock()
+    clock.now = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    for connections, kind in ((drive, GOOGLE_USER), (calendar, GOOGLE_CALENDAR_USER)):
+        await connections.connect(TENANT, USER_EMAIL, clock.now, kind=USER)
+        await credentials.store_with_current_key(TENANT, kind, f"1//{kind}")
+    await addresses.keep(TENANT, [USER_EMAIL])
+    asked: list[tuple[str, str]] = []
+
+    def handler(request):
+        if request.url.startswith(TOKEN_URI):
+            form = parse_qs(request.body)
+            asked.append((form["refresh_token"][0], form["scope"][0]))
+            return reply(request, 200, {"access_token": f"t{len(asked)}", "expires_in": 3600})
+        if request.path_url == MINT_PATH:
+            asked.append(("minted", " ".join(json.loads(request.body)["scope"])))
+            return reply(request, 200, {"accessToken": f"t{len(asked)}", "expireTime": EXPIRES})
+        return reply(
+            request, 200, {"id": "f1", "name": "Doc", "mimeType": "application/pdf", "items": []}
+        )
+
+    lookup = user_refresh_tokens(addresses, google_services(drive, calendar), credentials)
+    drive_scope = "https://www.googleapis.com/auth/drive"
+    calendar_scopes = (
+        "https://www.googleapis.com/auth/calendar.events "
+        "https://www.googleapis.com/auth/calendar.freebusy"
+    )
+    built_in, sent_built_in = client_with(handler, deployment_key, clock)
+    user, sent_user = user_client_with(handler, deployment_key, clock)
+    user.use_user_tokens(lookup)
+    for client, sent, email, signs in (
+        (built_in, sent_built_in, EMAIL, ("minted", "minted")),
+        (user, sent_user, USER_EMAIL, ("1//google_user", "1//google_calendar_user")),
+    ):
+        asked.clear()
+        for _ in range(2):  # the second round is served from the cache
+            await client.get_file(email, "f1")
+            await client.read_calendar(email, "team@acme.test")
+        assert asked == [(signs[0], drive_scope), (signs[1], calendar_scopes)]
+        used = [
+            r.headers["Authorization"] for r in sent if r.url.startswith("https://www.googleapis")
+        ]
+        assert used == ["Bearer t1", "Bearer t2"] * 2
+
+
 @pytest.mark.parametrize("outcome", ["revoked", "refused", "unreachable"])
 async def test_a_refresh_token_is_revoked_at_googles_endpoint_and_a_failure_never_raises(
-    outcome, caplog
+    outcome, deployment_key, caplog
 ):
     """Fails if revoking a sign-in does not post the token to Google's revoke endpoint, a
     refusal or a lost connection raises into the caller, or the token reaches the log."""
-    seen: list[httpx.Request] = []
 
     def handler(request):
-        seen.append(request)
         if outcome == "unreachable":
-            raise httpx.ConnectError("down", request=request)
-        return httpx.Response(200 if outcome == "revoked" else 400, json={})
+            raise requests.ConnectionError("down")
+        return reply(request, 200 if outcome == "revoked" else 400, {})
 
-    oauth = HttpGoogleOAuth(
-        GoogleSignInConfig(CLIENT_ID, "google-secret"), httpx.MockTransport(handler)
-    )
+    client, sent = user_client_with(handler, deployment_key, Clock())
     with caplog.at_level("WARNING"):
-        await oauth.revoke_user("1//secret-refresh")
-    assert [(r.url.path, parse_qs(r.content.decode())) for r in seen] == [
-        ("/revoke", {"token": ["1//secret-refresh"]})
+        await client.revoke_user(USER_EMAIL, "1//secret-refresh")
+    assert [(r.url, parse_qs(r.body)) for r in sent] == [
+        (OAUTH_REVOKE_URL, {"token": ["1//secret-refresh"]})
     ]
     assert "1//secret-refresh" not in caplog.text
     assert bool(caplog.text) == (outcome != "revoked")
@@ -2608,3 +2676,159 @@ async def test_a_refused_suggestions_view_is_view_only_only_when_a_plain_read_wo
     assert drive_errors.is_gone(err.value) is (
         code == "permission_denied" and reason == "forbidden"
     )
+
+
+# --- Google Calendar ------------------------------------------------------------------------
+
+TEAM_CALENDAR = "team#1@group.calendar.google.com"
+EVENTS_PATH = "/calendar/v3/calendars/team%231%40group.calendar.google.com/events"
+FROM = datetime(2026, 12, 1, 9, 0, tzinfo=timezone(timedelta(hours=1)))
+UNTIL = FROM + timedelta(hours=8)
+
+
+def calendar_client(answers, deployment_key):
+    """A client whose calendar requests get ``answers``, one after the other."""
+    waiting = iter(answers)
+
+    def handler(request):
+        if request.path_url == MINT_PATH:
+            return reply(request, 200, {"accessToken": "t", "expireTime": EXPIRES})
+        status, body, *headers = next(waiting)
+        response = reply(request, status, body)
+        response.headers.update(*headers)
+        return response
+
+    client, sent = client_with(handler, deployment_key)
+    return client, lambda: [r for r in sent if "/calendar/v3/" in r.url]
+
+
+def raw_event(event_id: str, **more) -> dict:
+    return {
+        "id": event_id,
+        "summary": f"Event {event_id}",
+        "start": {"dateTime": "2026-12-01T10:00:00+01:00"},
+        "end": {"dateTime": "2026-12-01T10:30:00+01:00"},
+        "htmlLink": "https://calendar.google.com/event?eid=1",
+    } | more
+
+
+async def test_events_are_read_page_by_page_until_the_limit(deployment_key):
+    """Fails if a page with nothing on it ends the list, the list
+    goes over the limit, or a calendar's address is not quoted into the path."""
+    head = {"timeZone": "Europe/Berlin", "accessRole": "reader"}
+    days = {"start": {"date": "2026-12-01"}, "end": {"date": "2026-12-03"}}
+    pages = [
+        head | {"items": [], "nextPageToken": "p2"},
+        head | {"items": [raw_event("a"), raw_event("b", **days)], "nextPageToken": "p3"},
+        head | {"items": [raw_event("c", visibility="private")], "nextPageToken": "p4"},
+    ]
+    client, calls = calendar_client([(200, p) for p in pages], deployment_key)
+    page = await client.list_events(EMAIL, TEAM_CALENDAR, FROM, UNTIL, 2)
+    assert [e.id for e in page.events] == ["a", "b"] and page.more
+    assert page.events[0].start == FROM + timedelta(hours=1) and not page.events[0].all_day
+    assert page.events[1].all_day and page.time_zone == "Europe/Berlin"
+    asked = [parse_qs(urlsplit(r.url).query) for r in calls()]
+    assert [urlsplit(r.url).path for r in calls()] == [EVENTS_PATH] * 3
+    assert [q.get("pageToken") for q in asked] == [None, ["p2"], ["p3"]]
+    assert asked[0]["singleEvents"] == ["true"] and asked[0]["orderBy"] == ["startTime"]
+    assert asked[0]["timeMin"] == ["2026-12-01T09:00:00+01:00"]
+    assert asked[0]["timeMax"] == ["2026-12-01T17:00:00+01:00"]
+
+
+@pytest.mark.parametrize(
+    ("role", "more", "shown"),
+    [
+        ("reader", {}, "Event a"),
+        ("reader", {"visibility": "private"}, "a private event"),
+        ("reader", {"visibility": "confidential"}, "a private event"),
+        ("freeBusyReader", {"summary": None}, "a private event"),
+        ("reader", {"summary": None}, "(no title)"),
+    ],
+    ids=["open", "private", "confidential", "free and busy only", "no title"],
+)
+async def test_an_events_title_is_shown_only_when_the_agent_may_see_it(
+    role, more, shown, deployment_key
+):
+    """Fails if a private event's title is shown, or one the agent can't see reads as missing."""
+    body = {"timeZone": "UTC", "accessRole": role, "items": [raw_event("a", **more)]}
+    client, _ = calendar_client([(200, body)], deployment_key)
+    page = await client.list_events(EMAIL, TEAM_CALENDAR, FROM, UNTIL, 50)
+    assert [e.shown_title for e in page.events] == [shown]
+
+
+async def test_busy_times_ask_every_calendar_at_once(deployment_key):
+    """Fails if the busy times of one asked calendar are left out, or read as another time."""
+    busy = [{"start": "2026-12-01T09:00:00Z", "end": "2026-12-01T09:30:00Z"}]
+    body = {"calendars": {TEAM_CALENDAR: {"busy": busy}, "b@acme.test": {"busy": busy}}}
+    client, calls = calendar_client([(200, body)], deployment_key)
+    found = await client.busy_times(EMAIL, [TEAM_CALENDAR, "b@acme.test"], FROM, UNTIL)
+    assert [(b.start, b.end) for b in found] == [
+        (FROM + timedelta(hours=1), FROM + timedelta(hours=1, minutes=30))
+    ] * 2
+    [request] = calls()
+    assert (request.method, urlsplit(request.url).path) == ("POST", "/calendar/v3/freeBusy")
+    assert json.loads(request.body) == {
+        "timeMin": "2026-12-01T09:00:00+01:00",
+        "timeMax": "2026-12-01T17:00:00+01:00",
+        "items": [{"id": TEAM_CALENDAR}, {"id": "b@acme.test"}],
+    }
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        ({TEAM_CALENDAR: {"errors": [{"reason": "notFound"}], "busy": []}}, 404),
+        ({TEAM_CALENDAR: {"errors": [{"reason": "rateLimitExceeded"}], "busy": []}}, 429),
+        ({TEAM_CALENDAR: {"errors": [{"reason": "internalError"}]}}, 503),
+        ({}, None),
+        ({TEAM_CALENDAR: {}}, None),
+    ],
+    ids=["not shared", "too many", "Google's fault", "left out", "no busy list"],
+)
+async def test_a_free_busy_answer_with_an_error_inside_is_never_free(
+    answer, status, deployment_key
+):
+    """Fails if a calendar Google could not read, in an answer that is itself 200, reads as free."""
+    client, _ = calendar_client([(200, {"calendars": answer})], deployment_key)
+    with pytest.raises(CalendarError) as raised:
+        await client.busy_times(EMAIL, [TEAM_CALENDAR], FROM, UNTIL)
+    assert raised.value.status == status
+
+
+CALENDAR_CALLS = {
+    "read_calendar": lambda c: c.read_calendar(EMAIL, TEAM_CALENDAR),
+    "list_events": lambda c: c.list_events(EMAIL, TEAM_CALENDAR, FROM, UNTIL, 50),
+    "busy_times": lambda c: c.busy_times(EMAIL, [TEAM_CALENDAR], FROM, UNTIL),
+    "check_calendar_access": lambda c: c.check_calendar_access(EMAIL),
+}
+
+
+@pytest.mark.parametrize("call", CALENDAR_CALLS.values(), ids=CALENDAR_CALLS)
+@pytest.mark.parametrize(
+    ("status", "reason", "gone", "final", "cause"),
+    [
+        (401, "authError", False, True, SIGN_IN_LOST),
+        (403, "forbidden", True, True, ITEM),
+        (403, "accessNotConfigured", False, True, DEPLOYMENT_SETUP),
+        (403, "rateLimitExceeded", False, False, TRANSIENT),
+        (404, "notFound", True, True, ITEM),
+        (410, "deleted", True, True, ITEM),
+        (429, "rateLimitExceeded", False, False, TRANSIENT),
+        (503, "backendError", False, False, TRANSIENT),
+    ],
+)
+async def test_each_calendar_refusal_is_a_calendar_error_told_apart(
+    call, status, reason, gone, final, cause, deployment_key
+):
+    """Fails if a refusal is described as a Drive file's, one calendar's trouble breaks the
+    connection, or one that passes on its own ends the call for good."""
+    body = {"error": {"code": status, "errors": [{"reason": reason}], "message": "team secret"}}
+    client, _ = calendar_client([(status, body, {"Retry-After": "7"})] * 3, deployment_key)
+    with pytest.raises(CalendarError) as raised:
+        await call(client)
+    err = raised.value
+    assert (calendar_errors.is_gone(err), calendar_errors.is_final(err)) == (gone, final)
+    assert calendar_errors.classify(err) == cause
+    assert "Drive" not in str(err) and "secret" not in str(err)
+    if status == 429:
+        assert calendar_errors.retry_failure(err).next_retry_delay == timedelta(seconds=7)

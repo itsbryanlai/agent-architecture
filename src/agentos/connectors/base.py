@@ -148,10 +148,11 @@ class Connector(Protocol):
         """The grant for a target, or raise before any API call."""
         ...
 
-    async def read(
+    async def read_text(
         self, tool: str, tool_input: dict, requester_email: str | None = None
-    ) -> list[NotionItem]:
-        """Run a manifest read tool by name.
+    ) -> str:
+        """Run a manifest read tool by name. Returns what the model reads: other people's
+        text in it is escaped and sits between tags.
 
         ``requester_email`` is the asker's, from the runtime; a requester-scoped
         tool reads it and ignores any person field in ``tool_input``.

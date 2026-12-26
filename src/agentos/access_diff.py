@@ -154,6 +154,7 @@ _SAID = {
     "drive sheet": "Google Sheet",
     "drive template": "Google Doc template",
     "drive section": "section of a Google Doc",
+    "calendar": "Google calendar",
 }
 
 
@@ -166,6 +167,7 @@ _NOUNS = {
     "drive sheet": "Sheet",
     "drive template": "template",
     "drive section": "section",
+    "calendar": "calendar",
 }
 
 
@@ -173,6 +175,7 @@ _SYSTEMS = {
     "database": "notion",
     "page": "notion",
     **dict.fromkeys(_DRIVE_KIND_LABELS.values(), "drive"),
+    "calendar": "calendar",
 }
 
 
@@ -187,6 +190,9 @@ def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[Gr
     """An added or removed grant in words. ``swapped`` are the added and removed grants of a
     system that has both: a name alone can look like the other one's, so each shows its ID."""
     said = f"{_SAID[key[0]]} '{label}'"
+    if key[0] == "calendar":
+        # Its ID is an address a person can read, so it is always shown.
+        return f"{said} ({key[1]})"
     other = {nid for kind, nid in swapped - {key} if _system(kind) == _system(key[0])}
     if key in swapped and key[1] in other:
         return f"{said}, the same item, given in another way (ID {key[1]})"
@@ -239,7 +245,7 @@ def listed(values: tuple[str, ...]) -> str:
 
 
 def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
-    """(kind, normalised ID) -> (label, mapping) of every Notion and Drive grant."""
+    """(kind, normalised ID) -> (label, mapping) of every grant."""
     found: dict[GrantKey, tuple[str, _Mapping]] = {}
     for db in agent.grants.notion_databases:
         # A property is identified by its ID, so a renamed column is no change.
@@ -273,12 +279,15 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
             for part, value in parts.items()
         }
         found[drive_key(grant)] = (grant.name, mapping)
+    for calendar in agent.grants.calendars:
+        found["calendar", calendar.id] = (calendar.name, {})
     return found
 
 
 def grants_beyond(old: AgentVersion | None, new: AgentVersion) -> dict[tuple[str, str], str]:
     """(kind, normalised ID) -> label of every grant ``new`` has and ``old`` has not, or has
-    pointed elsewhere. A Notion kind is ``database`` or ``page``; the others are Drive's."""
+    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``;
+    the others are Drive's."""
     before = {} if old is None else _grants(old)
     return {
         key: label
@@ -469,6 +478,9 @@ def _settings(agent: AgentVersion, twins: dict[GrantKey, str]) -> dict[Any, tupl
             which = named(drive_key(grant), grant.name)
             label = f"style that marks the heading of section {which}"
             settings["marker", grant.id] = (label, grant.marker)
+    for calendar in agent.grants.calendars:
+        which = named(("calendar", calendar.id), calendar.name)
+        settings["zone", calendar.id] = (f"time zone of calendar {which}", calendar.time_zone)
     return settings
 
 

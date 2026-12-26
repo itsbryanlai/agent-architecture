@@ -15,6 +15,7 @@ from agentos.agent_store import DRAFT, PENDING, PUBLISHED
 from agentos.config import parse_agents_config
 from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
 from agentos.drive_connections import InMemoryDriveConnectionStore
+from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.grant_picks import PickedObject
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.own_assistant import CALLS_A_MINUTE, TOOLS
@@ -733,6 +734,26 @@ async def test_an_agent_that_is_on_gets_one_draft_and_stays_on(h):
     rows = {status: d["name"] for _, status, d in await drafts(h)}
     assert (done, again) == (True, True)
     assert rows == {"published": live.definition["name"], DRAFT: "Mine 2"}
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_an_assistant_is_told_that_it_adds_no_calendar_and_where_a_person_does(connected):
+    """Fails if an assistant can promise a calendar it can't add, or hides the ones there are."""
+    calendar, google = InMemoryCalendarConnectionStore(), FakeGoogleAccounts()
+    h = own_console(google=google, calendar=calendar)
+    await h.seed_members()
+    await let_assistants_in(h, KEYS, FakeSlack())
+    definition = helper_block()
+    if connected:
+        await h.plane.connect_calendar(TENANT, ROOT)
+        definition["grants"]["calendar"] = {"calendars": [{"id": "team@acme.test", "name": "Team"}]}
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+
+    _, told = await (await Assistant(h).connect(OWNER)).use("see_setup", agent="it-helper")
+
+    assert f"Google Calendar: {'connected' if connected else 'not connected'}." in told
+    assert "adds the calendar on the agent's page" in told
+    assert ("Calendars: <item>Team</item>" in told) is connected
 
 
 async def test_names_people_wrote_are_marked_as_data(h):

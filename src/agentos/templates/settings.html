@@ -3,7 +3,7 @@
 {% from "macros.html" import button, confirm_step, error_box, hidden, pager, person, post_button, search_field, state %}
 {% block title %}Settings{% endblock %}
 {% macro agent_options(chosen) %}{% for a in view.published %}<option value="{{ a.agent_id }}"{% if a.agent_id == chosen %} selected{% endif %}>{{ ctx.agent(a.agent_id) }}</option>{% endfor %}{% endmacro %}
-{% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. Agents can't change anything there until it works again.</p>{% endmacro %}
+{% macro problem(health) %}<p>{{ health.text }} {{ health.fix }}</p><p class="small muted">Since {{ health.since | stamp }}. {% if health.connector == "calendar" %}Agents can't read calendars until it works again.{% else %}Agents can't change anything there until it works again.{% endif %}</p>{% endmacro %}
 {% macro google_signin(label) %}
 <div class="gap">{{ post_button(base ~ "/settings/drive/google/start", ctx.csrf, label) }}</div>
 <p class="small muted">Sign in as the agent's account, not as yourself.</p>
@@ -19,7 +19,7 @@
   <ol>
     <li><a href="{{ base }}/agents">Create an agent</a>, or ask a creator to.</li>
     <li>Send it for approval, then publish it as an admin.</li>
-    <li>Connect Notion or Google Drive below, if the agent needs them.</li>
+    <li>Connect Notion, Google Drive or Google Calendar below, if the agent needs them.</li>
   </ol>
 </div>
 {% endif %}
@@ -27,6 +27,7 @@
 {% set health = {} %}
 {% for c in view.connections %}{% set _ = health.update({c.connector: c}) %}{% endfor %}
 {% set notion_broken = "notion" in health and health.notion.status == "broken" %}
+{% set calendar_broken = "calendar" in health and health.calendar.status == "broken" %}
 {% set drive_broken = "drive" in health and health.drive.status == "broken" %}
 <h2 class="part">Connections</h2>
 <ul class="list">
@@ -130,7 +131,28 @@
       {% endif %}
     </details>
     {% endif %}
-    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/drive/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Drive") %}Disconnect Google Drive? {% if view.drive.kind == "user" %}This signs the agent out of its Google account{% else %}This deletes the address at Google{% endif %} and agents stop reading Drive. Files stay shared with the address until their owners remove it.{% endcall %}</div>
+    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/drive/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Drive") %}Disconnect Google Drive? {% if view.drive.kind == "user" %}This signs the agent out of its Google account{% elif view.calendar %}The address stays, because Google Calendar uses it,{% else %}This deletes the address at Google{% endif %} and agents stop reading Drive. Files stay shared with the address until their owners remove it.{% endcall %}</div>
+    {% endif %}
+  </li>
+
+  <li id="calendar"><div class="line"><h3>Google Calendar</h3>
+    {%- if not view.calendar_configured or view.calendar is none %}{{ state("Not connected") }}
+    {%- elif calendar_broken or view.calendar_problem or view.calendar.status == "error" %}{{ state("Not working", "bad") }}
+    {%- else %}{{ state("Connected", "ok") }}{% endif %}</div>
+    {% if calendar_broken %}{{ problem(health.calendar) }}{% endif %}
+    {% if not view.calendar_configured %}
+    <p class="muted">Google Calendar isn't set up here. It uses the same Google settings as Google Drive.</p>
+    {% elif view.calendar is none %}
+    <p class="muted">Agents can say when a calendar is free and list its events. You get an address to share calendars with.</p>
+    <div class="gap">{{ post_button(base ~ "/settings/calendar/connect", ctx.csrf, "Connect Google Calendar", {"request_id": new_token()}, look="primary") }}</div>
+    {% else %}
+    {% if view.calendar_problem and not calendar_broken %}<p class="error gap">{{ view.calendar_problem }}</p>{% endif %}
+    {% if calendar_broken or view.calendar_problem %}<div class="gap">{{ post_button(base ~ "/settings/calendar/connect", ctx.csrf, "Connect again", {"request_id": new_token()}) }}</div>{% endif %}
+    <p class="gap">Share the calendars your agents should use with this address, and choose “See all event details”:</p>
+    <div class="copy"><code id="calendar-address">{{ view.calendar.service_account_email }}</code><button type="button" class="btn" data-copy="calendar-address">Copy address</button></div>
+    <p class="small muted gap">Then add each calendar on the agent's page. Every agent creator here can add a calendar shared with this address. An admin still approves each agent.</p>
+    <p class="small muted">Connected {{ view.calendar.connected_at | stamp }}.</p>
+    <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/calendar/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Calendar") %}Disconnect Google Calendar? {% if view.drive %}The address stays, because Google Drive uses it,{% else %}This deletes the address at Google{% endif %} and agents stop reading calendars.{% endcall %}</div>
     {% endif %}
   </li>
 </ul>

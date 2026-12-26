@@ -24,7 +24,7 @@
   {{ row(view.all_agents, "All agents", "Every agent answers.", "Turn off every agent? Each one replies that it is turned off, and changes waiting for approval won't run.", tick="I confirm that every agent stops answering") }}
   {{ row(view.writes, "All changes to other systems", "Agents may prepare changes, and approved ones run.", "Turn off all changes? Agents still answer and prepare changes. None can be submitted, and approved ones that haven't run won't.", tick="I confirm that no agent can change anything in other systems") }}
   {% for c in view.connectors %}
-  {{ row(c, connector_name(c.target), "Agents can read and change what they are given there.", "Turn off " ~ connector_name(c.target) ~ "? Agents can't read, search or change anything there, and new content isn't read.") }}
+  {{ row(c, connector_name(c.target), "Agents can read what they are given there." if c.target == "calendar" else "Agents can read and change what they are given there.", "Turn off " ~ connector_name(c.target) ~ "? Agents can't read, search or change anything there, and new content isn't read.") }}
   {% endfor %}
 </ul>
 

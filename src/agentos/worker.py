@@ -81,8 +81,14 @@ from agentos.crypto_keys import (
     start_key_refresh,
     startup_key_failure,
 )
-from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
+from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
+from agentos.google_connections import (
+    PostgresCalendarConnectionStore,
+    PostgresGoogleAddressStore,
+    google_services,
+    user_refresh_tokens,
+)
 from agentos.grant_picks import PostgresGrantPickStore
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import Embedder, OpenAICompatibleEmbedder
@@ -335,9 +341,16 @@ async def main() -> None:
         except GoogleError as err:
             raise SystemExit(str(err)) from err
         drive_connections = PostgresDriveConnectionStore(pool)
+        calendar_connections = PostgresCalendarConnectionStore(pool)
         if google is not None:
-            # An agent user's Drive reads trade its stored refresh token (D-53).
-            google.use_user_tokens(user_refresh_tokens(drive_connections, credentials))
+            # An agent user's reads trade its stored refresh token (D-53).
+            google.use_user_tokens(
+                user_refresh_tokens(
+                    PostgresGoogleAddressStore(pool),
+                    google_services(drive_connections, calendar_connections),
+                    credentials,
+                )
+            )
         price_failure = startup_price_failure(
             prices,
             settings.prices_path,
@@ -373,6 +386,7 @@ async def main() -> None:
             members,
             uow=PostgresUnitOfWork(pool),
             creator_access=creator_access,
+            connections=Connections(google, drive_connections, calendar_connections),
         )
         # The tenant's connector health (D-55): a broken connection pauses its writes and
         # tells its admins once. Real calls mark a break; the background refresh below
@@ -454,6 +468,7 @@ async def main() -> None:
             test_sets=PostgresTestSetStore(pool),
             google=google,
             drive_connections=drive_connections,
+            calendar_connections=calendar_connections,
             connector_health=connector_health,
             connector_checker=connector_checker,
             members=members,
@@ -623,7 +638,7 @@ async def main() -> None:
             run_connector_health_refresh(
                 connector_checker,
                 registry,
-                Connections(google, drive_connections),
+                Connections(google, drive_connections, calendar_connections),
                 TENANT_SYNC_SECONDS,
             )
         )

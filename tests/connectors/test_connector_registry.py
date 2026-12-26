@@ -19,27 +19,42 @@ from tests.helpers.tasks import spec
 
 
 @pytest.mark.parametrize(
-    ("look_up", "notion", "drive"),
+    ("look_up", "notion", "drive", "calendar"),
     [
-        (connector_off_text, "Notion is turned off", "Drive is turned off"),
-        (recovered_notice_text, "Notion is connected again", "Drive is connected again"),
+        (
+            connector_off_text,
+            "Notion is turned off",
+            "Drive is turned off",
+            "Calendar is turned off",
+        ),
+        (
+            recovered_notice_text,
+            "Notion is connected again",
+            "Drive is connected again",
+            "Calendar is connected again",
+        ),
         (
             lambda name: cause_text(name, SIGN_IN_LOST),
             "Notion no longer accepts",
+            "Google no longer accepts",
             "Google no longer accepts",
         ),
         (
             lambda name: cause_fix(name, SIGN_IN_LOST),
             "An admin can reconnect Notion",
             "An admin can reconnect Drive",
+            "An admin can reconnect Calendar",
         ),
     ],
     ids=["switch", "recovered", "cause", "fix"],
 )
-def test_words_about_a_connector_are_its_own_and_an_unknown_one_raises(look_up, notion, drive):
+def test_words_about_a_connector_are_its_own_and_an_unknown_one_raises(
+    look_up, notion, drive, calendar
+):
     """Fails if a connector is described in another one's words, or an unknown name gets any."""
     assert look_up("notion").startswith(notion)
     assert look_up("drive").startswith(drive)
+    assert look_up("calendar").startswith(calendar)
     with pytest.raises(UnknownConnector):
         look_up("made-up")
 
@@ -80,6 +95,9 @@ async def test_removing_content_of_an_unknown_system_removes_nothing():
             self.removed.append(args)
 
         async def remove_drive_grant(self, *args):
+            self.removed.append(args)
+
+        async def remove_calendar_grant(self, *args):
             self.removed.append(args)
 
     plane = Plane()

@@ -197,13 +197,28 @@ def _one_line(text: str, most: int) -> str:
 
 
 async def connections(ctx: ToolCallContext) -> dict[str, str]:
-    """Notion and Google Drive: ``connected``, ``not connected`` or ``not available``."""
+    """What a card can connect, Notion and Google Drive: ``connected``, ``not connected`` or
+    ``not available``. Google Calendar has no card (see ``_calendar_line``)."""
     notion = await ctx.plane.notion_connected(ctx.tenant_id, ctx.member_id)
     offered, drive = await ctx.plane.drive_connection_state(ctx.tenant_id, ctx.member_id)
     return {
         "notion": "connected" if notion else "not connected",
         "drive": "connected" if drive else "not connected" if offered else "not available",
     }
+
+
+# Neither assistant adds a calendar: Google lists none, so its address has to be pasted.
+CALENDAR_TEXT = (
+    "You cannot connect Google Calendar or add a calendar. An admin connects it in the console's "
+    "Settings; the person then adds the calendar on the agent's page, under 'What it can read'."
+)
+
+
+async def _calendar_line(ctx: ToolCallContext) -> str:
+    offered, row = await ctx.plane.calendar_connection(ctx.tenant_id, ctx.member_id)
+    if not offered:
+        return "Google Calendar: not available"
+    return f"Google Calendar: {'not connected' if row is None else 'connected'}. {CALENDAR_TEXT}"
 
 
 async def _may_connect(ctx: ToolCallContext) -> bool:
@@ -237,6 +252,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
     documents = [f"Notion page {item(g.name)}" for g in agent.grants.notion_pages]
     documents += [f"{g.kind.replace('_', ' ')} {item(g.name)}" for g in agent.grants.drive]
     lists = [item(g.name, id=g.id) for g in agent.grants.notion_databases]
+    calendars = [item(g.name) for g in agent.grants.calendars]
     actions = [f"{n} ({action_label(n)})" for n in sorted(effective_actions(agent))]
     is_admin = await _may_connect(ctx)
     if "not connected" not in state.values():
@@ -252,10 +268,12 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
             f"Helps with: {item(agent.description) if agent.description else 'not said yet'}",
             f"Documents: {', '.join(documents) or 'none'}",
             f"Request lists: {', '.join(lists) or 'none'}",
+            f"Calendars: {', '.join(calendars) or 'none'}",
             f"May do: {', '.join(actions) or 'nothing besides answering from its documents'}",
             f"Who may use it: {'; '.join(who)}",
             f"Notion: {state['notion']}",
             f"Google Drive: {state['drive']}",
+            await _calendar_line(ctx),
             *connecting,
             "The person is an admin and turns the agent on themselves."
             if is_admin

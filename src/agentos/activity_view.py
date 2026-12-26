@@ -42,6 +42,8 @@ _CONNECTOR_DID = {
     "disconnect": "disconnected Notion",
     "drive_connect": "connected Google Drive",
     "drive_disconnect": "disconnected Google Drive",
+    "calendar_connect": "connected Google Calendar",
+    "calendar_disconnect": "disconnected Google Calendar",
     "assistant_connect": "connected their own AI assistant",
     "assistant_disconnect": "disconnected their own AI assistant",
     "creator_consent": "let the nightly check use their Notion sign-in",

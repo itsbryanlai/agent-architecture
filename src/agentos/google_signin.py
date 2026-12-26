@@ -13,17 +13,21 @@ tenant. The flow mirrors Connect Notion (``notion_picker``):
    claims. The token endpoint's answer over TLS is the trust anchor, as in Slack's sign-in
    of the console: the ID token's signature is not checked, but its issuer, audience, expiry,
    verified email and hosted domain (``hd``) are. An account with no ``hd`` is a personal
-   Gmail, not the Workspace's agent user, and is refused.
+   Gmail, not the Workspace's agent user, and is refused. So is an answer that does not grant
+   every scope asked for, because Google lets a person untick one.
 3. The control plane stores the refresh token encrypted as the tenant's ``google_user``
    credential, with the connection row and its audit event. The token lives only in that
    request and the encrypted row; it is never logged.
+
+A refused sign-in is not revoked here. Revoking one ends all of that user's sign-ins, and only
+``google_connections.revoke_unless_held`` can tell whether one of them is in use, so the
+refusal carries the sign-in to the control plane.
 """
 
 from __future__ import annotations
 
 import base64
 import json
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,35 +40,21 @@ from agentos.notion_picker import PickerSessions
 from agentos.slack_signin import SignInConfig
 from agentos.usage import utcnow
 
-log = logging.getLogger("agentos.google_signin")
-
 AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
-REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 GOOGLE_CALLBACK_PATH = "/auth/google/callback"
 SCOPES = ("openid", "email", "https://www.googleapis.com/auth/drive")
+# Google answers the short name of this scope with its long one.
+_LONG_NAMES = {"email": "https://www.googleapis.com/auth/userinfo.email"}
 ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 NOT_WORKSPACE = (
     "Sign in with an account in your organisation's Google Workspace. Without Workspace, "
     "keep the agent's built-in Google address."
 )
-
-
-class GoogleSignInError(Exception):
-    """The Google sign-in failed. The message is for the log, not the page."""
-
-
-class NotWorkspaceAccount(GoogleSignInError):
-    """The account has no hosted domain: a personal Google account."""
-
-
-@dataclass(frozen=True)
-class GoogleSignInConfig:
-    client_id: str
-    client_secret: str = field(repr=False)
-
-    def redirect_uri(self, sign_in: SignInConfig) -> str:
-        return f"{sign_in.console_url}{GOOGLE_CALLBACK_PATH}"
+ACCESS_MISSING = (
+    "Google did not give the agent's account all the access it needs, so nothing was changed. "
+    "Sign in again and leave every box ticked."
+)
 
 
 @dataclass(frozen=True)
@@ -76,15 +66,34 @@ class GoogleUserGrant:
     refresh_token: str = field(repr=False)
 
 
+class GoogleSignInError(Exception):
+    """The Google sign-in failed. The message is for the log, not the page. ``refused`` is the
+    sign-in Google issued and this console will not keep, when the answer named its user."""
+
+    refused: GoogleUserGrant | None = None
+
+
+class NotWorkspaceAccount(GoogleSignInError):
+    """The account has no hosted domain: a personal Google account."""
+
+
+class AccessMissing(GoogleSignInError):
+    """Google granted less than the sign-in asked for."""
+
+
+@dataclass(frozen=True)
+class GoogleSignInConfig:
+    client_id: str
+    client_secret: str = field(repr=False)
+
+    def redirect_uri(self, sign_in: SignInConfig) -> str:
+        return f"{sign_in.console_url}{GOOGLE_CALLBACK_PATH}"
+
+
 class GoogleOAuth(Protocol):
     async def connect_user(self, code: str, redirect_uri: str) -> GoogleUserGrant:
         """Trade the code for the signed-in user's refresh token and verified address.
-        A refusal after the token was issued revokes it first, best effort."""
-        ...
-
-    async def revoke_user(self, refresh_token: str) -> None:
-        """Revoke a refresh token at Google. Best effort: a refusal or a lost connection
-        is logged by code and never raised."""
+        A refusal after the token was issued carries it (``GoogleSignInError.refused``)."""
         ...
 
 
@@ -123,31 +132,22 @@ class HttpGoogleOAuth:
         refresh = body.get("refresh_token")
         if not isinstance(refresh, str) or not refresh:
             raise GoogleSignInError("token response carries no refresh token")
+        claims = self._claims(body.get("id_token"))
+        email = claims.get("email")
+        if not isinstance(email, str) or not email:
+            raise GoogleSignInError("ID token names no email")
+        grant = GoogleUserGrant(email=email, refresh_token=refresh)
         try:
-            claims = self._claims(body.get("id_token"))
-            email = claims.get("email")
-            if not isinstance(email, str) or not email or claims.get("email_verified") is not True:
-                raise GoogleSignInError("ID token names no verified email")
-            if not claims.get("hd"):
-                raise NotWorkspaceAccount("the account has no hosted domain")
-        except GoogleSignInError:
-            # Google issued a sign-in this console will not keep: do not leave it valid.
-            await self.revoke_user(refresh)
+            self._check_claims(claims)
+            if not _grants_all(body.get("scope")):
+                raise AccessMissing("the sign-in does not grant every scope asked for")
+        except GoogleSignInError as err:
+            err.refused = grant
             raise
-        return GoogleUserGrant(email=email, refresh_token=refresh)
-
-    async def revoke_user(self, refresh_token: str) -> None:
-        try:
-            async with httpx.AsyncClient(timeout=15.0, transport=self._transport) as http:
-                response = await http.post(REVOKE_URL, data={"token": refresh_token})
-        except httpx.HTTPError as err:
-            log.warning("google sign-in not revoked error_type=%s", type(err).__name__)
-            return
-        if response.status_code != 200:
-            log.warning("google sign-in not revoked status=%s", response.status_code)
+        return grant
 
     def _claims(self, id_token: object) -> dict:
-        """The ID token's claims, after the issuer, audience and expiry checks."""
+        """The ID token's claims, unchecked."""
         if not isinstance(id_token, str) or id_token.count(".") != 2:
             raise GoogleSignInError("token response carries no ID token")
         try:
@@ -157,6 +157,9 @@ class HttpGoogleOAuth:
             raise GoogleSignInError("ID token is not readable") from err
         if not isinstance(claims, dict):
             raise GoogleSignInError("ID token is not readable")
+        return claims
+
+    def _check_claims(self, claims: dict) -> None:
         if claims.get("iss") not in ISSUERS:
             raise GoogleSignInError("ID token issuer is not Google")
         if claims.get("aud") != self._config.client_id:
@@ -164,7 +167,17 @@ class HttpGoogleOAuth:
         exp = claims.get("exp")
         if not isinstance(exp, int | float) or exp <= self._clock().timestamp():
             raise GoogleSignInError("ID token is expired")
-        return claims
+        if claims.get("email_verified") is not True:
+            raise GoogleSignInError("ID token names no verified email")
+        if not claims.get("hd"):
+            raise NotWorkspaceAccount("the account has no hosted domain")
+
+
+def _grants_all(granted: object) -> bool:
+    """Whether the token answer's ``scope`` holds every scope asked for. One that is missing
+    says nothing was granted."""
+    held = set(granted.split()) if isinstance(granted, str) else set()
+    return all(scope in held or _LONG_NAMES.get(scope) in held for scope in SCOPES)
 
 
 def authorize_url(config: GoogleSignInConfig, sign_in: SignInConfig, state: str) -> str:

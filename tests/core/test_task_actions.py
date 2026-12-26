@@ -455,6 +455,10 @@ def test_edit_that_cannot_be_applied_keeps_the_modal_open(agents, draft, values,
 # --- the approver's card ----------------------------------------------------------
 
 
+def asked_draft(nonce: str = "n-approver") -> DraftView:
+    return dataclasses.replace(an_edit_draft(), approver_nonce=nonce)
+
+
 def approver_click(action_id: str, task_id: str = TASK_ID) -> dict:
     click = edit_click(BOB, nonce="n-approver")
     value = json.dumps({"task_id": task_id, "nonce": "n-approver"})
@@ -490,7 +494,7 @@ def test_an_approvers_yes_reaches_the_task_as_theirs(agents):
 async def test_a_decline_is_sent_with_a_reference_to_its_reason(agents):
     """Fails if the reason itself is signalled, is lost, or a form sent again after a failure
     is refused or counts as another reason."""
-    client, sec, temporal, slack = gateway(agents, an_edit_draft())
+    client, sec, temporal, slack = gateway(agents, asked_draft())
     form = decline_form(client, sec, slack, " Too expensive ")
     temporal.fail_next_signal = TimeoutError("no answer")
 
@@ -508,11 +512,23 @@ async def test_a_decline_is_sent_with_a_reference_to_its_reason(agents):
 @pytest.mark.parametrize("reason", [None, "   ", "x" * 501], ids=["none", "blank", "too-long"])
 def test_a_decline_needs_a_reason_that_fits(agents, reason):
     """Fails if a decline is sent without a reason, or with one longer than the form allows."""
-    client, sec, temporal, slack = gateway(agents, an_edit_draft())
+    client, sec, temporal, slack = gateway(agents, asked_draft())
 
     answer = post_interaction(client, sec, decline_form(client, sec, slack, reason)).json()
 
     assert list(answer["errors"]) == ["reason"]
+    assert temporal.signals == []
+
+
+@pytest.mark.parametrize("now", ["n-newer", ""], ids=["somebody-else-asked", "answered"])
+def test_a_decline_that_comes_too_late_says_so(agents, now):
+    """Fails if a form for a request that no longer waits for this person closes as if it had
+    declined it."""
+    client, sec, temporal, slack = gateway(agents, asked_draft(now))
+
+    answer = post_interaction(client, sec, decline_form(client, sec, slack, "Too late")).json()
+
+    assert "nothing was sent" in answer["errors"]["reason"]
     assert temporal.signals == []
 
 

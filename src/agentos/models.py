@@ -551,6 +551,8 @@ class DraftView:
     requester_user_id: str
     editable: bool  # True only while awaiting approval and under the edit limit
     revision: int = 0
+    # The nonce an approver may still answer; empty while nobody waits for one.
+    approver_nonce: str = ""
 
 
 AGENT_AUDIT_KINDS = (

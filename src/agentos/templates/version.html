@@ -168,7 +168,7 @@
   <p class="muted">The person who asks approves each change first. Then this person, or one person of the group, approves it too. They see the whole request, even if they can't use this agent.</p>
   <ul class="rows gap">
   {% for r in approver_rows %}
-  <li class="line"><span class="grow">{{ r.label }}: {{ ctx.names.approver(r.approver) | reveal }}</span>{{ post_button(version_url ~ "/approvers", ctx.csrf, "Remove", {"action": r.action, "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", r.label) }}</li>
+  <li class="line"><span class="grow">{{ r.label }}: {{ ctx.names.approver(r.approver) | reveal }}</span>{{ post_button(version_url ~ "/approvers", ctx.csrf, "Remove", {"action": r.action, "remove": "yes", "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", r.label) }}</li>
   {% else %}<li class="muted">Nobody else.</li>{% endfor %}
   </ul>
   <form method="get" action="{{ version_url }}#approvers" role="search" class="gap">
@@ -176,17 +176,18 @@
     <div class="field"><label for="approver-name">Name of a person or group in Slack</label>
     <div class="join"><input type="search" id="approver-name" name="approver_name" value="{{ find_approver }}" autocomplete="off" required><button type="submit" class="btn">Find</button></div></div>
   </form>
-  {% if found_approvers %}
+  {% for p in found_approvers if p.is_guest %}<p class="muted gap">{{ p.name | reveal }} is a guest, and a guest can't approve.</p>{% endfor %}
+  {% set can_approve = found_approvers | rejectattr("is_guest") | list %}
+  {% if can_approve %}
   <form method="post" action="{{ version_url }}/approvers" class="gap">
     {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": page_base} | merge(along)) }}
     <fieldset><legend class="sr">People and groups found</legend>
-      {% for p in found_approvers %}{% if p.is_guest %}<p class="muted">{{ p.name | reveal }} is a guest, and a guest can't approve.</p>
-      {% else %}<label class="opt"><input type="radio" name="approver" value="{{ p.id }}" required><span title="{{ p.id }}">{{ p.name | reveal }}{% if p.id.startswith("S") %} <span class="muted">group</span>{% endif %}</span></label>{% endif %}{% endfor %}
+      {% for p in can_approve %}<label class="opt"><input type="radio" name="approver" value="{{ p.id }}" required><span title="{{ p.id }}">{{ p.name | reveal }}{% if p.id.startswith("S") %} <span class="muted">group</span>{% endif %}</span></label>{% endfor %}
     </fieldset>
     <div class="field"><label for="approver-action">Must approve</label><select id="approver-action" name="action">{% for a in approver_choices %}<option value="{{ a.action }}">{{ a.label }}</option>{% endfor %}</select></div>
     <div class="actions gap">{{ button("Save who must approve") }}</div>
   </form>
-  {% elif find_approver %}<p class="muted gap">No one by that name. New people and groups in Slack show up here within a day.</p>{% endif %}
+  {% elif find_approver and not found_approvers %}<p class="muted gap">No one by that name. New people and groups in Slack show up here within a day.</p>{% endif %}
   {% else %}{{ who_else(approver_rows, ctx.names) }}
   {% if approver_rows %}<p class="small muted gap">They approve after the person who asks, and see the whole request, even if they can't use this agent.</p>{% endif %}
   {% if editing %}<p class="small muted gap">Only an admin can change this.</p>{% endif %}{% endif %}

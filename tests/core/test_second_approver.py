@@ -308,6 +308,32 @@ async def test_the_requester_leaves_the_approver_time(harness, window, ends_afte
     assert len(thread_posts(h, "waiting for your approval")) == 1
 
 
+async def test_with_the_approver_gone_the_requester_has_the_whole_window(harness):
+    """Fails if a request ends early to leave time for somebody who need not approve any more."""
+    h = harness
+    await set_approver(h, DANA)
+    handle = await start_task(h)
+    await set_approver(h, "")
+    await h.wf_env.sleep(timedelta(hours=60))
+    await approve(h, handle)
+
+    assert await handle.result() == "done"
+    assert len(items(h)) == 1
+
+
+async def test_a_decline_form_can_be_checked_against_what_is_asked_now(harness):
+    """Fails if the task doesn't say which approver's card it waits on, or still names one
+    after the answer."""
+    h = harness
+    handle, card = await submitted(h)
+    before = await handle.query(TaskWorkflow.draft)
+    await click(handle, card, DANA)
+    await handle.result()
+    after = await handle.query(TaskWorkflow.draft)
+
+    assert (before.approver_nonce, after.approver_nonce) == (card["nonce"], "")
+
+
 # --- an admin changes who approves -----------------------------------------------------------
 
 

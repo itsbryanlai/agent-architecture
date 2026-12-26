@@ -1932,16 +1932,19 @@ class WebUI:
         return _redirect(self.version_url(ctx, agent_id, version, "actions-saved"))
 
     async def set_approver(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        """Name who else must approve one kind of change, or nobody when none is sent."""
+        """Name who else must approve one kind of change, or nobody with ``remove``."""
         try:
             record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
             if record is None:
                 raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
             approvers = dict(record.agent().approval.approvers)
             action, approver = ctx.get("action"), ctx.get("approver")
-            approvers.pop(action, None)
-            if approver:
+            if ctx.get("remove"):
+                approvers.pop(action, None)
+            elif approver:
                 approvers[action] = approver
+            else:
+                raise ConfigError("Choose a person or a group who must approve.")
             await ctx.plane.set_draft_approvers(
                 ctx.tenant_id,
                 ctx.user_id,

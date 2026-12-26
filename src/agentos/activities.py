@@ -5718,7 +5718,7 @@ def approval_card_blocks(
     if spec.approver:
         who = f"<@{spec.approver}>"
         if is_user_group(spec.approver):
-            who = f"someone in <!subteam^{spec.approver}>"
+            who = "someone in the approver group"
         context.append({"type": "mrkdwn", "text": f"After you submit, {who} must approve."})
     if edited:
         context.append({"type": "mrkdwn", "text": "Edited — review and approve again"})

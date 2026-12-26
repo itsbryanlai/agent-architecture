@@ -153,3 +153,35 @@ async def test_an_admin_finds_and_names_an_approver_and_a_creator_only_reads_it(
     assert "Find" not in read
     stored = await h.agents.get_version(TENANT, "it-helper", draft.version)
     assert stored.agent().approval.approvers == DANA
+
+
+@pytest.mark.parametrize(
+    ("sent", "status", "left"),
+    [({}, 422, DANA), ({"remove": "yes"}, 303, {})],
+    ids=["none", "remove"],
+)
+async def test_only_remove_takes_an_approver_away(h, sent, status, left):
+    """Fails if a save with nobody chosen drops the approver, or Remove does not."""
+    await published(h, DANA)
+    draft, _ = await h.plane.open_draft(TENANT, ROOT, "it-helper")
+    url = f"{AGENT}/versions/{draft.version}"
+    form = {"base_sha256": draft.base_sha256, "request_id": "a" * 32, "action": "*", **sent}
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        answer = await post(c, f"{url}/approvers", await csrf_token(c), **form)
+    stored = await h.agents.get_version(TENANT, "it-helper", draft.version)
+    assert (answer.status_code, stored.agent().approval.approvers) == (status, left)
+
+
+async def test_a_search_that_finds_only_a_guest_offers_nobody(h):
+    """Fails if the page offers a guest, or a save button with nobody to choose."""
+    await h.slack_directory.replace(
+        TENANT, "person", [DirectoryEntry("U_GUEST", "Gus", is_guest=True)], h.clock()
+    )
+    await published(h, None)
+    draft, _ = await h.plane.open_draft(TENANT, ROOT, "it-helper")
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        page = (await c.get(f"{AGENT}/versions/{draft.version}?approver_name=gus")).text
+    assert "Gus is a guest, and a guest can't approve." in part_in(page, "approvers")
+    assert "Save who must approve" not in page

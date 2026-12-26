@@ -132,6 +132,7 @@ APPROVAL_ACTIONS = {"task_approve": True, "task_cancel": False}
 APPROVER_APPROVE = "approver_approve"
 APPROVER_DECLINE = "approver_decline"
 DECLINE_CALLBACK = "approver_decline"
+NOT_WAITING_FOR_APPROVER = "This request no longer waits for your answer, so nothing was sent. Your card says how it ended."
 # The Slack events that end a tenant: the app was uninstalled, or its bot token was
 # revoked. Both disable the tenant and delete its Slack credential; Notion is kept.
 UNINSTALL_EVENTS = {"app_uninstalled", "tokens_revoked"}
@@ -1023,6 +1024,10 @@ async def _decline_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Resp
         return _form_errors({"reason": "This can't be empty."})
     if len(reason) > DECLINE_REASON_MAX:
         return _form_errors({"reason": f"Keep it to {DECLINE_REASON_MAX} characters or fewer."})
+    draft = await _query_draft(d, tenant, task_id)
+    if draft is None or draft.approver_nonce != nonce:
+        # Closing the form would read as declined, while the change may still be made.
+        return _form_errors({"reason": NOT_WAITING_FOR_APPROVER})
     if d.content is None:
         raise RuntimeError("the gateway has no content store to keep a reason in")
     clicker = (payload.get("user") or {}).get("id", "")

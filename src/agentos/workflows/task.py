@@ -133,7 +133,7 @@ SECOND_APPROVER_PATCH = "second-approver"
 # The requester's part of the approval window ends this long before the window does, or at
 # half of a window shorter than twice this; the approver has the rest.
 APPROVER_PART = timedelta(hours=24)
-# How often an approver may be replaced while one offer is open.
+# The change of approver, while one offer is open, that ends the request.
 MAX_APPROVER_CHANGES = 3
 # What the approver's part needs is tried again after a pause, doubling up to the longest,
 # until the window ends: Slack being down never decides a request.
@@ -194,6 +194,7 @@ class TaskWorkflow:
         self._decision: ApprovalDecision | None = None
         # Clicks on the approvers' cards of ``spec.approver_nonce``, in order, one per person.
         self._clicks: list[ApproverDecision] = []
+        self._approver_asked = False
         self._page_key: str | None = None
         self._poked = False
         self._edits = 0
@@ -226,6 +227,7 @@ class TaskWorkflow:
             requester_user_id=spec.ctx.requester_user_id,
             editable=self._can_edit(),
             revision=spec.revision,
+            approver_nonce=spec.approver_nonce if self._approver_asked else "",
         )
 
     def _can_edit(self) -> bool:
@@ -701,6 +703,10 @@ class TaskWorkflow:
                 continue
             elapsed = workflow.now() - started
             if elapsed >= expires:
+                if expires < window and await self._approver_gone():
+                    # Nobody else has to approve any more, so the requester has all of it.
+                    expires = window
+                    continue
                 break
             next_stop = expires if reminded else remind
             try:
@@ -756,6 +762,7 @@ class TaskWorkflow:
             if check.refusal:
                 return await self._stop_approval(task_id, card_ts, check.refusal)
             self._clicks = []
+            self._approver_asked = bool(check.approver)
             self._spec = dataclasses.replace(
                 self._spec,
                 approver=check.approver,
@@ -784,6 +791,7 @@ class TaskWorkflow:
             )
             await self._record()
             answer, click = await self._approver_answer(task_id, cards, ends)
+            self._approver_asked = False
             if answer == "expired":
                 return await self._expire_at_approver(task_id, card_ts, cards)
             if answer == "changed":
@@ -843,7 +851,13 @@ class TaskWorkflow:
 
     async def _remind_approvers(self, task_id: str, cards: list[ApproverCard]) -> None:
         try:
-            await self._act(AgentActivities.remind_approvers, self._spec, task_id, cards)
+            await self._act(
+                AgentActivities.remind_approvers,
+                self._spec,
+                task_id,
+                cards,
+                timeout=APPROVER_CARDS_TIMEOUT,
+            )
         except ActivityError as err:
             # An agent turned off ends the wait here; a reminder Slack didn't take does not.
             if _is_permanent(err):
@@ -866,21 +880,21 @@ class TaskWorkflow:
             return False
         return bool(check.refusal) or check.approver != self._spec.approver
 
+    async def _approver_gone(self) -> bool:
+        """Whether an admin took the second approval away. Not known counts as no."""
+        try:
+            check: ApproverCheck = await self._act(AgentActivities.approver_for, self._spec)
+        except ActivityError:
+            return False
+        return not check.approver and not check.refusal
+
     async def _until(self, ends: datetime, method, *args, timeout: timedelta = ACTIVITY_TIMEOUT):
         """Run an activity, and again after a pause while it fails for now. None once ``ends``
         passed; a failure no retry can fix is raised."""
         pause = ASK_AGAIN_FIRST
         while True:
             try:
-                return await workflow.execute_activity_method(
-                    method,
-                    args=list(args),
-                    start_to_close_timeout=timeout,
-                    heartbeat_timeout=None
-                    if timeout == ACTIVITY_TIMEOUT
-                    else WRITE_HEARTBEAT_TIMEOUT,
-                    retry_policy=RETRY,
-                )
+                return await self._act(method, *args, timeout=timeout)
             except ActivityError as err:
                 if _is_permanent(err):
                     raise
@@ -891,8 +905,16 @@ class TaskWorkflow:
             pause = min(pause * 2, ASK_AGAIN_LONGEST)
 
     async def _close_approvers(self, task_id: str, cards: list[ApproverCard], line: str) -> None:
+        self._approver_asked = False
         if self._spec.approver_nonce:
-            await self._try(AgentActivities.close_approver_cards, self._spec, task_id, cards, line)
+            await self._try(
+                AgentActivities.close_approver_cards,
+                self._spec,
+                task_id,
+                cards,
+                line,
+                timeout=APPROVER_CARDS_TIMEOUT,
+            )
 
     async def _decline(
         self, task_id: str, card_ts: str, cards: list[ApproverCard], click: ApproverDecision
@@ -2137,10 +2159,10 @@ class TaskWorkflow:
             workflow.now(),
         )
 
-    async def _try(self, method, *args) -> None:
+    async def _try(self, method, *args, timeout: timedelta = ACTIVITY_TIMEOUT) -> None:
         """Run an activity whose failure must not end the task (a card redraw, a notice)."""
         try:
-            await self._act(method, *args)
+            await self._act(method, *args, timeout=timeout)
         except ActivityError as err:
             error_type, slack_code = _failure_cause(err)
             workflow.logger.warning(
@@ -2186,11 +2208,13 @@ class TaskWorkflow:
                 return found
         return None
 
-    async def _act(self, method, *args):
+    async def _act(self, method, *args, timeout: timedelta = ACTIVITY_TIMEOUT):
+        """Run an activity. One given longer than usual heartbeats, so a stuck try ends early."""
         return await workflow.execute_activity_method(
             method,
             args=list(args),
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            start_to_close_timeout=timeout,
+            heartbeat_timeout=None if timeout == ACTIVITY_TIMEOUT else WRITE_HEARTBEAT_TIMEOUT,
             retry_policy=RETRY,
         )
 

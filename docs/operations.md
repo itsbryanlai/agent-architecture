@@ -477,7 +477,8 @@ its Drive connection row (and, for a connection to the agent's own Google
 user, its `google_user` credential, revoked at Google best effort) and the
 stored Slack names (`slack_directory`) and conversations about setting agents up
 (`setup_conversations`, `setup_messages`, `setup_spend`) and the connections of people's own AI
-assistants (`assistant_connections`, with their tokens), and
+assistants (`assistant_connections`, with their tokens) and the systems it connected itself
+(`custom_connectors`, `custom_tools`, their sign-ins, which are ended at their servers best effort), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -1481,6 +1482,36 @@ reached; the page offers to try again), `setup paused` (which limit), `turn on f
 **Turn on** met an unexpected error; the person is told that the agent is not on) and `not a draft
 again` (after that, the version still waits for approval; its page still turns it on).
 
+## Systems a customer connects itself
+
+Off unless `AGENTOS_CUSTOM_CONNECTORS=1` is set for the console and the worker; any value but `1`
+or `0` stops them from starting. Off, none of its routes exists and no page mentions it. So far an admin can connect,
+rename and disconnect a system; agents can't use its tools yet. Migration `058_custom_connectors.sql`
+adds its tables; apply it as the owner role before starting the new release. It needs Slack sign-in and
+`AGENTOS_CONSOLE_URL`.
+
+An admin opens **Settings**, **Connect another system**, and pastes the address the system gives for
+AI assistants. A page shows the system's host and the host where they sign in; they go there, sign
+in, and are back on the system's page. A system without a sign-in is connected at once. Nobody
+registers an app or copies a key: the system's sign-in reads the console's own description at
+`<console URL>/auth/systems/client.json`, which must be reachable from the internet, or lets the
+console register itself.
+
+- **Refused:** an address that is not public `https` on port 443; one that has moved (the page names
+  the new address); a system that only accepts a key; a sign-in that is described for another address
+  than the one pasted, doesn't protect its codes (PKCE with S256), or doesn't let the console in as a
+  client. The console logs the host and a short code, never the address, which can hold a secret.
+- **The sign-in** is one encrypted row of `tenant_credentials`, kind `connector:<id>`. It is renewed
+  when a call needs it, by one process at a time. When the system refuses to renew it, the
+  connection is marked broken, the admins are told once, and **Sign in again** on the system's page repairs it.
+  Connecting the same address again does the same: name and tools stay.
+- **Disconnect** deletes the row, the sign-in and what was decided about the tools, then asks the system's sign-in
+  server to end the sign-in, once and only if it offers that. `a sign-in was not ended at <host>` in the log means
+  it did not answer; the customer can remove the access in that system.
+- **An uninstall** disconnects all of them, also while the setting is off.
+- A sign-in under way is kept in the console process for ten minutes; after a restart the admin
+  starts again. Run one console process, as for the other sign-ins.
+
 ## A person's own assistant
 
 Off unless `AGENTOS_OWN_ASSISTANT=1` is set for the console; off, none of its routes exists and no
@@ -1647,7 +1678,7 @@ lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a delete
 Drive service account) marks the connector broken; the worker also re-checks
 **broken** connectors only, at most once every five minutes, with one cheap
 authenticated read (Notion's bot user, Drive's first shared-items page, one
-free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` has no such check yet. A healthy connector is never polled. While broken, the
+free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` has no such check yet; a renewed sign-in or a new one marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that
@@ -1900,6 +1931,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
+| `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

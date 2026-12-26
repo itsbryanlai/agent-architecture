@@ -100,6 +100,10 @@ def _carries_marker(message: dict, marker: str) -> bool:
     )
 
 
+# Slack's own user: ``users.list`` does not mark it as a bot.
+SLACKBOT = "USLACKBOT"
+
+
 @dataclass(frozen=True)
 class SlackUser:
     """What the audience rules need to know about one Slack user, from ``users.info``."""

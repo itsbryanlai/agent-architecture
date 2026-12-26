@@ -38,7 +38,7 @@ from agentos.agent_health import HealthStore, agent_unavailable_text
 from agentos.agent_store import AgentStore
 from agentos.audience_pauses import PauseStore
 from agentos.config import ASSISTANT_ID, AgentsConfig, AgentVersion
-from agentos.slack_client import SlackLookupError, SlackPoster, SlackUser
+from agentos.slack_client import SLACKBOT, SlackLookupError, SlackPoster, SlackUser
 from agentos.slack_format import escape_slack
 from agentos.switches import SwitchStore, agent_off_text, read_state
 from agentos.tenants import TenantRegistry
@@ -501,7 +501,7 @@ class SlackAudienceInspector:
             return users.get(user_id) or await slack.user_info(user_id)
 
         def is_person(user: SlackUser) -> bool:
-            return not user.deleted and not user.is_bot
+            return not user.deleted and not user.is_bot and user.id != SLACKBOT
 
         places: list[PlaceCount] = []
         reached: dict[str, SlackUser] = {}

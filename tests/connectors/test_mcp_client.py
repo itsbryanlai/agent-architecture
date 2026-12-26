@@ -368,12 +368,15 @@ async def test_calls_per_minute_are_limited_for_one_tenant_and_server():
         await client.open("T1", address, None, deadline=30)
 
 
-async def test_looking_at_the_tools_counts_for_the_limit():
-    """Fails if one session can ask for the tools as often as it likes."""
-    async with McpServer() as server:
+async def test_each_page_of_tools_counts_for_the_limit():
+    """Fails if one session can ask for the tools as often as it likes, or a list of many pages
+    counts once."""
+    async with McpServer([tool(f"t{i}") for i in range(20)], page_size=1) as server:
         client = McpClient(server.http(), clock=lambda: 0.0)
         session = await client.open("T1", Address.parse(URL), None, deadline=30)
         with pytest.raises(OutsideError) as refused:
-            for _ in range(TAKES_PER_MINUTE + 1):
+            for _ in range(TAKES_PER_MINUTE):
                 await session.list_tools(deadline=30)
     assert (refused.value.fault, refused.value.sent) == (Fault.TOO_MANY_CALLS, Sent.NEVER)
+    # Half the limit is saved up, and opening took one of it.
+    assert server.methods().count("tools/list") == TAKES_PER_MINUTE // 2 - 1

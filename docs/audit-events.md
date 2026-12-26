@@ -43,7 +43,7 @@ is the Slack user who asked, agent and version are the ones the turn is pinned t
 |---|---|---|---|---|---|---|---|
 | `answer` | The model's final reply has been shown in Slack (a Sources line included). The fixed stop texts the model call returns as the turn's reply (agent switched off, budget reached, spend unknown) and the no-answer text record as `answer` too. Hand-off announcements, step-limit, failure and empty-message notices are `notice`, not answers; audience refusals are `audience_refused`. | - | - | - | out: hash of the text shown; in: - | Not written if the reply was not shown; the activity retries | `<conversation>:audit:answer:<placeholder ts>` |
 | `notice` | A final text that is not a model answer was shown: the hand-off announcement, the step-limit notice, the failure notice or the empty-message prompt. A failure notice posted before an agent could be loaded records version 0. | why: `step_limit`, `hand_off`, `failure`, `empty_message` | - | - | out: hash of the text shown; in: - | Not written if the text was not shown; the activity retries | `<conversation>:audit:notice:<reason>:<placeholder ts or reply idempotency key>` |
-| `tool_call` | A read tool ran (`search_knowledge`, a Notion read) and its output was stored. | tool name | - | - | in: hash of the tool input; out: hash of the output text | Written with `error` when the tool failed, or when the agent or the connector was switched off (the model got the off message); nothing is read then | `<conversation>:audit:tool:<tool use id>`. A read made for a question put to the agent from the console (Try, D-61) names the person who asked, the version tried and no conversation, and its key starts with the setup turn's workflow ID |
+| `tool_call` | A read tool ran (`search_knowledge`, a Notion read) and its output was stored. | tool name | - | - | in: hash of the tool input; out: hash of the output text | Written with `error` when the tool failed, when the agent may not use it, or when the agent or the connector was switched off (the model got the off message); nothing is read then | `<conversation>:audit:tool:<tool use id>`. A read made for a question put to the agent from the console (Try, D-61) names the person who asked, the version tried and no conversation, and its key starts with the setup turn's workflow ID |
 | `hand_off` | A front door hands the thread to a specialist, before the announcement is shown. Agent and version are the front door's. | - | specialist's agent ID | - | - | A hand-off the specialist's audience refuses is `audience_refused`, not this | `<tenant>:audit:hand-off:<event id>` |
 
 ## Feedback
@@ -176,7 +176,7 @@ changed: turning off what is off, or on what is on, records nothing.
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
-| `switch_off` | A switch is turned off | admin's Slack ID / `user:<admin>`, or `operator:<login>` for both | The agent for an `agent` switch, else empty; never a version | scope: `agent`, `all_agents`, `connector`, `writes` | the agent ID or connector name; empty for `all_agents` and `writes` | `ok` | Control key |
+| `switch_off` | A switch is turned off | admin's Slack ID / `user:<admin>`, or `operator:<login>` for both | The agent for an `agent` switch, else empty; never a version | scope: `agent`, `all_agents`, `connector`, `writes` | the agent ID or connector name (`custom:<id>` for a system the tenant connected itself, `custom:*` for all of them); empty for `all_agents` and `writes` | `ok` | Control key |
 | `switch_on` | A switch is turned back on | as above | as above | scope | as above | `ok` | Control key |
 
 ## Agent health
@@ -204,7 +204,7 @@ hash. A connector switch an admin turns off or on is not a health transition (se
 
 | Kind | Written when | Requester / identity | Agent / version | tool | target | outcome | Event key |
 |---|---|---|---|---|---|---|---|
-| `connector_health` | A connector's health flips: broken (a lost sign-in or a deployment fault) or healthy again (a passing re-check or a reconnect on Settings). | `system:connector-health` for both | none (a tenant-wide event) | the new status: `broken` or `healthy` | the connector name: `notion` or `drive` | `ok` | `<tenant>:audit:connector-health:<connector>:<status>:<when the break began>` (once per transition); `output_sha256` is the hash of the cause when broken |
+| `connector_health` | A connector's health flips: broken (a lost sign-in or a deployment fault) or healthy again (a passing re-check or a reconnect on Settings). | `system:connector-health` for both | none (a tenant-wide event) | the new status: `broken` or `healthy` | the connector name: `notion`, `drive`, `calendar`, or `custom:<id>` for a system the tenant connected itself | `ok` | `<tenant>:audit:connector-health:<connector>:<status>:<when the break began>` (once per transition); `output_sha256` is the hash of the cause when broken |
 
 ## Retention
 

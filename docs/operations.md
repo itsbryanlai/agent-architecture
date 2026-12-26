@@ -1276,7 +1276,7 @@ event, `switch_off` or `switch_on`.
 | `GET /tenants/{t}/switches` | every switch and its state (a creator sees their own agents) |
 | `PUT`, `DELETE /tenants/{t}/switches/agents/{a}` | turn an agent off, on |
 | `PUT`, `DELETE /tenants/{t}/switches/all-agents` | turn every agent off, on |
-| `PUT`, `DELETE /tenants/{t}/switches/connectors/notion` | turn the Notion connector off, on |
+| `PUT`, `DELETE /tenants/{t}/switches/connectors/notion` | turn a connector off, on (`notion`, `drive`, `calendar`, `custom:<id>`, or `custom:*` for every system the tenant connected itself) |
 | `PUT`, `DELETE /tenants/{t}/switches/writes` | turn all writes off, on |
 
 The same switches work with the console down:
@@ -1284,9 +1284,15 @@ The same switches work with the console down:
 ```bash
 uv run python -m agentos.switches --tenant acme list
 uv run python -m agentos.switches --tenant acme off --agent it-helper
-uv run python -m agentos.switches --tenant acme off --everything   # all agents, writes, Notion
+uv run python -m agentos.switches --tenant acme off --everything   # all agents, writes, every connector
+uv run python -m agentos.switches --tenant acme off --connector custom:ab12cd34ef
 uv run python -m agentos.switches --tenant acme on --writes
 ```
+
+A system a tenant connected itself is named `custom:<id>`, ten lowercase letters and digits.
+The command checks only that shape, so it works when nothing can be read about the system.
+`custom:*` is one switch for all of them, also those connected later; `--everything` turns it
+off, and `on --everything` also lifts a switch on a single one.
 
 The command reads no Slack identity. It is audited as `operator:<login of the OS account
 running it>`, which the runtime reads, so it cannot be typed or chosen by the model.
@@ -1633,7 +1639,8 @@ transition.
 
 A broken **connection** is tracked separately from a broken grant (D-55): the
 tenant's own Notion token or Drive account, not one agent's access. One
-`connector_health` row per tenant and connector (`notion`, `drive`) is `healthy`
+`connector_health` row per tenant and connector (`notion`, `drive`, `calendar`;
+migration `057` also lets in `custom:<id>`) is `healthy`
 or `broken` with a cause; no row means healthy. A real call that fails with a
 lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a deleted
 Drive service account) marks the connector broken; the worker also re-checks

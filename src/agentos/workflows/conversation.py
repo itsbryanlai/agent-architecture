@@ -90,7 +90,6 @@ with workflow.unsafe.imports_passed_through():
         decision_text,
     )
     from agentos.config import AgentVersion
-    from agentos.connectors.manifest import TOOLS
     from agentos.knowledge.search import SEARCH_RESULTS
     from agentos.models import (
         APPROVAL_CARD,
@@ -120,6 +119,7 @@ with workflow.unsafe.imports_passed_through():
         TurnContext,
         check_field,
     )
+    from agentos.recorded_tools import RECORDED_TOOLS
     from agentos.slack_format import escape_slack
     from agentos.tasks import REFRESH_WAIT, TaskRecord
     from agentos.workflows import (
@@ -188,6 +188,9 @@ PATCH_MY_TASKS_ONCE = "my-tasks-once-per-turn"
 PATCH_CITATION_RETRY = "citation-retry"
 # A read's placeholder names the tool's connector service; before, every read said Notion.
 PATCH_READ_LABEL = "read-label-connector"
+# The service comes with the call (``ToolCallRef.service``), so a tool no release names in its
+# code has its words too. A call recorded before that is read with ``RECORDED_TOOLS``.
+PATCH_READ_LABEL_CARRIED = "read-label-carried"
 EMPTY_MESSAGE_REPLY = "What would you like to ask?"
 
 _T = TypeVar("_T")
@@ -1243,8 +1246,11 @@ class ConversationWorkflow:
         kind = self._kind(call)
         service = None
         if kind == READ_KIND and workflow.patched(PATCH_READ_LABEL):
-            spec = TOOLS.get(call.name)
-            service = spec.service if spec is not None else ""
+            carried = call.service if isinstance(call, ToolCallRef) else None
+            if carried is not None and workflow.patched(PATCH_READ_LABEL_CARRIED):
+                service = carried
+            else:
+                service = RECORDED_TOOLS.get(call.name, ("", ""))[1]
         label = progress_label(
             call.name,
             kind,
@@ -1474,6 +1480,7 @@ class ConversationWorkflow:
             draft_ref=task_id,
             revision=outcome.revision,
             database_id=outcome.database_id,
+            connector=outcome.connector,
         )
         await workflow.start_child_workflow(
             TaskWorkflow.run,

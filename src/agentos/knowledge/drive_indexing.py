@@ -183,7 +183,7 @@ class DriveIndexActivities:
             log.info(
                 "drive indexing stopped tenant_id=%s scope=%s connector=drive", tenant_id, scope
             )
-            raise _non_retryable(ConnectorOff(connector_off_text(DRIVE)))
+            raise _non_retryable(ConnectorOff(connector_off_text(tenant_id, DRIVE)))
 
     async def _require_granted(
         self, tenant_id: str, scope: str

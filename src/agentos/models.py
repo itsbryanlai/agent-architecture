@@ -210,6 +210,9 @@ class ToolCallRef:
     problem: str = ""
     input_sha256: str = ""
     target: str = ""
+    # The service people know the tool's connector by, for the words on the placeholder; empty
+    # when it has none. None on a call recorded before it: ``RECORDED_TOOLS`` says it then.
+    service: str | None = None
 
 
 @dataclass
@@ -246,6 +249,8 @@ class DraftOutcome:
     # Whether the task will show an approval card (``APPROVAL_*``): set for the actions an
     # admin may turn approval off for, and only to word what the model is told.
     approval: str = "unknown"
+    # The connector the write goes through, for ``TaskSpec.connector``.
+    connector: str = ""
 
 
 @dataclass
@@ -370,6 +375,9 @@ class TaskSpec:
     approver_nonce: str = ""
     # The approver who said yes to this offer.
     approved_by: str = ""
+    # The connector the write goes through, from the tool the draft was made for. Empty on a
+    # task recorded before it: ``RECORDED_TOOLS`` says it then.
+    connector: str = ""
 
 
 @dataclass

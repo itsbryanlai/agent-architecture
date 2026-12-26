@@ -9,6 +9,7 @@ from agentos.access_diff import diff_access
 from agentos.audience import EffectiveAudience
 from agentos.config import ConfigError
 from agentos.connectors.google_calendar import CalendarError
+from agentos.connectors.manifest import TOOLS
 from agentos.control import Forbidden
 from tests.conftest import TENANT
 from tests.helpers.agents import helper_block
@@ -211,5 +212,5 @@ async def test_a_changed_time_zone_shows_in_the_comparison():
     h.google.add_calendar(TEAM, "Team calendar", "Asia/Tokyo")
     await h.plane.add_calendar(TENANT, OWNER, "it-helper", 1, TEAM)
     everyone = EffectiveAudience(True, (), False, (), False)
-    [change] = diff_access(before, await draft_of(h), everyone, everyone).changes
+    [change] = diff_access(before, await draft_of(h), everyone, everyone, TOOLS).changes
     assert change.kind == "changed" and "Asia/Tokyo" in change.what

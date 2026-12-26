@@ -67,7 +67,7 @@ from agentos.switches import (
     read_state,
     set_switch,
 )
-from agentos.switches import _targets as cli_targets
+from agentos.switches import _targets as targets_of
 from agentos.switches import execute as cli_execute
 from agentos.switches import run as cli_run
 from agentos.tasks import TaskRecord
@@ -106,6 +106,7 @@ UI = f"/ui/{TENANT}"
 GLOBEX = "globex"
 ADMIN = "U_ADMIN"
 CONV = "acme:conv:C1:1.1"
+CUSTOM = "custom:ab12cd34ef"
 
 
 async def off(store, scope, target="", tenant=TENANT):
@@ -932,7 +933,11 @@ async def test_the_agent_page_shows_its_state_read_only_to_its_creator(hs):
 
 
 def test_the_command_names_one_scope_per_switch_and_everything_names_them_all():
+    """Fails if a switch command names another target, or everything leaves a connector on."""
     parse = build_parser().parse_args
+
+    def cli_targets(args):
+        return targets_of(args, [])
 
     assert cli_targets(parse(["--tenant", "t", "off", "--agent", "a"])) == [(AGENT, "a")]
     assert cli_targets(parse(["--tenant", "t", "on", "--writes"])) == [(WRITES, None)]
@@ -945,6 +950,7 @@ def test_the_command_names_one_scope_per_switch_and_everything_names_them_all():
         (CONNECTOR, "notion"),
         (CONNECTOR, "drive"),
         (CONNECTOR, "calendar"),
+        (CONNECTOR, "custom:*"),
     ]
     with pytest.raises(SystemExit):
         parse(["--tenant", "t", "off"])
@@ -1002,7 +1008,7 @@ async def test_a_retried_command_invocation_records_one_event_per_switch_and_a_n
     assert await cli_execute(off_args, hs.switches, hs.audit, hs.agents, request_id="inv-2") == 0
 
     kinds = [e.kind for e in hs.audit.events]
-    assert (kinds.count("switch_off"), kinds.count("switch_on")) == (10, 10)
+    assert (kinds.count("switch_off"), kinds.count("switch_on")) == (12, 12)
 
 
 def test_the_operator_is_the_account_not_a_login_variable(monkeypatch):
@@ -1045,7 +1051,48 @@ async def test_the_command_does_not_read_the_tenants_table(hs, monkeypatch, caps
 def test_a_target_must_fit_its_scope():
     assert check_switch(AGENT, " a ") == "a"
     assert check_switch(WRITES, None) == "" and check_switch(ALL_AGENTS, "") == ""
-    assert check_switch(CONNECTOR, "notion") == "notion"
-    for scope, target in ((AGENT, ""), (CONNECTOR, ""), (CONNECTOR, "slack"), (WRITES, "x")):
+    for name in ("notion", CUSTOM, "custom:*"):
+        assert check_switch(CONNECTOR, name) == name
+    refused = ("", "slack", "custom:", "custom:AB12CD34EF", "custom:ab12cd34ef0")
+    for scope, target in ((AGENT, ""), (WRITES, "x"), *((CONNECTOR, name) for name in refused)):
         with pytest.raises(InvalidSwitch):
             check_switch(scope, target)
+
+
+@pytest.mark.parametrize(
+    ("command", "stopped"),
+    [
+        (["off", "--connector", CUSTOM], (True, False, False)),
+        (["off", "--connector", "custom:*"], (True, True, False)),
+        (["off", "--everything"], (True, True, True)),
+    ],
+    ids=["one", "every one", "everything"],
+)
+async def test_the_command_stops_systems_the_tenant_connected_itself(hs, command, stopped):
+    """Fails if a custom system cannot be stopped by its ID or all of them by one row, a
+    system connected later slips through, or turning everything on leaves one stopped."""
+    parse = build_parser().parse_args
+    later = "custom:zz99zz99zz"
+
+    code = await cli_execute(
+        parse(["--tenant", TENANT, *command]), hs.switches, hs.audit, hs.agents
+    )
+    state = await read_state(hs.switches, TENANT)
+    assert code == 0
+    assert tuple(state.connector_off(c) for c in (CUSTOM, later, "notion")) == stopped
+
+    await cli_execute(
+        parse(["--tenant", TENANT, "on", "--everything"]), hs.switches, hs.audit, hs.agents
+    )
+    assert await hs.switches.list(TENANT) == []
+
+
+async def test_a_stopped_custom_system_is_on_the_page_and_can_be_turned_on(hs):
+    """Fails if the switches page breaks on, or leaves out, a system none of our connectors is."""
+    await hs.plane.turn_off(TENANT, ROOT, "connector", CUSTOM)
+    async with using(await hs.signed_in(ROOT)) as client:
+        shown = await client.get(f"{UI}/switches")
+
+    off = re.findall(r'data-switch="([^"]+)"(?:(?!</li>).)*>Off</span>', shown.text, re.DOTALL)
+    assert off == [f"connector:{CUSTOM}"]
+    assert "A connected system" in text_of(shown)

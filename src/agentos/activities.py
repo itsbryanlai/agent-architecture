@@ -62,9 +62,9 @@ import logging
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, NoReturn, TypeVar, cast
@@ -166,18 +166,11 @@ from agentos.connectors.drive import (
 )
 from agentos.connectors.google_iam import GoogleAccounts, GoogleError
 from agentos.connectors.google_slides import AUTO_TEXT, SLIDES, DeckRead
-from agentos.connectors.manifest import (
-    MANIFEST_DIR,
-    TOOLS,
-    action_label,
-    load_manifest,
-    require_idempotency,
-    screen,
-    selectable_action_names,
-)
+from agentos.connectors.manifest import ToolSpec, require_idempotency, screen
 from agentos.connectors.notion import is_unreachable, normalize_id, nudge_comment_text
 from agentos.connectors.registry import CONNECTORS, Connections, connector_for, error_classes
 from agentos.connectors.registry import entry as connector_entry
+from agentos.connectors.registry import find as find_connector
 from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
@@ -245,6 +238,7 @@ from agentos.models import (
     row_limits,
     with_doc_edit_fields,
 )
+from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.slack_client import (
     PERMANENT_DM_ERRORS,
     SLACKBOT,
@@ -326,6 +320,7 @@ from agentos.threads import (
     OwnerPingStore,
     ThreadStore,
 )
+from agentos.tool_catalog import ManifestCatalog, ToolCatalog, may_use, not_allowed_text
 from agentos.tool_names import HAND_OFF_TOOL, without_tool_names
 from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, WRITE_LEASE_SECONDS
@@ -362,9 +357,6 @@ EVENT_METHODS = {
 DOC_WRITE_KINDS = ("replace_section", SUGGEST_DOC_EDIT_TOOL, REPLACE_SLIDE_TEXT)
 # The read a change to a slide needs, offered exactly when the change is.
 READ_SLIDES_TOOL = "read_slides"
-# The actions an agent's creator chooses (D-52), and the writes among them.
-SELECTABLE = selectable_action_names()
-WRITE_ACTIONS = frozenset(name for name in SELECTABLE if TOOLS[name].is_write)
 # Immutable versions (published, superseded) are kept per (tenant, agent, version). A
 # worker holds the versions its running turns use, and few of them; drafts are read fresh.
 VERSION_CACHE_SIZE = 256
@@ -481,17 +473,6 @@ def _non_retryable(err: Exception) -> ApplicationError:
     return ApplicationError(str(err), type=type(err).__name__, non_retryable=True)
 
 
-def _tool_connector(name: str) -> str:
-    """The manifest connector of a tool, for the gate's connector scope.
-
-    A name no manifest declares has none: it raises ``UnknownConnector``.
-    """
-    spec = TOOLS.get(name)
-    if spec is None or not spec.connector:
-        raise UnknownConnector(f"no connector provides the tool '{name}'")
-    return spec.connector
-
-
 # A write the runtime starts on its own is the effect of one action the creator chose (D-52):
 # a nudge posts a Notion comment, so it needs "Comment on Notion items".
 RUNTIME_WRITE_ACTION = {"nudge": "add_comment"}
@@ -509,16 +490,10 @@ def _spec_tool(spec: TaskSpec) -> str:
     return spec.tool or spec.tool_name
 
 
-def _read_connector(name: str) -> str:
-    """``_tool_connector`` for the gate of a read. "" for a name no manifest declares (one the
-    model made up, or of a release since gone): no switch covers it, and ``_read`` refuses it
-    before any connector is built."""
-    return _tool_connector(name) if name in TOOLS else ""
-
-
 def _spec_connector(spec: TaskSpec) -> str:
-    """The connector a task's write goes through."""
-    return _tool_connector(_spec_action(spec))
+    """The connector a task's write goes through. "" for a task recorded before it named one
+    whose tool nobody knows: no switch covers it, and ``check_before_write`` refuses it."""
+    return spec.connector or RECORDED_TOOLS.get(_spec_action(spec), ("", ""))[0]
 
 
 def _is_client_error(err: Exception) -> bool:
@@ -593,6 +568,16 @@ def hand_off_tool(specialists: list[AgentVersion]) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _GatedRead:
+    """What the gate of a read loaded: the version whose grants it uses, the tools that exist
+    for it, and why nothing may be read now, or None."""
+
+    agent: AgentVersion
+    tools: Mapping[str, ToolSpec]
+    refusal: Exception | None
+
+
 class AgentActivities:
     def __init__(
         self,
@@ -626,8 +611,12 @@ class AgentActivities:
         connector_health: ConnectorHealthStore | None = None,
         connector_checker: ConnectorHealthChecker | None = None,
         members: MemberStore | None = None,
+        catalog: ToolCatalog | None = None,
     ):
         self.settings = settings
+        # Which tools exist for an agent: the one answer that offering, a call, a read, a
+        # draft and the look before a write share.
+        self.catalog = catalog or ManifestCatalog()
         self.google = google
         self.drive_connections = drive_connections
         self.calendar_connections = calendar_connections
@@ -662,9 +651,6 @@ class AgentActivities:
         )
         self.knowledge = knowledge
         self.embedder = embedder
-        self.knowledge_tool = load_manifest(MANIFEST_DIR / "knowledge.yaml").tools[
-            "search_knowledge"
-        ]
         self.history = history
         self.tool_outputs = tool_outputs
         self.audit = audit
@@ -863,6 +849,23 @@ class AgentActivities:
     async def _connector(self, tenant_id: str, agent_id: str, connector: str) -> Connector:
         return self._connector_for(tenant_id, await self._agent(tenant_id, agent_id), connector)
 
+    async def _gate_read(
+        self, ctx: TurnContext, tool: str, agent: AgentVersion | None = None
+    ) -> _GatedRead:
+        """The gate of a read through ``tool``, with the definition and the catalog that say
+        which connector that is. ``agent`` None: the live published version. A tool that does
+        not exist has no connector: no switch covers it, and the caller refuses it."""
+        if agent is None:
+            agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        connector = tools[tool].connector if tool in tools else ""
+        refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector)
+        return _GatedRead(agent, tools, refusal)
+
+    async def _gate_pinned_read(self, ctx: TurnContext, tool: str) -> _GatedRead:
+        """``_gate_read`` with the version the turn started with, as a test run reads."""
+        return await self._gate_read(ctx, tool, await self._pinned(ctx))
+
     async def _gate_refusal(
         self, tenant_id: str, agent_id: str, effect: Effect, connector: str | None = None
     ) -> Exception | None:
@@ -873,7 +876,7 @@ class AgentActivities:
         effect, and one read of the agent's health stops an agent whose grant check failed.
         A write also answers to the connector's own health: a broken connector refuses its
         writes (its reads still run). An admin's switch is checked first; health covers every effect. The connector scope
-        covers the tool's own connector (``_tool_connector``); only a model step has none. Read from
+        covers the tool's own connector; only a model step has none. Read from
         the stores now, never cached. An unreadable switch or health row raises, so the step
         fails and is retried rather than let through.
         """
@@ -890,7 +893,7 @@ class AgentActivities:
             # the connection's own health, and the gate reads both.
             connection = await self.connector_health.get(tenant_id, connector)
             if connection is not None and connection.status == CONNECTOR_BROKEN:
-                refusal = ConnectorBroken(connector, connection.cause)
+                refusal = ConnectorBroken(tenant_id, connector, connection.cause)
         if refusal is not None:
             log.info(
                 "%s refused tenant_id=%s agent_id=%s reason=%s",
@@ -931,7 +934,8 @@ class AgentActivities:
         """True for a service account connected within ``NEW_DRIVE_ACCOUNT_GRACE``. False
         when the connection cannot be read, so the error is reported as usual, and for a
         connector that has no Google account."""
-        account = connector_entry(connector).account
+        found = find_connector(connector)
+        account = None if found is None else found.account
         if account is None:
             return False
         try:
@@ -1091,14 +1095,15 @@ class AgentActivities:
         idem_key: str,
         method: str,
     ) -> None:
-        """Stop an approved write whose idempotency method no connector manifest declares.
+        """Stop an approved write whose idempotency method no tool of the agent declares.
 
-        The manifest says how a retried write avoids a duplicate; the activity makes the write
+        The tool says how a retried write avoids a duplicate; the activity makes the write
         one way. When they disagree the write is refused before anything is sent, audited like
         any other refused write, and not retried.
         """
+        agent = await self._agent(spec.ctx.tenant_id, spec.ctx.agent_id)
         try:
-            require_idempotency(method)
+            require_idempotency(await self.catalog.tools(spec.ctx.tenant_id, agent), method)
         except ValueError as err:
             await self._raise_if_sent(spec.ctx.tenant_id, idem_key, err)
             if not spec.under_policy:
@@ -1571,9 +1576,7 @@ class AgentActivities:
                     name=HAND_OFF_TOOL,
                     input={"agent": choices[0].agent_id},
                 )
-                return LLMResponse(
-                    text=None, tool_calls=[self._screened(call)], stop_reason="tool_use"
-                )
+                return LLMResponse(text=None, tool_calls=[call], stop_reason="tool_use")
         stored = await self.history.load_window(ctx.tenant_id, conversation_id)
         messages = prepare_for_model(stored) + (extra or [])
         if choices is None:
@@ -1598,7 +1601,8 @@ class AgentActivities:
         resp = without_tool_names(resp, _asked(stored))
         if choices is not None:
             _hide_unoffered(resp, {c.agent_id for c in choices})
-        resp.tool_calls = [self._screened(call) for call in resp.tool_calls]
+        for call in resp.tool_calls:
+            call.kind, call.problem = await self.judge(ctx.tenant_id, agent, call.name, call.input)
         if self.usage is not None:
             await self.usage.llm_call(
                 tenant_id=ctx.tenant_id,
@@ -1652,25 +1656,31 @@ class AgentActivities:
         """The system prompt and the tools of an agent's model call."""
         # An action is offered only when the agent's creator chose it (D-52) and the grant it
         # needs is there; a version with no ``actions`` list offers what its grants allow.
-        actions = effective_actions(agent)
+        catalog = await self.catalog.tools(ctx.tenant_id, agent)
         # Each connector offers its own tools for the grants the agent holds with it.
         tools = [
             tool
             for name in CONNECTORS
             for tool in self._connector_for(ctx.tenant_id, agent, name).tools_for_llm()
         ]
-        tools = [t for t in tools if t["name"] in actions or t["name"] not in SELECTABLE]
-        offers_write = any(t["name"] in WRITE_ACTIONS for t in tools)
-        if any(TOOLS[t["name"]].own_user for t in tools) and not await self._has_own_user(
+        # A tool of a system of the tenant's own works on no grant: its tick is enough.
+        tools += [
+            spec.llm_definition()
+            for name, spec in catalog.items()
+            if spec.connector not in CONNECTORS and name in effective_actions(agent)
+        ]
+        tools = [t for t in tools if may_use(catalog, agent, t["name"])]
+        offers_write = any(catalog[t["name"]].is_write for t in tools)
+        if any(catalog[t["name"]].own_user for t in tools) and not await self._has_own_user(
             ctx.tenant_id
         ):
-            tools = [t for t in tools if not TOOLS[t["name"]].own_user]
+            tools = [t for t in tools if not catalog[t["name"]].own_user]
         if (
             agent.grants.notion_databases or agent.grants.drive or agent.grants.calendars
         ) and offers_write:
             # Only an agent with a grant it can write to (a Notion database, a Drive scope or a
             # calendar) that is offered a write action starts tasks, so only it has any to list.
-            tools = tools + [TOOLS[MY_TASKS_TOOL].llm_definition()]
+            tools = tools + [catalog[MY_TASKS_TOOL].llm_definition()]
         if not SECTION_WRITE_TOOLS & {t["name"] for t in tools}:
             # The section read follows the section write, as the task list follows a write.
             tools = [t for t in tools if t["name"] != READ_SECTION_TOOL]
@@ -1683,7 +1693,7 @@ class AgentActivities:
         if agent.grants.notion_pages or agent.grants.drive:
             # Search is offered only to an agent that was granted pages or Drive files, and
             # the model is told to treat what it returns as data.
-            tools = tools + [self.knowledge_tool.llm_definition()]
+            tools = tools + [catalog["search_knowledge"].llm_definition()]
             system = f"{system}\n\n{KNOWLEDGE_RULES}"
         if agent.grants.forms:
             system = f"{system}\n\n{FORM_RULES}"
@@ -1705,18 +1715,40 @@ class AgentActivities:
                 tools = tools + [hand_off_tool(specialists)]
         return system, tools
 
+    async def judge(
+        self, tenant_id: str, agent: AgentVersion, name: str, tool_input: object
+    ) -> tuple[str, str]:
+        """The kind of a call the model made, and why it is refused ("" when it is not). A tool
+        the agent may not use is refused like input that does not fit (D-52)."""
+        tools = await self.catalog.tools(tenant_id, agent)
+        kind, problem = screen(tools, name, tool_input)
+        if kind and not may_use(tools, agent, name):
+            problem = not_allowed_text(tools, name)
+        return kind, problem
+
+    async def _call_ref(self, tenant_id: str, agent: AgentVersion, block: dict) -> ToolCallRef:
+        """What the workflow may know about a tool call: never its input, only values derived
+        from it."""
+        name, tool_input = block.get("name", ""), block.get("input")
+        kind, problem = await self.judge(tenant_id, agent, name, tool_input)
+        spec = (await self.catalog.tools(tenant_id, agent)).get(name)
+        target = tool_input.get("agent") if isinstance(tool_input, dict) else None
+        return ToolCallRef(
+            id=block["id"],
+            name=name,
+            kind=kind,
+            problem=problem,
+            input_sha256=canonical_sha256(tool_input),
+            target=target if isinstance(target, str) and AGENT_ID_PATTERN.fullmatch(target) else "",
+            service="" if spec is None else spec.service,
+        )
+
     async def _has_own_user(self, tenant_id: str) -> bool:
         """Whether Google Calendar is connected as the agent's own user in the customer's
         Workspace. Google lets no other account of ours invite people."""
         account = connector_entry(CALENDAR).account
         row = None if account is None else await account(tenant_id, self._connections)
         return row is not None and row.kind != SERVICE_ACCOUNT
-
-    @staticmethod
-    def _screened(call: ToolCall) -> ToolCall:
-        """The call with what the connector manifests say about it (see ``screen``)."""
-        kind, problem = screen(call.name, call.input)
-        return replace(call, kind=kind, problem=problem)
 
     # --- conversation, content kept in Postgres ----------------------------------------------
 
@@ -1802,7 +1834,7 @@ class AgentActivities:
                 )
         return StepResult(
             stop_reason=step.stop_reason,
-            tool_calls=[_call_ref(block, effective_actions(agent)) for block in uses],
+            tool_calls=[await self._call_ref(ctx.tenant_id, agent, block) for block in uses],
             has_text=_has_text(step),
         )
 
@@ -2278,10 +2310,8 @@ class AgentActivities:
         ``search_knowledge`` uses it, and it returns the citations it numbered.
         """
         self._log("run_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
-        refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
-        )
-        return await self._run_read(ctx, conversation_id, call, first_marker, refusal)
+        gated = await self._gate_read(ctx, call.name)
+        return await self._run_read(ctx, conversation_id, call, first_marker, gated)
 
     @activity.defn(name="run_stored_read_tool")
     async def run_stored_read_tool(
@@ -2289,9 +2319,7 @@ class AgentActivities:
     ) -> ToolResult:
         """``run_read_tool`` for a call whose input is stored by tool-use ID, not passed in."""
         self._log("run_stored_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
-        refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
-        )
+        gated = await self._gate_read(ctx, call.name)
         found, tool_input = await self.content.get_tool_input(
             ctx.tenant_id, conversation_id, call.id
         )
@@ -2300,7 +2328,7 @@ class AgentActivities:
                 "the tool call's input is missing", type="ValueError", non_retryable=True
             )
         full = ToolCall(call.id, call.name, tool_input if isinstance(tool_input, dict) else {})
-        return await self._run_read(ctx, conversation_id, full, first_marker, refusal)
+        return await self._run_read(ctx, conversation_id, full, first_marker, gated)
 
     async def _run_read(
         self,
@@ -2308,14 +2336,13 @@ class AgentActivities:
         conversation_id: str,
         call: ToolCall,
         first_marker: int,
-        refusal: Exception | None,
-        pinned: AgentVersion | None = None,
+        gated: _GatedRead,
         audit: bool = True,
     ) -> ToolResult:
-        """``pinned`` reads with that version's grants instead of the live published ones
-        (a test run reads as its draft); ``audit=False`` keeps a test run's reads out of
+        """Reads with the grants of the gated version: the live published version, or a test run's
+        draft. ``audit=False`` keeps a test run's reads out of
         the audit log the feedback page reads — the run's own row records them."""
-        text, is_error, citations = await self._read(ctx, call, first_marker, refusal, pinned)
+        text, is_error, citations = await self._read(ctx, call, first_marker, gated)
         await self.tool_outputs.put(ctx.tenant_id, conversation_id, call.id, text, is_error)
         if audit:
             await self._record(
@@ -2335,43 +2362,41 @@ class AgentActivities:
         ctx: TurnContext,
         call: ToolCall,
         first_marker: int,
-        refusal: Exception | None,
-        pinned: AgentVersion | None = None,
+        gated: _GatedRead,
     ) -> tuple[str, bool, list[Citation]]:
-        """What one read tool returns, whether it is an error, and its citations. Stores nothing."""
+        """What one read tool returns, whether it is an error, and its citations. Stores nothing.
+
+        A tool that does not exist (a name the model made up, or a tool since gone) is refused
+        before any connector is built."""
         citations: list[Citation] = []
+        agent, tools, refusal = gated.agent, gated.tools, gated.refusal
+        spec = tools.get(call.name)
         if isinstance(refusal, AgentOff):
             # A call dispatched before the agent was turned off. The model gets an error
             # it can pass on; nothing is read.
-            agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
             text, is_error = agent_off_text(agent.name), True
         elif isinstance(refusal, AgentUnavailable):
-            agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
             text, is_error = agent_unavailable_text(agent.name), True
         elif refusal is not None:
             # A connector switch: the refusal names the connector the tool reads through.
             text, is_error = str(refusal), True
-        elif call.name not in TOOLS:
+        elif spec is None or not spec.offer_to_llm:
             text, is_error = f"Unknown tool '{call.name}'.", True
-        elif call.name in SELECTABLE and call.name not in effective_actions(
-            pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
-        ):
+        elif not may_use(tools, agent, call.name):
             # An action its creator did not choose (D-52): no connector is called.
-            text, is_error = action_not_chosen_text(call.name), True
+            text, is_error = not_allowed_text(tools, call.name), True
         elif call.name == "search_knowledge":
-            text, is_error, citations = await self._search_knowledge(
-                ctx, call, first_marker, pinned
-            )
+            text, is_error, citations = await self._search_knowledge(ctx, call, first_marker, agent)
         elif call.name == MY_TASKS_TOOL:
-            text, is_error = await self._my_tasks(ctx, pinned)
+            text, is_error = await self._my_tasks(ctx, agent)
         elif call.name == READ_SECTION_TOOL:
-            text, is_error = await self._read_section(ctx, call, pinned)
+            text, is_error = await self._read_section(ctx, call, agent)
         elif call.name == READ_DOC_TOOL:
-            text, is_error = await self._read_doc(ctx, call, pinned)
+            text, is_error = await self._read_doc(ctx, call, agent)
         elif call.name == READ_SLIDES_TOOL:
-            text, is_error = await self._read_slides(ctx, call, pinned)
+            text, is_error = await self._read_slides(ctx, call, agent)
         else:
-            text, is_error = await self._read_tool_output(ctx, call, pinned)
+            text, is_error = await self._read_tool_output(ctx, call, agent)
         return text, is_error, citations
 
     async def draft_offer(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, list[dict]]:
@@ -2394,10 +2419,8 @@ class AgentActivities:
         """One read with the grants of ``agent``, the version being tried: the definition the
         caller checked, not one read again. The caller keeps the text. The audit event names no
         conversation, which keeps it off the agent's feedback page."""
-        refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
-        )
-        text, is_error, citations = await self._read(ctx, call, first_marker, refusal, agent)
+        gated = await self._gate_read(ctx, call.name, agent)
+        text, is_error, citations = await self._read(ctx, call, first_marker, gated)
         await self._record(
             ctx,
             "tool_call",
@@ -2414,7 +2437,7 @@ class AgentActivities:
         ctx: TurnContext,
         call: ToolCall,
         first_marker: int,
-        pinned: AgentVersion | None = None,
+        agent: AgentVersion,
     ) -> tuple[str, bool, list[Citation]]:
         """Search the agent's own granted pages and Drive files and number the passages found.
 
@@ -2428,7 +2451,6 @@ class AgentActivities:
         stored as the tool output; only the citation numbers and page IDs go back to the
         workflow.
         """
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         notion_roots = {ids.knowledge_scope(g.id): g.id for g in agent.grants.notion_pages}
         drive_roots = {ids.drive_scope(g.id): g.id for g in agent.grants.drive}
         state = await read_state(self.switches, ctx.tenant_id)
@@ -2440,9 +2462,9 @@ class AgentActivities:
         if not roots or self.knowledge is None or self.embedder is None:
             self._log_search(ctx, len(roots), 0, 0, [])
             if notion_roots and state.connector_off(NOTION):
-                return connector_off_text(NOTION), True, []
+                return connector_off_text(ctx.tenant_id, NOTION), True, []
             if drive_roots and state.connector_off(DRIVE):
-                return connector_off_text(DRIVE), True, []
+                return connector_off_text(ctx.tenant_id, DRIVE), True, []
             return "This agent has no documents to search.", True, []
         query = call.input.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -2522,9 +2544,7 @@ class AgentActivities:
             pages,
         )
 
-    async def _my_tasks(
-        self, ctx: TurnContext, pinned: AgentVersion | None = None
-    ) -> tuple[str, bool]:
+    async def _my_tasks(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, bool]:
         """The asker's tasks from the platform's store: no connector call, no Notion search.
 
         The requester is the runtime's, never a model argument; the store filters by it.
@@ -2532,10 +2552,10 @@ class AgentActivities:
         can invent a call it was never offered, and an agent that cannot start tasks has
         none to list.
         """
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         if not agent.grants.notion_databases and not agent.grants.drive:
             return "This agent has no write access, so it has no requests to list.", True
-        if not effective_actions(agent) & WRITE_ACTIONS:
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not any(name in tools and tools[name].is_write for name in effective_actions(agent)):
             # Offered only with a write action chosen (D-52); a call without one is refused.
             return "This agent isn't set up to make requests, so it has none to list.", True
         records = await self.tasks.list_for_requester(ctx.tenant_id, ctx.requester_user_id)
@@ -2560,7 +2580,7 @@ class AgentActivities:
         return names
 
     async def _read_section(
-        self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
+        self, ctx: TurnContext, call: ToolCall, agent: AgentVersion
     ) -> tuple[str, bool]:
         """A granted section's current view for the model: its text with each horizontal line
         as ``---`` and each table as pipe rows, wrapped as untrusted document data (D-50).
@@ -2569,9 +2589,9 @@ class AgentActivities:
         ``suggest_edit`` is among the agent's actions and the named section is one of the agent's
         grants.
         """
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         if not SECTION_WRITE_TOOLS & effective_actions(agent):
-            return action_not_chosen_text("replace_section"), True
+            tools = await self.catalog.tools(ctx.tenant_id, agent)
+            return not_allowed_text(tools, "replace_section"), True
         ref = call.input.get("section")
         if not isinstance(ref, str) or not ref.strip():
             return f"{call.name} needs a non-empty 'section'.", True
@@ -2592,14 +2612,14 @@ class AgentActivities:
         return format_section_view(grant.heading, section["item_title"], section["before"]), False
 
     async def _read_doc(
-        self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
+        self, ctx: TurnContext, call: ToolCall, agent: AgentVersion
     ) -> tuple[str, bool]:
         """The live text of a Doc the agent may suggest edits in, wrapped as untrusted document
         data (D-62). Checked here as well as where it is offered: it answers only when
         ``suggest_doc_edit`` is among the agent's actions, for a Doc its grants reach now."""
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         if SUGGEST_DOC_EDIT_TOOL not in effective_actions(agent):
-            return action_not_chosen_text(SUGGEST_DOC_EDIT_TOOL), True
+            tools = await self.catalog.tools(ctx.tenant_id, agent)
+            return not_allowed_text(tools, SUGGEST_DOC_EDIT_TOOL), True
         ref, near = call.input.get("file"), call.input.get("near") or ""
         start_at = call.input.get("from")
         if not isinstance(ref, str) or not ref.strip():
@@ -2627,13 +2647,13 @@ class AgentActivities:
         return format_doc_view(file.name, text, notes), False
 
     async def _read_slides(
-        self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
+        self, ctx: TurnContext, call: ToolCall, agent: AgentVersion
     ) -> tuple[str, bool]:
         """The live text of a deck the agent may change, wrapped as untrusted data. Checked here
         as well as where it is offered: it answers only an agent that may change slides."""
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
         if REPLACE_SLIDE_TEXT not in effective_actions(agent):
-            return action_not_chosen_text(REPLACE_SLIDE_TEXT), True
+            tools = await self.catalog.tools(ctx.tenant_id, agent)
+            return not_allowed_text(tools, REPLACE_SLIDE_TEXT), True
         ref, start = call.input.get("file"), call.input.get("from_slide", 1)
         if not isinstance(ref, str) or not ref.strip():
             return f"{call.name} needs a non-empty 'file'.", True
@@ -2672,11 +2692,10 @@ class AgentActivities:
         return named.pop() if named else ref
 
     async def _read_tool_output(
-        self, ctx: TurnContext, call: ToolCall, pinned: AgentVersion | None = None
+        self, ctx: TurnContext, call: ToolCall, agent: AgentVersion
     ) -> tuple[str, bool]:
         """The tool's output text and whether it is an error."""
-        connector_name = _tool_connector(call.name)
-        agent = pinned if pinned is not None else await self._agent(ctx.tenant_id, ctx.agent_id)
+        connector_name = (await self.catalog.tools(ctx.tenant_id, agent))[call.name].connector
         connector = self._connector_for(ctx.tenant_id, agent, connector_name)
         try:
             # The person is always the requester from the runtime; any
@@ -2778,9 +2797,7 @@ class AgentActivities:
         """``run_stored_read_tool`` with the pinned version's grants: a test run reads as
         its draft, not as the published version, and its reads stay out of the audit log."""
         self._log("run_test_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
-        refusal = await self._gate_refusal(
-            ctx.tenant_id, ctx.agent_id, Effect.READ, _read_connector(call.name)
-        )
+        gated = await self._gate_pinned_read(ctx, call.name)
         found, tool_input = await self.content.get_tool_input(
             ctx.tenant_id, conversation_id, call.id
         )
@@ -2789,10 +2806,7 @@ class AgentActivities:
                 "the tool call's input is missing", type="ValueError", non_retryable=True
             )
         full = ToolCall(call.id, call.name, tool_input if isinstance(tool_input, dict) else {})
-        agent = await self._pinned(ctx)
-        return await self._run_read(
-            ctx, conversation_id, full, first_marker, refusal, pinned=agent, audit=False
-        )
+        return await self._run_read(ctx, conversation_id, full, first_marker, gated, audit=False)
 
     @activity.defn(name="record_test_write")
     async def record_test_write(
@@ -2807,15 +2821,18 @@ class AgentActivities:
         started; an unresolvable or refused target is empty.
         """
         self._log("record_test_write", ctx.tenant_id, ctx.agent_id, tool=call.kind)
-        connector_name = _tool_connector(call.name)
-        refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector_name)
+        gated = await self._gate_pinned_read(ctx, call.name)
+        agent, tools, refusal = gated.agent, gated.tools, gated.refusal
+        if not may_use(tools, agent, call.name):
+            # The call was refused before it got here; counting it as drafted would pass a case.
+            raise _non_retryable(GrantDenied(not_allowed_text(tools, call.name)))
+        connector_name = tools[call.name].connector
         found, raw = await self.content.get_tool_input(ctx.tenant_id, conversation_id, call.id)
         if not found:
             raise ApplicationError(
                 "the tool call's input is missing", type="ValueError", non_retryable=True
             )
         tool_input = raw if isinstance(raw, dict) else {}
-        agent = await self._pinned(ctx)
         if call.kind == "add_comment":
             # A Drive comment names its target 'file'; a Notion comment 'item'.
             item = tool_input.get("file" if call.name == "comment_on_file" else "item")
@@ -3144,10 +3161,12 @@ class AgentActivities:
         connector = _spec_connector(spec)
         row = await self.connector_health.get(ctx.tenant_id, connector)
         if row is not None and row.status == CONNECTOR_BROKEN:
-            return broken_refusal_text(connector, row.cause)
+            return broken_refusal_text(ctx.tenant_id, connector, row.cause)
         # A disconnect removes the health row with the connection: not back yet either.
-        connected = await connector_entry(connector).connected(runtime, self._connections)
-        return None if connected else broken_refusal_text(connector, SIGN_IN_LOST)
+        found = find_connector(connector)
+        if found is not None and await found.connected(runtime, self._connections):
+            return None
+        return broken_refusal_text(ctx.tenant_id, connector, SIGN_IN_LOST)
 
     async def _post_card(self, spec: TaskSpec, task_id: str, key: str) -> str:
         ctx = spec.ctx
@@ -3450,17 +3469,18 @@ class AgentActivities:
         self._log("comment_approval_policy", ctx.tenant_id, ctx.agent_id)
         # The manifest tool, not the task kind: a Drive comment is an add_comment task,
         # but its tool is never low-risk, so no tenant policy lets it run without a card.
-        if not await self._approval_off(ctx.tenant_id, _spec_tool(spec), spec.tool_name):
+        if not await self._approval_off(ctx, _spec_tool(spec), spec.tool_name):
             return False
         payload = await self._spec_payload(spec)
         return await self._filed_by_requester(ctx, payload["page_id"])
 
-    async def _approval_off(self, tenant_id: str, tool_name: str, action: str) -> bool:
+    async def _approval_off(self, ctx: TurnContext, tool_name: str, action: str) -> bool:
         """The tool is low-risk and the tenant's policy for ``action`` is 'none'."""
-        tool = TOOLS.get(tool_name)
+        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        tool = (await self.catalog.tools(ctx.tenant_id, agent)).get(tool_name)
         if tool is None or not tool.low_risk:
             return False
-        return await self.policies.get(tenant_id, action) == NO_APPROVAL
+        return await self.policies.get(ctx.tenant_id, action) == NO_APPROVAL
 
     async def _filed_by_requester(self, ctx: TurnContext, page_id: str) -> bool:
         creator_task = await self.links.task_for_page(ctx.tenant_id, normalize_id(page_id))
@@ -3470,7 +3490,7 @@ class AgentActivities:
         return record is not None and record.requester_user_id == ctx.requester_user_id
 
     async def _drafted_approval(
-        self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
+        self, ctx: TurnContext, connector: str, tool_name: str, kind: str, payload: dict
     ) -> str:
         """Whether the drafted comment or suggested edit will show a card, by the task's own
         checks. Wording only: the task decides again. A comment's item is resolved first,
@@ -3478,7 +3498,7 @@ class AgentActivities:
         takes too long, answers unknown and never fails the draft."""
         try:
             async with asyncio.timeout(APPROVAL_WORDING_SECONDS):
-                return await self._read_drafted_approval(ctx, tool_name, kind, payload)
+                return await self._read_drafted_approval(ctx, connector, tool_name, kind, payload)
         except Exception as err:  # noqa: BLE001 - only the wording depends on this
             log.warning(
                 "approval wording unknown tenant_id=%s agent_id=%s tool=%s error_type=%s",
@@ -3490,18 +3510,19 @@ class AgentActivities:
             return APPROVAL_UNKNOWN
 
     async def _read_drafted_approval(
-        self, ctx: TurnContext, tool_name: str, kind: str, payload: dict
+        self, ctx: TurnContext, connector: str, tool_name: str, kind: str, payload: dict
     ) -> str:
-        connector = _tool_connector(tool_name)
-        off = await self._approval_off(ctx.tenant_id, tool_name, tool_name)
-        check = await self._approver_check(TaskSpec(ctx, kind, {}, "", tool=tool_name))
+        off = await self._approval_off(ctx, tool_name, tool_name)
+        check = await self._approver_check(
+            TaskSpec(ctx, kind, {}, "", tool=tool_name, connector=connector)
+        )
         if check.refusal:
             return APPROVAL_UNKNOWN
         off = off and not check.approver
         if tool_name != SUGGEST_EDIT_TOOL:
             if await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.READ, connector):
                 return APPROVAL_UNKNOWN
-            spec = TaskSpec(ctx, kind, {}, "", tool=tool_name)
+            spec = TaskSpec(ctx, kind, {}, "", tool=tool_name, connector=connector)
             resolved = await self._resolve_comment(spec, payload)
             off = off and await self._filed_by_requester(ctx, resolved["page_id"])
         if not off:
@@ -3525,7 +3546,7 @@ class AgentActivities:
         tool_name = _spec_tool(spec)
         if tool_name != SUGGEST_EDIT_TOOL:
             return False
-        return await self._approval_off(ctx.tenant_id, tool_name, tool_name)
+        return await self._approval_off(ctx, tool_name, tool_name)
 
     @activity.defn(name="draft_task")
     async def draft_task(
@@ -3547,12 +3568,18 @@ class AgentActivities:
             if isinstance(refusal, AgentUnavailable):
                 return DraftOutcome(error=agent_unavailable_text(agent.name))
             raise _non_retryable(refusal)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not may_use(tools, agent, call.name):
+            # The version published since the call may no longer have the action.
+            return DraftOutcome(error=not_allowed_text(tools, call.name))
         # A broken connector refuses the draft too (D-55): the model gets the cause and the
         # fix and can tell the user, before any card. Its reads still run.
-        connector_name = _tool_connector(call.name)
+        connector_name = tools[call.name].connector
         connection = await self.connector_health.get(ctx.tenant_id, connector_name)
         if connection is not None and connection.status == CONNECTOR_BROKEN:
-            return DraftOutcome(error=broken_refusal_text(connector_name, connection.cause))
+            return DraftOutcome(
+                error=broken_refusal_text(ctx.tenant_id, connector_name, connection.cause)
+            )
         found, raw = await self.content.get_tool_input(ctx.tenant_id, conversation_id, call.id)
         if not found:
             raise ApplicationError(
@@ -3815,9 +3842,13 @@ class AgentActivities:
         else:
             return DraftOutcome(error=f"Unknown tool '{call.name}'.")
         await self.content.put_draft(ctx.tenant_id, task_id, 1, payload)
-        outcome = DraftOutcome(revision=1, database_id=payload.get("database_id", ""))
+        outcome = DraftOutcome(
+            revision=1, database_id=payload.get("database_id", ""), connector=connector_name
+        )
         if call.name in ("add_comment", SUGGEST_EDIT_TOOL):
-            outcome.approval = await self._drafted_approval(ctx, call.name, kind, payload)
+            outcome.approval = await self._drafted_approval(
+                ctx, connector_name, call.name, kind, payload
+            )
         return outcome
 
     @activity.defn(name="apply_edit")
@@ -4522,7 +4553,9 @@ class AgentActivities:
         ctx = spec.ctx
         await self._gate(ctx.tenant_id, ctx.agent_id, Effect.READ, NOTION)
         self._log("nudge_offer", ctx.tenant_id, ctx.agent_id)
-        if "add_comment" not in effective_actions(await self._agent(ctx.tenant_id, ctx.agent_id)):
+        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not may_use(tools, agent, RUNTIME_WRITE_ACTION["nudge"]):
             # A nudge posts a Notion comment, so an agent not set up to comment offers none.
             return False
         connector = await self._connector(ctx.tenant_id, ctx.agent_id, NOTION)
@@ -4775,7 +4808,7 @@ class AgentActivities:
             # Retryable on purpose: the task workflow treats a poll that fails after its
             # retries as "still watching" and polls again later, while a permanent
             # failure would end the watch. No Notion call is made.
-            raise ApplicationError(connector_off_text(NOTION), type="ConnectorOff")
+            raise ApplicationError(connector_off_text(tenant_id, NOTION), type="ConnectorOff")
         try:
             connector = await self._connector(tenant_id, agent_id, NOTION)
             with connector.bulk_priority():
@@ -4804,7 +4837,7 @@ class AgentActivities:
                 await self._note_connector_error(tenant_id, NOTION, err)
                 # BENIGN: an expected refusal, so the SDK logs no traceback per attempt.
                 raise ApplicationError(
-                    cause_text(NOTION, cause),
+                    cause_text(tenant_id, NOTION, cause),
                     type="ConnectorBroken",
                     category=ApplicationErrorCategory.BENIGN,
                 ) from None
@@ -5080,6 +5113,7 @@ class AgentActivities:
         self._log("check_before_write", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
         if isinstance(refusal, AgentOff):
             line = agent_off_card_text(agent.name)
         elif isinstance(refusal, AgentUnavailable):
@@ -5088,11 +5122,9 @@ class AgentActivities:
             line = str(refusal)
         elif not (await self._audience_decision(ctx, agent)).allowed:
             line = no_longer_act_text(agent.name)
-        elif _spec_action(spec) in SELECTABLE and _spec_action(spec) not in effective_actions(
-            agent
-        ):
-            # The agent's current version no longer has this action (D-52).
-            line = action_not_chosen_text(_spec_action(spec))
+        elif not may_use(tools, agent, _spec_action(spec)):
+            # The agent's current version no longer has this action (D-52), or the tool is gone.
+            line = not_allowed_text(tools, _spec_action(spec))
         elif not await self._approver_agreed(spec, agent):
             line = APPROVER_MISSING_TEXT
         else:
@@ -5512,33 +5544,6 @@ def _has_text(step: StoredStep) -> bool:
     if step.reply_text is not None:
         return step.reply_text != NO_ANSWER
     return any(b.get("type") == "text" and str(b.get("text", "")).strip() for b in step.content)
-
-
-def action_not_chosen_text(tool: str) -> str:
-    """What the model reads when it calls an action its agent was not set up for (D-52)."""
-    label = action_label(tool)
-    return f"This agent isn't set up to {label[:1].lower()}{label[1:]}."
-
-
-def _call_ref(block: dict, actions: frozenset[str] | None = None) -> ToolCallRef:
-    """What the workflow may know about a tool call: never its input, only values derived from it.
-
-    ``actions`` are the agent's effective actions: a call to an action outside them carries
-    the problem the model reads, so it is refused like input that does not fit (D-52).
-    """
-    name, tool_input = block.get("name", ""), block.get("input")
-    kind, problem = screen(name, tool_input)
-    if actions is not None and name in SELECTABLE and name not in actions:
-        problem = action_not_chosen_text(name)
-    target = tool_input.get("agent") if isinstance(tool_input, dict) else None
-    return ToolCallRef(
-        id=block["id"],
-        name=name,
-        kind=kind,
-        problem=problem,
-        input_sha256=canonical_sha256(tool_input),
-        target=target if isinstance(target, str) and AGENT_ID_PATTERN.fullmatch(target) else "",
-    )
 
 
 def format_section_view(heading: str, title: str, view: str) -> str:

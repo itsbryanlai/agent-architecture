@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -28,9 +28,15 @@ from slack_sdk.web.slack_response import SlackResponse
 from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
-from temporalio.converter import DataConverter
+from temporalio.converter import DataConverter, WorkflowSerializationContext
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, Worker
+from temporalio.worker import (
+    Interceptor,
+    Replayer,
+    Worker,
+    WorkflowInboundInterceptor,
+    WorkflowOutboundInterceptor,
+)
 
 from agentos import ids
 from agentos.activities import AgentActivities
@@ -2745,6 +2751,9 @@ SCENARIOS["drive_suggest_doc_edit"] = drive_suggest_doc_edit
 SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).
 SCENARIOS["drive_read_label"] = drive_read_label
+# The same turn, and a nudge, since a call carries its service and a task its connector.
+SCENARIOS["drive_read_label_carried"] = drive_read_label
+SCENARIOS["task_nudge_carried"] = lambda r: task_nudge(r, stored=True)
 # Changes to Google Calendar: created, moved, changed while the card waited, with guests.
 SCENARIOS["calendar_created"] = calendar_created
 SCENARIOS["calendar_moved"] = calendar_moved
@@ -2789,7 +2798,40 @@ def load_fixture(path: Path) -> tuple[WorkflowHistory, dict]:
     return WorkflowHistory.from_json(workflow_id, raw), header or {}
 
 
-async def replay(path: Path, key_dir: Path):
+async def progress_words(path: Path, key_dir: Path) -> tuple[list[str], list[str]]:
+    """The words a history put on its placeholder, and those the current code puts there when
+    it replays it. Replay itself never compares what an activity is given."""
+    history, header = load_fixture(path)
+    data_converter = converter(key_dir) if header else DataConverter.default
+    data_converter = data_converter.with_context(
+        WorkflowSerializationContext(namespace="default", workflow_id=history.workflow_id)
+    )
+    recorded = []
+    for event in history.events:
+        step = event.activity_task_scheduled_event_attributes
+        if step.activity_type.name == "update_progress":
+            recorded.append((await data_converter.decode(step.input.payloads))[-1])
+    replayed: list[str] = []
+
+    class Outbound(WorkflowOutboundInterceptor):
+        def start_activity(self, input):
+            if input.activity == "update_progress":
+                replayed.append(input.args[-1])
+            return super().start_activity(input)
+
+    class Inbound(WorkflowInboundInterceptor):
+        def init(self, outbound):
+            super().init(Outbound(outbound))
+
+    class Watch(Interceptor):
+        def workflow_interceptor_class(self, input):
+            return Inbound
+
+    await replay(path, key_dir, interceptors=[Watch()])
+    return recorded, replayed
+
+
+async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] = ()):
     """Replay one fixture on the current workflow code; raises on non-determinism."""
     history, header = load_fixture(path)
     replayer = Replayer(
@@ -2803,6 +2845,7 @@ async def replay(path: Path, key_dir: Path):
             FindingsWorkflow,
             SetupTurnWorkflow,
         ],
+        interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.
         data_converter=converter(key_dir) if header else DataConverter.default,
     )

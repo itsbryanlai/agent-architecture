@@ -32,6 +32,7 @@ A connector brings its own error table (``ConnectorErrors``) and its own rate li
 
 from __future__ import annotations
 
+import re
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
@@ -52,6 +53,16 @@ SIGN_IN_LOST = "sign_in_lost"
 DEPLOYMENT_SETUP = "deployment_setup"
 TRANSIENT = "transient"
 ITEM = "item"
+
+
+# A system a tenant connected itself is the connector ``custom:<id>``. ``ALL_CUSTOM`` is the
+# target of the one switch that stops every such system, those connected later included.
+ALL_CUSTOM = "custom:*"
+_CUSTOM = re.compile(r"custom:[a-z0-9]{10}")
+
+
+def is_custom_connector(name: str) -> bool:
+    return _CUSTOM.fullmatch(name) is not None
 
 
 class UnknownConnector(Exception):

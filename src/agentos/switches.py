@@ -43,6 +43,7 @@ import os
 import pwd
 import sys
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -54,8 +55,8 @@ from agentos import ids
 from agentos.agent_store import AgentNotFound, AgentStore
 from agentos.audit import AuditStore
 from agentos.config import TENANT_ID_PATTERN
-from agentos.connectors.registry import CONNECTORS
-from agentos.connectors.registry import entry as connector_entry
+from agentos.connectors.base import ALL_CUSTOM, is_custom_connector
+from agentos.connectors.registry import CONNECTORS, connector_words
 from agentos.models import AuditEvent
 from agentos.slack_format import escape_slack
 from agentos.stores import joined_transaction
@@ -99,10 +100,9 @@ WRITES_OFF_TEXT = "Writes are turned off by your admin; nothing was changed."
 WRITE_REFUSED_TEXT = f"{WRITES_OFF_TEXT} Ask again once they are turned back on."
 
 
-def connector_off_text(connector: str) -> str:
-    return (
-        f"{connector_entry(connector).short} is turned off by an admin, so this can't be done now."
-    )
+def connector_off_text(tenant_id: str, connector: str) -> str:
+    short = connector_words(tenant_id, connector).short
+    return f"{short} is turned off by an admin, so this can't be done now."
 
 
 class SwitchError(ValueError):
@@ -172,8 +172,11 @@ def check_switch(scope: str, target: str | None) -> str:
         if not text:
             raise InvalidSwitch("an agent switch names an agent")
     elif scope == CONNECTOR:
-        if text not in CONNECTORS:
-            raise InvalidSwitch(f"unknown connector '{text}'; one of {', '.join(CONNECTORS)}")
+        # A system the tenant connected itself is checked by its shape alone: this works
+        # without reading what the tenant connected.
+        if not (text in CONNECTORS or text == ALL_CUSTOM or is_custom_connector(text)):
+            known = ", ".join((*CONNECTORS, "custom:<id>", ALL_CUSTOM))
+            raise InvalidSwitch(f"unknown connector '{text}'; one of {known}")
     elif text:
         raise InvalidSwitch(f"the '{scope}' switch takes no target")
     return text
@@ -202,7 +205,9 @@ class SwitchState:
         return self._has(WRITES)
 
     def connector_off(self, connector: str) -> bool:
-        return self._has(CONNECTOR, connector)
+        return self._has(CONNECTOR, connector) or (
+            is_custom_connector(connector) and self._has(CONNECTOR, ALL_CUSTOM)
+        )
 
     def refusal(
         self, agent_id: str, effect: Effect, connector: str | None = None
@@ -225,7 +230,7 @@ class SwitchState:
             raise ValueError(f"a {effect.value} names the connector it goes through")
         connector = READS_THROUGH.get(connector, connector)
         if self.connector_off(connector):
-            return ConnectorOff(connector_off_text(connector))
+            return ConnectorOff(connector_off_text(self.tenant_id, connector))
         return None
 
     def of(self, scope: str, target: str = "") -> Switch | None:
@@ -318,6 +323,11 @@ class PostgresSwitchStore:
             return await cur.fetchone() is not None
 
 
+def _custom_off(rows: Iterable[Switch]) -> list[str]:
+    """The targets of the switches that are off for systems the tenant connected itself."""
+    return [r.target for r in rows if r.scope == CONNECTOR and r.target not in CONNECTORS]
+
+
 @dataclass
 class SwitchLine:
     """One switch and whether it is off. ``target`` is empty for the tenant-wide scopes."""
@@ -355,7 +365,10 @@ class SwitchesView:
         return cls(
             all_agents=SwitchLine(ALL_AGENTS, "", state.of(ALL_AGENTS)),
             writes=SwitchLine(WRITES, "", state.of(WRITES)),
-            connectors=[SwitchLine(CONNECTOR, c, state.of(CONNECTOR, c)) for c in CONNECTORS],
+            connectors=[
+                SwitchLine(CONNECTOR, c, state.of(CONNECTOR, c))
+                for c in (*CONNECTORS, *_custom_off(state.rows))
+            ],
             agents=[SwitchLine(AGENT, a, state.of(AGENT, a)) for a in agent_ids],
             stopped_by={a: by for a in agent_ids if (by := state.agent_stopped_by(a)) is not None},
         )
@@ -482,9 +495,13 @@ def add_request_id_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _targets(args: argparse.Namespace) -> list[tuple[str, str | None]]:
+def _targets(args: argparse.Namespace, rows: list[Switch]) -> list[tuple[str, str | None]]:
     if args.everything:
-        return [(ALL_AGENTS, None), (WRITES, None)] + [(CONNECTOR, c) for c in CONNECTORS]
+        # One row stops every system the tenant connected itself; on lifts each own one too.
+        custom = [ALL_CUSTOM] if args.command == "off" else _custom_off(rows)
+        return [(ALL_AGENTS, None), (WRITES, None)] + [
+            (CONNECTOR, c) for c in (*CONNECTORS, *custom)
+        ]
     if args.agent:
         return [(AGENT, args.agent)]
     if args.all_agents:
@@ -520,7 +537,8 @@ async def execute(
             return 0
         identity = operator_identity()
         invocation = command_request_id(request_id or args.request_id)
-        for scope, target in _targets(args):
+        rows = await store.list(args.tenant) if args.everything and args.command == "on" else []
+        for scope, target in _targets(args, rows):
             changed = await set_switch(
                 store,
                 audit,
@@ -575,7 +593,11 @@ def build_parser() -> argparse.ArgumentParser:
         group = sub.add_mutually_exclusive_group(required=True)
         group.add_argument("--agent", help="one agent, by ID")
         group.add_argument("--all-agents", action="store_true", help="every agent of the tenant")
-        group.add_argument("--connector", choices=CONNECTORS, help="one connector")
+        group.add_argument(
+            "--connector",
+            help=f"one connector: {', '.join(CONNECTORS)}, custom:<id>, or {ALL_CUSTOM} for every "
+            "system the tenant connected itself",
+        )
         group.add_argument("--writes", action="store_true", help="every write (read-only mode)")
         group.add_argument(
             "--everything", action="store_true", help="all agents, writes and every connector"

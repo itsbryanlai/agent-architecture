@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 
-from agentos.connectors.manifest import TOOLS
+from agentos.connectors.manifest import CUSTOM_ACTION, TOOLS, is_custom_action
 from agentos.models import LLMResponse
 from agentos.setup_assistant import SETUP_TOOLS
 
@@ -45,7 +45,9 @@ _SHOWN = {HAND_OFF_TOOL: _PHRASES[HAND_OFF_TOOL]} | {
     if "_" in name
 }
 
-_NAMES = "|".join(name.replace("_", r"\\?_") for name in _SHOWN)
+# An action of a system the tenant connected itself is known by the shape of its name.
+_CUSTOM = "Use a connected system"
+_NAMES = "|".join([*(name.replace("_", r"\\?_") for name in _SHOWN), CUSTOM_ACTION])
 _KIND = r"(?:function|tool|action)s?"
 
 _MENTION = re.compile(
@@ -76,7 +78,7 @@ _MENTION = re.compile(
 
 def action_words(tool: str, unknown: str = "something else") -> str:
     """What a person calls a tool, for one shown by itself; ``unknown`` for no tool of ours."""
-    return _SHOWN.get(tool, unknown)
+    return _CUSTOM if is_custom_action(tool) else _SHOWN.get(tool, unknown)
 
 
 def _named(mention: re.Match[str]) -> str:
@@ -96,7 +98,7 @@ def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
         if not name or name in theirs:
             return mention[0]
         emphasis = mention["emphasis"] or ""
-        return f"{emphasis}“{_SHOWN[name]}”{emphasis}"
+        return f"{emphasis}“{_SHOWN.get(name, _CUSTOM)}”{emphasis}"
 
     return replace(
         resp,

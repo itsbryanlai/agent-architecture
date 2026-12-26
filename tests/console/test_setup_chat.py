@@ -816,6 +816,10 @@ async def test_a_try_answers_from_the_drafts_documents_with_its_sources(h, tempo
 async def test_a_try_files_and_posts_nothing(h):
     """Fails if a try writes to Notion or Slack, or its answer lands in the conversation."""
     agent = await h.draft(member=ADMIN2)
+    record = await h.chat.current(TENANT, ADMIN2, agent)
+    await h.console.plane.set_draft_actions(
+        TENANT, ADMIN2, agent, 1, ["create_item"], base_sha256=record.base_sha256
+    )
     h.llm.queue(
         uses("create_item", "w1", title="New laptop", details="Mine is old."),
         says("I would file a request."),

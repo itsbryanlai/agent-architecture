@@ -71,38 +71,39 @@ CONNECTOR_RECHECK_SECONDS = 300.0
 # The plain words and the one fix per cause are the connector's own (``ConnectorEntry``);
 # the store keeps the code. A deployment_setup cause is the operator's to fix, so its words
 # say so rather than asking the customer admin to reconnect.
-def cause_text(connector: str, cause: str | None) -> str:
+def cause_text(tenant_id: str, connector: str, cause: str | None) -> str:
     """The plain words for a stored cause; an unknown cause still reads as a problem."""
-    words = connectors.entry(connector).cause_words
+    words = connectors.connector_words(tenant_id, connector).cause_words
     return words.get(cause or "", ("The connection reported a problem.",))[0]
 
 
-def cause_fix(connector: str, cause: str | None) -> str:
+def cause_fix(tenant_id: str, connector: str, cause: str | None) -> str:
     """The one thing to do for a stored cause."""
-    words = connectors.entry(connector).cause_words
+    words = connectors.connector_words(tenant_id, connector).cause_words
     return words.get(cause or "", ("", "An admin can check the connection on Settings."))[1]
 
 
-def broken_refusal_text(connector: str, cause: str | None) -> str:
+def broken_refusal_text(tenant_id: str, connector: str, cause: str | None) -> str:
     """The line a refused write shows: the cause, the fix, and that nothing changed."""
-    return f"{cause_text(connector, cause)} {cause_fix(connector, cause)} Nothing was changed."
+    return f"{broken_notice_text(tenant_id, connector, cause)} Nothing was changed."
 
 
-def broken_notice_text(connector: str, cause: str | None) -> str:
+def broken_notice_text(tenant_id: str, connector: str, cause: str | None) -> str:
     """What the admins are told when a connector goes broken: the cause and the fix."""
-    return f"{cause_text(connector, cause)} {cause_fix(connector, cause)}"
+    return f"{cause_text(tenant_id, connector, cause)} {cause_fix(tenant_id, connector, cause)}"
 
 
-def recovered_notice_text(connector: str) -> str:
+def recovered_notice_text(tenant_id: str, connector: str) -> str:
     """What the admins are told when a connector's access check passes again."""
-    return f"{connectors.entry(connector).short} is connected again: its access check passed."
+    short = connectors.connector_words(tenant_id, connector).short
+    return f"{short} is connected again: its access check passed."
 
 
 class ConnectorBroken(Exception):
     """The connector's own access is gone: its writes are refused until a check passes."""
 
-    def __init__(self, connector: str, cause: str | None):
-        super().__init__(broken_refusal_text(connector, cause))
+    def __init__(self, tenant_id: str, connector: str, cause: str | None):
+        super().__init__(broken_refusal_text(tenant_id, connector, cause))
         self.connector = connector
         self.cause = cause
 
@@ -113,9 +114,11 @@ def classify(connector: str, err: BaseException) -> str:
     Only ``sign_in_lost`` and ``deployment_setup`` mark a connector broken. A transient
     failure (rate limit, server error, timeout) and an item problem (one page or file gone
     or not shared) never change connector health. An error the connector's table does not
-    recognise is transient: it never marks a connection broken on a guess.
+    recognise is transient: it never marks a connection broken on a guess. Nor does one of a
+    connector that has no table.
     """
-    return connectors.entry(connector).errors.classify(err)
+    found = connectors.find(connector)
+    return TRANSIENT if found is None else found.errors.classify(err)
 
 
 @dataclass(frozen=True)
@@ -432,9 +435,9 @@ class ConnectorHealthChecker:
             "connector health tenant_id=%s connector=%s status=%s", tenant_id, connector, status
         )
         text = (
-            broken_notice_text(connector, cause)
+            broken_notice_text(tenant_id, connector, cause)
             if status == BROKEN
-            else recovered_notice_text(connector)
+            else recovered_notice_text(tenant_id, connector)
         )
         people = await self._admins(tenant_id)
         await self._notify(tenant_id, connector, status, broke_at, people, text)
@@ -496,9 +499,11 @@ async def _recheck_one(
     client or connection row is left broken: there is nothing to check it with.
     """
     connector = row.connector
-    recheck = connectors.entry(connector).recheck
+    found = connectors.find(connector)
+    if found is None:
+        return
     try:
-        if not await recheck(registry.get(tenant_id), connections):
+        if not await found.recheck(registry.get(tenant_id), connections):
             return
     except Exception as err:  # noqa: BLE001 - one connector's failed check never stops the pass
         cause = classify(connector, err)

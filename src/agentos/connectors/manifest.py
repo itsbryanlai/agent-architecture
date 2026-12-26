@@ -17,12 +17,15 @@ manifest's tools by name.
 from __future__ import annotations
 
 import copy
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 import yaml
 
+from agentos.connectors.input_check import check_input
 from agentos.models import READ_KIND
 
 MANIFEST_DIR = Path(__file__).parent / "manifests"
@@ -166,54 +169,16 @@ def _load_all() -> dict[str, ToolSpec]:
 
 TOOLS: dict[str, ToolSpec] = _load_all()
 
-_JSON_TYPES = {
-    "string": str,
-    "integer": int,
-    "number": (int, float),
-    "boolean": bool,
-    "array": list,
-    "object": dict,
-}
 
-
-def _is_type(value: object, kind: str) -> bool:
-    if kind in ("integer", "number") and isinstance(value, bool):
-        return False
-    return isinstance(value, _JSON_TYPES[kind])
-
-
-def check_input(schema: dict, value: object) -> str | None:
-    """Why ``value`` does not fit the object ``schema``, or None.
-
-    Covers what the manifests use: an object with named properties of a JSON type (and an
-    optional ``enum``), a ``required`` list, and no properties beyond the named ones.
-    """
-    if not isinstance(value, dict):
-        return "the input must be an object"
-    properties = schema.get("properties", {})
-    for name in schema.get("required", []):
-        if name not in value:
-            return f"missing required field '{name}'"
-    for name, item in value.items():
-        if name not in properties:
-            return f"unexpected field '{name}'"
-        kind = properties[name].get("type")
-        if kind in _JSON_TYPES and not _is_type(item, kind):
-            return f"'{name}' must be {'an' if kind[0] in 'aeiou' else 'a'} {kind}"
-        if "enum" in properties[name] and item not in properties[name]["enum"]:
-            return f"'{name}' is not one of the allowed values"
-    return None
-
-
-def screen(name: str, tool_input: object) -> tuple[str, str]:
-    """What the manifests say about a call the model made, as ``(kind, problem)``.
+def screen(tools: Mapping[str, ToolSpec], name: str, tool_input: object) -> tuple[str, str]:
+    """What ``tools`` say about a call the model made, as ``(kind, problem)``.
 
     ``kind`` is ``READ_KIND``, or the kind of task a write becomes (see ``WRITE_KINDS``), or ""
-    for a name no manifest offers to the model. ``problem`` is why the input does not fit
+    for a name none of them offers to the model. ``problem`` is why the input does not fit
     the tool's schema ("" when it does), worded for the model. A write whose idempotency
     method no task implements is not run: its kind is "".
     """
-    spec = TOOLS.get(name)
+    spec = tools.get(name)
     if spec is None or not spec.offer_to_llm:
         return "", ""
     kind = READ_KIND
@@ -230,46 +195,59 @@ def low_risk_actions() -> list[str]:
     return sorted(name for name, spec in TOOLS.items() if spec.low_risk)
 
 
-def selectable_actions() -> dict[str, list[ToolSpec]]:
-    """The actions an agent's creator chooses from (D-52), by service name, from the manifests.
+def selectable_actions(tools: Mapping[str, ToolSpec]) -> dict[str, list[ToolSpec]]:
+    """The actions an agent's creator chooses from (D-52), by service name.
 
     An action is a tool offered to the model that carries a ``label``. A new connector's
     manifest adds its rows here and nowhere else.
     """
     found: dict[str, list[ToolSpec]] = {}
-    for spec in TOOLS.values():
+    for spec in tools.values():
         if spec.offer_to_llm and spec.label:
             found.setdefault(spec.service or spec.connector, []).append(spec)
     return found
 
 
-def selectable_action_names() -> frozenset[str]:
+def selectable_action_names(tools: Mapping[str, ToolSpec]) -> frozenset[str]:
     """Every selectable action's tool name."""
-    return frozenset(s.name for specs in selectable_actions().values() for s in specs)
+    return frozenset(s.name for specs in selectable_actions(tools).values() for s in specs)
 
 
-def action_label(name: str) -> str:
+def tool_label(tools: Mapping[str, ToolSpec], name: str) -> str:
     """The phrase for a selectable action, or the tool name for any other."""
-    spec = TOOLS.get(name)
-    return spec.label if spec is not None and spec.label else name
+    spec = tools.get(name)
+    if spec is None:
+        return f"An action that is no longer available ({name})"
+    return spec.label or name
 
 
-def require_idempotency(method: str) -> None:
-    """Raise unless some write in the manifests declares ``method``.
+# The name of an action of a system a tenant connected itself: built by
+# ``ids.custom_action_name`` and looked up as it is, never taken apart.
+CUSTOM_ACTION = r"x_[a-z0-9]{10}_[A-Za-z0-9_-]{1,44}_[0-9a-f]{6}"
 
-    A write activity names the idempotency method it implements. When no manifest declares
-    that method for a write, the manifests describe writes this code does not make (or this
+
+def is_custom_action(name: object) -> bool:
+    """Whether ``name`` has the shape of a tenant's own action. Only the tenant's catalog says
+    whether there is one."""
+    return isinstance(name, str) and re.fullmatch(CUSTOM_ACTION, name) is not None
+
+
+def require_idempotency(tools: Mapping[str, ToolSpec], method: str) -> None:
+    """Raise unless some write in ``tools`` declares ``method``.
+
+    A write activity names the idempotency method it implements. When no tool declares
+    that method for a write, the tools describe writes this code does not make (or this
     one is no longer declared), so it stops before anything is sent.
     """
-    if not any(spec.is_write and spec.idempotency == method for spec in TOOLS.values()):
-        raise ValueError(f"no write in the connector manifests declares idempotency '{method}'")
+    if not any(spec.is_write and spec.idempotency == method for spec in tools.values()):
+        raise ValueError(f"no write among the agent's tools declares idempotency '{method}'")
 
 
-def request_list_actions() -> list[str]:
+def request_list_actions(tools: Mapping[str, ToolSpec]) -> list[str]:
     """The selectable actions that work on a Notion request list."""
     return [
         spec.name
-        for specs in selectable_actions().values()
+        for specs in selectable_actions(tools).values()
         for spec in specs
         if spec.needs == "notion_database"
     ]

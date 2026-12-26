@@ -41,7 +41,8 @@ from agentos.agent_store import (
 from agentos.audience import DEACTIVATED, person_refusal
 from agentos.audit import AuditStore
 from agentos.config import AgentsConfig, ConfigError
-from agentos.connectors.manifest import check_input
+from agentos.connectors.input_check import check_input
+from agentos.connectors.manifest import TOOLS as ACTIONS
 from agentos.control import ADMIN, Forbidden
 from agentos.control_errors import REFUSALS
 from agentos.models import OWN_ASSISTANT, AuditEvent
@@ -516,7 +517,7 @@ def _setup_tool(
     name: str, title: str, description: str = "", *, writes: bool = False, agent: bool = True
 ) -> OutsideTool:
     inner = SETUP_TOOLS[name]
-    given = inner.properties
+    given = inner.shown(ACTIONS)
     if "list_id" in given:
         given = given | {"list_id": {**given["list_id"], "description": "From see_setup."}}
     extra = ({"agent": _AGENT} if agent else {}) | ({"base": _BASE} if writes else {})

@@ -5,7 +5,7 @@ differs from one connector to the next is a field of its ``ConnectorEntry``: how
 built for an agent's grants, how its errors read, how its connection is checked, and what
 people call it. Every caller looks the connector up here, so a new one is registered once.
 A name that is not registered raises ``UnknownConnector``; it is never taken for another
-connector.
+connector. Only the words about one (``connector_words``) have an answer for every name.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from agentos.connectors import (
     notion_errors,
 )
 from agentos.connectors.base import (
+    ALL_CUSTOM,
     DEPLOYMENT_SETUP,
     SIGN_IN_LOST,
     Connector,
@@ -222,6 +223,42 @@ def entry(name: str) -> ConnectorEntry:
     if found is None:
         raise UnknownConnector(f"no connector is registered as '{name}'")
     return found
+
+
+@dataclass(frozen=True)
+class ConnectorWords:
+    """What people call a connector, and its words for each cause that breaks it."""
+
+    label: str
+    short: str
+    cause_words: dict[str, tuple[str, str]]
+
+
+_CUSTOM_WORDS = ConnectorWords(
+    "A connected system",
+    "A connected system",
+    {
+        SIGN_IN_LOST: (
+            "A connected system no longer accepts this organisation's connection.",
+            "An admin can reconnect it on Settings.",
+        )
+    },
+)
+_ALL_CUSTOM_WORDS = ConnectorWords("Other connected systems", "Every other connected system", {})
+
+
+def connector_words(tenant_id: str, name: str) -> ConnectorWords:
+    """The words for the tenant's connector ``name``. Never raises: a switch or a health line
+    about a connector that is gone, or not one of ours, still reads as a sentence."""
+    found = _ENTRIES.get(name)
+    if found is not None:
+        return ConnectorWords(found.label, found.short, found.cause_words)
+    return _ALL_CUSTOM_WORDS if name == ALL_CUSTOM else _CUSTOM_WORDS
+
+
+def find(name: str) -> ConnectorEntry | None:
+    """The connector registered as ``name``, or None for a tenant's own system."""
+    return _ENTRIES.get(name)
 
 
 def connector_for(

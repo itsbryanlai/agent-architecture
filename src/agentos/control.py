@@ -138,7 +138,7 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -210,6 +210,7 @@ from agentos.budgets import (
 )
 from agentos.config import (
     CHANNEL_ID,
+    EVERY_CHANGE,
     MAX_BLANK_NAME,
     MAX_COLUMN_NAME,
     MAX_SHEET_COLUMNS,
@@ -261,7 +262,13 @@ from agentos.connectors.google_iam import (
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import TOOLS, low_risk_actions, request_list_actions
+from agentos.connectors.manifest import (
+    TOOLS,
+    ToolSpec,
+    low_risk_actions,
+    request_list_actions,
+    tool_label,
+)
 from agentos.connectors.notion import normalize_id
 from agentos.connectors.registry import entry as connector_entry
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
@@ -369,6 +376,7 @@ from agentos.test_sets import (
     case_targets,
     run_definition_sha256,
 )
+from agentos.tool_catalog import ManifestCatalog, ToolCatalog
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
     InMemoryUsageStore,
@@ -658,8 +666,36 @@ def _approvers(record: AgentVersionRecord) -> dict[str, str]:
     return record.agent().approval.approvers
 
 
-def _require_list_actions(actions: Sequence[str]) -> None:
-    if not set(actions) <= set(request_list_actions()):
+def _named_actions(agent: AgentVersion) -> frozenset[str]:
+    """Every action the definition names, to do it or to have somebody approve it."""
+    return effective_actions(agent) | (agent.approval.approvers.keys() - {EVERY_CHANGE})
+
+
+def _require_known_actions(
+    agent: AgentVersion, tools: Mapping[str, ToolSpec], before: AgentVersion | None = None
+) -> None:
+    """An action the edit adds must exist for this tenant. One the draft had already may be
+    gone: it is kept, so the rest of the draft can still be changed."""
+    had = frozenset() if before is None else _named_actions(before)
+    for name in sorted(_named_actions(agent) - had - tools.keys()):
+        raise ConfigError(f"There is no action {name}.")
+    asked = agent.approval.approvers.keys() - {EVERY_CHANGE}
+    asked -= frozenset() if before is None else before.approval.approvers.keys()
+    for name in sorted(asked & tools.keys()):
+        if not tools[name].is_write:
+            raise ConfigError(f"'{tool_label(tools, name)}' changes nothing somebody can approve.")
+
+
+def _require_no_gone_action(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> None:
+    """What is submitted or published may do only what exists now. A second person still set to
+    approve an action that is gone stops nothing: only an admin can remove them, and nothing is
+    left for them to approve."""
+    if gone := sorted(effective_actions(agent) - tools.keys()):
+        raise ConfigError(f"{tool_label(tools, gone[0])}. Untick it under 'What it may do'.")
+
+
+def _require_list_actions(actions: Sequence[str], tools: Mapping[str, ToolSpec]) -> None:
+    if not set(actions) <= set(request_list_actions(tools)):
         raise RequestListRefused("Choose only actions that work on a list.")
 
 
@@ -755,7 +791,11 @@ class ControlPlane:
         console_url: str | None = None,
         assistants: AssistantStore | None = None,
         findings: FindingsStore | None = None,
+        catalog: ToolCatalog | None = None,
     ):
+        # Which tools exist for an agent. A definition is checked against it when it is
+        # saved, submitted and published; the pages list its actions.
+        self.catalog = catalog or ManifestCatalog()
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -1315,7 +1355,11 @@ class ControlPlane:
 
         published = agents.get(agent_id)
         diff = diff_access(
-            published, new, None if published is None else reach(published), reach(new)
+            published,
+            new,
+            None if published is None else reach(published),
+            reach(new),
+            await self.catalog.tools(tenant_id, new),
         )
         diff.reach = reach(new)
         diff.published = "none" if published is None else str(published.version)
@@ -1556,6 +1600,9 @@ class ControlPlane:
             )
             if role != ADMIN and record.agent().approval.approvers:
                 raise ApproversLocked()
+            _require_known_actions(
+                record.agent(), await self.catalog.tools(tenant_id, record.agent())
+            )
             await self._record(
                 "agent_create", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -1808,6 +1855,11 @@ class ControlPlane:
             role = await self._role(tenant_id, actor, config.admins if config else (), conn)
             if role != ADMIN:
                 raise ApproversLocked()
+        if before:
+            agent = record.agent()
+            _require_known_actions(
+                agent, await self.catalog.tools(tenant_id, agent), before[0].agent()
+            )
         if record not in before:
             if before and (gone := _databases(before[0]) - _databases(record)):
                 await self._picks.set_aside(tenant_id, agent_id, gone, conn=conn)
@@ -1842,6 +1894,7 @@ class ControlPlane:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         if read.status == DRAFT and base_sha256 not in (None, read.base_sha256):
             raise draft_changed(read)
+        _require_no_gone_action(read.agent(), await self.catalog.tools(tenant_id, read.agent()))
         await self._require_picked(tenant_id, agent_id, version)
         # A sheet grant's header row and a template grant's blanks and destination drive are
         # read once here, as the definition is frozen for the admin's review, and stored as
@@ -2349,8 +2402,8 @@ class ControlPlane:
         ``answers`` it only gets the actions; answers that say otherwise are refused.
         ``within`` and ``base_sha256`` are ``edit_draft``'s."""
         lists = self._request_lists()
-        _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        _require_list_actions(actions, await self.catalog.tools(tenant_id, record.agent()))
         await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
         # One form can choose several things: each list is an edit, and an event, of its own.
         nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
@@ -2439,8 +2492,8 @@ class ControlPlane:
         repeat, or a retry after a crash, finds the list already made and finishes with it."""
         lists = self._request_lists()
         title = clean_title(title)
-        _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        _require_list_actions(actions, await self.catalog.tools(tenant_id, record.agent()))
         await self._require_own_pick(tenant_id, actor, agent_id, page, "page")
         database = await lists.create(tenant_id, agent_id, normalize_id(page), title)
         async with self._uow.begin(tenant_id) as conn:
@@ -2555,6 +2608,9 @@ class ControlPlane:
             reviewed_sha256 = pending.definition_sha256
         elif pending.definition_sha256 != reviewed_sha256:
             raise version_changed(agent_id, version)
+        _require_no_gone_action(
+            pending.agent(), await self.catalog.tools(tenant_id, pending.agent())
+        )
         await self._check_mapped_channels(tenant_id, pending.agent())
         reports = await self._grant_checker.check(tenant_id, pending.agent())
         if not all(report.ok for report in reports):
@@ -2914,8 +2970,9 @@ class ControlPlane:
         agent = record.agent()
         published = await self._agents.published(tenant_id, agent_id)
         picks = await self._picks.for_agent(tenant_id, agent_id)
+        tools = await self.catalog.tools(tenant_id, agent)
         for_admins, not_chosen = [], []
-        for (kind, object_id), label in grants_beyond(published, agent).items():
+        for (kind, object_id), label in grants_beyond(published, agent, tools).items():
             in_notion = kind in ("database", "page")
             pick = picks.get(object_id)
             if role != ADMIN and not (in_notion and CREATORS_TRY_THEIR_PICKS):
@@ -3228,8 +3285,8 @@ class ControlPlane:
                             connector,
                             row.status,
                             row.cause,
-                            cause_text(connector, row.cause),
-                            cause_fix(connector, row.cause),
+                            cause_text(tenant_id, connector, row.cause),
+                            cause_fix(tenant_id, connector, row.cause),
                             row.since,
                         )
                     )

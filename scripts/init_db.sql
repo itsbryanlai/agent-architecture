@@ -1285,7 +1285,8 @@ GRANT EXECUTE ON FUNCTION drive_user_tenant(text) TO agentos_app;
 -- tenant and connector. Same as migration 044.
 CREATE TABLE IF NOT EXISTS connector_health (
   tenant_id  text        NOT NULL,
-  connector  text        NOT NULL CHECK (connector IN ('notion', 'drive', 'calendar')),
+  connector  text        NOT NULL CHECK (connector IN ('notion', 'drive', 'calendar')
+    OR connector ~ '^custom:[a-z0-9]{10}$'),
   status     text        NOT NULL CHECK (status IN ('healthy', 'broken')),
   cause      text,
   since      timestamptz,
@@ -1740,5 +1741,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057')
 ON CONFLICT DO NOTHING;

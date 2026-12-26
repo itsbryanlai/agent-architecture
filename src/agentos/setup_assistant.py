@@ -13,7 +13,7 @@ tags, escaped, and it is told they are data.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,11 +27,12 @@ from agentos.agent_store import (
 )
 from agentos.config import AgentVersion, effective_actions
 from agentos.connectors.google_iam import GoogleError
+from agentos.connectors.input_check import check_input
 from agentos.connectors.manifest import (
-    action_label,
-    check_input,
+    ToolSpec,
     request_list_actions,
     selectable_action_names,
+    tool_label,
 )
 from agentos.control import ADMIN, ControlPlane, Forbidden, Within
 from agentos.control_errors import REFUSALS
@@ -159,6 +160,10 @@ class ToolCallContext:
 Run = Callable[[ToolCallContext, dict[str, Any]], Awaitable[ToolOutcome]]
 
 
+_TEXT = {"type": "string"}
+_LIST = {"type": "array", "items": {"type": "string"}}
+
+
 @dataclass(frozen=True)
 class SetupTool:
     name: str
@@ -166,17 +171,27 @@ class SetupTool:
     run: Run
     properties: dict[str, Any] = field(default_factory=dict)
     required: tuple[str, ...] = ()
+    # The names its ``actions`` field may hold, of the tools that exist for the agent. The
+    # model is shown them; the tool itself refuses any other.
+    choices: Callable[[Mapping[str, ToolSpec]], Iterable[str]] | None = None
 
     @property
     def schema(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": self.properties,
-            "required": list(self.required),
-        }
+        return self._schema(self.properties)
 
-    def definition(self) -> dict[str, Any]:
-        return {"name": self.name, "description": self.description, "input_schema": self.schema}
+    def shown(self, tools: Mapping[str, ToolSpec]) -> dict[str, Any]:
+        """The properties as a model is shown them."""
+        if self.choices is None:
+            return self.properties
+        names = {"type": "array", "items": {**_TEXT, "enum": sorted(self.choices(tools))}}
+        return self.properties | {"actions": names}
+
+    def _schema(self, properties: dict[str, Any]) -> dict[str, Any]:
+        return {"type": "object", "properties": properties, "required": list(self.required)}
+
+    def definition(self, tools: Mapping[str, ToolSpec]) -> dict[str, Any]:
+        schema = self._schema(self.shown(tools))
+        return {"name": self.name, "description": self.description, "input_schema": schema}
 
 
 def _error(code: str, sentence: str) -> ToolOutcome:
@@ -265,7 +280,8 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
     lists = [item(g.name, id=g.id) for g in agent.grants.notion_databases]
     calendars = [item(g.name) for g in agent.grants.calendars]
     forms = [item(g.name) for g in agent.grants.forms]
-    actions = [f"{n} ({action_label(n)})" for n in sorted(effective_actions(agent))]
+    tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+    actions = [f"{n} ({tool_label(tools, n)})" for n in sorted(effective_actions(agent))]
     is_admin = await _may_connect(ctx)
     if "not connected" not in state.values():
         connecting = []
@@ -363,7 +379,11 @@ async def _set_audience(ctx: ToolCallContext, args: dict) -> ToolOutcome:
 
 async def _set_actions(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     actions = _strings(args["actions"], "actions")
-    unknown = sorted(set(actions) - selectable_action_names())
+    record = await ctx.chat.current(ctx.tenant_id, ctx.member_id, ctx.agent_id)
+    tools = await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
+    # One the draft has may be gone meanwhile: it can stay until the person drops it.
+    known = selectable_action_names(tools) | effective_actions(record.agent())
+    unknown = sorted(set(actions) - known)
     if unknown:
         raise ValueError(f"unknown action {unknown[0]!r}")
     return await ctx.edit(lambda agent, definition: {"actions": sorted(actions)})
@@ -485,10 +505,6 @@ async def _offer_turn_on(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     return ToolOutcome(_SHOWN, card={"kind": "turn_on"})
 
 
-_TEXT = {"type": "string"}
-_LIST = {"type": "array", "items": {"type": "string"}}
-
-
 def _tools() -> list[SetupTool]:
     return [
         SetupTool(
@@ -525,13 +541,9 @@ def _tools() -> list[SetupTool]:
             "set_actions",
             "Set what the agent may do besides answering. Replaces the whole list.",
             _set_actions,
-            {
-                "actions": {
-                    "type": "array",
-                    "items": {**_TEXT, "enum": sorted(selectable_action_names())},
-                }
-            },
+            {"actions": _LIST},
             ("actions",),
+            selectable_action_names,
         ),
         SetupTool(
             "use_request_list",
@@ -544,12 +556,10 @@ def _tools() -> list[SetupTool]:
                 "requested_by": _TEXT,
                 "assignee": _TEXT,
                 "finished": _LIST,
-                "actions": {
-                    "type": "array",
-                    "items": {**_TEXT, "enum": sorted(request_list_actions())},
-                },
+                "actions": _LIST,
             },
             ("list_id",),
+            request_list_actions,
         ),
         SetupTool(
             "offer_connect",

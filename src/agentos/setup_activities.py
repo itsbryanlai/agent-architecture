@@ -34,12 +34,12 @@ from agentos.activities import (
 )
 from agentos.agent_health import AgentUnavailable, agent_unavailable_text
 from agentos.config import SETUP_ID, AgentVersion
-from agentos.connectors.manifest import TOOLS, screen
 from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
 from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
 from agentos.models import NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
+from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.setup_assistant import (
     LAST_STEP,
     SETUP_TOOLS,
@@ -110,7 +110,9 @@ def _calls(message: SetupMessage) -> list[dict[str, Any]]:
 
 def _step_of(message: SetupMessage) -> SetupStep:
     # A name the model made up could hold anything, so only a known one reaches history.
-    known = SETUP_TOOLS.keys() | TOOLS.keys() | {HAND_OFF_TOOL}
+    # A step stored before it kept what it was offered was offered tools of that time.
+    offered = message.body.get("offered", RECORDED_TOOLS)
+    known = SETUP_TOOLS.keys() | {HAND_OFF_TOOL} | set(offered)
     return SetupStep(
         [
             SetupCall(b["id"], b["name"] if b.get("name") in known else "unknown")
@@ -256,6 +258,7 @@ class SetupActivities:
         self, turn: SetupTurnRef, step: int, said: list[SetupMessage]
     ) -> dict[str, Any]:
         record = await self._chat.current(turn.tenant_id, turn.member_id, turn.agent_id)
+        tools = await self._access.plane.catalog.tools(turn.tenant_id, record.agent())
         summary = await draft_summary(self._tool_context(turn, None, ""), record)
         system = f"{SYSTEM}\n\nThe draft now:\n{summary}"
         last = step >= MAX_STEPS - 1
@@ -265,7 +268,7 @@ class SetupActivities:
             turn,
             system,
             said,
-            [tool.definition() for tool in SETUP_TOOLS.values()],
+            [tool.definition(tools) for tool in SETUP_TOOLS.values()],
             last,
         )
         if content == [{"type": "text", "text": NO_ANSWER}] and any(
@@ -284,7 +287,7 @@ class SetupActivities:
         if last:
             system = f"{system}\n\n{TRY_LAST_STEP}"
         content = await self._ask(turn, system, mine, tools, last)
-        body: dict[str, Any] = {"content": content}
+        body: dict[str, Any] = {"content": content, "offered": [t["name"] for t in tools]}
         if not any(b.get("type") == "tool_use" for b in content):
             text = "\n".join(b["text"] for b in content if b.get("type") == "text")
             cited = cited_markers(text, self._citations(mine))
@@ -423,15 +426,15 @@ class SetupActivities:
 
     async def _try_tool(self, turn: SetupTurnRef, call: dict[str, Any]) -> dict[str, Any]:
         name, given = call.get("name", ""), call.get("input")
-        kind, problem = screen(name, given)
         if name == HAND_OFF_TOOL:
             return {"content": TRY_NOT_HANDED, "is_error": False}
+        mine = self._this_turn(await self._store.messages(turn.of))
+        ctx, agent = await self._try_context(turn, mine)
+        kind, problem = await self._agents.judge(ctx.tenant_id, agent, name, given)
         if problem or not kind:
             return {"content": problem or "There is no such tool.", "is_error": True}
         if kind != READ_KIND:
             return {"content": TRY_NOT_WRITTEN, "is_error": False}
-        mine = self._this_turn(await self._store.messages(turn.of))
-        ctx, agent = await self._try_context(turn, mine)
         text, is_error, citations = await self._agents.draft_read(
             ctx,
             agent,

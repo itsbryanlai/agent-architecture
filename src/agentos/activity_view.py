@@ -14,14 +14,13 @@ from datetime import UTC, date, datetime, timedelta
 
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
-from agentos.connectors.registry import CONNECTORS
-from agentos.connectors.registry import entry as connector_entry
+from agentos.connectors.registry import connector_words
+from agentos.connectors.registry import find as connector_find
 from agentos.findings import FIXED
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
 from agentos.tool_names import action_words
 
-CONNECTOR_NAMES = {name: connector_entry(name).label for name in CONNECTORS}
 _TOOLS = {
     "search_knowledge": "Search its documents",
     "my_tasks": "List the asker's tasks",
@@ -111,6 +110,12 @@ def channels_in(event: AuditEvent) -> list[str]:
     return [first] if CHANNEL_ID.fullmatch(first) else []
 
 
+def _connector(tenant_id: str, name: str) -> str:
+    """The connector inside a line of the log."""
+    label = connector_words(tenant_id, name).label
+    return label if connector_find(name) else label[:1].lower() + label[1:]
+
+
 def _tool(event: AuditEvent) -> str:
     spec = TOOLS.get(event.tool or "")
     label = _TOOLS.get(event.tool or "") or (spec.label if spec else "")
@@ -138,7 +143,7 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
         return "all changes to other systems"
     target = event.target or event.agent_id or ""
     if event.tool == "connector":
-        return CONNECTOR_NAMES.get(target, target)
+        return _connector(event.tenant_id, target)
     return names.agent(target)
 
 
@@ -194,7 +199,7 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
         return f"{_AGENT_DID[event.kind]} {agent}", with_what
     role = tool.removeprefix("role:").capitalize()
     where = names.channel(target.split(" ")[0])
-    system = CONNECTOR_NAMES.get(target, target)
+    system = _connector(event.tenant_id, target)
     match event.kind:
         case "member_add":
             return f"gave {names.person(target)} access", role

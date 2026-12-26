@@ -23,7 +23,7 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -57,7 +57,6 @@ from agentos.actions_view import (
     list_action_rows,
 )
 from agentos.activity_view import (
-    CONNECTOR_NAMES,
     Namer,
     by_day,
     channels_in,
@@ -107,8 +106,9 @@ from agentos.connectors.google_iam import (
     DriveItem,
     GoogleError,
 )
-from agentos.connectors.manifest import TOOLS, selectable_actions
+from agentos.connectors.manifest import ToolSpec, selectable_actions
 from agentos.connectors.notion import normalize_id
+from agentos.connectors.registry import connector_words
 from agentos.control import (
     ControlPlane,
     DriveLocation,
@@ -390,7 +390,7 @@ _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["content_full_text"] = CONTENT_FULL_TEXT
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
 _env.globals["asset_version"] = ASSET_VERSION
-_env.globals["connector_name"] = lambda name: CONNECTOR_NAMES.get(name, name)
+_env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
 _env.filters["day"] = lambda value: _day(value)
@@ -714,10 +714,10 @@ def case_names(agent: AgentVersion, specialists: dict[str, str]) -> dict[str, di
 
 
 def case_choices(
-    agent: AgentVersion, named: dict[str, dict[str, str]]
+    agent: AgentVersion, named: dict[str, dict[str, str]], tools: Mapping[str, ToolSpec]
 ) -> list[tuple[str, dict[str, str]]]:
     """What a question's one select offers beside "Refuse": groups of form value to name."""
-    drafts = any(name in TOOLS and TOOLS[name].is_write for name in effective_actions(agent))
+    drafts = any(name in tools and tools[name].is_write for name in effective_actions(agent))
     return [
         (EXPECT_LABELS[expect], {f"{expect}:{target}": name for target, name in names.items()})
         for expect, names in named.items()
@@ -1507,6 +1507,7 @@ class WebUI:
         content_full = can_edit and await ctx.plane.content_left_out(
             ctx.tenant_id, ctx.principal, agent_id
         )
+        tools = await ctx.plane.catalog.tools(ctx.tenant_id, definition)
         row = health.get(agent_id)
         broken = live is not None and row is not None and row.status == UNAVAILABLE
         return _page(
@@ -1535,8 +1536,8 @@ class WebUI:
             change=change,
             shown=shown,
             audience=audience,
-            action_sections=action_sections(definition),
-            approver_rows=approver_rows(definition),
+            action_sections=action_sections(definition, tools),
+            approver_rows=approver_rows(definition, tools),
             cases=cases,
             listing=listing,
             versions_open=bool(_asked(request, ctx, "page")),
@@ -1761,7 +1762,6 @@ class WebUI:
         run_review = await ctx.plane.test_run_review(
             ctx.tenant_id, ctx.principal, agent_id, version
         )
-        form_read = TOOLS["read_form_responses"]
         drive_configured = calendar_configured = False
         calendar = drive = None
         if editor or ctx.is_admin:
@@ -1781,6 +1781,8 @@ class WebUI:
         )
         run = run_review.run if run_review else None
         agent = record.agent()
+        tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+        form_read = tools["read_form_responses"]
         diff = review.diff if review else None
         approvers = [
             *agent.approval.approvers.values(),
@@ -1826,7 +1828,7 @@ class WebUI:
             shown = {"", RUN_REFUSED, *(row.case.case_id for row in listing.rows if row.case)}
             if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
                 error, case_refusal = case_refusal.text, None
-        sections = action_sections(agent)
+        sections = action_sections(agent, tools)
         ticked = None
         if actions is not None and record.status != DRAFT:
             # The page shows the version's own list; what was ticked is given back beside it.
@@ -1854,8 +1856,8 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
-            approver_rows=approver_rows(agent),
-            approver_choices=approver_choices(agent),
+            approver_rows=approver_rows(agent, tools),
+            approver_choices=approver_choices(agent, tools),
             find_approver=find_approver,
             found_approvers=found_approvers,
             agent=record.agent(),
@@ -1870,7 +1872,7 @@ class WebUI:
             can_submit=text is None and actions is None and not stale,
             actions_base=record.base_sha256 if actions is None else typed_base,
             action_hints=action_hints(
-                record.agent(), own_user=None if calendar is None else calendar.kind == USER
+                agent, tools, own_user=None if calendar is None else calendar.kind == USER
             ),
             drive_configured=drive_configured,
             drive_connected=drive is not None,
@@ -1884,7 +1886,7 @@ class WebUI:
             calendar_address=None if calendar is None else calendar.service_account_email,
             calendar_actions=[
                 (a.name, a.label, not a.is_write)
-                for a in selectable_actions()[TOOLS["list_events"].service]
+                for a in selectable_actions(tools)[tools["list_events"].service]
                 if a.name not in effective_actions(agent)
             ],
             pasted_calendar=ctx.get("calendar"),
@@ -1915,7 +1917,7 @@ class WebUI:
             run_doubts=run_doubts(run_review),
             expect_labels=EXPECT_LABELS,
             case_names=named,
-            case_choices=case_choices(agent, named),
+            case_choices=case_choices(agent, named, tools),
             case_reason=CASE_REASON_TEXT,
             case_refusal=case_refusal,
             run_refused=RUN_REFUSED,
@@ -2328,6 +2330,11 @@ class WebUI:
     ) -> Response:
         draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         ticked = _list_actions(request, ctx)
+        rows = []
+        if draft is not None:
+            agent = draft.agent()
+            tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+            rows = list_action_rows(agent, tools, ticked)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
         ref = self.card_ref(request, ctx)
         card = await self.talk.find_card(ctx.tenant_id, ctx.user_id, agent_id, ref)
@@ -2337,7 +2344,7 @@ class WebUI:
             status,
             ctx=ctx,
             title_max=TITLE_MAX,
-            list_actions=[] if draft is None else list_action_rows(draft.agent(), ticked),
+            list_actions=rows,
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -2800,7 +2807,8 @@ class WebUI:
         if template is not None and template.mime_type == MIME_SLIDES:
             record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
             if record is not None and _DECK_ACTION not in effective_actions(record.agent()):
-                deck_action = TOOLS[_DECK_ACTION]
+                tools = await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
+                deck_action = tools[_DECK_ACTION]
         await ctx.name_agents()
         return _page(
             "drive_template.html",
@@ -3032,11 +3040,17 @@ class WebUI:
                 )
 
             return await self.failure(request, ctx, err, rerender=again)
-        ticked = [TOOLS[name] for name in ctx.getlist("action") if name in TOOLS]
+        ticked = ctx.getlist("action")
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        tools = (
+            {} if record is None else await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
+        )
         done = "calendar-added"
         if info.role == "freeBusyReader":
             done = "calendar-busy-only"
-        elif info.role == "reader" and any(spec.is_write for spec in ticked):
+        elif info.role == "reader" and any(
+            name in tools and tools[name].is_write for name in ticked
+        ):
             done = "calendar-look-only"
         return _redirect(self.version_url(ctx, agent_id, version, done))
 

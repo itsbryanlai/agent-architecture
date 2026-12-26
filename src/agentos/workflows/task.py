@@ -59,7 +59,6 @@ with workflow.unsafe.imports_passed_through():
     from agentos.agent_health import agent_unavailable_text
     from agentos.config import AgentVersion
     from agentos.connectors.drive import DOC_MOVED_TEXT
-    from agentos.connectors.manifest import TOOLS
     from agentos.connectors.notion import normalize_id
     from agentos.models import (
         EDITABLE_FIELDS,
@@ -84,6 +83,7 @@ with workflow.unsafe.imports_passed_through():
         WatchState,
         check_field,
     )
+    from agentos.recorded_tools import RECORDED_TOOLS
     from agentos.switches import DRIVE, NOTION, agent_off_card_text, agent_off_text
     from agentos.tasks import UNTRACKED
     from agentos.workflows import (
@@ -424,8 +424,8 @@ class TaskWorkflow:
                     self._state = "cancelled"
                     await self._record()
                     return self._state
-                tool = TOOLS.get(spec.tool or spec.tool_name)
-                connector = tool.connector if tool is not None else ""
+                named = RECORDED_TOOLS.get(spec.tool or spec.tool_name, ("", ""))
+                connector = spec.connector or named[0]
                 if connector == DRIVE:
                     refusal = (
                         "I can't comment on that file: I couldn't find it, or it isn't in a "
@@ -2034,6 +2034,7 @@ class TaskWorkflow:
             database_id=database_id,
             parent_id=task_id,
             nudge_dm=prepared.dm,
+            connector=NOTION,
         )
         await workflow.start_child_workflow(
             TaskWorkflow.run, spec, id=child_id, parent_close_policy=ParentClosePolicy.ABANDON

@@ -37,6 +37,7 @@ SEARCH = "“Search Notion items”"
         ("```\nsuggest_edit(section='x')\n```", f"```\n{EDIT}\n```"),
         ("functions.suggest_edit failed", f"{EDIT} failed"),
         ("tools.create_item failed", f"{CREATE} failed"),
+        ("`x_ab12cd34ef_close_ticket_0d6ff1` failed.", "“Use a connected system” failed."),
         (
             "Use `my_tasks` tool or `search_knowledge` [1].",
             "Use “List your requests” or “Search the documents” [1].",

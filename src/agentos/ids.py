@@ -5,8 +5,10 @@ never collide and every ID says whose data it belongs to.
 """
 
 import hashlib
+import re
 from datetime import datetime
 
+from agentos.connectors.base import is_custom_connector
 from agentos.connectors.notion import normalize_id
 
 
@@ -99,6 +101,20 @@ def findings_workflow_id(tenant: str) -> str:
 
 def findings_schedule_id(tenant: str) -> str:
     return f"{tenant}:findings-schedule"
+
+
+def custom_action_name(connector: str, tool: str) -> str:
+    """The name the model and a definition know a tool of a tenant's own system by.
+
+    ``connector`` is its ``custom:<id>``. The tool's name is the server's: cleaned to what a
+    model service accepts and shortened, so the hash of the raw one tells two apart that read
+    alike. At most 64 characters, and never taken apart again.
+    """
+    if not is_custom_connector(connector):
+        raise ValueError("not a connector of a tenant's own system")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", tool)[:44].strip("_") or "tool"
+    digest = hashlib.sha256(tool.encode("utf-8", "surrogatepass")).hexdigest()[:6]
+    return f"x_{connector.removeprefix('custom:')}_{cleaned}_{digest}"
 
 
 def findings_message_key(tenant: str, week: str, person: str) -> str:

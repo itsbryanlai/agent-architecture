@@ -105,7 +105,7 @@ async def test_a_creator_sees_one_suggest_action_unless_the_version_has_the_olde
     ctx = await publish(h, chosen)
     record = await h.agent_store.get_version(TENANT, "it-helper", ctx.agent_version)
 
-    rows = [row for section in action_sections(record.agent()) for row in section.rows]
+    rows = [row for section in action_sections(record.agent(), TOOLS) for row in section.rows]
 
     assert {r.name: r.on for r in rows if r.name.startswith("suggest")} == listed
 

@@ -31,7 +31,7 @@ import yaml
 from agentos.connectors.google_calendar import CALENDAR_ID
 from agentos.connectors.google_forms import FORM_ID
 from agentos.connectors.google_slides import SLIDES
-from agentos.connectors.manifest import TOOLS, selectable_action_names
+from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_action_names
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -1184,13 +1184,15 @@ def _parse_approval(where: str, raw: Any, strict: bool) -> ApprovalPolicy:
 
 
 def approvable_actions() -> frozenset[str]:
-    """The actions a second person can be asked to approve: every change an agent can make."""
-    return frozenset(name for name in selectable_action_names() if TOOLS[name].is_write)
+    """The actions of our own connectors a second person can be asked to approve: every change
+    an agent can make with them."""
+    return frozenset(name for name in selectable_action_names(TOOLS) if TOOLS[name].is_write)
 
 
 def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     """The ``approvers`` map. Not strict, an action no manifest knows any more is dropped: no
-    agent can run it."""
+    agent can run it. An action of a tenant's own system is kept by its shape, as in
+    ``_parse_actions``."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -1198,7 +1200,7 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     known = approvable_actions() | {EVERY_CHANGE}
     approvers = {}
     for action, slack_id in raw.items():
-        if action not in known:
+        if action not in known and not is_custom_action(action):
             if not strict:
                 continue
             raise ConfigError(
@@ -1473,16 +1475,18 @@ MAX_TEAM_LENGTH = 64
 def _parse_actions(where: str, raw: Any, strict: bool = True) -> frozenset[str] | None:
     """The ``actions`` list (D-52), or None when the definition has none (a legacy version).
 
-    Not strict, a name the manifests no longer know is dropped instead of refused."""
+    Not strict, a name the manifests no longer know is dropped instead of refused. An action
+    of a tenant's own system is always kept: only its shape is checked here, and the control
+    plane asks the tenant's catalog whether it exists."""
     if raw is None:
         return None
     if not isinstance(raw, list):
         raise ConfigError(f"{where}: 'actions' must be a list of action names")
-    known = selectable_action_names()
+    known = selectable_action_names(TOOLS)
     if not strict:
-        raw = [name for name in raw if isinstance(name, str) and name in known]
+        raw = [n for n in raw if isinstance(n, str) and (n in known or is_custom_action(n))]
     for name in raw:
-        if not isinstance(name, str) or name not in known:
+        if not isinstance(name, str) or not (name in known or is_custom_action(name)):
             raise ConfigError(
                 f"{where}: {name!r} is not an action an agent can be given "
                 f"(choose from: {', '.join(sorted(known))})"

@@ -1284,7 +1284,7 @@ model call makes about six queries, so each process keeps a pool of database con
 `AGENTOS_DB_POOL_MIN` (default 2) and `AGENTOS_DB_POOL_MAX` (default 32). The worker refuses to
 start with a pool maximum below its activity limit, because activities would wait for a
 connection. The worker, the gateway and the console each hold their own pool, up to 96
-connections together. The hosted postgres service allows 200 (`deploy/postgres`), which the
+connections together. The hosted postgres service allows 300 (`deploy/postgres`), which the
 Temporal server on Postgres shares; a local Postgres keeps the default of 100. Raise both
 numbers together, and the server's `max_connections` with them.
 

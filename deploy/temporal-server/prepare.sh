@@ -29,16 +29,22 @@ fi
 # A first run that was cut off leaves half a schema, which the schema tool can't continue. So a
 # finished database carries the comment "ready", and one without it is dropped and made again,
 # unless a server has ever written to it: a restored backup may have lost its comment.
+# Each question is an assignment of its own, so one that can't be asked ends the script here.
 used=f
-if [ "$(owner -tA -c "SELECT count(*) FROM pg_database WHERE datname = 'temporal'")" = 1 ] &&
-  [ "$(owner_in temporal -tA -c "SELECT to_regclass('cluster_metadata_info') IS NOT NULL")" = t ]; then
-  used=$(owner_in temporal -tA -c "SELECT EXISTS (SELECT FROM cluster_metadata_info)")
+exists=$(owner -tA -c "SELECT EXISTS (SELECT FROM pg_database WHERE datname = 'temporal')")
+if [ "$exists" = t ]; then
+  has_table=$(owner_in temporal -tA -c "SELECT to_regclass('cluster_metadata_info') IS NOT NULL")
+  if [ "$has_table" = t ]; then
+    used=$(owner_in temporal -tA -c "SELECT EXISTS (SELECT FROM cluster_metadata_info)")
+  fi
 fi
-[ "$used" = t ] || owner <<'SQL'
+if [ "$used" = f ]; then
+  owner <<'SQL'
 SELECT format('DROP DATABASE %I WITH (FORCE)', datname) FROM pg_database
   WHERE datname IN ('temporal', 'temporal_visibility')
     AND shobj_description(oid, 'pg_database') IS DISTINCT FROM 'ready' \gexec
 SQL
+fi
 
 # The password goes in as a psql variable read from the environment, never as an argument.
 owner <<'SQL'

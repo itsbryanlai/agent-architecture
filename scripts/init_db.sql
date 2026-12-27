@@ -1801,7 +1801,7 @@ CREATE POLICY tenant_isolation ON custom_tools
 -- Same as migration 059.
 -- trigger_state: whether a trigger of an agent is paused, and what counts towards that. No row
 -- is a trigger that runs.
--- trigger_runs: one row per run that got to start. What a run spent is not here: it is read from
+-- trigger_runs: one row per run that started or was refused. What a run spent is not here: it is read from
 -- usage_events and usage_adjustments by its conversation.
 CREATE TABLE IF NOT EXISTS trigger_state (
   tenant_id         text        NOT NULL,

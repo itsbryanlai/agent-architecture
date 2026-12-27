@@ -1,7 +1,7 @@
 -- Work agents do by themselves, on a schedule (AGENTOS_TRIGGERS).
 -- trigger_state: whether a trigger of an agent is paused, and what counts towards that. No row
 -- is a trigger that runs.
--- trigger_runs: one row per run that got to start. What a run spent is not here: it is read from
+-- trigger_runs: one row per run that started or was refused. What a run spent is not here: it is read from
 -- usage_events and usage_adjustments by its conversation.
 -- The release before this one works beside it: it reads and writes neither table.
 -- Run as the owner role, after 058. Safe to run more than once.

@@ -47,6 +47,7 @@ from agentos.stores import InMemoryExternalWriteStore, InMemoryHistoryStore
 from agentos.switches import InMemorySwitchStore
 from agentos.tenant_store import TenantDirectory
 from agentos.test_sets import InMemoryTestSetStore
+from agentos.trigger_store import InMemoryTriggerStore
 from agentos.usage import InMemoryUsageStore
 from tests.conftest import (
     TEAM,
@@ -187,6 +188,7 @@ class ConsoleHarness:
         self.knowledge_reads = InMemoryKnowledgeReadStore()
         self.slack_directory = InMemorySlackDirectoryStore()
         self.assistants = InMemoryAssistantStore()
+        self.triggers = InMemoryTriggerStore(self.usage)
         self.google_addresses = InMemoryGoogleAddressStore()
         self.plane = ControlPlane(
             self.agents,
@@ -231,6 +233,7 @@ class ConsoleHarness:
             findings=self.findings,
             systems=systems,
             triggers_on=triggers_on,
+            triggers=self.triggers,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

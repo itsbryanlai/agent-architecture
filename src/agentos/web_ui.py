@@ -62,6 +62,7 @@ from agentos.activity_view import (
     channels_in,
     describe,
     entries,
+    nobody_asked,
     people_in,
 )
 from agentos.agent_feedback import FEEDBACK_DAYS
@@ -3325,8 +3326,9 @@ class WebUI:
         earlier = len(events) > AUDIT_PAGE
         events = events[:AUDIT_PAGE]
         await ctx.name_agents()
+        owners = await ctx.plane.run_owners(ctx.tenant_id, events)
         await ctx.names.resolve(
-            users=[u for e in events for u in people_in(e)],
+            users=[*(u for e in events for u in people_in(e)), *owners.values()],
             channels=[c for e in events for c in channels_in(e)],
         )
         channels = ctx.names.channels
@@ -3336,6 +3338,7 @@ class WebUI:
             lambda c: f"#{channels[c]}" if c in channels else c,
             ctx.agent,
             lambda c: systems.get(c, ""),
+            lambda c: ctx.person(owners[c]) if c in owners else "",
         )
         agents = {a.agent_id for a in await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)}
         choices = sorted(agents | {ASSISTANT_ID} | ({agent_id} if agent_id else set()))
@@ -3346,6 +3349,7 @@ class WebUI:
                 (words, [(entry, describe(entry, names)) for entry in group])
                 for words, group in by_day(entries(events), ctx.now)
             ],
+            nobody_asked=lambda event: nobody_asked(event, names),
             agents=sorted(choices, key=lambda a: ctx.agent(a).casefold()),
             agent_id=agent_id,
             day="" if day is None else day.isoformat(),

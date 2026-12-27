@@ -1,0 +1,475 @@
+"""One run of the work an agent does by itself: may it start, its one post, its end, and who is
+told. ``workflows.trigger_run`` calls these in turn.
+
+Rules kept here:
+
+* ``_may_run`` is asked when a run starts and again right before every send, a retry's too. The
+  live version decides: what was removed, moved, paused or turned off since is not posted.
+* The one message is posted under a write lease (``AgentActivities.post_checked``). Where an
+  attempt may have sent it and Slack does not show its history, nothing is sent again and the run
+  counts as posted.
+* An owner who left, or a place the agent may no longer post in, pauses the work. Everything else
+  that stops a run skips it, and the next one is tried again.
+* Whoever is told is told once: of a pause once per pause, of a limit once a month.
+* Temporal history and log lines carry IDs and codes, never what was asked or answered.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
+
+from slack_sdk.errors import SlackApiError
+from temporalio import activity
+from temporalio.exceptions import ApplicationError
+
+from agentos import ids
+from agentos import trigger_store as store
+from agentos.activities import AgentActivities
+from agentos.audience import CHANNEL, DEACTIVATED, DM, EXTERNAL, GUEST
+from agentos.audience import PAUSED as AUDIENCE_PAUSED
+from agentos.config import AgentVersion, triggers_on
+from agentos.knowledge.search import without_markers
+from agentos.models import Citation, TurnContext
+from agentos.slack_client import SlackHistoryUnavailable, SlackLookupError
+from agentos.slack_format import escape_slack, name_as_code
+from agentos.switches import AgentOff
+from agentos.tenants import TenantDisabled, UnknownTenant
+from agentos.trigger_store import TriggerLimits, TriggerRun
+from agentos.triggers import Trigger
+from agentos.weekly_findings import LASTING_REFUSALS, admin_ids
+
+log = logging.getLogger("agentos.trigger_runs")
+
+LATE_AFTER = timedelta(minutes=60)
+
+# Why a run was skipped, beside what the store's ``claim`` says.
+OFF = "off"  # AGENTOS_TRIGGERS
+NOT_SERVED = "not_served"
+NOT_LIVE = "not_live"  # the agent, or this work in it, is not in the published version
+AGENT_OFF = "agent_off"
+AGENT_UNAVAILABLE = "agent_unavailable"
+REPLACED = "replaced"
+LATE = "late"
+PLACE_PAUSED = "place_paused"
+ENDED = "ended"  # the run was given up before this attempt could send
+OWNER_GONE = "owner_gone"
+PLACE = "place"
+_PAUSES = (OWNER_GONE, PLACE)
+_LIMITS = (store.DAY_LIMIT, store.TRIGGER_LIMIT, store.TENANT_LIMIT)
+
+_AUDIENCE = {
+    AUDIENCE_PAUSED: PLACE_PAUSED,
+    DEACTIVATED: OWNER_GONE,
+    EXTERNAL: OWNER_GONE,
+    GUEST: OWNER_GONE,
+    CHANNEL: PLACE,
+    DM: PLACE,
+}
+
+
+@dataclass
+class RunRef:
+    """What a run is for. ``started`` is when its workflow started, which names its day."""
+
+    tenant_id: str
+    agent_id: str
+    trigger_id: str
+    schedule_sha256: str
+    run_key: str
+    started: datetime
+
+
+@dataclass
+class Begun:
+    """``ctx`` is set for a run that may work. Else it waits for a place, or ``reason`` says
+    why there is none."""
+
+    ctx: TurnContext | None = None
+    max_steps: int = 0
+    wait: bool = False
+    reason: str = ""
+
+
+@dataclass
+class Ended:
+    outcome: str
+    reason: str = ""
+
+
+class _Refused(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _find(agent: AgentVersion | None, trigger_id: str) -> Trigger | None:
+    triggers = () if agent is None else agent.triggers
+    return next((t for t in triggers if t.trigger_id == trigger_id), None)
+
+
+def first_message(trigger: Trigger) -> str:
+    """What the model is asked. It doesn't name the tool for staying silent: a name the asker
+    used is left standing in the answer (``without_tool_names``)."""
+    place = "the channel" if trigger.post_to else "the person who set this up"
+    return (
+        f"You do this work by yourself, {trigger.schedule.words(city=True)}. Nobody is asking "
+        "you now and nobody will answer, so don't ask questions and don't offer to do more. Do "
+        f"the work, then answer with the one message to post for {place}. If there is nothing "
+        "worth telling anyone, use the tool that posts nothing.\n\n"
+        f"The work, in the words of whoever set it up:\n{trigger.ask}"
+    )
+
+
+class TriggerRunActivities:
+    def __init__(self, turn: AgentActivities, console_url: str | None = None):
+        self._turn = turn
+        self._store = turn.triggers
+        self._console_url = (console_url or "").rstrip("/")
+
+    def all(self) -> list:
+        return [
+            self.begin_trigger_run,
+            self.post_trigger_answer,
+            self.prepare_trigger_thread,
+            self.finish_trigger_run,
+            self.tell_about_trigger,
+        ]
+
+    # --- may it run ------------------------------------------------------------------------
+
+    async def _standing(self, ref: RunRef) -> tuple[AgentVersion | None, Trigger | None, str]:
+        """The live version and trigger, and why it may not run ("" when it may), without
+        asking Slack."""
+        turn = self._turn
+        try:
+            turn.registry.get(ref.tenant_id)
+        except (TenantDisabled, UnknownTenant):
+            return None, None, NOT_SERVED
+        agent = await turn.agents.published(ref.tenant_id, ref.agent_id)
+        trigger = _find(agent, ref.trigger_id)
+        if agent is None or trigger is None:
+            return None, None, NOT_LIVE
+        return agent, trigger, await self._stopped(ref, trigger)
+
+    async def _stopped(self, ref: RunRef, trigger: Trigger) -> str:
+        if not triggers_on(self._turn.settings):
+            return OFF
+        refusal = await self._turn.agent_refusal(ref.tenant_id, ref.agent_id)
+        if refusal is not None:
+            return AGENT_OFF if isinstance(refusal, AgentOff) else AGENT_UNAVAILABLE
+        state = await self._store.state(ref.tenant_id, ref.agent_id, ref.trigger_id)
+        if state.paused_reason is not None:
+            return store.PAUSED
+        if trigger.schedule.sha256 != ref.schedule_sha256:
+            return REPLACED
+        return LATE if self._turn.clock() - ref.started > LATE_AFTER else ""
+
+    async def _may_run(self, ref: RunRef, began_as: Trigger | None = None) -> str:
+        """Why nothing may be done or posted now, or "". ``began_as`` is what a run under way
+        started with: its answer is for nothing else. A Slack that can't say who the owner is
+        raises, and the step is tried again."""
+        agent, trigger, reason = await self._standing(ref)
+        if reason or agent is None or trigger is None:
+            return reason
+        if began_as not in (None, trigger):
+            return REPLACED
+        ctx = self._context(ref, agent, trigger)
+        owner = replace(ctx, requester_user_id=trigger.owner, trigger_id="")
+        decision = await self._turn.audience_decision(owner, agent)
+        return "" if decision.allowed else _AUDIENCE[decision.reason]
+
+    @staticmethod
+    def _context(ref: RunRef, agent: AgentVersion, trigger: Trigger) -> TurnContext:
+        return TurnContext(
+            tenant_id=ref.tenant_id,
+            agent_id=ref.agent_id,
+            agent_version=agent.version,
+            requester_user_id="",
+            channel=trigger.post_to,
+            thread_ts="",
+            channel_kind="channel" if trigger.post_to else "im",
+            trigger_id=ref.trigger_id,
+        )
+
+    # --- the run ---------------------------------------------------------------------------
+
+    @activity.defn(name="begin_trigger_run")
+    async def begin_trigger_run(self, ref: RunRef) -> Begun:
+        """Start the run if it may, and store what the model is asked."""
+        agent, trigger, reason = await self._standing(ref)
+        if agent is None or trigger is None:
+            log.info(
+                "trigger run skipped tenant_id=%s run_key=%s reason=%s",
+                ref.tenant_id,
+                ref.run_key,
+                reason,
+            )
+            return Begun(reason=reason)
+        run = TriggerRun(
+            tenant_id=ref.tenant_id,
+            run_key=ref.run_key,
+            agent_id=ref.agent_id,
+            trigger_id=ref.trigger_id,
+            event_key=ids.trigger_event_key(
+                ref.schedule_sha256, trigger.schedule.nominal_date(ref.started)
+            ),
+            agent_version=agent.version,
+            owner=trigger.owner,
+            conversation_id=ref.run_key,
+            started_at=self._turn.clock(),
+        )
+        if not reason:
+            claim = await self._store.claim(run, TriggerLimits.of(self._turn.settings))
+            if claim.outcome == store.NO_PLACE:
+                return Begun(wait=True)
+            if claim.run is None:
+                reason = claim.outcome
+            elif claim.run.agent_version != agent.version:
+                # An earlier attempt started it, and another version was published since.
+                reason = REPLACED
+            else:
+                reason = claim.run.reason or await self._may_run(ref)
+        if reason:
+            if reason != store.ALREADY:
+                await self._store.skip(run, reason)
+            return Begun(reason=reason)
+        await self._turn.history.append(
+            ref.tenant_id,
+            ref.run_key,
+            f"{ref.run_key}:ask",
+            "user",
+            [{"type": "text", "text": first_message(trigger)}],
+        )
+        return Begun(self._context(ref, agent, trigger), agent.max_steps)
+
+    async def _began(self, ref: RunRef) -> tuple[TriggerRun, AgentVersion, Trigger]:
+        """The run's row, and the version and the trigger it started with."""
+        run = await self._store.run(ref.tenant_id, ref.run_key)
+        record = (
+            None
+            if run is None
+            else await self._turn.agents.get_version(ref.tenant_id, ref.agent_id, run.agent_version)
+        )
+        agent = None if record is None else record.agent()
+        trigger = _find(agent, ref.trigger_id)
+        if run is None or agent is None or trigger is None:
+            raise ApplicationError("the run is not stored", type="ValueError", non_retryable=True)
+        return run, agent, trigger
+
+    @activity.defn(name="post_trigger_answer")
+    async def post_trigger_answer(
+        self,
+        ref: RunRef,
+        ctx: TurnContext,
+        step_key: str,
+        citations: list[Citation],
+        cut_short: bool,
+    ) -> Ended:
+        """Post the answer stored under ``step_key``, once, if it may still be posted."""
+        run, _, trigger = await self._began(ref)
+        text, sha256 = await self._turn.run_answer(ctx, ref.run_key, step_key, citations, cut_short)
+        if run.outcome != store.POSTED:
+            try:
+                await self._post(ref, run, trigger, text)
+            except _Refused as refused:
+                return Ended(store.SKIPPED, refused.reason)
+        await self._turn.record_run_answer(ctx, ref.run_key, sha256)
+        return Ended(store.POSTED)
+
+    async def _post(self, ref: RunRef, run: TriggerRun, trigger: Trigger, text: str) -> None:
+        async def before_send() -> None:
+            now = await self._store.run(ref.tenant_id, ref.run_key)
+            if now is None or now.finished_at is not None:
+                raise _Refused(ENDED)
+            if reason := await self._may_run(ref, trigger):
+                raise _Refused(reason)
+
+        slack = self._turn.registry.get(ref.tenant_id).slack
+        channel = trigger.post_to or await slack.open_dm(run.owner)
+        name = escape_slack(await self._name(ref.tenant_id, run.owner))
+        how = "reply in this thread and mention me" if trigger.post_to else "reply in this thread"
+        said = (
+            f"{text}\n\nPosted by itself, {trigger.schedule.words(city=True)}. "
+            f"Set up by {name}. To ask about it, {how}."
+        )
+        message_ts: str | None = None
+        try:
+            message_ts = await self._turn.post_checked(
+                ref.tenant_id,
+                ids.trigger_answer_key(ref.run_key),
+                channel,
+                said,
+                run.started_at,
+                before_send,
+            )
+        except SlackHistoryUnavailable:
+            log.warning(
+                "trigger answer may have been sent; not sent again tenant_id=%s run_key=%s",
+                ref.tenant_id,
+                ref.run_key,
+            )
+        await self._store.record_posted(ref.tenant_id, ref.run_key, channel, message_ts)
+
+    async def _name(self, tenant_id: str, user_id: str) -> str:
+        try:
+            user = await self._turn.registry.get(tenant_id).slack.user_info(user_id)
+        except SlackLookupError:
+            return "someone"
+        return user.display_name or "someone"
+
+    @activity.defn(name="prepare_trigger_thread")
+    async def prepare_trigger_thread(
+        self, ref: RunRef, step_key: str, citations: list[Citation]
+    ) -> None:
+        """Give the thread under the posted answer its beginning, so that a reply is answered by
+        an agent that knows what it posted. Somebody who replied first keeps the thread as it
+        is."""
+        run, _, trigger = await self._began(ref)
+        step = await self._turn.content.get_step(ref.tenant_id, ref.run_key, step_key)
+        if run.channel is None or run.message_ts is None or step is None:
+            return
+        answer = without_markers(step.reply_text or "", citations)
+        await self._turn.history.begin_with(
+            ref.tenant_id,
+            ids.conversation_id(ref.tenant_id, run.channel, run.message_ts),
+            [
+                (f"{ref.run_key}:ask", "user", [{"type": "text", "text": trigger.ask}]),
+                (f"{ref.run_key}:answer", "assistant", [{"type": "text", "text": answer}]),
+            ],
+        )
+
+    @activity.defn(name="finish_trigger_run")
+    async def finish_trigger_run(self, ref: RunRef, ended: Ended) -> str:
+        """End the run's row and pause the work where that is called for. Returns what somebody
+        is to be told, or ""."""
+        run = await self._store.run(ref.tenant_id, ref.run_key)
+        if run is None:
+            return ""
+        finished = await self._store.finish(
+            ref.tenant_id, ref.run_key, ended.outcome, ended.reason or None, self._turn.clock()
+        )
+        if finished.outcome == store.FAILED:
+            return store.KEPT_FAILING if finished.paused else ""
+        run = await self._store.run(ref.tenant_id, ref.run_key)
+        if run is None or run.outcome != store.SKIPPED or run.reason is None:
+            return ""
+        if run.reason in _PAUSES:
+            await self._store.pause(
+                ref.tenant_id,
+                ref.agent_id,
+                ref.trigger_id,
+                run.reason,
+                run.finished_at or self._turn.clock(),
+            )
+        return run.reason if run.reason in (*_PAUSES, *_LIMITS) else ""
+
+    # --- who is told -------------------------------------------------------------------------
+
+    @activity.defn(name="tell_about_trigger")
+    async def tell_about_trigger(self, ref: RunRef, what: str) -> None:
+        """Tell the owner, or the admins when the owner is gone, once."""
+        run, agent, trigger = await self._began(ref)
+        state = await self._store.state(ref.tenant_id, ref.agent_id, ref.trigger_id)
+        limit = what in _LIMITS
+        month = f"{run.started_at.astimezone(UTC):%Y-%m}"
+        if limit:
+            if state.told_limit_month == month:
+                return
+            since, why = month, await self._limit_words(ref, what, run.started_at)
+        else:
+            if state.paused_reason != what or state.paused_at is None:
+                return
+            since = state.paused_at.astimezone(UTC).isoformat()
+            why = await self._pause_words(ref, what, run, trigger)
+        people = [run.owner]
+        if what == OWNER_GONE:
+            config = self._turn.registry.get(ref.tenant_id).config
+            people = await admin_ids(self._turn.members, ref.tenant_id, config)
+        text = (
+            f"The work {name_as_code(agent.name)} does by itself "
+            f"{trigger.schedule.words(city=True)} {why}{self._link(ref)}"
+        )
+        failed: Exception | None = None
+        for person in people:
+            key = ids.trigger_notice_key(
+                ref.tenant_id, ref.trigger_id, "limit" if limit else what, since, person
+            )
+            try:
+                await self._tell(ref.tenant_id, person, key, text, run.started_at)
+            except Exception as err:  # noqa: BLE001 - one person never keeps the others from being told
+                failed = err
+        if failed is not None:
+            raise failed
+        if limit:
+            await self._store.record_limit_told(ref.tenant_id, ref.agent_id, ref.trigger_id, month)
+
+    async def _tell(
+        self, tenant_id: str, person: str, key: str, text: str, since: datetime
+    ) -> None:
+        try:
+            channel = await self._turn.registry.get(tenant_id).slack.open_dm(person)
+            if not await self._turn.was_posted(tenant_id, key, channel, since):
+                await self._turn.post_dm_once(tenant_id, key, channel, text, since)
+        except SlackHistoryUnavailable:
+            log.warning(
+                "trigger notice may have been sent; not sent again tenant_id=%s person=%s",
+                tenant_id,
+                person,
+            )
+        except SlackApiError as err:
+            code = (getattr(err, "response", None) or {}).get("error") or ""
+            if code not in LASTING_REFUSALS:
+                raise
+            log.warning(
+                "trigger notice refused by Slack tenant_id=%s person=%s code=%s",
+                tenant_id,
+                person,
+                code,
+            )
+
+    async def _pause_words(self, ref: RunRef, what: str, run: TriggerRun, trigger: Trigger) -> str:
+        if what == store.KEPT_FAILING:
+            return (
+                f"is paused, because it failed {store.FAILURES_TO_PAUSE} times in a row. See what "
+                "went wrong on the agent's page, then resume it there."
+            )
+        if what == PLACE:
+            where = f"in <#{trigger.post_to}>" if trigger.post_to else "to you in a direct message"
+            return (
+                f"is paused, because the agent may no longer post {where}. Change who can use the "
+                "agent, or where this is posted, then resume it on the agent's page."
+            )
+        name = escape_slack(await self._name(ref.tenant_id, run.owner))
+        return (
+            f"is paused, because {name}, who set it up, may no longer use the agent. To keep it, "
+            "remove it from the agent and add it again: it is then set up by you."
+        )
+
+    async def _limit_words(self, ref: RunRef, what: str, now: datetime) -> str:
+        limits = TriggerLimits.of(self._turn.settings)
+        if what == store.DAY_LIMIT:
+            return (
+                f"has stopped for today, because it already ran {limits.runs_a_day} times. It "
+                "starts again by itself tomorrow."
+            )
+        own = what == store.TRIGGER_LIMIT
+        trigger = (ref.agent_id, ref.trigger_id) if own else None
+        spend = await self._store.month_spend(ref.tenant_id, now, trigger)
+        if spend.unknown:
+            why = "what some of it cost is not known"
+        elif own:
+            why = f"it reached its limit of ${limits.trigger_usd}"
+        else:
+            why = (
+                f"everything agents do by themselves here reached the limit of ${limits.tenant_usd}"
+            )
+        return f"has stopped for this month, because {why}. It starts again by itself next month."
+
+    def _link(self, ref: RunRef) -> str:
+        if not self._console_url:
+            return ""
+        tenant, agent = quote(ref.tenant_id, safe=""), quote(ref.agent_id, safe="")
+        return f" <{self._console_url}/ui/{tenant}/agents/{agent}|Open the agent's page>"

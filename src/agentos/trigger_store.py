@@ -1,7 +1,8 @@
 """What happened to a trigger: whether it is paused, its runs, and whether it may run now.
 
-``claim`` decides, under one lock per tenant, whether a run may start: it gets its row only
-then. The limits read the month's cost from the usage rows of the runs' conversations, so
+``claim`` decides, under one lock per tenant, whether a run may start, and gives it its row.
+A run that was refused leaves a finished row too (``skip``), for the page; waiting for a place
+leaves none. The limits read the month's cost from the usage rows of the runs' conversations, so
 spend is stored once. A run is what says whose thread a posted message is (``posted_at``).
 Every method is safe to repeat: an activity may run twice.
 """
@@ -18,6 +19,7 @@ from typing import Any, Protocol
 from psycopg_pool import AsyncConnectionPool
 
 from agentos import ids
+from agentos.config import Settings
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.unit_of_work import TENANT_LOCK_SQL
 from agentos.usage import InMemoryUsageStore, month_bounds
@@ -51,6 +53,14 @@ class TriggerLimits:
     runs_a_day: int  # of one trigger, a UTC day
     trigger_usd: Decimal  # a UTC month
     tenant_usd: Decimal
+
+    @classmethod
+    def of(cls, settings: Settings) -> TriggerLimits:
+        return cls(
+            settings.trigger_runs_a_day,
+            settings.trigger_limit_usd,
+            settings.trigger_org_limit_usd,
+        )
 
 
 @dataclass(frozen=True)
@@ -110,12 +120,23 @@ class TriggerStore(Protocol):
         time of this call: a run that waited for a place starts when it gets one."""
         ...
 
+    async def skip(self, run: TriggerRun, reason: str) -> None:
+        """Keep that ``run`` was refused at its ``started_at``. Nothing for a run that has its
+        row, or for a day that another run has."""
+        ...
+
     async def run(self, tenant_id: str, run_key: str) -> TriggerRun | None: ...
+
+    async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
+        """Who set up what these runs did, by run key; one with no row is left out."""
+        ...
 
     async def record_posted(
         self, tenant_id: str, run_key: str, channel: str, message_ts: str | None
     ) -> None:
-        """The answer is in Slack. From now on the run's outcome is ``POSTED`` whatever fails."""
+        """The answer is in Slack. From now on the run's outcome is ``POSTED`` whatever fails,
+        and also when it was given up before: then no failure is counted any more. A pause
+        stays, because the owner was told of it."""
         ...
 
     async def mark_spend_unknown(self, tenant_id: str, run_key: str) -> None:
@@ -213,6 +234,10 @@ def _counted(state: TriggerState, outcome: str, now: datetime) -> TriggerState:
     return replace(failed, paused_reason=KEPT_FAILING, paused_at=now, paused_by=None)
 
 
+def _skipped(run: TriggerRun, reason: str) -> TriggerRun:
+    return replace(run, finished_at=run.started_at, outcome=SKIPPED, reason=reason)
+
+
 def _finished(run: TriggerRun, state: TriggerState) -> Finished:
     paused = state.paused_reason == KEPT_FAILING and state.paused_at == run.finished_at
     return Finished(run.outcome or "", run.outcome == FAILED and paused)
@@ -248,7 +273,7 @@ class InMemoryTriggerStore:
             return Claim(ALREADY)
         refused = _refusal(
             await self.state(run.tenant_id, *trigger),
-            sum(r.started_at >= _day_start(now) for r in same),
+            sum(r.started_at >= _day_start(now) and r.outcome != SKIPPED for r in same),
             await self.month_spend(run.tenant_id, now, trigger),
             await self.month_spend(run.tenant_id, now),
             sum(
@@ -265,14 +290,31 @@ class InMemoryTriggerStore:
     async def run(self, tenant_id: str, run_key: str) -> TriggerRun | None:
         return self._runs.get((tenant_id, run_key))
 
+    async def skip(self, run: TriggerRun, reason: str) -> None:
+        same = self._of(run.tenant_id, (run.agent_id, run.trigger_id))
+        if (run.tenant_id, run.run_key) in self._runs or any(
+            r.event_key == run.event_key for r in same
+        ):
+            return
+        self._runs[(run.tenant_id, run.run_key)] = _skipped(run, reason)
+
+    async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
+        found = ((key, self._runs.get((tenant_id, key))) for key in run_keys)
+        return {key: run.owner for key, run in found if run is not None}
+
     async def record_posted(
         self, tenant_id: str, run_key: str, channel: str, message_ts: str | None
     ) -> None:
         run = self._runs.get((tenant_id, run_key))
-        if run is not None and run.outcome is None:
-            self._runs[(tenant_id, run_key)] = replace(
-                run, outcome=POSTED, channel=channel, message_ts=message_ts
-            )
+        if run is None or run.outcome == POSTED:
+            return
+        self._runs[(tenant_id, run_key)] = replace(
+            run, outcome=POSTED, reason=None, channel=channel, message_ts=message_ts
+        )
+        if run.finished_at is not None:
+            key = (tenant_id, run.agent_id, run.trigger_id)
+            state = self._states.get(key, TriggerState())
+            self._states[key] = _counted(state, POSTED, run.finished_at)
 
     async def mark_spend_unknown(self, tenant_id: str, run_key: str) -> None:
         if (run := self._runs.get((tenant_id, run_key))) is not None:
@@ -471,7 +513,7 @@ class PostgresTriggerStore:
                     AND event_key = %(event)s),
                   (SELECT count(*) FROM trigger_runs WHERE tenant_id = %(t)s
                     AND agent_id = %(agent)s AND trigger_id = %(trigger)s
-                    AND started_at >= %(day)s),
+                    AND started_at >= %(day)s AND outcome IS DISTINCT FROM 'skipped'),
                   (SELECT count(*) FROM trigger_runs WHERE tenant_id = %(t)s
                     AND finished_at IS NULL AND started_at > %(held)s)
                 """,
@@ -497,39 +539,67 @@ class PostgresTriggerStore:
             )
             if refused is not None:
                 return Claim(refused)
-            await db.execute(
-                """
-                INSERT INTO trigger_runs (tenant_id, run_key, agent_id, trigger_id, event_key,
-                                          agent_version, owner, conversation_id, started_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    tenant_id,
-                    run.run_key,
-                    run.agent_id,
-                    run.trigger_id,
-                    run.event_key,
-                    run.agent_version,
-                    run.owner,
-                    run.conversation_id,
-                    run.started_at,
-                ),
-            )
+            await self._insert(db, run)
             return Claim(STARTED, run)
+
+    async def _insert(self, db: Any, run: TriggerRun) -> None:
+        await db.execute(
+            """
+            INSERT INTO trigger_runs (tenant_id, run_key, agent_id, trigger_id, event_key,
+                                      agent_version, owner, conversation_id, started_at,
+                                      finished_at, outcome, reason)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (
+                run.tenant_id,
+                run.run_key,
+                run.agent_id,
+                run.trigger_id,
+                run.event_key,
+                run.agent_version,
+                run.owner,
+                run.conversation_id,
+                run.started_at,
+                run.finished_at,
+                run.outcome,
+                run.reason,
+            ),
+        )
+
+    async def skip(self, run: TriggerRun, reason: str) -> None:
+        async with self._locked(run.tenant_id) as db:
+            await self._insert(db, _skipped(run, reason))
 
     async def run(self, tenant_id: str, run_key: str) -> TriggerRun | None:
         async with tenant_transaction(self._pool, tenant_id) as db:
             return await self._run(db, tenant_id, run_key)
 
+    async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                "SELECT run_key, owner FROM trigger_runs WHERE tenant_id = %s AND run_key = ANY(%s)",
+                (tenant_id, run_keys),
+            )
+            return dict(await cur.fetchall())
+
     async def record_posted(
         self, tenant_id: str, run_key: str, channel: str, message_ts: str | None
     ) -> None:
-        async with tenant_transaction(self._pool, tenant_id) as db:
+        async with self._locked(tenant_id) as db:
+            run = await self._run(db, tenant_id, run_key)
+            if run is None or run.outcome == POSTED:
+                return
             await db.execute(
-                "UPDATE trigger_runs SET outcome = 'posted', channel = %s, message_ts = %s "
-                "WHERE tenant_id = %s AND run_key = %s AND outcome IS NULL",
+                "UPDATE trigger_runs SET outcome = 'posted', reason = NULL, channel = %s, "
+                "message_ts = %s WHERE tenant_id = %s AND run_key = %s",
                 (channel, message_ts, tenant_id, run_key),
             )
+            if run.finished_at is not None:
+                trigger = (run.agent_id, run.trigger_id)
+                state = await self._state(db, tenant_id, *trigger)
+                counted = _counted(state, POSTED, run.finished_at)
+                await self._set_state(db, tenant_id, *trigger, counted)
 
     async def mark_spend_unknown(self, tenant_id: str, run_key: str) -> None:
         async with tenant_transaction(self._pool, tenant_id) as db:

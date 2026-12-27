@@ -1,0 +1,199 @@
+"""TriggerRunWorkflow: one run of the work an agent does by itself.
+
+Started by the trigger's Temporal schedule (``agentos.trigger_schedules``). It waits for a place,
+lets the model work with the same steps and reads as a turn, posts the answer once and ends the
+run's row. Nobody asked, so there is no placeholder, card, task or hand-off.
+
+* Only reads run here. ``judge`` has refused everything else, and a call of another kind is
+  answered as unknown.
+* Its work ends after ``RUN_LIMIT``. The post and what follows are outside that limit: an attempt
+  to post that is cut off half-way could not be told from one that was never made.
+* What comes after the post changes no outcome: a thread that could not be prepared, or a person
+  who could not be told, is logged.
+* History carries IDs, codes, counts and citation references, never what was asked or answered.
+  Workflow code is deterministic: no I/O, no clock of its own.
+"""
+
+import asyncio
+from datetime import timedelta
+
+from temporalio import workflow
+from temporalio.exceptions import ActivityError, is_cancelled_exception
+
+with workflow.unsafe.imports_passed_through():
+    from agentos import ids
+    from agentos.activities import FIXED_STOP_REASONS, AgentActivities
+    from agentos.models import (
+        READ_KIND,
+        Citation,
+        StepResult,
+        ToolCallRef,
+        ToolResult,
+        TurnContext,
+    )
+    from agentos.tool_names import STAY_SILENT_TOOL
+    from agentos.trigger_runs import NOT_SERVED, Begun, Ended, RunRef, TriggerRunActivities
+    from agentos.trigger_store import FAILED, POSTED, SILENT, SKIPPED
+    from agentos.workflows import (
+        ACTIVITY_TIMEOUT,
+        LLM_TIMEOUT,
+        RETRY,
+        is_tenant_disabled,
+        look_timeout,
+    )
+    from agentos.workflows.conversation import CUT_OFF, MAX_TOKENS_STOP
+
+RUN_LIMIT = timedelta(minutes=30)
+WAIT_FOR_A_PLACE = timedelta(seconds=30)
+# How a model's turn ends when it said all it wanted to.
+_ENDED_NORMALLY = ("end_turn", "stop_sequence")
+
+
+@workflow.defn(name="TriggerRunWorkflow")
+class TriggerRunWorkflow:
+    def __init__(self) -> None:
+        self._citations: list[Citation] = []
+
+    @workflow.run
+    async def run(
+        self, tenant_id: str, agent_id: str, trigger_id: str, schedule_sha256: str
+    ) -> Ended:
+        info = workflow.info()
+        ref = RunRef(
+            tenant_id,
+            agent_id,
+            trigger_id,
+            schedule_sha256,
+            ids.trigger_run_key(info.workflow_id, info.run_id),
+            info.start_time,
+        )
+        try:
+            ended = await self._run(ref)
+        except ActivityError as err:
+            workflow.logger.warning(
+                "trigger run failed tenant_id=%s workflow_id=%s activity=%s",
+                tenant_id,
+                info.workflow_id,
+                err.activity_type,
+            )
+            if is_tenant_disabled(err):
+                ended = Ended(SKIPPED, NOT_SERVED)
+            else:
+                # The step that ``RUN_LIMIT`` cut off fails as cancelled.
+                ended = Ended(FAILED, "too_long" if is_cancelled_exception(err) else "error")
+        what = await workflow.execute_activity_method(
+            TriggerRunActivities.finish_trigger_run,
+            args=[ref, ended],
+            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            retry_policy=RETRY,
+        )
+        if what:
+            await self._try(TriggerRunActivities.tell_about_trigger, ref, what)
+        return ended
+
+    async def _run(self, ref: RunRef) -> Ended:
+        begun = await self._begin(ref)
+        while begun.wait:
+            await workflow.sleep(WAIT_FOR_A_PLACE)
+            begun = await self._begin(ref)
+        if begun.ctx is None:
+            return Ended(SKIPPED, begun.reason)
+        try:
+            done = await asyncio.wait_for(
+                self._work(ref, begun.ctx, begun.max_steps), RUN_LIMIT.total_seconds()
+            )
+        except TimeoutError:
+            return Ended(FAILED, "too_long")
+        if isinstance(done, Ended):
+            return done
+        step_key, cut_short = done
+        ended: Ended = await workflow.execute_activity_method(
+            TriggerRunActivities.post_trigger_answer,
+            args=[ref, begun.ctx, step_key, self._citations, cut_short],
+            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            retry_policy=RETRY,
+        )
+        if ended.outcome == POSTED:
+            await self._try(
+                TriggerRunActivities.prepare_trigger_thread, ref, step_key, self._citations
+            )
+        return ended
+
+    async def _begin(self, ref: RunRef) -> Begun:
+        return await workflow.execute_activity_method(
+            TriggerRunActivities.begin_trigger_run,
+            ref,
+            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            retry_policy=RETRY,
+        )
+
+    async def _try(self, activity, *args) -> None:
+        try:
+            await workflow.execute_activity_method(
+                activity,
+                args=list(args),
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=RETRY,
+            )
+        except ActivityError as err:
+            workflow.logger.warning(
+                "after a trigger run workflow_id=%s activity=%s failed",
+                workflow.info().workflow_id,
+                err.activity_type,
+            )
+
+    async def _work(
+        self, ref: RunRef, ctx: TurnContext, max_steps: int
+    ) -> Ended | tuple[str, bool]:
+        """The key of the step that holds the answer and whether it was cut short, or how the
+        run ends without one."""
+        for step in range(max_steps):
+            key = f"s{step}"
+            outcome: StepResult = await workflow.execute_activity_method(
+                AgentActivities.call_model,
+                args=[ctx, ref.run_key, key],
+                start_to_close_timeout=LLM_TIMEOUT,
+                retry_policy=RETRY,
+            )
+            cut_off = outcome.stop_reason == MAX_TOKENS_STOP
+            if outcome.stop_reason in FIXED_STOP_REASONS:
+                return Ended(SKIPPED, outcome.stop_reason)
+            if not outcome.tool_calls:
+                if outcome.has_text:
+                    return key, cut_off
+                if outcome.stop_reason in _ENDED_NORMALLY:
+                    return Ended(SILENT)
+                return Ended(FAILED, "no_answer")
+            if not cut_off and any(
+                c.name == STAY_SILENT_TOOL and not c.problem for c in outcome.tool_calls
+            ):
+                return Ended(SILENT)
+            if step == max_steps - 1:
+                break  # no step is left to use what the reads would return
+            results = [
+                ToolResult(call.id, CUT_OFF, is_error=True)
+                if cut_off
+                else await self._read(ref, ctx, call)
+                for call in outcome.tool_calls
+            ]
+            await workflow.execute_activity_method(
+                AgentActivities.append_tool_results,
+                args=[ctx.tenant_id, ref.run_key, f"{key}:results", results],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=RETRY,
+            )
+        return Ended(FAILED, "step_limit")
+
+    async def _read(self, ref: RunRef, ctx: TurnContext, call: ToolCallRef) -> ToolResult:
+        if call.problem:
+            return ToolResult(call.id, call.problem, is_error=True)
+        if call.kind != READ_KIND:
+            return ToolResult(call.id, f"Unknown tool '{call.name}'.", is_error=True)
+        result: ToolResult = await workflow.execute_activity_method(
+            AgentActivities.run_stored_read_tool,
+            args=[ctx, ref.run_key, call, len(self._citations) + 1],
+            start_to_close_timeout=look_timeout(call.name),
+            retry_policy=RETRY,
+        )
+        self._citations.extend(result.citations)
+        return result

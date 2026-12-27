@@ -255,6 +255,12 @@ def cited_markers(text: str, citations: list[Citation]) -> list[Citation]:
     return [by_marker[m] for m in used if m in by_marker]
 
 
+def without_markers(text: str, citations: list[Citation]) -> str:
+    """The text without the numbers of ``citations``, for a thread that numbers its own."""
+    markers = {str(c.marker) for c in citations}
+    return re.sub(r" ?" + _MARKER.pattern, lambda m: "" if m[1] in markers else m[0], text)
+
+
 def sources_footer(cited: list[Citation], meta: dict[str, tuple[str, str]]) -> str:
     """The Sources line, built from stored page metadata, or "" when nothing maps.
 

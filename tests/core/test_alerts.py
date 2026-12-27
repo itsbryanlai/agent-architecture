@@ -9,6 +9,7 @@ from temporalio.api.taskqueue.v1 import PollerInfo
 from temporalio.api.workflowservice.v1 import DescribeTaskQueueResponse
 from temporalio.service import RPCError, RPCStatusCode
 
+from agentos import ids
 from agentos.alert_checks import (
     GatewayChecks,
     look_at_connectors,
@@ -41,6 +42,7 @@ from agentos.usage import EMBEDDING, InMemoryUsageStore, UsageEvent, utcnow
 from tests.helpers.alerts import FAULT, HOME, OTHER_FAULT, START, AlertWorld
 
 CHANNEL = HOME.channel
+WEEKLY = ids.trigger_schedule_id("acme", "it-helper", "tr-0000000a", "a" * 64)
 
 
 # --- what is said ------------------------------------------------------------------------
@@ -305,10 +307,18 @@ def hours(n: float):
 class Schedules:
     """A Temporal client with one daily schedule and the runs that failed."""
 
-    def __init__(self, next_in, started=None, paused=False, written=-240, failed=False):
+    def __init__(
+        self,
+        next_in,
+        started=None,
+        paused=False,
+        written=-240,
+        failed=False,
+        id="acme:retention-schedule",
+    ):
         runs = [] if started is None else [self._run(started)]
         self.listed = SimpleNamespace(
-            id="acme:retention-schedule",
+            id=id,
             schedule=SimpleNamespace(state=SimpleNamespace(paused=paused)),
             info=SimpleNamespace(recent_actions=runs, next_action_times=[hours(next_in)]),
         )
@@ -351,6 +361,7 @@ class Schedules:
         ({"next_in": 21, "started": -27, "paused": True}, False),
         ({"next_in": 21, "started": -27, "written": -2}, False),
         ({"next_in": 21, "started": -3, "failed": True}, True),
+        ({"next_in": 21, "started": -27, "id": WEEKLY}, False),
     ],
     ids=[
         "ran",
@@ -362,6 +373,7 @@ class Schedules:
         "paused",
         "just written",
         "failed",
+        "work an agent does by itself on some days",
     ],
 )
 async def test_a_nightly_run_that_did_not_start_or_failed_is_raised(schedule, raised):

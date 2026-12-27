@@ -403,6 +403,7 @@ from agentos.test_sets import (
     run_definition_sha256,
 )
 from agentos.tool_catalog import ManifestCatalog, ToolCatalog
+from agentos.trigger_store import InMemoryTriggerStore, TriggerStore
 from agentos.triggers import BadTrigger, Trigger, settle, settle_copy, trigger_entry
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
@@ -892,6 +893,7 @@ class ControlPlane:
         catalog: ToolCatalog | None = None,
         systems: CustomSystems | None = None,
         triggers_on: bool = False,
+        triggers: TriggerStore | None = None,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
@@ -900,6 +902,8 @@ class ControlPlane:
         self.catalog = catalog
         # Whether a draft may be given new work an agent does by itself.
         self._triggers_on = triggers_on
+        # The runs of that work, read-only here: the worker writes them.
+        self._triggers = InMemoryTriggerStore() if triggers is None else triggers
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -1342,6 +1346,11 @@ class ControlPlane:
     ) -> list[AuditEvent]:
         await self._require_role(tenant_id, actor, ADMIN)
         return await self._audit.list(tenant_id, limit, before, before_seq, agent_id, since)
+
+    async def run_owners(self, tenant_id: str, events: list[AuditEvent]) -> dict[str, str]:
+        """Who set up the work behind the events that nobody asked for, by conversation."""
+        runs = {e.conversation_id for e in events if e.conversation_id and not e.requester_user_id}
+        return await self._triggers.owners(tenant_id, sorted(runs)) if runs else {}
 
     async def usage_report(
         self, tenant_id: str, actor: Actor, month: str | None = None

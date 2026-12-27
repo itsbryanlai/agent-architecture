@@ -60,6 +60,7 @@ from agentos.config import (
     Settings,
     TenantsConfig,
     load_settings,
+    triggers_on,
     validate_worker_capacity,
 )
 from agentos.connector_health import (
@@ -123,6 +124,9 @@ from agentos.tenant_store import PostgresTenantStore, TenantDirectory, TenantSou
 from agentos.tenants import RegistrySync, TenantRegistry, build_registry
 from agentos.test_sets import PostgresTestSetStore
 from agentos.threads import PostgresOwnerPingStore, PostgresThreadStore
+from agentos.trigger_runs import TriggerRunActivities
+from agentos.trigger_schedules import TriggerSchedules
+from agentos.trigger_store import PostgresTriggerStore
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import PostgresUsageStore, Prices, UsageRecorder, load_prices, utcnow
 from agentos.weekly_findings import WeeklyFindingsActivities
@@ -139,6 +143,7 @@ from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
+from agentos.workflows.trigger_run import TriggerRunWorkflow
 
 
 def build_llm(settings: Settings) -> LLMClient:
@@ -491,6 +496,7 @@ async def main() -> None:
             connector_checker=connector_checker,
             members=members,
             systems=systems,
+            triggers=PostgresTriggerStore(pool),
         )
         watch = AudienceWatchActivities(
             registry,
@@ -508,6 +514,7 @@ async def main() -> None:
             CreatorAccessWorkflow,
             FindingsWorkflow,
             SystemCheckWorkflow,
+            TriggerRunWorkflow,
         ]
         all_activities = (
             activities.all()
@@ -532,6 +539,7 @@ async def main() -> None:
                 health_checker,
             ).all()
             + SystemCheckActivities(registry, systems).all()
+            + TriggerRunActivities(activities, settings.console_url).all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.
@@ -568,6 +576,7 @@ async def main() -> None:
         # "Add to Slack" needs no operator command. One tenant's failure is logged with
         # its ID and retried on the next pass; it never stops start-up or serving.
         ensured_schedules: dict[str, tuple[tuple[str, str], ...]] = {}
+        trigger_schedules = TriggerSchedules(triggers_on(settings))
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(
@@ -579,6 +588,7 @@ async def main() -> None:
             reading,
             slack_directory,
             systems_on,
+            trigger_schedules,
         )
         worker = Worker(
             client,
@@ -684,6 +694,7 @@ async def main() -> None:
                 reading,
                 slack_directory,
                 systems_on,
+                trigger_schedules,
             )
         )
         # What only the worker can see is looked at here; the gateway posts it (``alerts``).

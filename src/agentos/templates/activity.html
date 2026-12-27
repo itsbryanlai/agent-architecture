@@ -29,7 +29,7 @@
       {{ fact("Recorded", e.at | stamp) }}
       {{ fact("Kind", e.kind) }}
       {{ fact("Outcome", e.outcome) }}
-      {{ fact("Requester", identified(e.requester_user_id)) }}
+      {{ fact("Requester", identified(e.requester_user_id) if e.requester_user_id else nobody_asked(e)) }}
       {{ fact("Whose access", e.identity) }}
       {% if e.agent_id %}{{ fact("Agent", (e.agent_id | agent_label) ~ (" v" ~ e.agent_version if e.agent_version is not none else "")) }}{% endif %}
       {{ fact("Approver", identified(e.approver_user_id)) }}

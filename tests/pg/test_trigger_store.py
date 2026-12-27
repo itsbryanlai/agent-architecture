@@ -183,6 +183,39 @@ async def test_a_posted_run_stays_posted(store, tenant, other_tenant):
     assert await store.posted_at(other_tenant, "C_IT", "17.5") is None
 
 
+@pytest.mark.parametrize("given_up", [ts.FAILED, ts.SKIPPED])
+async def test_an_answer_that_arrives_after_the_run_was_given_up_counts_as_posted(
+    store, tenant, given_up
+):
+    """Fails if a send that was slower than its run stays a failure that counts, its message is
+    nobody's, or it takes back a pause the owner was told about."""
+    for n in range(2):
+        await ran(store, tenant, f"r{n}", outcome=ts.FAILED)
+    await ran(store, tenant, "slow", outcome=given_up)
+    paused = (await store.state(tenant, *IT)).paused_reason
+    await store.record_posted(tenant, "slow", "C_IT", "17.5")
+    found = await store.posted_at(tenant, "C_IT", "17.5")
+    assert found is not None and (found.run_key, found.outcome) == ("slow", ts.POSTED)
+    state = await store.state(tenant, *IT)
+    assert (state.failures, state.paused_reason) == (0, paused)
+    assert paused == (ts.KEPT_FAILING if given_up == ts.FAILED else None)
+
+
+async def test_a_refused_run_is_kept_and_counts_for_nothing(store, tenant, other_tenant):
+    """Fails if the page can't say why a run was refused, a refused run uses up the day's runs or
+    a place, or refusing twice changes what is kept."""
+    refused = a_run(tenant, "refused")
+    await store.skip(refused, "late")
+    await store.skip(replace(refused, started_at=NOW + timedelta(minutes=5)), "paused")
+    assert await store.run(tenant, "refused") == replace(
+        refused, finished_at=NOW, outcome=ts.SKIPPED, reason="late"
+    )
+    claim = await store.claim(a_run(tenant, "next"), replace(LIMITS, runs_a_day=1))
+    assert claim.outcome == ts.STARTED
+    assert await store.owners(tenant, ["refused", "gone"]) == {"refused": "U_ANA"}
+    assert await store.owners(other_tenant, ["refused"]) == {}
+
+
 async def test_a_paused_trigger_runs_again_when_it_is_resumed(store, tenant, other_tenant):
     """Fails if a second pause replaces the first reason, a pause reaches another trigger or
     tenant, or failures from before a resume pause it early."""

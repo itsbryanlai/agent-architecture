@@ -28,6 +28,7 @@ from agentos.models import NO_ANSWER, AuditEvent
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import DirectoryEntry
+from agentos.trigger_store import TriggerRun
 from agentos.web_ui import SKELETON, definition_text, parse_definition
 from tests.conftest import (
     DB_ID,
@@ -1252,6 +1253,26 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     assert len(re.findall("data-event=", page)) == len(h.audit.events)
 
 
+async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
+    """Fails if work nobody asked for reads as somebody's request, or hides who set it up."""
+    h = await named_harness(directory())
+    await make_pending(h)
+    run = TriggerRun(TENANT, "run-1", "it-helper", "tr-0000000a", "e", 1, OWNER, "run-1", h.clock())
+    await h.triggers.skip(run, "late")
+    seed_event(h, "tool_call", tool="search_items", conversation="run-1", requester="")
+    seed_event(h, "answer", conversation="run-1", requester="")
+    seed_event(h, "answer", conversation="deleted since", requester="")
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = html.unescape((await c.get(f"{UI}/activity")).text)
+    told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
+    assert told[:3] == [
+        ("IT helper", "posted by itself"),
+        ("IT helper", "posted by itself, set up by Olive Owner"),
+        ("IT helper", "looked something up by itself, set up by Olive Owner: Search Notion items"),
+    ]
+
+
 @pytest.mark.parametrize(
     "path, fields, kept",
     [
@@ -1697,6 +1718,7 @@ def seed_event(
     version=1,
     at=None,
     approver=None,
+    requester=ASKER,
 ):
     """One audit row for it-helper, as the worker records it: IDs and hashes only."""
     h.audit.events.append(
@@ -1706,7 +1728,7 @@ def seed_event(
             kind=kind,
             agent_id="it-helper",
             agent_version=version,
-            requester_user_id=ASKER,
+            requester_user_id=requester,
             identity="agent:it-helper",
             outcome=outcome,
             conversation_id=conversation,

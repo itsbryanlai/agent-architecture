@@ -357,6 +357,10 @@ class TaskWorkflow:
 
     @workflow.run
     async def run(self, spec: TaskSpec) -> str:
+        if not spec.ctx.requester_user_id:
+            raise ApplicationError(
+                "a task needs somebody who asked for it", type="ValueError", non_retryable=True
+            )
         if self._refs:
             workflow.patched(DRAFT_REFS_PATCH)
         try:

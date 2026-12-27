@@ -57,6 +57,7 @@ from agentos.switches import PostgresSwitchStore
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory
 from agentos.tenants import require_tenant_secret
 from agentos.test_sets import RUN_LIMIT, PostgresTestSetStore
+from agentos.trigger_store import PostgresTriggerStore
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import PostgresUsageStore
 
@@ -223,6 +224,7 @@ def build_plane(
             else None
         ),
         triggers_on=triggers_on(settings),
+        triggers=PostgresTriggerStore(pool),
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)

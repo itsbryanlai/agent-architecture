@@ -36,6 +36,10 @@ retries without a request ID (noted per kind).
 
 ## Conversation and tools
 
+Work an agent does by itself has no requester: `requester_user_id` is empty in its `answer` and
+`tool_call` rows, and `conversation_id` is the run's key (`<tenant>:trigger:...`), which leads to
+its row in `trigger_runs` and so to who set it up.
+
 Written by the worker's activities, as the agent: identity is always `agent:<agent id>`, requester
 is the Slack user who asked, agent and version are the ones the turn is pinned to.
 

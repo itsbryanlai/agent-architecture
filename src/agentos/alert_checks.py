@@ -19,6 +19,7 @@ from temporalio.api.enums.v1 import TaskQueueType
 from temporalio.api.taskqueue.v1 import TaskQueue
 from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
 
+from agentos import ids
 from agentos.alerts import (
     CONNECTOR_FAULT,
     MESSAGES_WAITING,
@@ -204,6 +205,8 @@ async def look_at_nightly_runs(alerts: Alerts, client: Any, now: datetime) -> No
         if last is not None and last.action.workflow_id in failed_runs:
             found.append(Found(schedule.id, {"schedule": schedule.id, "state": "failed"}))
             continue
+        if ids.trigger_schedule_tenant(schedule.id) is not None:
+            continue  # it runs on some days of the week, so a day without a run is no fault
         if schedule.schedule.state.paused or not info.next_action_times:
             continue
         due = info.next_action_times[0]

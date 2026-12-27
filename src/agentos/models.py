@@ -101,7 +101,8 @@ class TurnContext:
     """Who is asking, where, and which agent version answers.
 
     The requester's identity is set by the runtime from the Slack event. It is
-    never taken from LLM output.
+    never taken from LLM output. Where ``trigger_id`` is set the agent works by itself:
+    nobody asked, and ``requester_user_id`` is empty.
     """
 
     tenant_id: str
@@ -111,6 +112,7 @@ class TurnContext:
     channel: str
     thread_ts: str
     channel_kind: str
+    trigger_id: str = ""
 
 
 # ``ToolCall.kind`` of a tool that only reads. A write's kind is the task that carries it out,

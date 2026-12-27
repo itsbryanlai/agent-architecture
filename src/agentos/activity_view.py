@@ -99,6 +99,8 @@ class Namer:
     agent: Callable[[str], str]
     # What the tenant calls a system it connected itself; empty when it has none by that ID.
     system: Callable[[str], str] = lambda _: ""
+    # Who set up the work behind a conversation that nobody began; empty when that is not known.
+    owner: Callable[[str], str] = lambda _: ""
 
 
 def people_in(event: AuditEvent) -> list[str]:
@@ -158,6 +160,25 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
     if event.tool == "connector":
         return _connector(event.tenant_id, target, names)
     return names.agent(target)
+
+
+def nobody_asked(event: AuditEvent, names: Namer) -> str:
+    """What stands where a requester would."""
+    owner = names.owner(event.conversation_id or "")
+    return f"By itself, set up by {owner}" if owner else "By itself"
+
+
+def _by_itself(event: AuditEvent, names: Namer) -> Line | None:
+    """A step of work the agent did with nobody asking, or None for anything else."""
+    agent, how = names.agent(event.agent_id or ""), nobody_asked(event, names)
+    how = how[:1].lower() + how[1:]
+    match event.kind:
+        case "answer":
+            return Line(agent, f"posted {how}", "")
+        case "tool_call":
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"looked something up {how}: {_tool(event)}", ended)
+    return None
 
 
 def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
@@ -308,7 +329,7 @@ def describe(events: list[AuditEvent], names: Namer) -> Line:
     event = events[-1]
     if event.kind == "agent_publish" or event.kind in _CONFIRMED:
         return _published(events, names)
-    turn = _in_a_turn(event, names)
+    turn = _in_a_turn(event, names) if event.requester_user_id else _by_itself(event, names)
     return turn or Line(_who(event.requester_user_id, names), *_did(event, names))
 
 

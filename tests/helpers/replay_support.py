@@ -114,6 +114,10 @@ from agentos.test_sets import (
     TestRun,
     case_set_sha256,
 )
+from agentos.trigger_runs import Ended, TriggerRunActivities
+from agentos.trigger_store import FAILED as RUN_FAILED
+from agentos.trigger_store import PLACES, POSTED, SILENT, TriggerLimits, TriggerRun
+from agentos.triggers import parse_triggers
 from agentos.usage import InMemoryUsageStore, PriceEntry, Prices, UsageEvent, UsageRecorder
 from agentos.weekly_findings import FindingsRun, WeeklyFindingsActivities
 from agentos.workflows import RETRY
@@ -135,6 +139,7 @@ from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
+from agentos.workflows.trigger_run import TriggerRunWorkflow
 from tests.conftest import (
     ALICE,
     BOB,
@@ -373,6 +378,7 @@ async def rig(key_dir: Path, *, workflows=None):
             SlackDirectoryWorkflow,
             FindingsWorkflow,
             SystemCheckWorkflow,
+            TriggerRunWorkflow,
         ],
         activities=acts.all()
         + index.all()
@@ -380,6 +386,7 @@ async def rig(key_dir: Path, *, workflows=None):
         + drive_index.all()
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
         + findings_acts.all()
+        + TriggerRunActivities(acts).all()
         + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
@@ -2562,6 +2569,61 @@ async def findings(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.findings_workflow_id(TENANT))]
 
 
+async def trigger_run(r: Rig) -> list[Recorded]:
+    """Work an agent does by itself: it waits for a place, reads, answers and posts, and a run
+    that fails for the third time in a row tells the owner."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Summarise open requests",
+    }
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger]))
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    # The run starts on the server's clock, which skips time.
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    others = [
+        TriggerRun(TENANT, f"o{n}", "hr-helper", f"tr-1{n:07x}", "e", 1, BOB, f"o{n}", started)
+        for n in range(PLACES)
+    ]
+    for other in others:
+        await r.acts.triggers.claim(other, TriggerLimits.of(r.acts.settings))
+    (schedule,) = parse_triggers([trigger])
+    args = [TENANT, "it-helper", "tr-0000000a", schedule.schedule.sha256]
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+
+    r.llm.queue(tool_turn(ToolCall("t1", "search_items", {"query": "open"})), answer("Two."))
+    handle = await r.client.start_workflow(
+        TriggerRunWorkflow.run, args=args, id=workflow_id, task_queue=TASK_QUEUE
+    )
+
+    async def is_waiting():
+        events = (await handle.fetch_history()).events
+        return any(e.HasField("timer_started_event_attributes") for e in events)
+
+    await eventually(is_waiting)
+    await r.acts.triggers.finish(TENANT, "o0", SILENT, None, started)
+    assert await handle.result() == Ended(POSTED)
+    posted = await current(r, "posted", workflow_id)
+
+    for n in range(2):
+        before = dataclasses.replace(
+            others[0], run_key=f"f{n}", agent_id="it-helper", trigger_id="tr-0000000a"
+        )
+        before = dataclasses.replace(before, event_key=f"f{n}", conversation_id=f"f{n}")
+        await r.acts.triggers.claim(before, TriggerLimits.of(r.acts.settings))
+        await r.acts.triggers.finish(TENANT, f"f{n}", RUN_FAILED, "error", started)
+    started += timedelta(days=7)
+    r.llm.queue(LLMResponse(text=None, tool_calls=[], stop_reason="refusal"))
+    await r.env.sleep(timedelta(days=7))
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run, args=args, id=workflow_id, task_queue=TASK_QUEUE
+    )
+    assert ended == Ended(RUN_FAILED, "no_answer")
+    return [posted, await current(r, "failed", workflow_id)]
+
+
 async def system_check(r: Rig) -> list[Recorded]:
     """One nightly run over two systems that don't answer: the first doesn't stop the second."""
     done = await r.client.execute_workflow(
@@ -2876,6 +2938,8 @@ SCENARIOS["slack_directory"] = slack_directory
 SCENARIOS["findings"] = findings
 # The nightly look at a tenant's own systems carries their IDs only: one shape.
 SCENARIOS["system_check"] = system_check
+# Work an agent does by itself carries IDs, codes and counts only: one shape.
+SCENARIOS["trigger_run"] = trigger_run
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -3012,6 +3076,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             FindingsWorkflow,
             SystemCheckWorkflow,
             SetupTurnWorkflow,
+            TriggerRunWorkflow,
         ],
         interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.

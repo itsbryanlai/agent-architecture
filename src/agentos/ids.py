@@ -532,6 +532,44 @@ def trigger_event_key(schedule_sha256: str, day: date) -> str:
     return f"{schedule_sha256}:{day.isoformat()}"
 
 
+def trigger_workflow_id(tenant: str, agent_id: str, trigger: str) -> str:
+    """The workflow a trigger's schedule starts. Temporal adds the time to it."""
+    return f"{tenant}:trigger:{agent_id}:{trigger}"
+
+
+def trigger_run_key(workflow_id: str, run_id: str) -> str:
+    """One run of a trigger. It names the run's conversation too, so that everything recorded
+    about the run leads back to it."""
+    return f"{workflow_id}:{run_id}"
+
+
+def trigger_schedules_prefix(tenant: str) -> str:
+    return f"{tenant}:trigger-schedule:"
+
+
+def trigger_schedule_id(tenant: str, agent_id: str, trigger: str, schedule_sha256: str) -> str:
+    """The Temporal schedule of one trigger at one time. A trigger that is moved gets another
+    one, so a schedule that exists is right as it is."""
+    return f"{trigger_schedules_prefix(tenant)}{agent_id}:{trigger}:{schedule_sha256[:12]}"
+
+
+def trigger_schedule_tenant(schedule_id: str) -> str | None:
+    """The tenant of a trigger's schedule; None for any other schedule."""
+    tenant = schedule_id.partition(":")[0]
+    return tenant if schedule_id.startswith(trigger_schedules_prefix(tenant)) else None
+
+
+def trigger_answer_key(run_key: str) -> str:
+    """The one message a run posts."""
+    return f"{run_key}:answer"
+
+
+def trigger_notice_key(tenant: str, trigger: str, what: str, since: str, person: str) -> str:
+    """One message to one person about a trigger. ``since`` is when it was paused, or the month
+    whose limit is reached."""
+    return f"{tenant}:trigger-notice:{trigger}:{what}:{since}:{person}"
+
+
 def trigger_store_lock(tenant: str) -> str:
     """Serialises what decides whether a tenant's trigger may run."""
     return f"{tenant}:triggers"

@@ -194,8 +194,11 @@ class FakeScheduleClient:
     def __init__(self, existing=()):
         self.schedules = {i: None for i in existing}
         self.log: list[tuple[str, str]] = []
+        self.listings = 0  # how often everything was listed
 
     async def list_schedules(self):
+        self.listings += 1
+
         async def gen():
             for schedule_id in list(self.schedules):
                 yield type("S", (), {"id": schedule_id})()

@@ -337,7 +337,14 @@ from agentos.tool_catalog import (
     may_use,
     not_allowed_text,
 )
-from agentos.tool_names import HAND_OFF_TOOL, without_tool_names
+from agentos.tool_names import HAND_OFF_TOOL, STAY_SILENT_TOOL, without_tool_names
+from agentos.trigger_store import (
+    TENANT_LIMIT,
+    TRIGGER_LIMIT,
+    InMemoryTriggerStore,
+    TriggerLimits,
+    TriggerStore,
+)
 from agentos.usage import UsageRecorder, utcnow
 from agentos.workflows import (
     ACTIVITY_TIMEOUT,
@@ -416,7 +423,16 @@ REQUESTER_NAME_MAX = 80
 
 # Stop reasons whose reply is a fixed runtime text (agent off or unavailable, budget
 # reached, spend unknown), not a model answer: it carries no feedback buttons.
-FIXED_STOP_REASONS = frozenset({SWITCHED_OFF, BUDGET_STOP_REASON, SPEND_UNKNOWN, NO_AGENT})
+FIXED_STOP_REASONS = frozenset(
+    {
+        SWITCHED_OFF,
+        BUDGET_STOP_REASON,
+        SPEND_UNKNOWN,
+        NO_AGENT,
+        TRIGGER_LIMIT,
+        TENANT_LIMIT,
+    }
+)
 # The error type of a test run whose row was closed by someone else than its workflow.
 TEST_RUN_CLOSED = "TestRunClosed"
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.
@@ -599,6 +615,26 @@ def hand_off_tool(specialists: list[AgentVersion]) -> dict:
     }
 
 
+def stay_silent_tool() -> dict:
+    return {
+        "name": STAY_SILENT_TOOL,
+        "description": (
+            "Post nothing this time. Call this instead of answering when there is nothing "
+            "worth telling anyone."
+        ),
+        "input_schema": {"type": "object", "properties": {}},
+    }
+
+
+def _needs_a_person(spec: ToolSpec) -> bool:
+    """Whether the tool does nothing without somebody who asked: a change, which they approve,
+    and a list of what is theirs."""
+    return spec.is_write or spec.requester_scoped is not None or spec.name == MY_TASKS_TOOL
+
+
+NOBODY_ASKED = "Nobody asked for this, so it can't be done here."
+
+
 @dataclass(frozen=True)
 class _GatedRead:
     """What the gate of a read loaded: the version whose grants it uses, the tools that exist
@@ -644,8 +680,12 @@ class AgentActivities:
         members: MemberStore | None = None,
         catalog: ToolCatalog | None = None,
         systems: CustomSystems | None = None,
+        triggers: TriggerStore | None = None,
     ):
         self.settings = settings
+        # What happened to the work agents do by themselves: a run's limits, whose thread a
+        # posted answer is.
+        self.triggers = triggers or InMemoryTriggerStore()
         # Which tools exist for an agent: the one answer that offering, a call, a read, a
         # draft and the look before a write share.
         if catalog is None:
@@ -950,6 +990,10 @@ class AgentActivities:
                 type(refusal).__name__,
             )
         return refusal
+
+    async def agent_refusal(self, tenant_id: str, agent_id: str) -> Exception | None:
+        """Why the agent may not work at all now (``AgentOff``, ``AgentUnavailable``), or None."""
+        return await self._gate_refusal(tenant_id, agent_id, Effect.MODEL)
 
     async def _called(self, tenant_id: str, connector: str | None) -> str:
         """What the tenant calls a system it connected itself; empty for one of ours."""
@@ -1454,6 +1498,49 @@ class AgentActivities:
         stored = await self.idem.put_if_absent(tenant_id, idem_key, {"channel": channel, "ts": ts})
         return stored["ts"]
 
+    async def post_checked(
+        self,
+        tenant_id: str,
+        idem_key: str,
+        channel: str,
+        text: str,
+        since: datetime,
+        before_send: Callable[[], Awaitable[None]],
+    ) -> str:
+        """``_post_once`` for a message nobody asked for. ``before_send`` runs right before each
+        send and raises to stop it. Where an earlier attempt may have sent it and Slack does not
+        show its history, nothing is sent again: raises ``SlackHistoryUnavailable``."""
+        slack = self._runtime(tenant_id).slack
+        marker = ids.slack_post_marker(tenant_id, idem_key)
+        claims: list[WriteClaim] = []
+        looks = 0
+
+        async def find() -> str | None:
+            nonlocal looks
+            looks += 1
+            if claims[0].issued:
+                try:
+                    found = await slack.find_post(channel, None, marker, since.timestamp())
+                except SlackHistoryUnavailable as refused:
+                    self._note_history_refused(tenant_id, refused)
+                    raise
+                if found is not None or looks < self.visibility_tries:
+                    return found
+            await before_send()
+            return None
+
+        return await self._write_once(
+            tenant_id,
+            ids.slack_post_write_key(idem_key),
+            find=find,
+            write=lambda: slack.post_message(channel, text, metadata=post_metadata(marker)),
+            to_ref=lambda ts: ts,
+            from_ref=lambda ref: ref,
+            lease_seconds=POST_LEASE_SECONDS,
+            on_claim=claims.append,
+            refused=_slack_refused,
+        )
+
     async def post_dm_once(
         self, tenant_id: str, idem_key: str, channel: str, text: str, since: datetime
     ) -> str:
@@ -1615,6 +1702,8 @@ class AgentActivities:
             stopped = await self.budgets.stop_response(ctx.tenant_id, ctx.agent_id, agent.name)
             if stopped is not None:
                 return stopped
+        if ctx.trigger_id and (limit := await self._trigger_limit(ctx)):
+            return LLMResponse(text=limit, tool_calls=[], stop_reason=limit)
         choices = None
         if agent.agent_id == ASSISTANT_ID:
             try:
@@ -1658,9 +1747,11 @@ class AgentActivities:
         if choices is not None:
             _hide_unoffered(resp, {c.agent_id for c in choices})
         for call in resp.tool_calls:
-            call.kind, call.problem = await self.judge(ctx.tenant_id, agent, call.name, call.input)
+            call.kind, call.problem = await self.judge(
+                ctx.tenant_id, agent, call.name, call.input, ctx.trigger_id
+            )
         if self.usage is not None:
-            await self.usage.llm_call(
+            recorded = await self.usage.llm_call(
                 tenant_id=ctx.tenant_id,
                 agent_id=ctx.agent_id,
                 agent_version=ctx.agent_version,
@@ -1669,7 +1760,28 @@ class AgentActivities:
                 usage=resp.usage,
                 fallback_model=self.settings.model,
             )
+            if ctx.trigger_id and not recorded.stored:
+                await self._note_unknown_spend(ctx.tenant_id, conversation_id)
         return resp
+
+    async def _trigger_limit(self, ctx: TurnContext) -> str | None:
+        """The monthly limit that work the agent does by itself has reached, or None."""
+        limits, now = TriggerLimits.of(self.settings), self.clock()
+        own = await self.triggers.month_spend(ctx.tenant_id, now, (ctx.agent_id, ctx.trigger_id))
+        if own.reached(limits.trigger_usd):
+            return TRIGGER_LIMIT
+        whole = await self.triggers.month_spend(ctx.tenant_id, now)
+        return TENANT_LIMIT if whole.reached(limits.tenant_usd) else None
+
+    async def _note_unknown_spend(self, tenant_id: str, run_key: str) -> None:
+        """A paid call left no usage row. Where even that can't be stored the run ends: another
+        attempt would pay again and nobody would know."""
+        try:
+            await self.triggers.mark_spend_unknown(tenant_id, run_key)
+        except Exception as err:
+            raise ApplicationError(
+                "what a call cost could not be stored", type="SpendNotStored", non_retryable=True
+            ) from err
 
     async def _assistant_choices(self, ctx: TurnContext) -> list[AgentVersion]:
         """The agents the built-in assistant may offer this asker in this place."""
@@ -1727,6 +1839,8 @@ class AgentActivities:
         ]
         tools += custom
         tools = [t for t in tools if may_use(catalog, agent, t["name"])]
+        if ctx.trigger_id:
+            tools = [t for t in tools if not _needs_a_person(catalog[t["name"]])]
         offers_write = any(catalog[t["name"]].is_write for t in tools)
         if any(catalog[t["name"]].own_user for t in tools) and not await self._has_own_user(
             ctx.tenant_id
@@ -1758,6 +1872,8 @@ class AgentActivities:
             # The date is last, so the prompt before it stays the same from day to day.
             today = today_line(agent.grants.calendars, self.clock())
             system = f"{system}\n\n{EVENT_RULES}\n\n{today}"
+        if ctx.trigger_id:
+            return system, [*tools, stay_silent_tool()]
         if agent.specialists:
             # Only specialists this asker may use here are offered; if none, the
             # front door answers alone.
@@ -1773,22 +1889,34 @@ class AgentActivities:
         return system, tools
 
     async def judge(
-        self, tenant_id: str, agent: AgentVersion, name: str, tool_input: object
+        self,
+        tenant_id: str,
+        agent: AgentVersion,
+        name: str,
+        tool_input: object,
+        trigger_id: str = "",
     ) -> tuple[str, str]:
         """The kind of a call the model made, and why it is refused ("" when it is not). A tool
-        the agent may not use is refused like input that does not fit (D-52)."""
+        the agent may not use is refused like input that does not fit (D-52). With
+        ``trigger_id`` nobody asked, so what needs a person is refused too."""
         tools = await self.catalog.tools(tenant_id, agent)
         kind, problem = screen(tools, name, tool_input)
         if (kind or is_custom_action(name)) and not may_use(tools, agent, name):
             problem = not_allowed_text(tools, name)
+        if trigger_id and (
+            name == HAND_OFF_TOOL or (name in tools and _needs_a_person(tools[name]))
+        ):
+            problem = NOBODY_ASKED
+        if name == STAY_SILENT_TOOL and not trigger_id:
+            problem = f"Unknown tool '{name}'."
         return kind, problem
 
-    async def _call_ref(self, tenant_id: str, agent: AgentVersion, block: dict) -> ToolCallRef:
+    async def _call_ref(self, ctx: TurnContext, agent: AgentVersion, block: dict) -> ToolCallRef:
         """What the workflow may know about a tool call: never its input, only values derived
         from it."""
         name, tool_input = block.get("name", ""), block.get("input")
-        kind, problem = await self.judge(tenant_id, agent, name, tool_input)
-        spec = (await self.catalog.tools(tenant_id, agent)).get(name)
+        kind, problem = await self.judge(ctx.tenant_id, agent, name, tool_input, ctx.trigger_id)
+        spec = (await self.catalog.tools(ctx.tenant_id, agent)).get(name)
         target = tool_input.get("agent") if isinstance(tool_input, dict) else None
         return ToolCallRef(
             id=block["id"],
@@ -1891,7 +2019,7 @@ class AgentActivities:
                 )
         return StepResult(
             stop_reason=step.stop_reason,
-            tool_calls=[await self._call_ref(ctx.tenant_id, agent, block) for block in uses],
+            tool_calls=[await self._call_ref(ctx, agent, block) for block in uses],
             has_text=_has_text(step),
         )
 
@@ -2098,7 +2226,7 @@ class AgentActivities:
         shown = text + CUT_SHORT if cut_short else text
         footer = await self._sources_footer(ctx, text, citations, searched)
         if step.stop_reason not in FIXED_STOP_REASONS:
-            footer += await self._left_out_footer(ctx, footer, searched)
+            footer += await self._left_out_footer(ctx, conversation_id, footer, searched)
         slack = self._runtime(ctx.tenant_id).slack
         rendered = await self._rendered_reply(ctx, slack, shown)
         full = rendered + footer
@@ -2119,6 +2247,38 @@ class AgentActivities:
         )
         await self.history.append(
             ctx.tenant_id, conversation_id, f"{step_key}:assistant", "assistant", step.content
+        )
+
+    async def run_answer(
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        step_key: str,
+        citations: list[Citation],
+        cut_short: bool,
+    ) -> tuple[str, str]:
+        """An answer nobody waits for, as Slack shows it (``finalize_searched_model_reply``
+        without a thread; every passage is this run's), and the hash its audit event carries."""
+        step = await self.content.get_step(ctx.tenant_id, conversation_id, step_key)
+        if step is None or step.reply_text is None:
+            raise ApplicationError(
+                "the stored reply is missing", type="ValueError", non_retryable=True
+            )
+        shown = step.reply_text + CUT_SHORT if cut_short else step.reply_text
+        footer = await self._sources_footer(ctx, step.reply_text, citations, citations)
+        footer += await self._left_out_footer(ctx, conversation_id, footer, citations)
+        rendered = await self._rendered_reply(ctx, self._runtime(ctx.tenant_id).slack, shown)
+        return rendered + footer, canonical_sha256(shown)
+
+    async def record_run_answer(
+        self, ctx: TurnContext, conversation_id: str, output_sha256: str
+    ) -> None:
+        await self._record(
+            ctx,
+            "answer",
+            ids.audit_answer_key(conversation_id, ""),
+            conversation_id=conversation_id,
+            output_sha256=output_sha256,
         )
 
     @activity.defn(name="post_placeholder")
@@ -2235,13 +2395,13 @@ class AgentActivities:
         post_key: str | None,
         searched: list[Citation],
     ) -> None:
+        conversation_id = ids.conversation_id(ctx.tenant_id, ctx.channel, ctx.thread_ts)
         footer = await self._sources_footer(ctx, text, citations or [], searched)
         if audit_answer:
-            footer += await self._left_out_footer(ctx, footer, searched)
+            footer += await self._left_out_footer(ctx, conversation_id, footer, searched)
         slack = self._runtime(ctx.tenant_id).slack
         rendered = await self._rendered_reply(ctx, slack, text)
         full = rendered + footer
-        conversation_id = ids.conversation_id(ctx.tenant_id, ctx.channel, ctx.thread_ts)
         buttons_for = self._answer_buttons(ctx, conversation_id, full) if audit_answer else None
         await self._show_final_text(ctx, slack, placeholder_ts, full, post_key, buttons_for)
         if audit_answer:
@@ -2326,14 +2486,13 @@ class AgentActivities:
         return searched_footer(pages, meta)
 
     async def _left_out_footer(
-        self, ctx: TurnContext, footer: str, searched: list[Citation]
+        self, ctx: TurnContext, conversation_id: str, footer: str, searched: list[Citation]
     ) -> str:
         """One line under an answer for each source this turn's searches could not check.
 
         Read from the turn's stored results, so no activity or workflow command changes. A
         source that a search of this turn did return passages from is not named.
         """
-        conversation_id = ids.conversation_id(ctx.tenant_id, ctx.channel, ctx.thread_ts)
         messages = await self.history.load_window(ctx.tenant_id, conversation_id)
         used = {connector_of(c.scope) for c in searched}
         lines = [left_out_line(c) for c in left_out_sources(last_turn(messages)) if c not in used]
@@ -2448,6 +2607,8 @@ class AgentActivities:
         elif not may_use(tools, agent, call.name):
             # An action its creator did not choose (D-52): no connector is called.
             text, is_error = not_allowed_text(tools, call.name), True
+        elif not ctx.requester_user_id and _needs_a_person(tools[call.name]):
+            text, is_error = NOBODY_ASKED, True
         elif call.name == "search_knowledge":
             text, is_error, citations = await self._search_knowledge(ctx, call, first_marker, agent)
         elif call.name == MY_TASKS_TOOL:
@@ -3634,6 +3795,8 @@ class AgentActivities:
         the line for the model when the input cannot be a task.
         """
         self._log("draft_task", ctx.tenant_id, ctx.agent_id, tool=call.kind)
+        if not ctx.requester_user_id:
+            raise ApplicationError(NOBODY_ASKED, type="ValueError", non_retryable=True)
         refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
         if refusal is not None:
@@ -5093,10 +5256,14 @@ class AgentActivities:
         """The agent that owns the thread: its specialist after a hand-off, else ``agent_id``.
 
         ``agent_id`` is the agent the channel maps to, which the conversation starts with. A
+        thread under something an agent posted by itself is that agent's while it is published. A
         stored specialist is used only while that agent still lists it and it is still
         published, so a changed definition is never overridden by an old row.
         """
         self._runtime(tenant_id)
+        run = await self.triggers.posted_at(tenant_id, channel, thread_ts)
+        if run is not None and await self.agents.published(tenant_id, run.agent_id) is not None:
+            agent_id = run.agent_id
         stored = await self.threads.agent_for(
             tenant_id, ids.thread_key(tenant_id, channel, thread_ts)
         )
@@ -5123,7 +5290,7 @@ class AgentActivities:
             tenant_id, ids.thread_key(tenant_id, channel, thread_ts), agent_id, self.clock()
         )
 
-    async def _audience_decision(self, ctx: TurnContext, agent: AgentVersion) -> AudienceDecision:
+    async def audience_decision(self, ctx: TurnContext, agent: AgentVersion) -> AudienceDecision:
         """May the requester use ``agent`` in this place? A failed lookup raises.
 
         A transient Slack failure is retried (after Slack's own delay when it gave one);
@@ -5175,7 +5342,7 @@ class AgentActivities:
             # An agent whose grant check failed is not available to anyone either.
             return AudienceDecision(False, HEALTH)
         agent = await self._pinned(ctx)
-        decision = await self._audience_decision(ctx, agent)
+        decision = await self.audience_decision(ctx, agent)
         if not decision.allowed:
             record = await self.agents.get_agent(ctx.tenant_id, ctx.agent_id)
             decision.owner = None if record is None else record.created_by
@@ -5240,7 +5407,7 @@ class AgentActivities:
         """Why ``agent``, its current published version, may not make this change for this
         person any more, or None."""
         ctx = spec.ctx
-        if not (await self._audience_decision(ctx, agent)).allowed:
+        if not (await self.audience_decision(ctx, agent)).allowed:
             return no_longer_act_text(agent.name)
         tools = await self.catalog.tools(ctx.tenant_id, agent)
         if not may_use(tools, agent, _spec_action(spec)):

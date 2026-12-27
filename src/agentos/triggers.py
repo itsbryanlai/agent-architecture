@@ -55,8 +55,9 @@ class TriggerSchedule:
         text = json.dumps([list(self.days), self.time, self.timezone], separators=(",", ":"))
         return hashlib.sha256(text.encode()).hexdigest()
 
-    def words(self) -> str:
-        """For example "every Monday at 09:00 (Asia/Singapore)"."""
+    def words(self, city: bool = False) -> str:
+        """For example "every Monday at 09:00 (Asia/Singapore)"; with ``city`` the zone is
+        "Singapore", as people in Slack read it."""
         if len(self.days) == len(WEEK):
             days = "day"
         elif self.days == _WEEKDAYS:
@@ -64,7 +65,8 @@ class TriggerSchedule:
         else:
             *most, last = (WEEK[day] for day in self.days)
             days = f"{', '.join(most)} and {last}" if most else last
-        return f"every {days} at {self.time} ({self.timezone})"
+        zone = self.timezone.rpartition("/")[2].replace("_", " ") if city else self.timezone
+        return f"every {days} at {self.time} ({zone})"
 
     def nominal_date(self, started: datetime) -> date:
         """The local date of the last time the clock there showed ``time`` at or before

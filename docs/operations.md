@@ -1551,7 +1551,28 @@ console register itself.
 An agent's definition can hold up to ten triggers: a schedule (days, a time and a time zone), what
 to do, and the channel to post in (or a direct message to its owner). Off unless
 `AGENTOS_TRIGGERS=1` is set for the console and the worker; any value but `1` or `0` stops them from
-starting. Nothing runs by schedule yet: this release stores, checks and shows triggers.
+starting.
+
+At its time a trigger starts one run (`TriggerRunWorkflow`). The agent reads with its own access and
+posts one message, or nothing when it has nothing worth saying. It can't change anything, use a list
+that is somebody's own, or hand off, because nobody asked. A reply in the thread under the message
+is an ordinary conversation with that agent.
+
+- **Schedules:** each trigger has its own Temporal schedule, `<tenant>:trigger-schedule:...`. The
+  worker makes, moves and deletes them within a minute of a publish, and deletes them when a
+  workspace uninstalls or the setting is turned off. Nobody edits them by hand. A run that is more
+  than 60 minutes late is skipped, and so is one whose trigger was changed since.
+- **What stops a run without counting as a failure:** the setting, the agent's switch or health, a
+  pause, a changed or removed trigger, a limit. It is asked at the start and again before each send.
+- **What pauses a trigger:** three failed runs in a row, or a channel or direct message the agent may
+  no longer post in (its owner is told); an owner who left, is a guest or is from another workspace
+  (the admins are told). Each is told once, with a link to the agent's page.
+- **Runs at once:** five per organisation. A sixth waits, and is skipped once it is 60 minutes late.
+- **Posting twice:** never on purpose. When Slack may have the message and does not show the
+  channel's history (no history scope, or the app is not in the channel), it is not sent again and
+  the run counts as posted; replies under it then go to the channel's own agent.
+- **Alerts:** the check for a nightly run that is missing leaves these schedules out, because they
+  don't fire every day.
 
 Whoever adds or changes one is its owner, whatever the definition says, and an admin's publish
 approves it like any other change that gives an agent more access. The publish asks Slack whether
@@ -1563,6 +1584,9 @@ hold triggers.
 | `AGENTOS_TRIGGER_RUNS_A_DAY` | 24 | Runs of one trigger, a UTC day |
 | `AGENTOS_TRIGGER_LIMIT_USD` | 2 | What one trigger's runs may cost, a UTC month |
 | `AGENTOS_TRIGGER_ORG_LIMIT_USD` | 10 | What all runs of an organisation may cost, a UTC month |
+
+The limits are read before each model call, so one can be passed by one call per run under way: at
+most five calls. When one is reached the owner is told, once a month.
 
 A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
 reprice`), and one that could not be recorded at all until the month ends.

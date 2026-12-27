@@ -38,6 +38,8 @@ with workflow.unsafe.imports_passed_through():
         ACTIVITY_TIMEOUT,
         LLM_TIMEOUT,
         RETRY,
+        SETTLE_FOR,
+        SETTLE_RETRY,
         is_tenant_disabled,
         look_timeout,
     )
@@ -84,11 +86,14 @@ class TriggerRunWorkflow:
             else:
                 # The step that ``RUN_LIMIT`` cut off fails as cancelled.
                 ended = Ended(FAILED, "too_long" if is_cancelled_exception(err) else "error")
+        # Tried for longer than the other steps: a run without its end says nothing of what
+        # happened, or that its cost is unknown.
         what = await workflow.execute_activity_method(
             TriggerRunActivities.finish_trigger_run,
             args=[ref, ended],
             start_to_close_timeout=ACTIVITY_TIMEOUT,
-            retry_policy=RETRY,
+            schedule_to_close_timeout=SETTLE_FOR,
+            retry_policy=SETTLE_RETRY,
         )
         if what:
             await self._try(TriggerRunActivities.tell_about_trigger, ref, what)

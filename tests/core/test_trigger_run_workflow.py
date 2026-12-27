@@ -88,6 +88,23 @@ async def test_a_cost_that_could_not_be_stored_is_kept_when_the_run_ends(tempora
     assert (await w.begin(w.ref("2"))).reason == ts.TRIGGER_LIMIT
 
 
+async def test_a_run_gets_its_end_after_an_outage(temporal_scope):
+    """Fails if a run whose end can't be stored for some minutes is left without one."""
+    w = await TriggerWorld.publish()
+    w.llm.queue(silent())
+    finish, refused = w.store.finish, iter(range(8))
+
+    async def fails(*args):
+        if next(refused, None) is not None:
+            raise ConnectionError("the row was not stored")
+        return await finish(*args)
+
+    w.store.finish = fails
+    async with w.working(temporal_scope):
+        assert await (await w.start(temporal_scope)).result() == Ended(ts.SILENT)
+    assert (await w.last()).outcome == ts.SILENT
+
+
 async def test_a_run_waits_for_a_place(temporal_scope):
     """Fails if a sixth run at once starts, is dropped, or never gets the place that comes free."""
     w = await TriggerWorld.publish()

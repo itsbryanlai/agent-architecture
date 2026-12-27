@@ -209,16 +209,6 @@ async def _changed_at_the_last_look(w: Writer) -> None:
     w.site.instead = {"tools/list": meanwhile}
 
 
-async def _signed_out_at_the_last_look(w: Writer) -> None:
-    usual, looks = w.site.usual_answer, []
-
-    async def meanwhile(writer) -> None:
-        looks.append(1)
-        await (usual() if len(looks) == 1 else reply(401))(writer)
-
-    w.site.instead = {"tools/list": meanwhile}
-
-
 async def _out_of_reach(w: Writer) -> None:
     w.site.instead = {"tools/list": reply(503)}
 
@@ -270,13 +260,6 @@ STOPS = {
         _changed_at_the_last_look,
         "Nothing was sent to Notes: the action is paused until an admin has looked at it.",
     ),
-    "signed out at the last look": (
-        _signed_out_at_the_last_look,
-        (
-            "Nothing was sent to Notes: it no longer accepts our sign-in. An admin has to sign in "
-            "again. Then please ask me again."
-        ),
-    ),
     "out of reach": (
         _out_of_reach,
         "Nothing was sent to Notes: it can't be reached just now. Please ask me again later.",
@@ -300,18 +283,26 @@ async def test_what_changed_after_the_approval_stops_the_request(harness, case):
         assert await w.outcomes() == [("approval", "ok"), ("write", "error")]
 
 
-async def test_a_lost_sign_in_found_before_sending_is_offered_again(harness):
-    """Fails if a change that never left is dropped, or runs on the old approval, when the
-    sign-in was lost while the card waited."""
+@pytest.mark.parametrize("good_looks", [0, 1], ids=["at the first look", "at the last look"])
+async def test_a_lost_sign_in_found_before_sending_is_offered_again(harness, good_looks):
+    """Fails if a change that never left is dropped, is said to have perhaps been made, or runs on
+    the old approval, when the sign-in was lost before it was sent."""
     async with writer(harness, SignInSite()) as w:
         handle, nonce = await w.drafted()
-        w.site.instead = {"tools/list": reply(401), "server/discover": reply(401)}
+        usual, looks = w.site.usual_answer, []
+
+        async def signed_out(writer) -> None:
+            looks.append(1)
+            await (usual() if len(looks) <= good_looks else reply(401))(writer)
+
+        w.site.instead = {"tools/list": signed_out}
         await w.approve(handle, nonce)
         await eventually(
             lambda: harness.slack.updates()[-1]["text"].endswith("once it is connected."),
             timeout=20,
         )
         assert w.calls() == 0
+        assert "may" not in harness.slack.updates()[-1]["text"]
 
         w.site.instead = {}
         await w.d.connect()

@@ -255,6 +255,10 @@ class CustomWrites:
                 if why := await still_allowed():
                     raise _NotSent(why)
             except _NotSent as err:
+                if err.why == SIGNED_OUT:
+                    # Left open: it is offered again once somebody signed in, on a new approval.
+                    await self._writes.release(key.tenant_id, key.write_key, claim.token)
+                    return unsent(SIGNED_OUT)
                 return await self._close(key, claim.token, unsent(err.why))
             if not await self._writes.mark_issued(
                 key.tenant_id, key.write_key, claim.token, lease_seconds

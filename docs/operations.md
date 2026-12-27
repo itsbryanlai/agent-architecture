@@ -1533,8 +1533,7 @@ console register itself.
   at most); the system reported an error; it turned the request down (400, 401, 403, 404, 429); nothing was
   sent, and why; or it can't be told, please check there. A change that may have been sent is never sent or
   offered again. When the worker stops halfway, the line comes up to about five minutes later, once no
-  sender can be left. A sign-in found lost right after the approval is offered again after the reconnect, as for
-  other changes. One lost in the seconds between that and the call is told as not sent, and the person asks again.
+  sender can be left. A sign-in lost before sending is offered again after the reconnect, as for other changes.
   Test runs and **Try** note the change and send nothing.
 - **Did it go out?** The change's row in `external_writes` has the key `<task>:call`. `result_ref` is `done`,
   `tool_error`, `refused`, `unknown`, or `unsent:<why>`. Never delete the row or set it back: it is what stops a

@@ -1818,13 +1818,9 @@ class TaskWorkflow:
         retried and never offered again: ``settle_call`` finds out what is known of it.
         """
         try:
-            # Still awaiting approval: a lost connection found here is offered again as a change
-            # that was never started.
             why = await self._act(
                 AgentActivities.prepare_call, spec, task_id, timeout=CUSTOM_READ_TIMEOUT
             )
-            if why == custom_writes.SIGNED_OUT and (line := await self._broken_line(spec)):
-                raise _Reoffer(line)
             verdict = custom_writes.unsent(why)
             if not why:
                 self._state = "executing"
@@ -1840,6 +1836,12 @@ class TaskWorkflow:
             if is_tenant_disabled(err):
                 return await self._stop_for_tenant_disabled(spec, task_id)
             verdict = await self._settle_call(spec, task_id)
+        if verdict == custom_writes.unsent(custom_writes.SIGNED_OUT):
+            line = await self._broken_line(spec)
+            if line is not None:
+                # Offered again as a change that was never started: nothing was sent.
+                self._state = "awaiting_approval"
+                raise _Reoffer(line)
         await self._try(
             AgentActivities.update_card, spec, task_id, card_ts, custom_writes.card_line(verdict)
         )

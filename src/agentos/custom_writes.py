@@ -86,7 +86,8 @@ _WHY = {
     AGENT_UNAVAILABLE: "this agent is unavailable until an admin fixes its access.",
     WRITES_OFF: "an admin turned off all changes by agents.",
     SYSTEM_OFF: "{system} is turned off by an admin.",
-    SIGNED_OUT: "it no longer accepts our sign-in. An admin has to sign in again.",
+    SIGNED_OUT: "it no longer accepts our sign-in. An admin has to sign in again. Then please "
+    "ask me again.",
     UNREACHABLE: "it can't be reached just now. Please ask me again later.",
     TOO_OFTEN: "it was asked too often in the last minute. Please ask me again in a few minutes.",
     NOT_SENDABLE: "something in the request can't be written in the form it needs.",

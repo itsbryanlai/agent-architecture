@@ -1842,6 +1842,8 @@ class TaskWorkflow:
                 # Offered again as a change that was never started: nothing was sent.
                 self._state = "awaiting_approval"
                 raise _Reoffer(line)
+            # The connection is back already: the task ends, so its change is closed for good.
+            verdict = await self._settle_call(spec, task_id)
         await self._try(
             AgentActivities.update_card, spec, task_id, card_ts, custom_writes.card_line(verdict)
         )

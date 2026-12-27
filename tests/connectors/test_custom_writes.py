@@ -13,6 +13,7 @@ import pytest
 from temporalio.exceptions import ApplicationError
 
 from agentos import ids
+from agentos.connector_health import InMemoryConnectorHealthStore
 from agentos.custom_writes import StillSending
 from agentos.models import ApproverDecision, EditRequest, LLMResponse, ToolCall
 from agentos.switches import AGENT, CONNECTOR, WRITES
@@ -302,7 +303,7 @@ async def test_a_lost_sign_in_found_before_sending_is_offered_again(harness, goo
             timeout=20,
         )
         assert w.calls() == 0
-        assert "may" not in harness.slack.updates()[-1]["text"]
+        assert "couldn't confirm" not in harness.slack.updates()[-1]["text"]
 
         w.site.instead = {}
         await w.d.connect()
@@ -314,6 +315,26 @@ async def test_a_lost_sign_in_found_before_sending_is_offered_again(harness, goo
 
         assert await handle.result() == "done"
         assert w.site.carried_out == [("add_note", ASKED)]
+
+
+async def test_a_change_not_offered_again_is_closed_for_good(harness):
+    """Fails if a change stopped by a lost sign-in that is back already can still be sent after
+    its task ended, or the thread says that the sign-in is still lost."""
+    async with writer(harness, SignInSite()) as w:
+        handle, nonce = await w.drafted()
+        harness.acts.connector_health = InMemoryConnectorHealthStore()
+        w.site.instead = {"tools/list": reply(401)}
+        await w.approve(handle, nonce)
+
+        assert await handle.result() == "failed"
+        assert [p["text"] for p in w.thread()] == [
+            "Nothing was sent to Notes: something went wrong on my side first. Please ask me again."
+        ]
+        w.site.instead = {}
+        await w.d.connect()
+        spec, _ = await w.task()
+        assert await w.send(spec, handle.id) == "unsent:interrupted"
+        assert w.calls() == 0
 
 
 # --- after the request left ----------------------------------------------------------------

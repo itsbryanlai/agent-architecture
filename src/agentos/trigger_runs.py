@@ -27,7 +27,7 @@ from temporalio.exceptions import ApplicationError
 
 from agentos import ids
 from agentos import trigger_store as store
-from agentos.activities import AgentActivities
+from agentos.activities import SPEND_NOT_STORED, AgentActivities
 from agentos.audience import CHANNEL, DEACTIVATED, DM, EXTERNAL, GUEST
 from agentos.audience import PAUSED as AUDIENCE_PAUSED
 from agentos.config import AgentVersion, triggers_on
@@ -348,6 +348,8 @@ class TriggerRunActivities:
         run = await self._store.run(ref.tenant_id, ref.run_key)
         if run is None:
             return ""
+        if ended.reason == SPEND_NOT_STORED:
+            await self._store.mark_spend_unknown(ref.tenant_id, ref.run_key)
         finished = await self._store.finish(
             ref.tenant_id, ref.run_key, ended.outcome, ended.reason or None, self._turn.clock()
         )

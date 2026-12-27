@@ -1567,7 +1567,8 @@ is an ordinary conversation with that agent.
 - **What pauses a trigger:** three failed runs in a row, or a channel or direct message the agent may
   no longer post in (its owner is told); an owner who left, is a guest or is from another workspace
   (the admins are told). Each is told once, with a link to the agent's page.
-- **Runs at once:** five per organisation. A sixth waits, and is skipped once it is 60 minutes late.
+- **Runs at once:** five per organisation. A sixth waits. What is not posted 60 minutes after its
+  time is skipped, also after a wait.
 - **Posting twice:** never on purpose. When Slack may have the message and does not show the
   channel's history (no history scope, or the app is not in the channel), it is not sent again and
   the run counts as posted; replies under it then go to the channel's own agent.

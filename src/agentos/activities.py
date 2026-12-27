@@ -433,6 +433,8 @@ FIXED_STOP_REASONS = frozenset(
         TENANT_LIMIT,
     }
 )
+# The error type of a paid call of a run nobody asked for, whose cost is stored nowhere.
+SPEND_NOT_STORED = "SpendNotStored"
 # The error type of a test run whose row was closed by someone else than its workflow.
 TEST_RUN_CLOSED = "TestRunClosed"
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.
@@ -1780,7 +1782,7 @@ class AgentActivities:
             await self.triggers.mark_spend_unknown(tenant_id, run_key)
         except Exception as err:
             raise ApplicationError(
-                "what a call cost could not be stored", type="SpendNotStored", non_retryable=True
+                "what a call cost could not be stored", type=SPEND_NOT_STORED, non_retryable=True
             ) from err
 
     async def _assistant_choices(self, ctx: TurnContext) -> list[AgentVersion]:

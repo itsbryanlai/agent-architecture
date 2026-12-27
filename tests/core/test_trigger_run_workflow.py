@@ -68,6 +68,26 @@ async def test_a_limit_reached_between_two_steps_is_not_posted(temporal_scope):
     assert (await w.store.state(TENANT, AGENT, TRIGGER)).failures == 0
 
 
+async def test_a_cost_that_could_not_be_stored_is_kept_when_the_run_ends(temporal_scope):
+    """Fails if the next run pays again after a call whose cost was stored nowhere."""
+    w = await TriggerWorld.publish()
+    w.usage.lose = True
+    w.llm.queue(calls("search_items", query="open"))
+    mark = w.store.mark_spend_unknown
+
+    async def fails(*args):
+        w.store.mark_spend_unknown = mark
+        raise ConnectionError("the row was not stored")
+
+    w.store.mark_spend_unknown = fails
+    async with w.working(temporal_scope):
+        ended = await (await w.start(temporal_scope)).result()
+    assert ended.outcome == ts.FAILED
+    assert len(w.llm.calls) == 1
+    w.later(days=1)
+    assert (await w.begin(w.ref("2"))).reason == ts.TRIGGER_LIMIT
+
+
 async def test_a_run_waits_for_a_place(temporal_scope):
     """Fails if a sixth run at once starts, is dropped, or never gets the place that comes free."""
     w = await TriggerWorld.publish()

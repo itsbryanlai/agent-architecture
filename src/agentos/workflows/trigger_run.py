@@ -18,11 +18,11 @@ import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
-from temporalio.exceptions import ActivityError, is_cancelled_exception
+from temporalio.exceptions import ActivityError, ApplicationError, is_cancelled_exception
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
-    from agentos.activities import FIXED_STOP_REASONS, AgentActivities
+    from agentos.activities import FIXED_STOP_REASONS, SPEND_NOT_STORED, AgentActivities
     from agentos.models import (
         READ_KIND,
         Citation,
@@ -78,6 +78,9 @@ class TriggerRunWorkflow:
             )
             if is_tenant_disabled(err):
                 ended = Ended(SKIPPED, NOT_SERVED)
+            elif isinstance(err.cause, ApplicationError) and err.cause.type == SPEND_NOT_STORED:
+                # The run's end stores it, so that the next run knows.
+                ended = Ended(FAILED, SPEND_NOT_STORED)
             else:
                 # The step that ``RUN_LIMIT`` cut off fails as cancelled.
                 ended = Ended(FAILED, "too_long" if is_cancelled_exception(err) else "error")

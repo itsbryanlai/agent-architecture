@@ -73,7 +73,7 @@ from slack_sdk.errors import SlackApiError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError, ApplicationErrorCategory
 
-from agentos import ids, task_notices
+from agentos import custom_writes, ids, task_notices
 from agentos.agent_health import (
     UNAVAILABLE as HEALTH_UNAVAILABLE,
 )
@@ -183,6 +183,7 @@ from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
+from agentos.heartbeats import heartbeats
 from agentos.hidden_text import mark_hidden
 from agentos.history_view import last_turn, prepare_for_model
 from agentos.knowledge.drive_search import (
@@ -215,6 +216,7 @@ from agentos.models import (
     APPROVAL_CARD,
     APPROVAL_NO_CARD,
     APPROVAL_UNKNOWN,
+    CALL_TOOL,
     CREATE_EVENT,
     CUT_SHORT,
     EDITABLE_FIELDS,
@@ -334,11 +336,15 @@ from agentos.tool_catalog import (
     ToolCatalog,
     may_use,
     not_allowed_text,
-    not_yet_text,
 )
 from agentos.tool_names import HAND_OFF_TOOL, without_tool_names
 from agentos.usage import UsageRecorder, utcnow
-from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, WRITE_LEASE_SECONDS
+from agentos.workflows import (
+    ACTIVITY_TIMEOUT,
+    CUSTOM_WRITE_LEASE_SECONDS,
+    RETRY,
+    WRITE_LEASE_SECONDS,
+)
 
 log = logging.getLogger("agentos.activities")
 
@@ -491,6 +497,16 @@ def _non_retryable(err: Exception) -> ApplicationError:
 # A write the runtime starts on its own is the effect of one action the creator chose (D-52):
 # a nudge posts a Notion comment, so it needs "Comment on Notion items".
 RUNTIME_WRITE_ACTION = {"nudge": "add_comment"}
+
+
+def _can_write(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> bool:
+    """Whether the agent has somewhere to write: a grant that allows it (a Notion database, a
+    Drive scope, a calendar), or a tool of a system of the tenant's own, which needs none."""
+    grants = agent.grants
+    return bool(grants.notion_databases or grants.drive or grants.calendars) or any(
+        is_custom_action(name) and name in tools and tools[name].is_write
+        for name in effective_actions(agent)
+    )
 
 
 def _spec_action(spec: TaskSpec) -> str:
@@ -653,6 +669,11 @@ class AgentActivities:
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._versions: OrderedDict[tuple[str, str, int], AgentVersion] = OrderedDict()
         self.writes = external_writes or InMemoryExternalWriteStore()
+        self.custom_writes = (
+            None
+            if systems is None
+            else custom_writes.CustomWrites(systems, self.writes, tool_outputs)
+        )
         self.visibility_tries = VISIBILITY_TRIES
         self.visibility_interval = VISIBILITY_INTERVAL
         self._history_refusals_logged: set[tuple[str, str]] = set()
@@ -697,6 +718,9 @@ class AgentActivities:
             self.post_approval_card,
             self.post_offer_card,
             self.connector_broken,
+            self.prepare_call,
+            self.send_call,
+            self.settle_call,
             self.update_card,
             self.update_card_line,
             self.refresh_card,
@@ -1708,11 +1732,9 @@ class AgentActivities:
             ctx.tenant_id
         ):
             tools = [t for t in tools if not catalog[t["name"]].own_user]
-        if (
-            agent.grants.notion_databases or agent.grants.drive or agent.grants.calendars
-        ) and offers_write:
-            # Only an agent with a grant it can write to (a Notion database, a Drive scope or a
-            # calendar) that is offered a write action starts tasks, so only it has any to list.
+        if _can_write(agent, catalog) and offers_write:
+            # Only an agent that can write somewhere and is offered a write action starts tasks,
+            # so only it has any to list.
             tools = tools + [catalog[MY_TASKS_TOOL].llm_definition()]
         if not SECTION_WRITE_TOOLS & {t["name"] for t in tools}:
             # The section read follows the section write, as the task list follows a write.
@@ -1759,8 +1781,6 @@ class AgentActivities:
         kind, problem = screen(tools, name, tool_input)
         if (kind or is_custom_action(name)) and not may_use(tools, agent, name):
             problem = not_allowed_text(tools, name)
-        elif not kind and is_custom_action(name):
-            problem = not_yet_text(tools[name])
         return kind, problem
 
     async def _call_ref(self, tenant_id: str, agent: AgentVersion, block: dict) -> ToolCallRef:
@@ -2599,9 +2619,9 @@ class AgentActivities:
         can invent a call it was never offered, and an agent that cannot start tasks has
         none to list.
         """
-        if not agent.grants.notion_databases and not agent.grants.drive:
-            return "This agent has no write access, so it has no requests to list.", True
         tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not _can_write(agent, tools):
+            return "This agent has no write access, so it has no requests to list.", True
         if not any(name in tools and tools[name].is_write for name in effective_actions(agent)):
             # Offered only with a write action chosen (D-52); a call without one is refused.
             return "This agent isn't set up to make requests, so it has none to list.", True
@@ -3211,9 +3231,13 @@ class AgentActivities:
         if row is not None and row.status == CONNECTOR_BROKEN:
             return broken_refusal_text(ctx.tenant_id, connector, row.cause, called)
         # A disconnect removes the health row with the connection: not back yet either.
-        found = find_connector(connector)
-        if found is not None and await found.connected(runtime, self._connections):
-            return None
+        if is_custom_connector(connector):
+            if called:
+                return None
+        else:
+            found = find_connector(connector)
+            if found is not None and await found.connected(runtime, self._connections):
+                return None
         return broken_refusal_text(ctx.tenant_id, connector, SIGN_IN_LOST, called)
 
     async def _post_card(self, spec: TaskSpec, task_id: str, key: str) -> str:
@@ -3240,7 +3264,7 @@ class AgentActivities:
         itself; the file's grant is checked when the draft resolves and again just before
         the write, so there is no database to look up here."""
         connector = _spec_connector(spec)
-        if connector == DRIVE:
+        if connector == DRIVE or spec.tool_name == CALL_TOOL:
             return ""
         if connector == CALENDAR:
             calendar = self._connector_for(tenant_id, agent, CALENDAR)
@@ -3253,12 +3277,14 @@ class AgentActivities:
         self, spec: TaskSpec, task_id: str, agent: AgentVersion
     ) -> str | None:
         """The body line the card must show, or None for a comment, an append, a nudge, a
-        create-from-template, a section replace, a calendar change or a matched requester."""
+        create-from-template, a section replace, a calendar change, a change in a system of
+        the tenant's own or a matched requester."""
         if spec.tool_name in (
             "add_comment",
             "append_row",
             "nudge",
             "create_doc",
+            CALL_TOOL,
             *DOC_WRITE_KINDS,
             *EVENT_KINDS,
         ):
@@ -3888,6 +3914,18 @@ class AgentActivities:
                 "details": details.strip(),
                 "database_id": agent.grants.notion_databases[0].id,
             }
+        elif kind == CALL_TOOL and self.custom_writes is not None:
+            read_refusal = await self._gate_refusal(
+                ctx.tenant_id, ctx.agent_id, Effect.READ, connector_name
+            )
+            if read_refusal is not None:
+                return DraftOutcome(error=str(read_refusal))
+            try:
+                payload = await self.custom_writes.draft(
+                    ctx.tenant_id, tools[call.name], tool_input
+                )
+            except custom_writes.NotDrafted as err:
+                return DraftOutcome(error=str(err))
         else:
             return DraftOutcome(error=f"Unknown tool '{call.name}'.")
         await self.content.put_draft(ctx.tenant_id, task_id, 1, payload)
@@ -4029,6 +4067,17 @@ class AgentActivities:
         ctx = spec.ctx
         self._log("post_task_notice", ctx.tenant_id, ctx.agent_id, kind=kind)
         payload = await self._spec_payload(spec)
+        if kind == task_notices.CALL_ENDED:
+            # ``status`` is the code of how it ended.
+            answer = await self._calls().answer(self._call_key(spec, task_id))
+            return await self._post_once(
+                ctx.tenant_id,
+                idem_key,
+                ctx.channel,
+                custom_writes.outcome_text(status, payload),
+                ctx.thread_ts,
+                custom_writes.outcome_blocks(status, payload, answer),
+            )
         subject, url = task_notices.subject(spec.tool_name, payload), payload.get("item_url", "")
         approver = spec.approver
         if kind == task_notices.DECLINED_BY_APPROVER:
@@ -5162,21 +5211,16 @@ class AgentActivities:
         self._log("check_before_write", ctx.tenant_id, ctx.agent_id)
         payload = await self._spec_payload(spec)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        line: str | None
         if isinstance(refusal, AgentOff):
             line = agent_off_card_text(agent.name)
         elif isinstance(refusal, AgentUnavailable):
             line = agent_unavailable_text(agent.name)
         elif isinstance(refusal, ConnectorBroken):
             line = str(refusal)
-        elif not (await self._audience_decision(ctx, agent)).allowed:
-            line = no_longer_act_text(agent.name)
-        elif not may_use(tools, agent, _spec_action(spec)):
-            # The agent's current version no longer has this action (D-52), or the tool is gone.
-            line = not_allowed_text(tools, _spec_action(spec))
-        elif not await self._approver_agreed(spec, agent):
-            line = APPROVER_MISSING_TEXT
         else:
+            line = await self._no_longer_allowed(spec, agent)
+        if line is None:
             return None
         target, idem_key = _write_target(spec, payload, task_id)
         if not spec.under_policy:
@@ -5191,6 +5235,110 @@ class AgentActivities:
             tool="nudge_comment" if spec.tool_name == "nudge" else None,
         )
         return line
+
+    async def _no_longer_allowed(self, spec: TaskSpec, agent: AgentVersion) -> str | None:
+        """Why ``agent``, its current published version, may not make this change for this
+        person any more, or None."""
+        ctx = spec.ctx
+        if not (await self._audience_decision(ctx, agent)).allowed:
+            return no_longer_act_text(agent.name)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not may_use(tools, agent, _spec_action(spec)):
+            # The agent's current version no longer has this action (D-52), or the tool is gone.
+            return not_allowed_text(tools, _spec_action(spec))
+        if not await self._approver_agreed(spec, agent):
+            return APPROVER_MISSING_TEXT
+        return None
+
+    # --- a change in a system of the tenant's own ------------------------------------
+
+    @activity.defn(name="prepare_call")
+    async def prepare_call(self, spec: TaskSpec, task_id: str) -> str:
+        """Whether the approved call could be sent now: "" or the code of why not. Sends no call,
+        so it is retried while the system is out of reach."""
+        refusal = await self._gate_call(spec)
+        self._log("prepare_call", spec.ctx.tenant_id, spec.ctx.agent_id)
+        payload = await self._spec_payload(spec)
+        target, _ = _write_target(spec, payload, task_id)
+        await self._record_approval(spec, payload, task_id, target)
+        async with heartbeats():
+            why = refusal or await self._calls().prepare(self._call_key(spec, task_id), payload)
+        if why in custom_writes.PASSING and _activity_ref(task_id)[3] < RETRY.maximum_attempts:
+            raise ApplicationError(why, type="SystemOutOfReach")
+        if why:
+            await self._record_call(spec, payload, task_id, custom_writes.unsent(why))
+        return why
+
+    @activity.defn(name="send_call")
+    async def send_call(self, spec: TaskSpec, task_id: str) -> str:
+        """Send the approved call, once, and return the code of how it ended.
+
+        The workflow never tries this twice. Were it run again all the same, the write's row in
+        ``external_writes`` stops the second request. Any failure is left to ``settle_call``.
+        """
+        refusal = await self._gate_call(spec)
+        ctx = spec.ctx
+        self._log("send_call", ctx.tenant_id, ctx.agent_id)
+        payload = await self._spec_payload(spec)
+
+        async def still_allowed() -> str:
+            agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+            if await self._no_longer_allowed(spec, agent) is not None:
+                return custom_writes.NOT_ALLOWED
+            return await self._gate_call(spec)
+
+        async with heartbeats():
+            verdict = await self._calls().send(
+                self._call_key(spec, task_id),
+                payload,
+                refusal,
+                still_allowed,
+                CUSTOM_WRITE_LEASE_SECONDS,
+            )
+        await self._record_call(spec, payload, task_id, verdict)
+        return verdict
+
+    @activity.defn(name="settle_call")
+    async def settle_call(self, spec: TaskSpec, task_id: str) -> str:
+        """How a call ended whose sender didn't say. Fails, to be tried again, while a sender may
+        still be at work; after it none can send."""
+        self._log("settle_call", spec.ctx.tenant_id, spec.ctx.agent_id)
+        verdict = await self._calls().settle(self._call_key(spec, task_id), WRITE_LEASE_SECONDS)
+        await self._record_call(spec, await self._spec_payload(spec), task_id, verdict)
+        return verdict
+
+    async def _gate_call(self, spec: TaskSpec) -> str:
+        """The gate of a call, as a code: "" when it is open."""
+        refusal = await self._gate_refusal(
+            spec.ctx.tenant_id, spec.ctx.agent_id, Effect.WRITE, _spec_connector(spec)
+        )
+        if refusal is None:
+            # Raises for a tenant that removed the app.
+            self._runtime(spec.ctx.tenant_id)
+            return ""
+        return custom_writes.refusal_code(refusal)
+
+    def _calls(self) -> custom_writes.CustomWrites:
+        if self.custom_writes is None:
+            raise _non_retryable(UnknownConnector("no system of a tenant's own is known here"))
+        return self.custom_writes
+
+    def _call_key(self, spec: TaskSpec, task_id: str) -> custom_writes.CallKey:
+        ctx = spec.ctx
+        return custom_writes.CallKey(
+            ctx.tenant_id,
+            ids.call_write_key(task_id),
+            ids.conversation_id(ctx.tenant_id, ctx.channel, ctx.thread_ts),
+        )
+
+    async def _record_call(self, spec: TaskSpec, payload: dict, task_id: str, verdict: str) -> None:
+        """The audit rows of an approved call. As for every write, one that nobody can tell the
+        outcome of has its approval row alone."""
+        target, idem_key = _write_target(spec, payload, task_id)
+        await self._record_approval(spec, payload, task_id, target)
+        if verdict != custom_writes.UNKNOWN:
+            outcome = "ok" if verdict == custom_writes.DONE else "error"
+            await self._record_write(spec, payload, task_id, idem_key, target, outcome)
 
     # --- the second person's approval ------------------------------------------------
 
@@ -5531,6 +5679,8 @@ def _write_target(spec: TaskSpec, payload: dict, task_id: str) -> tuple[str, str
         return payload["page_id"], f"{task_id}:replace"
     if spec.tool_name in EVENT_KINDS:
         return payload["event_id"], f"{task_id}:event"
+    if spec.tool_name == CALL_TOOL:
+        return payload["action"], ids.call_write_key(task_id)
     if spec.tool_name != "create_item":
         raise UnknownConnector(f"no write is known for '{spec.tool_name}'")
     return payload["database_id"], f"{task_id}:create"
@@ -5667,6 +5817,8 @@ def _card_text(spec: TaskSpec, payload: dict, db_name: str) -> str:
         return escape_slack(f"Approve {what} in {db_name}: {payload['title']}")
     if spec.tool_name == "nudge":
         return escape_slack(f"Approve nudge on {payload['item_title']}")
+    if spec.tool_name == CALL_TOOL:
+        return escape_slack(f"Approve {payload['label']} in {payload['system']}")
     return escape_slack(f"Approve new item in {db_name}: {payload['title']}")
 
 
@@ -5860,7 +6012,7 @@ def approval_card_blocks(
         # A Notion title can be 2000 characters; the card's head is not the approved text.
         shown["item_title"] = shown["item_title"][:200]
     payload = {k: escape_slack(v) if isinstance(v, str) else v for k, v in shown.items()}
-    agent_name = escape_slack(agent_name)
+    plain_agent_name, agent_name = agent_name, escape_slack(agent_name)
     db_name = escape_slack(db_name)
     if spec.tool_name == "nudge":
         # Both effects previewed exactly as they will run, built from the same approved
@@ -6031,6 +6183,8 @@ def approval_card_blocks(
         note = "Nothing is changed until you click Submit."
     elif spec.tool_name in EVENT_KINDS:
         head, body, note = _event_card(agent_name, db_name, spec.tool_name, shown)
+    elif spec.tool_name == CALL_TOOL:
+        head, body, note = custom_writes.card_blocks(plain_agent_name, shown)
     elif spec.tool_name == "create_item":
         head = {
             "type": "section",
@@ -6087,7 +6241,7 @@ def approval_card_blocks(
                 },
                 *(
                     []
-                    if spec.no_edit
+                    if spec.no_edit or spec.tool_name == CALL_TOOL
                     else [
                         {
                             "type": "button",

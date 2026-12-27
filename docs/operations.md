@@ -1488,8 +1488,7 @@ again` (after that, the version still waits for approval; its page still turns i
 Off unless `AGENTOS_CUSTOM_CONNECTORS=1` is set for the console and the worker; any value but `1`
 or `0` stops them from starting. Off, none of its routes exists and no page mentions it. So far an admin can connect,
 rename and disconnect a system and decide which of its tools agents get, a creator can tick those,
-and an agent reads with the ones marked as only reading. A call to any other is refused in plain
-words and nothing is sent. Migration `058_custom_connectors.sql`
+an agent reads with the ones marked as only reading, and asks the person before it uses any other. Migration `058_custom_connectors.sql`
 adds its tables; apply it as the owner role before starting the new release. It needs Slack sign-in and
 `AGENTOS_CONSOLE_URL`.
 
@@ -1526,6 +1525,19 @@ console register itself.
   the call did, and the person can ask again. A system that refuses the sign-in at the call is marked broken as
   above. The agent gets at most 30,000 characters of an answer, as text; a picture, recording or file in it is
   named, not shown. Test runs and **Try** read the same way, so they reach the real system too.
+- **A change** always has a card: the system, its host, the tool and every value, whole. It has no **Edit**
+  button; one with more than 10,000 characters or 40 blocks of values, or with characters nobody can see, is not
+  drafted. No setting takes the card away; a second approver works as for other changes. After the approval the
+  live list, the switches and the agent's published version are looked at again, and the call is sent once, with
+  a 45-second wait. The thread then says one of: it was sent, with what the system answered (1,500 characters
+  at most); the system reported an error; it turned the request down (400, 401, 403, 404, 429); nothing was
+  sent, and why; or it can't be told, please check there. A change that may have been sent is never sent or
+  offered again. When the worker stops halfway, the line comes up to about five minutes later, once no
+  sender can be left. A sign-in lost before sending is offered again after the reconnect, as for other changes.
+  Test runs and **Try** note the change and send nothing.
+- **Did it go out?** The change's row in `external_writes` has the key `<task>:call`. `result_ref` is `done`,
+  `tool_error`, `refused`, `unknown`, or `unsent:<why>`. Never delete the row or set it back: it is what stops a
+  second request.
 - **Disconnect** deletes the row, the sign-in and what was decided about the tools, then asks the system's sign-in
   server to end the sign-in, once and only if it offers that. `a sign-in was not ended at <host>` in the log means
   it did not answer; the customer can remove the access in that system.

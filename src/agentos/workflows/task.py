@@ -54,13 +54,14 @@ from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
-    from agentos import ids, task_notices
+    from agentos import custom_writes, ids, task_notices
     from agentos.activities import AgentActivities
     from agentos.agent_health import agent_unavailable_text
     from agentos.config import AgentVersion
     from agentos.connectors.drive import DOC_MOVED_TEXT
     from agentos.connectors.notion import normalize_id
     from agentos.models import (
+        CALL_TOOL,
         EDITABLE_FIELDS,
         EVENT_KINDS,
         MOVE_EVENT,
@@ -88,10 +89,14 @@ with workflow.unsafe.imports_passed_through():
     from agentos.tasks import UNTRACKED
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
+        CUSTOM_READ_TIMEOUT,
+        CUSTOM_WRITE_TIMEOUT,
         POKE_GAP,
         RECONCILE_INTERVAL,
         RECONCILE_TRIES,
         RETRY,
+        SETTLE_FOR,
+        SETTLE_RETRY,
         TENANT_DISABLED_PATCH,
         WATCH_HISTORY_BOUND,
         WRITE_HEARTBEAT_TIMEOUT,
@@ -240,6 +245,7 @@ class TaskWorkflow:
             and self._decision is None
             and self._edit_pending is None
             and not self._spec.no_edit
+            and self._spec.tool_name != CALL_TOOL
             and self._edits < MAX_EDITS
         )
 
@@ -673,6 +679,7 @@ class TaskWorkflow:
                     card_ts,
                     self._closing(stopped),
                 )
+                await self._say_call_stopped(spec, task_id, stopped)
                 self._state = "cancelled"
                 await self._record()
                 return self._state
@@ -1010,6 +1017,8 @@ class TaskWorkflow:
             return await self._run_nudge(spec, task_id, card_ts, agent.name)
         if spec.tool_name in EVENT_KINDS:
             return await self._run_event(spec, task_id, card_ts, agent.name)
+        if spec.tool_name == CALL_TOOL:
+            return await self._run_call(spec, task_id, card_ts)
         if spec.tool_name != "create_item":
             # No write of this release: refused, never run as a new Notion item.
             line = "Failed: this change is of a kind I can't make."
@@ -1445,6 +1454,7 @@ class TaskWorkflow:
             card_ts,
             self._closing(agent_off_card_text(agent_name)),
         )
+        await self._say_call_stopped(spec, task_id, agent_off_card_text(agent_name))
         self._state = "cancelled"
         await self._record()
         return self._state
@@ -1460,6 +1470,7 @@ class TaskWorkflow:
             card_ts,
             self._closing(agent_unavailable_text(agent_name)),
         )
+        await self._say_call_stopped(spec, task_id, agent_unavailable_text(agent_name))
         self._state = "cancelled"
         await self._record()
         return self._state
@@ -1799,6 +1810,62 @@ class TaskWorkflow:
         self._state = state
         await self._record()
         return state
+
+    async def _run_call(self, spec: TaskSpec, task_id: str, card_ts: str) -> str:
+        """Send the approved change to a system of the tenant's own, at most once.
+
+        Nothing is tried twice once it may have been sent, so a failure of the sending is never
+        retried and never offered again: ``settle_call`` finds out what is known of it.
+        """
+        try:
+            # Still awaiting approval: a lost connection found here is offered again as a change
+            # that was never started.
+            why = await self._act(
+                AgentActivities.prepare_call, spec, task_id, timeout=CUSTOM_READ_TIMEOUT
+            )
+            if why == custom_writes.SIGNED_OUT and (line := await self._broken_line(spec)):
+                raise _Reoffer(line)
+            verdict = custom_writes.unsent(why)
+            if not why:
+                self._state = "executing"
+                await self._record()
+                verdict = await workflow.execute_activity_method(
+                    AgentActivities.send_call,
+                    args=[spec, task_id],
+                    start_to_close_timeout=CUSTOM_WRITE_TIMEOUT,
+                    heartbeat_timeout=WRITE_HEARTBEAT_TIMEOUT,
+                    retry_policy=RetryPolicy(maximum_attempts=1),
+                )
+        except ActivityError as err:
+            if is_tenant_disabled(err):
+                return await self._stop_for_tenant_disabled(spec, task_id)
+            verdict = await self._settle_call(spec, task_id)
+        await self._try(
+            AgentActivities.update_card, spec, task_id, card_ts, custom_writes.card_line(verdict)
+        )
+        await self._notice(task_notices.CALL_ENDED, f"{task_id}:ended", task_id, status=verdict)
+        self._state = "done" if verdict == custom_writes.DONE else "failed"
+        unknown = verdict == custom_writes.UNKNOWN
+        await self._record(custom_writes.UNKNOWN_STATUS if unknown else "")
+        return self._state
+
+    async def _settle_call(self, spec: TaskSpec, task_id: str) -> str:
+        """What is known of a call whose sender didn't say. Asked until no sender can be left."""
+        try:
+            return await workflow.execute_activity_method(
+                AgentActivities.settle_call,
+                args=[spec, task_id],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                schedule_to_close_timeout=SETTLE_FOR,
+                retry_policy=SETTLE_RETRY,
+            )
+        except ActivityError:
+            return custom_writes.UNKNOWN
+
+    async def _say_call_stopped(self, spec: TaskSpec, task_id: str, line: str) -> None:
+        """An approved change of this kind that was stopped is named in the thread too."""
+        if spec.tool_name == CALL_TOOL:
+            await self._notice(task_notices.CALL_STOPPED, f"{task_id}:ended", task_id, reason=line)
 
     async def _run_comment_under_policy(self, spec: TaskSpec, task_id: str, agent_name: str) -> str:
         """Post the comment the tenant's policy allows, without a card (D-43).

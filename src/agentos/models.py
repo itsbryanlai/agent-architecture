@@ -427,6 +427,10 @@ _EVENT_FIELDS = {"title": 150, **_EVENT_TIMES, "place": 300, "description": 2000
 REPLACE_SLIDE_TEXT = "replace_slide_text"
 SLIDE_TEXT_MAX = 2000
 
+# A change made with a tool of a system the tenant connected itself. It is sent once, and its
+# card has no Edit button: what may stand in a field is for that system to say.
+CALL_TOOL = "call_tool"
+
 # The fields a requester may edit on an approval card, per tool, with the
 # longest value each may hold. Every path that accepts a value (the model's
 # first draft, an edit) checks ``check_field``, so an accepted value always fits
@@ -459,6 +463,8 @@ EDITABLE_FIELDS = {
     CREATE_EVENT: _EVENT_FIELDS,
     INVITE_TO_EVENT: {**_EVENT_FIELDS, "guests": 2900},
     MOVE_EVENT: _EVENT_TIMES,
+    # Nothing can be edited; the empty map marks call_tool a write kind.
+    CALL_TOOL: {},
 }
 
 # Suggested edits anywhere in a Doc (D-62): how many one card holds, the longest text to find

@@ -47,6 +47,7 @@ class Desk:
     clock: Clock
     naps: list[float]
     slack: FakeSlack
+    health: InMemoryConnectorHealthStore
 
     async def connect(self, url: str = URL, tenant: str = TENANT) -> CustomConnector:
         """An admin goes all the way: finds it, signs in when it asks, and is back."""
@@ -118,8 +119,9 @@ async def desk(site: McpServer) -> Desk:
     fake = FakeSlack()
     slack = fake_slack_for(fake)
     store = InMemoryCustomConnectorStore(clock)
+    health_rows = InMemoryConnectorHealthStore()
     health = ConnectorHealthChecker(
-        InMemoryConnectorHealthStore(),
+        health_rows,
         InMemoryAuditStore(),
         InMemoryIdempotencyStore(),
         InMemoryMemberStore(),
@@ -138,7 +140,7 @@ async def desk(site: McpServer) -> Desk:
         connector_health=health,
     )
     await h.seed_members()
-    return Desk(site, h, systems, credentials, clock, naps, fake)
+    return Desk(site, h, systems, credentials, clock, naps, fake, health_rows)
 
 
 def a_system(tenant: str, name: str = "Notes", number: str = "1") -> CustomConnector:

@@ -459,6 +459,8 @@ def _drafted_action(payload: Mapping[str, Any]) -> str:
     Replacing a section and suggesting a change to it look alike."""
     if any(name.startswith("assignee_") for name in payload):
         return NUDGE
+    if "arguments" in payload:
+        return payload["action"]
     if "template_id" in payload:
         deck = payload.get("file_type") == SLIDES
         return "create_slides_from_template" if deck else "create_doc_from_template"

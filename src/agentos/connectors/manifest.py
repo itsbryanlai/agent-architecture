@@ -26,7 +26,7 @@ from pathlib import Path
 import yaml
 
 from agentos.connectors.input_check import check_input
-from agentos.models import READ_KIND
+from agentos.models import CALL_TOOL, READ_KIND
 
 MANIFEST_DIR = Path(__file__).parent / "manifests"
 
@@ -51,6 +51,8 @@ WRITE_KINDS = {
     "event_id": "create_event",
     "event_id_guests": "invite_to_event",
     "event_etag": "move_event",
+    # A tool of a system the tenant connected itself offers no way to look for what it did.
+    "sent_once": CALL_TOOL,
 }
 
 # The idempotency methods of the actions an admin may relax (D-43): a comment, and a

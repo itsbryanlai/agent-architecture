@@ -75,7 +75,7 @@ with workflow.unsafe.imports_passed_through():
         LLM_TIMEOUT,
         RETRY,
         is_tenant_disabled,
-        read_timeout,
+        look_timeout,
     )
 
 # Results kept as they come, an end the run makes itself, and the message to its starter.
@@ -370,7 +370,7 @@ class TestRunWorkflow:
             result: ToolResult = await workflow.execute_activity_method(
                 AgentActivities.run_test_read_tool,
                 args=[ctx, conv_id, call, next_marker],
-                start_to_close_timeout=read_timeout(call.name),
+                start_to_close_timeout=look_timeout(call.name),
                 retry_policy=RETRY,
             )
             citations.extend(result.citations)

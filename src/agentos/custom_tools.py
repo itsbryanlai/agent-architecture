@@ -47,7 +47,7 @@ from agentos.hidden_text import holds_hidden, without_hidden
 # The longest name the protocol asks servers to use. A longer one is left out.
 MAX_TOOL_NAME = 128
 MAX_LABEL = 80
-# How a call to such a tool is made once: no kind of task does it yet, so none runs.
+# How a change with such a tool is made once: it is sent at most once and never looked for.
 SENT_ONCE = "sent_once"
 
 HIDDEN = "it holds characters nobody can see"

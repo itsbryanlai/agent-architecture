@@ -215,7 +215,12 @@ class Saved:
 
 
 class ToolStopped(Exception):
-    """The tool may not be called now. The text is for the model and the person who asked."""
+    """The tool may not be called now. The text is for the model and the person who asked.
+    ``paused``: until an admin has looked at it, rather than turned off."""
+
+    def __init__(self, text: str, paused: bool = False):
+        super().__init__(text)
+        self.paused = paused
 
 
 @dataclass(frozen=True)
@@ -417,7 +422,8 @@ class CustomSystems:
         if tool.paused is not None:
             raise ToolStopped(
                 f"{label_of(tool.reviewed)} ({system.name}) is paused until an admin has looked "
-                "at it."
+                "at it.",
+                paused=True,
             )
         same = next(one for one in live.tools if one.name == tool.reviewed.name)
         return Checked(system, tool, same, session, sign_in)

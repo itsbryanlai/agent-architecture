@@ -194,6 +194,12 @@ def sent_once_key(call_key: str) -> str:
     return f"{call_key}:sent"
 
 
+def call_write_key(task: str) -> str:
+    """The one call a task makes in a system of the tenant's own: sent once for the task, not
+    once for each approval. The answer is kept under it too."""
+    return f"{task}:call"
+
+
 def audit_answer_key(conversation_id: str, placeholder_ts: str) -> str:
     return f"{conversation_id}:audit:answer:{placeholder_ts}"
 

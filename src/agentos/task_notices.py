@@ -63,6 +63,10 @@ EVENT_WRITTEN = "event_written"
 EVENT_SINCE_DELETED = "event_since_deleted"
 FAILED_EVENT = "failed_event"
 NOT_CONFIRMED_EVENT = "not_confirmed_event"
+# How a change in a system of the tenant's own ended (``custom_writes.outcome_text``), and the
+# line of one that was stopped before anything was tried: its thread is told too.
+CALL_ENDED = "call_ended"
+CALL_STOPPED = "call_stopped"
 # The fixed line a card shows when a write is stopped before it runs; a policy write
 # has no card, so the line goes to the thread as it is.
 STOPPED_COMMENT = "stopped_comment"
@@ -248,6 +252,8 @@ def notice_text(
         return _event_line(kind, name, escape_slack(reason), url, count, task_kind == MOVE_EVENT)
     if kind == STOPPED_COMMENT:
         return reason
+    if kind == CALL_STOPPED:
+        return f"'{name}' was not sent: {escape_slack(reason)}"
     if kind == NUDGED:
         return f"Nudged the assignee about '{name}': commented on the item and sent a DM."
     if kind == NUDGE_COMMENTED:

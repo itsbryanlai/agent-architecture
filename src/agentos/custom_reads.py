@@ -27,7 +27,6 @@ from agentos.custom_connectors import READ
 from agentos.custom_systems import Checked, CustomSystems, SystemBusy, ToolStopped
 from agentos.hidden_text import mark_hidden
 from agentos.stores import IdempotencyStore
-from agentos.tool_catalog import not_yet_text
 from agentos.untrusted import escape_attribute, escape_untrusted
 
 log = logging.getLogger("agentos.custom_reads")
@@ -123,7 +122,10 @@ class CustomReads:
         except UnknownConnector as err:
             raise _NotRead("That action is no longer available.") from err
         if checked.tool.effect != READ:
-            raise _NotRead(not_yet_text(spec))
+            raise _NotRead(
+                f"{spec.label} ({spec.service}) may change something there now, so it needs an "
+                "approval. Nothing was done. Ask for it again."
+            )
         problem = check_input(schema_for_model(checked.tool.reviewed.input_schema), arguments)
         if problem is not None:
             raise _NotRead(f"Invalid input for {spec.name}: {problem}.")
@@ -140,15 +142,24 @@ def _signed_out(tenant_id: str, spec: ToolSpec, err: SignInLost | SystemBusy) ->
     return _NotRead(broken_notice_text(tenant_id, spec.connector, SIGN_IN_LOST, spec.service))
 
 
-def answer_text(spec: ToolSpec, answer: ToolAnswer) -> str:
-    """An answer as the model reads it. Only text and structured content are shown; of anything
-    else it is said that it is there."""
+def plain_answer(answer: ToolAnswer) -> str:
+    """The text of an answer, cut. Only text and structured content are shown; of anything else
+    it is said that it is there."""
+    return _whole(answer)[:MAX_ANSWER]
+
+
+def _whole(answer: ToolAnswer) -> str:
     parts = [_shown(item) for item in answer.content]
     if answer.structured is not None and not any(
         _is_same(item, answer.structured) for item in answer.content
     ):
         parts.append(json.dumps(answer.structured, ensure_ascii=False))
-    whole = "\n".join(parts).strip() or "(no text)"
+    return "\n".join(parts).strip() or "(no text)"
+
+
+def answer_text(spec: ToolSpec, answer: ToolAnswer) -> str:
+    """An answer as the model reads it."""
+    whole = _whole(answer)
     body = escape_untrusted(mark_hidden(whole[:MAX_ANSWER]))
     if len(whole) > MAX_ANSWER or len(body) > MAX_ANSWER:
         # Not in the middle of an escaped character.

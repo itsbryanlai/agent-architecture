@@ -30,7 +30,6 @@ import json
 import logging
 import unicodedata
 from collections.abc import Awaitable, Callable, Collection, Iterable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
@@ -53,6 +52,7 @@ from temporalio.exceptions import ApplicationError
 
 from agentos import ids
 from agentos.config import SLACK_DIRECTORY_TASK_QUEUE
+from agentos.heartbeats import heartbeats
 from agentos.slack_client import SLACKBOT, SlackLookupError, SlackPoster
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.tenants import TenantDisabled, UnknownTenant
@@ -72,7 +72,6 @@ PAGE_SIZE = 10
 # How long, and for how many people, the private channels a person is in are remembered.
 MEMBERSHIP_SECONDS = 30
 MEMBERSHIP_CACHE_SIZE = 5000
-HEARTBEAT_SECONDS = 10.0
 # Every tenant's daily run is due at the same hour; each starts at its own moment within it.
 SCHEDULE_JITTER = timedelta(hours=1)
 
@@ -461,24 +460,6 @@ async def _list(slack: SlackPoster, kind: str, team_id: str) -> list[DirectoryEn
     return listed
 
 
-@asynccontextmanager
-async def _heartbeats():
-    """Tell Temporal the worker is alive while Slack is listed: a large workspace takes many
-    minutes at Slack's pace, and the wait between two pages can itself be minutes."""
-
-    async def beat() -> None:
-        while True:
-            activity.heartbeat()
-            await asyncio.sleep(HEARTBEAT_SECONDS)
-
-    beating = asyncio.create_task(beat()) if activity.in_activity() else None
-    try:
-        yield
-    finally:
-        if beating is not None:
-            beating.cancel()
-
-
 class SlackDirectoryActivities:
     def __init__(
         self,
@@ -539,7 +520,9 @@ class SlackDirectoryActivities:
         if tenant is None:
             return KindCounts()
         started = self._clock()
-        async with _heartbeats():
+        # A large workspace takes many minutes at Slack's pace, and the wait between two pages
+        # can itself be minutes.
+        async with heartbeats():
             entries = await _list(tenant.slack, kind, tenant.config.slack_team_id)
         if await self._served(tenant_id) is None:  # uninstalled while Slack was listed
             return KindCounts()

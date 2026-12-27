@@ -122,30 +122,6 @@ async def test_a_turn_reads_and_answers_in_the_words_people_know(harness):
         assert harness.slack.updates()[-1]["text"] == said
 
 
-async def test_a_change_is_refused_in_words_and_never_sent(harness):
-    """Fails if a tool that changes something runs, starts a task, or is refused as unknown."""
-    async with reader(harness, McpServer()) as r:
-        call = ToolCall("tu_1", r.add, ASKED)
-        harness.llm.queue(
-            LLMResponse(text=None, tool_calls=[call], stop_reason="tool_use"),
-            LLMResponse("I can't do that yet.", [], "end_turn"),
-        )
-
-        await start_stored_conversation(harness, "Ev1", "note that the VPN is down")
-        await eventually(lambda: harness.slack.updates())
-
-        [result] = (await stored_history(harness, CONV))[2]["content"]
-        assert (result["content"], result["is_error"]) == (
-            (
-                "Add a note (Notes) changes something there. For now agents can only read in Notes, "
-                "so nothing was done."
-            ),
-            True,
-        )
-        assert r.calls() == 0
-        assert [p["channel"] for p in harness.slack.posts()] == [CHANNEL]
-
-
 LONG = "a&" * 20_000
 PICTURE = {"type": "image", "data": "aGk=", "mimeType": "image/png"}
 SOUND = {"type": "audio", "data": "aGk=", "mimeType": "audio/wav"}
@@ -250,7 +226,7 @@ async def _silent(r: Reader) -> None:
 STOPS = {
     "changed by the system": (_paused, "paused until an admin has looked at it"),
     "turned off by an admin": (_turned_off, "is turned off by an admin"),
-    "marked as changing meanwhile": (_marked_as_changing, "changes something there"),
+    "marked as changing meanwhile": (_marked_as_changing, "so it needs an approval"),
     "other fields allowed meanwhile": (_allowed_with_other_fields, "Invalid input"),
     "unticked in the published version": (
         _unticked,

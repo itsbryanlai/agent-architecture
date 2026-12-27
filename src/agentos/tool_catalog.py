@@ -51,11 +51,3 @@ def not_allowed_text(tools: Mapping[str, ToolSpec], name: str) -> str:
         return "That action is no longer available."
     label = tool_label(tools, name)
     return f"This agent isn't set up to {label[:1].lower()}{label[1:]}."
-
-
-def not_yet_text(spec: ToolSpec) -> str:
-    """What is said about an action that changes something in a system of the tenant's own."""
-    return (
-        f"{spec.label} ({spec.service}) changes something there. For now agents can only read in "
-        f"{spec.service}, so nothing was done."
-    )

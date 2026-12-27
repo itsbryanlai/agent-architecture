@@ -95,6 +95,7 @@ with workflow.unsafe.imports_passed_through():
         APPROVAL_CARD,
         APPROVAL_NO_CARD,
         APPROVAL_UNKNOWN,
+        CALL_TOOL,
         CUT_SHORT,
         EDITABLE_FIELDS,
         EVENT_KINDS,
@@ -131,7 +132,7 @@ with workflow.unsafe.imports_passed_through():
         RETRY,
         TENANT_DISABLED_PATCH,
         is_tenant_disabled,
-        read_timeout,
+        look_timeout,
     )
     from agentos.workflows.task import TaskWorkflow
 
@@ -1280,7 +1281,7 @@ class ConversationWorkflow:
                 if isinstance(call, ToolCallRef)
                 else AgentActivities.run_read_tool,
                 args=[ctx, conv_id, call, first_marker],
-                start_to_close_timeout=read_timeout(call.name),
+                start_to_close_timeout=look_timeout(call.name),
                 retry_policy=RETRY,
             )
         if kind in EDITABLE_FIELDS:
@@ -1467,7 +1468,7 @@ class ConversationWorkflow:
         outcome: DraftOutcome = await workflow.execute_activity_method(
             AgentActivities.draft_task,
             args=[ctx, conv_id, call, task_id],
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            start_to_close_timeout=look_timeout(call.name),
             retry_policy=RETRY,
         )
         if outcome.error:
@@ -1537,6 +1538,8 @@ def _drafted_text(
         drafted, pending = "the event's new time", "moved"
     elif kind in EVENT_KINDS:
         drafted, pending = "the event", "created"
+    elif kind == CALL_TOOL:
+        drafted, pending = "the change", "sent"
     else:
         drafted, pending = "the request", "filed"
     return (

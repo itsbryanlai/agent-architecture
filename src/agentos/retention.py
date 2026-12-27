@@ -18,6 +18,7 @@ object means the defaults below. What is purged:
 * the drafts of a task whose newest revision is older than the tool-output limit;
 * the reasons a second person gave for declining a change (``approval_reasons``), older than
   the messages limit;
+* runs of work agents do by themselves (``trigger_runs``), older than the messages limit;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
@@ -110,6 +111,9 @@ SLACK_DIRECTORY_DAYS = 30
 SETUP_CONVERSATION_DAYS = 30
 # The per-person limit reads the current calendar month, so a row is needed for 31 days.
 SETUP_SPEND_DAYS = 32
+# A trigger's monthly limits read its runs of the current calendar month, so a run is never
+# deleted before this.
+TRIGGER_RUN_DAYS = 35
 # Kinds a live task may still need are held to the tenant's longest task life.
 TASK_BOUND = ("messages_days", "tool_outputs_days", "idempotency_days")
 # The longest a task can live: three of the largest approval window a definition may hold (the
@@ -219,6 +223,7 @@ class PurgeCounts:
     assistant_connections: int = 0
     finding_messages: int = 0
     approval_reasons: int = 0
+    trigger_runs: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -239,6 +244,7 @@ class PurgeCounts:
         self.assistant_connections += other.assistant_connections
         self.finding_messages += other.finding_messages
         self.approval_reasons += other.approval_reasons
+        self.trigger_runs += other.trigger_runs
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -470,6 +476,17 @@ class PostgresRetentionStore:
                 {"t": tenant_id, "cutoff": cutoff("messages_days"), "limit": limit},
             )
             counts.approval_reasons = cur.rowcount
+            days = max(policy.messages_days, TRIGGER_RUN_DAYS)
+            cur = await conn.execute(
+                """
+                DELETE FROM trigger_runs
+                WHERE (tenant_id, run_key) IN (
+                  SELECT tenant_id, run_key FROM trigger_runs
+                  WHERE tenant_id = %(t)s AND started_at < %(cutoff)s LIMIT %(limit)s)
+                """,
+                {"t": tenant_id, "cutoff": now - timedelta(days=days), "limit": limit},
+            )
+            counts.trigger_runs = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM sessions

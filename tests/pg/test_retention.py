@@ -182,6 +182,13 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
             (tenant, ago(400)),
         )
         c.execute(
+            "INSERT INTO trigger_runs (tenant_id, run_key, agent_id, trigger_id, event_key, "
+            "agent_version, owner, conversation_id, started_at) "
+            "SELECT %s, k, 'aa', 'tr-00000001', k, 1, 'u', k, at "
+            "FROM (VALUES ('expired', %s::timestamptz), ('kept', %s)) AS r (k, at)",
+            (tenant, ago(366), ago(364)),
+        )
+        c.execute(
             "INSERT INTO usage_events (tenant_id, usage_key, kind, model, at) "
             "VALUES (%s, 'k', 'embedding', 'm', %s)",
             (tenant, ago(400)),
@@ -208,6 +215,7 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "finding_messages": "SELECT week FROM finding_messages",
         "approval_reasons": "SELECT task_id FROM approval_reasons",
         "sessions": "SELECT session_hash FROM sessions",
+        "trigger_runs": "SELECT run_key FROM trigger_runs",
         "external_writes": "SELECT idem_key FROM external_writes",
         "task_links": "SELECT page_id FROM task_links",
         "audit": "SELECT event_key FROM audit_events",
@@ -246,6 +254,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["finding_messages"] == {"middle"}  # as long as the record of its post
     assert after["approval_reasons"] == {"kept"}  # a person's words, as long as messages
     assert after["sessions"] == {"just-expired", "valid"}
+    assert after["trigger_runs"] == {"kept"}
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
     assert after["audit"] == {"e"} and after["usage"] == {"k"}
     assert (total.messages, total.tool_outputs, total.idempotency, total.sessions) == (2, 1, 1, 1)
@@ -395,7 +404,7 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
         f"tenant_id={tenant} messages=2 tool_outputs=1 idempotency=1 sessions=1 tool_inputs=1 "
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
         "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
-        "assistant_connections=1 finding_messages=1 approval_reasons=1"
+        "assistant_connections=1 finding_messages=1 approval_reasons=1 trigger_runs=1"
     )
 
 

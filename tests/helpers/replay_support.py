@@ -1439,6 +1439,23 @@ async def _stale_nudge_task(r: Rig, stored: bool, thread: str, *, dm: bool):
     With ``dm`` the grant maps an assignee who matches a Slack user, so the nudge
     comments with a mention and sends a DM; without it the nudge is a comment alone.
     """
+    handle, child, nonce, page = await _nudge_waiting(r, stored, thread, dm=dm)
+    await child.signal(TaskWorkflow.decision, ApprovalDecision(nonce, ALICE, True))
+    assert await child.result() == "done"
+    # Settle the restart: the next stale period's notice proves the watch carried the
+    # report, and fixes the parent's history before it is recorded.
+    await r.env.sleep(timedelta(days=4))
+    await eventually(
+        lambda: (
+            len([p for p in r.slack.posts() if p["thread_ts"] and "No movement" in p["text"]]) == 2
+        ),
+        timeout=30,
+    )
+    return handle, child, page
+
+
+async def _nudge_waiting(r: Rig, stored: bool, thread: str, *, dm: bool):
+    """A watching task gone stale, whose nudge was asked for and waits for its approval."""
     if dm:
         r.notion.set_schema(
             DB_ID, {**default_schema(), "Assignee": {"id": "asg1", "type": "people"}}
@@ -1474,18 +1491,18 @@ async def _stale_nudge_task(r: Rig, stored: bool, thread: str, *, dm: bool):
     child_value = json.loads(actions["elements"][0]["value"])
     child = r.client.get_workflow_handle(child_value["task_id"])
     await wait_state(child, "awaiting_approval")
-    await child.signal(TaskWorkflow.decision, ApprovalDecision(child_value["nonce"], ALICE, True))
-    assert await child.result() == "done"
-    # Settle the restart: the next stale period's notice proves the watch carried the
-    # report, and fixes the parent's history before it is recorded.
-    await r.env.sleep(timedelta(days=4))
-    await eventually(
-        lambda: (
-            len([p for p in r.slack.posts() if p["thread_ts"] and "No movement" in p["text"]]) == 2
-        ),
-        timeout=30,
-    )
-    return handle, child, page
+    return handle, child, child_value["nonce"], page
+
+
+async def task_nudge_start(r: Rig) -> list[Recorded]:
+    """The run of a watching task that starts its nudge. The later runs, which the other nudge
+    scenarios record, no longer hold that step."""
+    handle, *_ = await _nudge_waiting(r, True, thread_ts(273), dm=False)
+    first = (await handle.describe()).raw_description.workflow_execution_info.first_run_id
+    runs = await hop_chain(r.client, handle.id, first)
+    started = EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED
+    [run] = [h for h in runs if any(e.event_type == started for e in h.events)]
+    return [Recorded("", run)]
 
 
 async def task_nudge(r: Rig, stored: bool) -> list[Recorded]:
@@ -2813,6 +2830,7 @@ SCENARIOS["drive_read_label"] = drive_read_label
 SCENARIOS["drive_read_label_carried"] = drive_read_label
 # A read, and a change that is refused, in a tenant's own system: new, one shape (stored).
 SCENARIOS["system_read"] = system_read
+SCENARIOS["task_nudge_start"] = task_nudge_start
 SCENARIOS["task_nudge_carried"] = lambda r: task_nudge(r, stored=True)
 # Changes to Google Calendar: created, moved, changed while the card waited, with guests.
 SCENARIOS["calendar_created"] = calendar_created

@@ -174,7 +174,7 @@ from tests.helpers.drive import (
 from tests.helpers.health import FlipsAfterReads
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
-from tests.helpers.mcp_server import URL, McpServer
+from tests.helpers.mcp_server import URL, McpServer, reply
 from tests.helpers.setup_chat import says, setup_harness, uses
 from tests.helpers.slack import slack_error
 from tests.helpers.test_runs import busy
@@ -2200,6 +2200,19 @@ async def system_change_settled(r: Rig) -> list[Recorded]:
     return recorded
 
 
+async def system_change_signed_out(r: Rig) -> list[Recorded]:
+    """The sign-in is refused before the change is sent and nobody holds the connection broken any
+    more, so it is closed instead of offered again."""
+    site = McpServer()
+
+    def refused() -> None:
+        site.instead = {"tools/list": reply(401)}
+
+    recorded = await _system_change(r, 344, site, "failed", refused)
+    assert site.carried_out == []
+    return recorded
+
+
 def _slack_update_error() -> SlackApiError:
     """A chat.update refusal as the SDK raises it: Slack's error code in the response."""
     return SlackApiError(
@@ -2906,6 +2919,7 @@ SCENARIOS["task_nudge_start"] = task_nudge_start
 SCENARIOS["system_change_sent"] = system_change_sent
 SCENARIOS["system_change_stopped"] = system_change_stopped
 SCENARIOS["system_change_settled"] = system_change_settled
+SCENARIOS["system_change_signed_out"] = system_change_signed_out
 SCENARIOS["task_nudge_carried"] = lambda r: task_nudge(r, stored=True)
 # Changes to Google Calendar: created, moved, changed while the card waited, with guests.
 SCENARIOS["calendar_created"] = calendar_created

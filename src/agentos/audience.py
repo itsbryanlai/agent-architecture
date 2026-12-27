@@ -140,6 +140,13 @@ def effective_audience(
     )
 
 
+def place_refusal(audience: EffectiveAudience, channel: str | None) -> str | None:
+    """Why the agent answers nobody here, or None. No ``channel`` is a direct message."""
+    if channel is not None:
+        return None if audience.includes_channel(channel) else CHANNEL
+    return None if audience.dm_everyone or audience.dm_user_groups else DM
+
+
 def person_refusal(user: SlackUser, team_id: str, guests: bool) -> str | None:
     """Why this person is not let in whatever the place, or None."""
     if user.deleted:
@@ -190,6 +197,16 @@ class SlackDirectory:
         return members
 
 
+async def dm_open_to(audience: EffectiveAudience, user_id: str, directory: SlackDirectory) -> bool:
+    """Whether the audience takes direct messages from this full member."""
+    if audience.dm_everyone:
+        return True
+    for group in audience.dm_user_groups:
+        if user_id in await directory.group_members(group):
+            return True
+    return False
+
+
 class AudienceChecker:
     """Decides whether an asker may use an agent in a place, for one process.
 
@@ -237,13 +254,11 @@ class AudienceChecker:
             published = await self._agents.published_all(tenant_id)
         audience = effective_audience(agent, config, published or {})
         in_channel = channel_kind != "im"
-        if in_channel and not audience.includes_channel(channel):
-            return AudienceDecision(False, CHANNEL)
+        if refused := place_refusal(audience, channel if in_channel else None):
+            return AudienceDecision(False, refused)
         paused = in_channel and self._pauses is not None
         if paused and await self._pauses.get_active(tenant_id, agent.agent_id, channel):
             return AudienceDecision(False, PAUSED)
-        if not in_channel and not (audience.dm_everyone or audience.dm_user_groups):
-            return AudienceDecision(False, DM)
         directory = self.directory(tenant_id)
         user = await directory.user(user_id)
         if reason := person_refusal(user, config.slack_team_id, audience.guests):
@@ -260,10 +275,7 @@ class AudienceChecker:
                 strict=True,
             ):
                 return AudienceDecision(False, reason)
-        if not in_channel and not audience.dm_everyone:
-            for group in audience.dm_user_groups:
-                if user_id in await directory.group_members(group):
-                    return AudienceDecision(True)
+        if not in_channel and not await dm_open_to(audience, user_id, directory):
             return AudienceDecision(False, DM)
         return AudienceDecision(True)
 
@@ -384,6 +396,10 @@ class AudienceError(Exception):
 
 class ChannelOutsideAudience(AudienceError):
     """A channel the tenant file routes to the agent is not in its audience."""
+
+
+class TriggerOutsideAudience(AudienceError):
+    """The agent would post by itself where, or for somebody, its audience doesn't let in."""
 
 
 class AudienceNotConfirmed(AudienceError):

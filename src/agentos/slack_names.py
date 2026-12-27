@@ -87,9 +87,11 @@ class PageNames:
             return f"anyone in {self.groups.get(slack_id, slack_id)}"
         return self.users.get(slack_id, slack_id)
 
-    def said(self, text: str, approvers: Iterable[str]) -> str:
-        """``text`` with these approvers' IDs replaced by who they are."""
-        named = {slack_id: self.approver(slack_id) for slack_id in approvers}
+    def said(self, text: str, slack_ids: Iterable[str]) -> str:
+        """``text`` with these IDs of people, user groups and channels replaced by names."""
+        named = {
+            i: f"#{self.channels[i]}" if i in self.channels else self.approver(i) for i in slack_ids
+        }
         return re.sub(r"\w+", lambda word: named.get(word[0], word[0]), text)
 
     async def resolve(

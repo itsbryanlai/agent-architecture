@@ -2,7 +2,14 @@ from decimal import Decimal
 
 import pytest
 
-from agentos.config import DEFAULT_TEMPORAL_ADDRESS, AlertChannel, ConfigError, load_settings
+from agentos.config import (
+    DEFAULT_TEMPORAL_ADDRESS,
+    AlertChannel,
+    ConfigError,
+    Settings,
+    load_settings,
+    triggers_on,
+)
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
 
 
@@ -94,6 +101,21 @@ def test_the_setup_limits_are_read_and_a_bad_amount_is_refused(monkeypatch, raw,
     else:
         settings = load_settings()
         assert (settings.setup_org_limit_usd, settings.setup_person_limit_usd) == (expected,) * 2
+
+
+def test_the_trigger_settings_are_read(monkeypatch):
+    """Fails if a limit of the work agents do by themselves is not read, or is read into
+    another one, or a switch that is neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_TRIGGERS", "1")
+    monkeypatch.setenv("AGENTOS_TRIGGER_RUNS_A_DAY", "3")
+    monkeypatch.setenv("AGENTOS_TRIGGER_LIMIT_USD", "0.5")
+    monkeypatch.setenv("AGENTOS_TRIGGER_ORG_LIMIT_USD", "7")
+    settings = load_settings()
+    assert triggers_on(settings) and not triggers_on(Settings())
+    assert settings.trigger_runs_a_day == 3
+    assert (settings.trigger_limit_usd, settings.trigger_org_limit_usd) == (Decimal("0.5"), 7)
+    with pytest.raises(ConfigError, match="AGENTOS_TRIGGERS"):
+        triggers_on(Settings(triggers="yes"))
 
 
 @pytest.mark.parametrize(

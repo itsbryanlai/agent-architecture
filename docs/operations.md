@@ -1426,7 +1426,7 @@ uv run python -m agentos.retention set --tenant acme --messages-days 180 --tool-
 
 | Setting | Default | What goes |
 |---|---|---|
-| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, and why an approver declined a request, older than this |
+| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, why an approver declined a request, older than this, and a trigger's runs that started longer ago than this |
 | `tool_outputs_days` | 90 | Tool output text, tool inputs and stored model replies older than this, in a conversation with no newer message; the drafts of a task whose newest revision is older than this; and answer feedback (votes and their reasons) older than this |
 | `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit and Decline forms) delivered longer ago than this |
 | `sessions_days` | 1 | Console sessions, this many days after they expired (they are also purged at sign-in) |
@@ -1435,7 +1435,8 @@ The first three are never shorter than the longest a task can live: an agent def
 ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
-follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
+follow-up still needs is deleted. A trigger's runs are kept for at least 35 days, because its monthly
+limits count them. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
 days in which no complete listing returned it. A conversation about setting an agent up is purged
 30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
@@ -1544,6 +1545,37 @@ console register itself.
 - **An uninstall** disconnects all of them, also while the setting is off.
 - A sign-in under way is kept in the console process for ten minutes; after a restart the admin
   starts again. Run one console process, as for the other sign-ins.
+
+## Work agents do by themselves
+
+An agent's definition can hold up to ten triggers: a schedule (days, a time and a time zone), what
+to do, and the channel to post in (or a direct message to its owner). Off unless
+`AGENTOS_TRIGGERS=1` is set for the console and the worker; any value but `1` or `0` stops them from
+starting. Nothing runs by schedule yet: this release stores, checks and shows triggers.
+
+Whoever adds or changes one is its owner, whatever the definition says, and an admin's publish
+approves it like any other change that gives an agent more access. The publish asks Slack whether
+the owner may use the agent at that place, so it needs the Slack connection. The agents file can't
+hold triggers.
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `AGENTOS_TRIGGER_RUNS_A_DAY` | 24 | Runs of one trigger, a UTC day |
+| `AGENTOS_TRIGGER_LIMIT_USD` | 2 | What one trigger's runs may cost, a UTC month |
+| `AGENTOS_TRIGGER_ORG_LIMIT_USD` | 10 | What all runs of an organisation may cost, a UTC month |
+
+A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
+reprice`), and one that could not be recorded at all until the month ends.
+
+Order of the release: apply migration `059_triggers.sql` as the owner role, then start the new
+release everywhere, and only then set `AGENTOS_TRIGGERS=1`. The release before can't read a
+definition that holds a trigger, so none may be saved while a process still runs it.
+
+Going back to that release: remove every trigger from every draft and every waiting version, publish
+the agents that had one without it, and only then start the old release. Setting `AGENTOS_TRIGGERS=0`
+is not enough: it stops new and changed triggers and leaves the ones that are there. An
+older version that held one stays as it is, and can't be opened or copied in that release. The two
+tables may stay.
 
 ## A person's own assistant
 
@@ -1965,6 +1997,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
+| `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

@@ -148,6 +148,7 @@ class ConsoleHarness:
         own_assistant=None,
         systems=None,
         audit=None,
+        triggers_on=False,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -229,6 +230,7 @@ class ConsoleHarness:
             assistants=self.assistants,
             findings=self.findings,
             systems=systems,
+            triggers_on=triggers_on,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

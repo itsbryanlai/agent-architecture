@@ -142,6 +142,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -191,8 +192,13 @@ from agentos.audience import (
     AudienceSummary,
     ChannelOutsideAudience,
     EffectiveAudience,
+    SlackDirectory,
+    TriggerOutsideAudience,
     counted,
+    dm_open_to,
     effective_audience,
+    person_refusal,
+    place_refusal,
 )
 from agentos.audience_pauses import InMemoryPauseStore, NotPaused, PauseRecord, PauseStore
 from agentos.audit import AuditStore, canonical_sha256
@@ -397,6 +403,7 @@ from agentos.test_sets import (
     run_definition_sha256,
 )
 from agentos.tool_catalog import ManifestCatalog, ToolCatalog
+from agentos.triggers import BadTrigger, Trigger, settle, settle_copy, trigger_entry
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
     InMemoryUsageStore,
@@ -726,6 +733,29 @@ def _all_grant_ids(agent: AgentVersion) -> dict[str, str]:
     return ids_
 
 
+def _with_triggers(definition: dict[str, Any], triggers: tuple[Trigger, ...]) -> dict[str, Any]:
+    rest = {k: v for k, v in definition.items() if k != "triggers"}
+    return {**rest, "triggers": [trigger_entry(t) for t in triggers]} if triggers else rest
+
+
+def _posting_place(trigger: Trigger) -> str:
+    return f"in {trigger.post_to}" if trigger.post_to else "by direct message"
+
+
+def _require_trigger_places(agent: AgentVersion) -> None:
+    """What the definition alone says: a place its own audience leaves out. Without an audience
+    of its own the publish finds out (``_check_trigger_audience``)."""
+    if agent.audience is None:
+        return
+    for trigger in agent.triggers:
+        if place_refusal(_no_config(agent), trigger.post_to or None):
+            raise ConfigError(
+                f"This agent posts by itself {_posting_place(trigger)}, but its audience leaves "
+                f"that out ({trigger.schedule.words()}). Add the place under who can use it, or "
+                "take that work out."
+            )
+
+
 def _databases(record: AgentVersionRecord) -> set[str]:
     return {normalize_id(g.id) for g in record.agent().grants.notion_databases}
 
@@ -861,12 +891,15 @@ class ControlPlane:
         findings: FindingsStore | None = None,
         catalog: ToolCatalog | None = None,
         systems: CustomSystems | None = None,
+        triggers_on: bool = False,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
         if catalog is None:
             catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
         self.catalog = catalog
+        # Whether a draft may be given new work an agent does by itself.
+        self._triggers_on = triggers_on
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -1610,6 +1643,42 @@ class ControlPlane:
                 "the audience, or take it out of the tenant file's channels."
             )
 
+    async def _check_trigger_audience(self, tenant_id: str, agent: AgentVersion) -> None:
+        """Every trigger posts where the audience in force lets its owner in."""
+        if not agent.triggers:
+            return
+        audience = await self._effective(tenant_id, agent)
+        for trigger in agent.triggers:
+            if place_refusal(audience, trigger.post_to or None):
+                raise TriggerOutsideAudience(
+                    f"This agent posts by itself {_posting_place(trigger)}, where it answers "
+                    f"nobody ({trigger.schedule.words()})."
+                )
+        config = await self._fresh_config(tenant_id)
+        if config is None or self._slack_for is None:
+            raise AudienceCheckUnavailable(
+                "could not ask Slack about the people this agent works for by itself. "
+                "Nothing was published."
+            )
+        try:
+            directory = SlackDirectory(await self._slack_for(tenant_id))
+            for trigger in agent.triggers:
+                owner = await directory.user(trigger.owner)
+                let_in = person_refusal(owner, config.slack_team_id, audience.guests) is None and (
+                    bool(trigger.post_to) or await dm_open_to(audience, trigger.owner, directory)
+                )
+                if not let_in:
+                    raise TriggerOutsideAudience(
+                        f"This agent posts by itself {_posting_place(trigger)} for "
+                        f"{trigger.owner}, who may not use it there ({trigger.schedule.words()}). "
+                        "Somebody who may has to add that work again."
+                    )
+        except (SlackLookupError, ConfigError) as err:
+            raise AudienceCheckUnavailable(
+                "could not check the people this agent works for by itself: "
+                f"{_slack_problem(err)}. Nothing was published; try again."
+            ) from err
+
     async def _confirmed_audience(
         self, tenant_id: str, agent: AgentVersion, confirm: dict[str, int] | None
     ) -> AudienceSummary:
@@ -1648,6 +1717,43 @@ class ControlPlane:
 
     # --- agents --------------------------------------------------------------
 
+    def _settled(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        definition: dict[str, Any],
+        before: tuple[Trigger, ...] = (),
+        base_sha256: str = "",
+    ) -> dict[str, Any]:
+        """The definition ``actor`` saves, with the owner of each trigger written by the runtime
+        (``triggers.settle``). ``before`` are those of the draft it replaces."""
+        if "triggers" not in definition:
+            return definition
+        try:
+            triggers = settle(
+                definition["triggers"],
+                before,
+                actor,
+                partial(ids.trigger_id, tenant_id, agent_id, version, base_sha256),
+            )
+        except BadTrigger as err:
+            raise ConfigError(f"agent '{agent_id}' triggers: {err}") from err
+        self._require_triggers_on(triggers, before)
+        return _with_triggers(definition, triggers)
+
+    def _require_triggers_on(
+        self, triggers: tuple[Trigger, ...], before: tuple[Trigger, ...]
+    ) -> None:
+        """The release before triggers can't read a definition that holds one, so none is added
+        while they are off. What is there already may stay or go."""
+        if not self._triggers_on and set(triggers) - set(before):
+            raise ConfigError(
+                "Work an agent does by itself isn't turned on here, so it can't be added or "
+                "changed."
+            )
+
     async def add_agent(
         self,
         tenant_id: str,
@@ -1669,12 +1775,14 @@ class ControlPlane:
             raise ConfigError(f"The console uses the agent ID '{agent_id}' itself. Choose another.")
         if definition.get("actions") is None:
             definition = {**definition, "actions": []}
+        definition = self._settled(tenant_id, actor, agent_id, 1, definition)
         async with self._uow.begin(tenant_id) as conn:
             record = await self._agents.create_agent(
                 tenant_id, agent_id, definition, actor, conn=conn
             )
             if role != ADMIN and record.agent().approval.approvers:
                 raise ApproversLocked()
+            _require_trigger_places(record.agent())
             _require_known_actions(
                 record.agent(), await self.catalog.tools(tenant_id, record.agent())
             )
@@ -1725,7 +1833,8 @@ class ControlPlane:
         attempt recorded and returns that draft, so it never makes a second one.
 
         A creator's copy of an older version keeps the approvers that are on now: copying is no
-        way around the admin who set them.
+        way around the admin who set them. A trigger that is not on now, exactly as copied,
+        becomes the actor's.
         """
         role = await self._require_editor(tenant_id, actor, agent_id)
         async with self._uow.begin(tenant_id) as conn:
@@ -1775,6 +1884,11 @@ class ControlPlane:
                     **(definition.get("approval") or {}),
                     "approvers": on_now,
                 }
+            copied = record.agent().triggers
+            live = () if published is None else published.triggers
+            self._require_triggers_on(copied, live)
+            if (triggers := settle_copy(copied, live, actor)) != copied:
+                definition = _with_triggers(definition, triggers)
             if definition != record.definition:
                 record = await self._agents.replace_draft(
                     tenant_id,
@@ -1914,7 +2028,22 @@ class ControlPlane:
 
         def changed(current: AgentVersionRecord) -> dict[str, Any]:
             before.append(current)
-            return change(current)
+            base = base_sha256 or current.base_sha256
+            try:
+                return self._settled(
+                    tenant_id,
+                    actor,
+                    agent_id,
+                    version,
+                    change(current),
+                    current.agent().triggers,
+                    base,
+                )
+            except ConfigError as err:
+                if base != current.base_sha256:
+                    # Compared with a draft the actor never saw, the refusal would mislead.
+                    raise draft_changed(current) from err
+                raise
 
         record = await self._agents.update_draft(
             tenant_id,
@@ -1932,6 +2061,7 @@ class ControlPlane:
                 raise ApproversLocked()
         if before:
             agent = record.agent()
+            _require_trigger_places(agent)
             _require_known_actions(
                 agent, await self.catalog.tools(tenant_id, agent), before[0].agent()
             )
@@ -2687,6 +2817,7 @@ class ControlPlane:
             pending.agent(), await self.catalog.tools(tenant_id, pending.agent())
         )
         await self._check_mapped_channels(tenant_id, pending.agent())
+        await self._check_trigger_audience(tenant_id, pending.agent())
         reports = await self._grant_checker.check(tenant_id, pending.agent())
         if not all(report.ok for report in reports):
             raise GrantProblems(reports)

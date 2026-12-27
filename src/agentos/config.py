@@ -32,6 +32,7 @@ from agentos.connectors.google_calendar import CALENDAR_ID
 from agentos.connectors.google_forms import FORM_ID
 from agentos.connectors.google_slides import SLIDES
 from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_action_names
+from agentos.triggers import BadTrigger, Trigger, parse_triggers, trigger_entry
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -97,6 +98,9 @@ SETUP_TASK_QUEUE = "agentos-setup"
 SETUP_SLOTS = 8
 # What setup by conversation may cost a month, per organisation and per person, in US dollars.
 DEFAULT_SETUP_ORG_LIMIT_USD = Decimal(5)
+DEFAULT_TRIGGER_RUNS_A_DAY = 24
+DEFAULT_TRIGGER_LIMIT_USD = Decimal(2)
+DEFAULT_TRIGGER_ORG_LIMIT_USD = Decimal(10)
 DEFAULT_SETUP_PERSON_LIMIT_USD = Decimal(2)
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
@@ -227,6 +231,12 @@ class Settings:
     own_assistant_callbacks: str | None = None
     # Systems a tenant connects itself (``custom_systems``), as typed.
     custom_connectors: str | None = None
+    # Work agents do by themselves (``triggers_on``), as typed, and its limits: runs of one
+    # trigger a UTC day, and what one trigger and all of a tenant's may cost a UTC month.
+    triggers: str | None = None
+    trigger_runs_a_day: int = DEFAULT_TRIGGER_RUNS_A_DAY
+    trigger_limit_usd: Decimal = DEFAULT_TRIGGER_LIMIT_USD
+    trigger_org_limit_usd: Decimal = DEFAULT_TRIGGER_ORG_LIMIT_USD
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -401,12 +411,30 @@ def load_settings() -> Settings:
         own_assistant=env.get("AGENTOS_OWN_ASSISTANT") or None,
         own_assistant_callbacks=env.get("AGENTOS_OWN_ASSISTANT_CALLBACKS") or None,
         custom_connectors=env.get("AGENTOS_CUSTOM_CONNECTORS") or None,
+        triggers=env.get("AGENTOS_TRIGGERS") or None,
+        trigger_runs_a_day=_parse_positive_int(
+            env, "AGENTOS_TRIGGER_RUNS_A_DAY", DEFAULT_TRIGGER_RUNS_A_DAY
+        ),
+        trigger_limit_usd=_parse_dollars(
+            env, "AGENTOS_TRIGGER_LIMIT_USD", DEFAULT_TRIGGER_LIMIT_USD
+        ),
+        trigger_org_limit_usd=_parse_dollars(
+            env, "AGENTOS_TRIGGER_ORG_LIMIT_USD", DEFAULT_TRIGGER_ORG_LIMIT_USD
+        ),
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(
             env, "AGENTOS_MAX_CONCURRENT_ACTIVITIES", DEFAULT_MAX_CONCURRENT_ACTIVITIES
         ),
     )
+
+
+def triggers_on(settings: Settings) -> bool:
+    """Whether agents may do work by themselves on this deployment."""
+    switch = (settings.triggers or "").strip()
+    if switch not in ("", "0", "1"):
+        raise ConfigError(f"AGENTOS_TRIGGERS must be 1 or unset; got {switch!r}")
+    return switch == "1"
 
 
 def read_secret(env_name: str) -> str | None:
@@ -680,6 +708,8 @@ class AgentVersion:
     # which offers every action its grants allow. Published versions never change, so such
     # a version keeps this. ``effective_actions`` is the one reading of it.
     actions: frozenset[str] | None = None
+    # What the agent does by itself, on a schedule. Left out of the stored definition when empty.
+    triggers: tuple[Trigger, ...] = ()
 
 
 # What a version with no ``actions`` list may use: the eight actions that existed when actions
@@ -808,6 +838,7 @@ _AGENT_KEYS = frozenset(
         "audience",
         "team",
         "actions",
+        "triggers",
     }
 )
 _GRANT_KEYS = frozenset({"notion", "drive", "calendar", "forms"})
@@ -1218,6 +1249,20 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     return approvers
 
 
+def _parse_triggers(where: str, raw: Any, strict: bool) -> tuple[Trigger, ...]:
+    where = f"{where} triggers"
+    try:
+        triggers = parse_triggers(raw, strict=strict)
+    except BadTrigger as err:
+        raise ConfigError(f"{where}: {err}") from err
+    for trigger in triggers:
+        if not _USER_ID.fullmatch(trigger.owner):
+            raise ConfigError(f"{where}: {trigger.owner!r} is not a Slack user ID")
+        if trigger.post_to and not CHANNEL_ID.fullmatch(trigger.post_to):
+            raise ConfigError(f"{where}: {trigger.post_to!r} is not a Slack channel ID")
+    return triggers
+
+
 def parse_agent(
     agent_id: str, raw: dict[str, Any], version: int | None = None, *, strict: bool = True
 ) -> AgentVersion:
@@ -1279,6 +1324,7 @@ def parse_agent(
         team=_parse_team(where, raw.get("team")),
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
         actions=_parse_actions(where, raw.get("actions"), strict),
+        triggers=_parse_triggers(where, raw.get("triggers"), strict),
     )
 
 
@@ -1333,6 +1379,8 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
         definition["audience"] = _audience_definition(agent.audience)
     if agent.actions is not None:
         definition["actions"] = sorted(agent.actions)
+    if agent.triggers:
+        definition["triggers"] = [trigger_entry(t) for t in agent.triggers]
     if agent.grants.drive:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
@@ -1594,6 +1642,10 @@ def parse_agents_config(raw: dict[str, Any]) -> AgentsConfig:
     agents_raw = _require(raw, "agents", "agents config")
     if not isinstance(agents_raw, dict):
         raise ConfigError("agents config: 'agents' must map each agent ID to its definition")
+    for aid, a in agents_raw.items():
+        if isinstance(a, dict) and a.get("triggers"):
+            # The file is published with no review, and a trigger needs an admin's.
+            raise ConfigError(f"agent '{aid}': add 'triggers' in the console, not in this file")
     agents = {aid: parse_agent(aid, a or {}) for aid, a in agents_raw.items()}
     default_agent = str(_require(raw, "default_agent", "agents config"))
     if default_agent not in agents:

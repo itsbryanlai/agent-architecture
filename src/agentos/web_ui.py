@@ -1816,7 +1816,8 @@ class WebUI:
             channels=[*audience.effective.channels]
             + [p.place for p in (audience.summary.places if audience.summary else [])]
             + [v.pause.channel for v in paused]
-            + [c.channel for c in (review.diff.changes if review and review.diff else [])],
+            + [c.channel for c in (review.diff.changes if review and review.diff else [])]
+            + approvers,
         )
         if notice is None and request.query_params.get("done") == ALREADY_OPEN:
             who = ctx.names.users.get(record.created_by, record.created_by)

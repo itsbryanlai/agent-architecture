@@ -5,7 +5,8 @@ audience that were added, removed or changed, and says whether the version *wide
 access: any new grant, a grant pointed at other properties, a new channel, direct
 messages opened wider, guests let in, or an agent it may hand over to
 answering in more places (``handover_reach``), or a second person who no longer has to
-approve a change (``approver_changes``). A widening publish needs the approver's
+approve a change (``approver_changes``), or work it does by itself that is new or changed
+(``trigger_changes``). A widening publish needs the approver's
 acknowledgement (``ControlPlane.publish_version``), which names the published version the
 diff was computed against. Every publish names what was shown of the access: the widening
 lines and where the version will answer (``AccessDiff.access_sha256``). With no published
@@ -48,6 +49,7 @@ from agentos.connectors.manifest import (
     tool_label,
 )
 from agentos.connectors.notion import normalize_id
+from agentos.triggers import Trigger
 
 
 class WideningNotAcknowledged(Exception):
@@ -74,7 +76,7 @@ class AccessChange:
     channel: str | None = None  # the channel a line is about, for showing it by name
     # What was added or removed as a person says it. The ID stays in ``what``.
     plain: str = ""
-    # The people and user groups a line names by ID, for showing them by name.
+    # The people, user groups and channels a line names by ID, for showing them by name.
     people: tuple[str, ...] = ()
 
     def text(self) -> str:
@@ -591,6 +593,40 @@ def approver_changes(
     return changes
 
 
+def _trigger_place(trigger: Trigger) -> str:
+    if trigger.post_to:
+        return f"posted in {trigger.post_to}"
+    return "sent to that person by direct message"
+
+
+def trigger_changes(old: tuple[Trigger, ...], new: tuple[Trigger, ...]) -> list[AccessChange]:
+    """What the agent does by itself: when, for whom, where and what. Nobody is asked before
+    such a run, so any of the four that is new counts as more access."""
+
+    def line(kind: str, widens: bool, trigger: Trigger, was: Trigger) -> AccessChange:
+        parts = [
+            (f"by itself {trigger.schedule.words()}", f"by itself {was.schedule.words()}"),
+            (f"set up by {trigger.owner}", f"set up by {was.owner}"),
+            (_trigger_place(trigger), _trigger_place(was)),
+            (f"what it does: {trigger.ask}", f"what it does: {was.ask}"),
+        ]
+        said = [now if now == then else f"{now} (before: {then})" for now, then in parts]
+        named = dict.fromkeys((trigger.owner, was.owner, trigger.post_to, was.post_to))
+        return AccessChange(kind, ", ".join(said), widens, people=tuple(i for i in named if i))
+
+    before = {t.trigger_id: t for t in old}
+    after = {t.trigger_id: t for t in new}
+    changes = []
+    for trigger_id, trigger in after.items():
+        was = before.get(trigger_id)
+        if was is None:
+            changes.append(line("added", True, trigger, trigger))
+        elif was != trigger:
+            changes.append(line("changed", True, trigger, was))
+    changes += [line("removed", False, t, t) for i, t in before.items() if i not in after]
+    return changes
+
+
 def diff_access(
     old: AgentVersion | None,
     new: AgentVersion,
@@ -735,6 +771,7 @@ def diff_access(
     changes += approver_changes(
         old.approval.approvers if baseline else {}, new.approval.approvers, tools
     )
+    changes += trigger_changes(old.triggers if baseline else (), new.triggers)
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
         baseline=baseline,

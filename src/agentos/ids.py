@@ -6,7 +6,7 @@ never collide and every ID says whose data it belongs to.
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from agentos.connectors.base import is_custom_connector
 from agentos.connectors.notion import normalize_id
@@ -518,3 +518,20 @@ def setup_call_key(turn_no: int, call_id: str) -> str:
 def setup_change_nonce(workflow_id: str, call_id: str) -> str:
     """Names the draft change one tool call made, so its audit event is kept once."""
     return f"{workflow_id}:{call_id}"
+
+
+def trigger_id(tenant: str, agent_id: str, version: int, base_sha256: str, position: int) -> str:
+    """A trigger added to the definition with this hash, at this place in its list. The same
+    save sent twice names the same one."""
+    made_in = f"{tenant}:{agent_id}:{version}:{base_sha256}:{position}"
+    return f"tr-{hashlib.sha256(made_in.encode()).hexdigest()[:8]}"
+
+
+def trigger_event_key(schedule_sha256: str, day: date) -> str:
+    """What a scheduled run is for: one schedule, one local date."""
+    return f"{schedule_sha256}:{day.isoformat()}"
+
+
+def trigger_store_lock(tenant: str) -> str:
+    """Serialises what decides whether a tenant's trigger may run."""
+    return f"{tenant}:triggers"

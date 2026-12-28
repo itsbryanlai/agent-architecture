@@ -46,7 +46,6 @@ from agentos.access_diff import (
     WideningNotAcknowledged,
     drive_key,
     listed,
-    read_as,
     same_name,
 )
 from agentos.actions_view import (
@@ -139,7 +138,7 @@ from agentos.google_signin import (
 )
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
-from agentos.hidden_text import has_hidden, mark_hidden
+from agentos.hidden_text import has_hidden, mark_hidden, read_as
 from agentos.knowledge.reads import CONTENT_FULL_TEXT
 from agentos.members import (
     ADMIN,

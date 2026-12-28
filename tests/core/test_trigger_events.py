@@ -171,7 +171,7 @@ async def test_the_owner_is_told_once_that_the_list_can_t_be_read():
         await w.look()
         assert len(w.told()) == (n >= 2)
     [told] = w.told()
-    assert "each time a new item comes into IT requests can't start now: the list" in told
+    assert "each time a new item comes into IT requests finds nothing new now: the list" in told
     assert "what comes in meanwhile is not lost" in told
 
 

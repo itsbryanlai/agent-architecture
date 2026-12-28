@@ -1641,8 +1641,9 @@ is read for it.
   half of the day's runs the others are spread over what is left of the UTC day.
   What waited 7 days is dropped, and the owner is told, once a day at most.
 - **What the agent's page says:** how much waits for the next run, and why it starts nothing now: a
-  limit, no free place, proposed changes that wait for approval, a paused channel, a system that is
-  turned off, or three looks in a row that failed.
+  limit, no free place, proposed changes that wait for approval, a paused channel or a system that is
+  turned off. After three looks in a row that failed it says that nothing new is found; what came in
+  before still starts a run.
 - **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
   row the owner is told once; check the Notion or Google Drive connection and that the list, form or
   folder is still shared.

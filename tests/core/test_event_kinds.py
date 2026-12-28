@@ -245,7 +245,9 @@ async def test_the_owner_is_told_that_the_form_can_t_be_read_and_nothing_is_lost
     for _ in range(4):
         await w.look()
     [told] = w.told()
-    assert "each time someone answers Survey can't start now: the form could not be read" in told
+    assert (
+        "each time someone answers Survey finds nothing new now: the form could not be read" in told
+    )
     assert "check the Google Drive connection and that the form is still shared" in told
     del w.google.form_errors[FORM]
     await w.look()

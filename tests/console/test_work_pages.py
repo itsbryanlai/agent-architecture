@@ -582,6 +582,11 @@ async def unreadable(h):
         await h.watches.look_failed(await h.watches.take(TENANT, h.clock()), h.clock())
 
 
+async def unreadable_and_paused(h):
+    await unreadable(h)
+    await paused(h)
+
+
 @pytest.mark.parametrize(
     ("happened", "state", "why"),
     [
@@ -595,6 +600,7 @@ async def unreadable(h):
         (closed_channel, "On", "The agent is paused in that channel."),
         (notion_off, "Not running", "Notion is turned off here, so it can't start until an admin"),
         (unreadable, "On", "The list can't be read, so nothing new is found. Check that"),
+        (unreadable_and_paused, "Paused", ""),
     ],
     ids=[
         "nothing",
@@ -607,6 +613,7 @@ async def unreadable(h):
         "channel paused",
         "Notion off",
         "looks fail",
+        "looks fail and paused",
     ],
 )
 async def test_the_agent_s_page_says_what_waits_and_why_it_does_not_start(happened, state, why):

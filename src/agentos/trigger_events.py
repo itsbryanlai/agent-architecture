@@ -224,7 +224,7 @@ class TriggerEvents:
     ) -> None:
         since = look.cursor.astimezone(UTC).isoformat()
         words = (
-            f"can't start now: the {event.source} could not be read {FAILURES_TO_TELL} times in a "
+            f"finds nothing new now: the {event.source} could not be read {FAILURES_TO_TELL} times in a "
             "row. It keeps trying, and what comes in meanwhile is not lost. If this goes on, ask an "
             f"admin to check the {event.system} connection and that the {event.source} is still "
             "shared with it."

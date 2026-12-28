@@ -223,7 +223,10 @@ async def test_a_folder_the_account_can_t_see_is_told_of_and_starts_nothing_old(
     for _ in range(3):
         await w.look()
     [told] = w.told()
-    assert "each time a file comes into Team folder can't start now: the folder could not" in told
+    assert (
+        "each time a file comes into Team folder finds nothing new now: the folder could not"
+        in told
+    )
     assert "check the Google Drive connection and that the folder is still shared" in told
     w.google.drive_files[FOLDER] = folder
     await w.look()

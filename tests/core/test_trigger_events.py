@@ -354,7 +354,9 @@ async def answer_lost(w, ref, ctx):
 
 
 @pytest.mark.parametrize(
-    ("ends", "posts"), [(skipped, 1), (failed, 1), (answer_lost, 1)], ids=lambda x: str(x)[10:22]
+    ("ends", "posts"),
+    [(skipped, 1), (failed, 1), (answer_lost, 1)],
+    ids=["skipped", "failed", "answer-lost"],
 )
 async def test_an_item_is_told_of_exactly_once(ends, posts):
     """Fails if an item is lost with a run that did not post, or told of again when the message

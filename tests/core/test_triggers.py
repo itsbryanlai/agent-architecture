@@ -21,10 +21,12 @@ from tests.helpers.triggers import (
     CHANGED_ITEM,
     FORM,
     MONDAY,
+    NEW_FILE,
     NEW_ITEM,
     block,
     by_event,
     entry,
+    with_folder,
     with_form,
 )
 
@@ -107,6 +109,7 @@ def test_a_schedule_is_read_and_survives_being_stored(given, words):
         ([event(when=CHANGED_ITEM | {"source": OTHER_DB_ID})], "needs that list"),
         ([event(when=ANSWER)], "someone answers a form needs that form"),
         ([event(when=ANSWER | {"source": DB_ID})], "needs that form"),
+        ([event(when=NEW_FILE)], "a file comes into a folder needs that folder"),
     ],
 )
 def test_a_malformed_trigger_is_refused(triggers, why):
@@ -122,12 +125,14 @@ def test_a_malformed_trigger_is_refused(triggers, why):
     [
         (CHANGED_ITEM, "each time an item changes in IT requests"),
         (ANSWER, "each time someone answers Survey"),
+        (NEW_FILE, "each time a file comes into Team folder"),
     ],
 )
 def test_each_kind_of_event_is_said_in_its_words_and_survives_being_stored(when, words):
     """Fails if work is told of as another kind, without the name of its form, or a form's ID is
     changed when it is stored, so that Google no longer knows it."""
-    agent = parse_agent("it-helper", block(event(when=when), grants=with_form()), 1)
+    grants = with_form() | {"drive": with_folder()["drive"]}
+    agent = parse_agent("it-helper", block(event(when=when), grants=grants), 1)
     assert agent.starts_words(agent.triggers[0], str) == words
     again = parse_agent("it-helper", agent_definition(agent), 1)
     assert again == agent

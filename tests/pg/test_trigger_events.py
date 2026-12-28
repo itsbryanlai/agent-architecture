@@ -321,3 +321,16 @@ async def test_one_tenant_s_items_are_never_another_s(store, watches, tenant, ot
     assert await claim(store, tenant, "mine") == ts.STARTED
     assert await store.items(other_tenant, "mine") == []
     assert await store.left_open(other_tenant, NOW) == []
+
+
+async def test_the_first_look_of_a_watch_can_be_told_from_the_later_ones(watches, tenant):
+    """Fails if a later look, or the first one after a failure, can't be told from the first,
+    which goes by when a file was made."""
+    await watches.keep(tenant, [LIST])
+    failed = await watches.take(tenant, NOW)
+    await watches.look_failed(failed, NOW)
+    first = await watches.take(tenant, NOW + LOOK_EVERY)
+    assert first.cursor == first.since
+    await watches.looked(first, [], [], NOW + LOOK_EVERY)
+    later = await watches.take(tenant, NOW + 2 * LOOK_EVERY)
+    assert later.cursor != later.since

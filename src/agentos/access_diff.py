@@ -606,8 +606,10 @@ def _starts(agent: AgentVersion, trigger: Trigger, twins: Mapping[GrantKey, str]
         return said
     twin = next((k for k in twins if trigger.when.watches(k[1])), None)
     named = said if twin is None else f"{said} (ID {twin[1]})"
-    not_ours = trigger.when.event.not_ours
-    return f"{named} (not for {not_ours})" if not_ours else named
+    event = trigger.when.event
+    left_out = [f"not for {event.not_ours}" if event.not_ours else "", event.unwatched]
+    said_out = "; ".join(filter(None, left_out))
+    return f"{named} ({said_out})" if said_out else named
 
 
 def trigger_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:

@@ -56,7 +56,13 @@ from itertools import pairwise
 
 from agentos.config import DRIVE_ID, DriveGrant, FormGrant, Grants
 from agentos.connectors import drive_errors
-from agentos.connectors.base import MAX_WALK_DEPTH, ConnectorError, GrantDenied, UnknownItem
+from agentos.connectors.base import (
+    ITEM,
+    MAX_WALK_DEPTH,
+    ConnectorError,
+    GrantDenied,
+    UnknownItem,
+)
 from agentos.connectors.google_forms import FormAnswer, FormAnswers, GoogleForm, form_id
 from agentos.connectors.google_iam import (
     GOOGLE_OBJECT_CHAR,
@@ -73,6 +79,7 @@ from agentos.connectors.google_iam import (
     DriveComment,
     DriveFile,
     DriveSection,
+    FolderFile,
     GoogleAccounts,
     GoogleError,
     HeaderAt,
@@ -101,6 +108,7 @@ from agentos.untrusted import escape_attribute, escape_untrusted
 _LINK_ID = re.compile(r"/(?:file|document|spreadsheets|presentation)/d/([A-Za-z0-9_-]+)")
 _QUERY_ID = re.compile(r"[?&]id=([A-Za-z0-9_-]+)")
 
+NOT_CONNECTED_TEXT = "Google Drive is not connected."
 # The one answer for a reference that names no granted, live file — never whether it exists.
 _UNKNOWN_FILE = "I couldn't find a Google Drive file in that link or ID."
 
@@ -1513,6 +1521,9 @@ class DriveReader:
     async def get_file(self, file_id: str) -> DriveFile:
         return await self._google.get_file(self._email, file_id)
 
+    async def list_folder_files(self, folder_id: str) -> list[FolderFile]:
+        return await self._google.list_folder_files(self._email, folder_id)
+
     async def export_file(self, file_id: str, mime_type: str) -> list[DriveSection]:
         return await self._google.export_file(self._email, file_id, mime_type)
 
@@ -1877,6 +1888,42 @@ class DriveConnector:
                 raise UnknownItem(FORM_GONE_TEXT) from err
             raise
         return plain_answer(answer, self._questions[form])
+
+    async def folder_files(self, folder_id: str) -> list[FolderFile]:
+        """The files directly in a granted folder now: no sub-folder, nothing inside one, and
+        nothing in the bin."""
+        grant = self._grants.get(folder_id)
+        if grant is None or grant.kind != "folder":
+            raise GrantDenied("This agent has not been granted that Drive folder.")
+        if self._reader is None:
+            raise ConnectorError(NOT_CONNECTED_TEXT)
+        # Drive lists a folder the account can't see as empty, with no error.
+        if (await self._live_file(folder_id)).mime_type != MIME_FOLDER:
+            raise UnknownItem(_UNKNOWN_FILE)
+        files = await self._reader.list_folder_files(folder_id)
+        return [f for f in files if f.mime_type != MIME_FOLDER]
+
+    async def granted_file_text(self, file_id: str) -> tuple[DriveFile, str | None]:
+        """A granted file and, for a Doc or a deck, its text now; None when that can't be read.
+        Raises when the connection is lost or Google says to try again."""
+        if self._reader is None:
+            raise ConnectorError(NOT_CONNECTED_TEXT)
+        file = await self._granted_file(file_id)
+        grant = self._grants.get(file.id)
+        if grant is not None and grant.kind == "template":
+            raise UnknownItem(_UNKNOWN_FILE)
+        try:
+            if file.mime_type == MIME_DOC:
+                doc = await self._reader.read_doc(file.id)
+                return file, "".join(segment.text for segment in doc.segments)
+            if file.mime_type == MIME_SLIDES:
+                deck = await self._reader.read_deck(file.id)
+                texts = (e.text.strip() for slide in deck.slides for e in slide.elements)
+                return file, "\n".join(texts)
+        except GoogleError as err:
+            if drive_errors.classify(err) != ITEM:
+                raise
+        return file, None
 
     def grant_for(self, target_id: str) -> DriveGrant:
         grant = self._grants.get(target_id or "")

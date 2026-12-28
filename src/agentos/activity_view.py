@@ -27,6 +27,7 @@ _TOOLS = {
     "nudge": "Nudge the assignee",
     "nudge_comment": "Comment to the assignee",
     "nudge_dm": "Message to the assignee",
+    "read_file": "Read a Drive file",
 }
 # What an approver confirms while publishing, each its own event after ``agent_publish``.
 _CONFIRMED = {"widening_confirm": "wider access", "audience_confirm": "who can use it"}

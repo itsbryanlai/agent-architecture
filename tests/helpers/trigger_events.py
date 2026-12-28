@@ -62,6 +62,8 @@ class EventWorld(TriggerWorld):
         self.events = TriggerEvents(self.runs, self.watches, self.temporal)
         self.google = FakeGoogleAccounts()
         self.google.add_form(GoogleForm(triggers.FORM, "Survey", {"q1": "Your <team>?"}))
+        self.google.drive_clock = lambda: self.now
+        self.google.add_drive_folder(triggers.FOLDER, "Team folder", drive_id="shared-drive-0001")
         runtime = self.registry.get(TENANT)
         drive = DriveReader(self.google, "agent@project.iam.gserviceaccount.com")
         self.registry.set(TENANT, replace(runtime, drive=drive))

@@ -642,8 +642,13 @@ class Grants:
 
 
 def watched_name(grants: Grants, when: TriggerWhen) -> str | None:
-    """What people call the list or form that ``when`` watches; None when it is not granted."""
-    granted = {"list": grants.notion_databases, "form": grants.forms}[when.event.source]
+    """What people call the list, form or folder that ``when`` watches; None when it is not
+    granted. A granted file or shared drive is no folder."""
+    granted = {
+        "list": grants.notion_databases,
+        "form": grants.forms,
+        "folder": [g for g in grants.drive if g.kind == "folder"],
+    }[when.event.source]
     return next((g.name for g in granted if when.watches(g.id)), None)
 
 

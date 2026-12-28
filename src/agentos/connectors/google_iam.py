@@ -308,6 +308,17 @@ class DriveFile:
 
 
 @dataclass(frozen=True)
+class FolderFile:
+    """One thing that is directly in a folder: when it was made, and the names of the
+    ``appProperties`` this app set on it."""
+
+    id: str
+    mime_type: str
+    created: datetime
+    app_properties: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class DriveSection:
     """One headed stretch of an exported file's text.
 
@@ -685,6 +696,11 @@ class GoogleAccounts(Protocol):
         """One level of a folder or a shared drive's root for the grant picker: its
         non-trashed children, folders first then by name, at most 100, and whether more
         are there. A folder the account cannot see raises ``GoogleError``."""
+        ...
+
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        """Every non-trashed child of a folder, with what a look for new files needs. A folder
+        the account cannot see lists as empty."""
         ...
 
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
@@ -1664,6 +1680,50 @@ class RealGoogleAccounts:
                     if not page_token:
                         break
                 return children
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
+
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        def call(token: str) -> list[FolderFile]:
+            session = self._drive_session_for_call()
+            try:
+                headers = {"Authorization": f"Bearer {token}"}
+                found: list[FolderFile] = []
+                page_token = None
+                while True:
+                    params = {
+                        "q": f"'{folder_id}' in parents and trashed=false",
+                        "fields": "nextPageToken,files(id,mimeType,createdTime,appProperties)",
+                        "includeItemsFromAllDrives": "true",
+                        "supportsAllDrives": "true",
+                        "pageSize": "1000",
+                    }
+                    if page_token:
+                        params["pageToken"] = page_token
+                    response = self._send(
+                        session, "GET", f"{DRIVE}/files", headers=headers, params=params
+                    )
+                    self._check_drive(response)
+                    body = _json_object(response)
+                    try:
+                        for file in body.get("files", []):
+                            found.append(
+                                FolderFile(
+                                    file["id"],
+                                    file["mimeType"],
+                                    datetime.fromisoformat(file["createdTime"]),
+                                    frozenset(file.get("appProperties") or ()),
+                                )
+                            )
+                    except (KeyError, TypeError, ValueError) as err:
+                        raise GoogleError("unavailable") from err
+                    page_token = body.get("nextPageToken")
+                    if not page_token:
+                        break
+                return found
             finally:
                 if self._drive_session is None:
                     session.close()
@@ -3538,6 +3598,9 @@ class FakeGoogleAccounts:
         # Doc's; ``fill_doc`` applies the ordered literal replacements there. The copy and
         # fill failure injections live in ``_after_write``.
         self.drive_app_properties: dict[str, dict[str, str]] = {}
+        self.drive_created: dict[str, datetime] = {}
+        self.doc_read_errors: dict[str, Exception] = {}
+        self.drive_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.copy_calls: list[tuple[str, str]] = []
         self.app_search_calls: list[tuple[str, str]] = []
         self.fill_calls: list[tuple[str, str]] = []
@@ -3861,6 +3924,7 @@ class FakeGoogleAccounts:
             parents=(parent,) if parent is not None else (),
             drive_id=drive_id,
         )
+        self.drive_created[folder_id] = self.drive_clock()
         self.drive_children.setdefault(folder_id, [])
         if parent is not None:
             self.drive_children.setdefault(parent, []).append(folder_id)
@@ -3886,6 +3950,7 @@ class FakeGoogleAccounts:
             parents=(parent,),
             drive_id=drive_id,
         )
+        self.drive_created[file_id] = self.drive_clock()
         self.drive_content[file_id] = list(sections)
         self.drive_children.setdefault(parent, []).append(file_id)
 
@@ -4046,6 +4111,23 @@ class FakeGoogleAccounts:
             self.drive_files[c]
             for c in self.drive_children.get(folder_id, [])
             if c in self.drive_files and not self.drive_files[c].trashed
+        ]
+
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        try:
+            children = await self.list_children(email, folder_id)
+        except GoogleError as err:
+            if err.status != 404:
+                raise
+            return []
+        return [
+            FolderFile(
+                f.id,
+                f.mime_type,
+                self.drive_created[f.id],
+                frozenset(self.drive_app_properties.get(f.id, {})),
+            )
+            for f in children
         ]
 
     async def list_folder(self, email: str, folder_id: str) -> DriveListing:
@@ -4307,6 +4389,7 @@ class FakeGoogleAccounts:
             drive_id=folder.drive_id,
         )
         self.drive_files[new_id] = copied
+        self.drive_created[new_id] = self.drive_clock()
         self.drive_content[new_id] = list(self.drive_content.get(template_id, []))
         self.drive_segments[new_id] = list(self.drive_segments.get(template_id, []))
         self.drive_children.setdefault(folder_id, []).append(new_id)
@@ -4387,6 +4470,8 @@ class FakeGoogleAccounts:
             raise GoogleError("not_found", status=404)
         if file_id in self.viewer_only:
             raise view_only_error(email, suggestions=suggestions)
+        if file_id in self.doc_read_errors:
+            raise self.doc_read_errors[file_id]
         doc = self.docs.get(file_id)
         if doc is None:
             # A Doc added without a structural model: its export text as normal paragraphs.

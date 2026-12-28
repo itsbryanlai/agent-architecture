@@ -1602,8 +1602,9 @@ and that is not only the person who set the work up. With nobody named it can on
 ### Work that starts when something happens
 
 Off unless `AGENTOS_EVENT_TRIGGERS=1` is set as well, for the console and the worker. A trigger then
-holds a `when` in place of a schedule, `{"kind": <kind>, "source": <ID>}`, where the source is a list
-or form the agent is granted. No form in the console offers it yet; a definition can hold one, and the
+holds a `when` in place of a schedule, `{"kind": <kind>, "source": <ID>}`, where the source is a
+list, form or Drive folder the agent is granted. A file or a shared drive granted as such is no
+folder. No form in the console offers it yet; a definition can hold one, and the
 pages show it. Off, it can't be added or changed, only removed, and nothing is read for it.
 
 | Kind | Starts each time |
@@ -1611,6 +1612,7 @@ pages show it. Off, it can't be added or changed, only removed, and nothing is r
 | `notion_new` | a new item comes into the Notion list |
 | `notion_changed` | an item of the Notion list changes |
 | `form_answer` | someone answers the Google Form, or edits an answer |
+| `drive_file` | a file comes into the Drive folder |
 
 - **What counts:** what happened after the publish that first had the trigger watch this source.
   Times are compared by the minute, so what happened in the publish's own minute may count. Another
@@ -1622,6 +1624,13 @@ pages show it. Off, it can't be added or changed, only removed, and nothing is r
   names only the last person who changed an item, so a person's change that an agent's follows before
   it counted is not seen. An item last changed in the minute it was made is only a new item.
 - **Answers:** each is read by its ID, with the form's questions. An edited answer counts again.
+- **Files:** only those directly in the folder: sub-folders aren't watched, and the bin isn't. A file
+  made from a template by an agent does not count. Drive says when a file was made, not when it came
+  into the folder, so at the first look a file made before the publish counts as there already, also
+  one that was moved in between the publish and that look (longer than usual when the look fails or
+  may not run). After it, every file not seen before counts, and one that leaves and comes back
+  starts nothing: what was seen is kept for as long as the folder is watched. A Doc or a deck is read
+  (4,000 characters at most); of any other file the agent gets the name, type and link.
 - **How soon:** the worker looks at each source every 5 minutes (`trigger_watches`), and each time 10
   minutes further back than it must, for what Notion or Google shows late. One run
   takes up to 20 items that wait (`trigger_events`), the oldest first, and no more than the changes it
@@ -1631,8 +1640,8 @@ pages show it. Off, it can't be added or changed, only removed, and nothing is r
   half of the day's runs the others are spread over what is left of the UTC day.
   What waited 7 days is dropped, and the owner is told, once a day at most.
 - **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
-  row the owner is told once; check the Notion or Google Drive connection and that the list or form
-  is still shared.
+  row the owner is told once; check the Notion or Google Drive connection and that the list, form or
+  folder is still shared.
 - **When a run fails or is skipped:** its items go back and wait for the next run, unless its message
   may have been sent. A run whose workflow is gone is ended by the worker within minutes.
 

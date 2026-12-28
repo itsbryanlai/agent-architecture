@@ -3,8 +3,8 @@ its source, and what one such thing says now.
 
 The pass (``trigger_events``) and the run (``trigger_runs``) only go through ``SOURCES``, so
 another kind is an entry here and in ``KINDS``. Every look goes back further than the last one
-ended, for what a system shows late; what was seen before is stored once by its name
-(``trigger_watches``), so seeing it again starts nothing.
+ended, for what a system shows late (a folder is listed whole); what was seen before is stored
+once by its name (``trigger_watches``), so seeing it again starts nothing.
 """
 
 from __future__ import annotations
@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from agentos.connectors.base import Connector
-from agentos.connectors.drive import DriveConnector
+from agentos.connectors.drive import DOC_APP_PROPERTY_KEY, DriveConnector
 from agentos.connectors.notion import ListItem, ListItems, NotionConnector
+from agentos.hidden_text import mark_hidden
 from agentos.knowledge.notion_text import read_page
 from agentos.tenants import TenantRuntime
 from agentos.trigger_watches import Look, Seen
@@ -103,6 +104,35 @@ async def _read_answer(reader: Connector, source: str, thing: str) -> Reading:
     return Reading(await reader.answer(source, thing))
 
 
+async def _new_files(reader: Connector, source: str, look: Look, now: datetime) -> Found:
+    """A file has no time at which it came into its folder. So the first look, the one whose
+    cursor is still ``since``, goes by when a file was made, and a later one takes every file it
+    has not seen. A file that carries our mark is our own copy of a template."""
+    assert isinstance(reader, DriveConnector)
+    first = look.cursor == look.since
+    return Found(
+        [
+            Seen(
+                f.id,
+                DOC_APP_PROPERTY_KEY not in f.app_properties
+                and (not first or f.created >= look.since),
+            )
+            for f in await reader.folder_files(source)
+        ]
+    )
+
+
+async def _read_file(reader: Connector, source: str, thing: str) -> Reading:
+    assert isinstance(reader, DriveConnector)
+    file, text = await reader.granted_file_text(thing)
+    if text is None:
+        text = (
+            f"Type: {file.mime_type}\n"
+            "The agent can't read what is in this file. Only its name, type and link are known."
+        )
+    return Reading(mark_hidden(f"{file.name}\n{text}"), file.web_view_link)
+
+
 def _notion_api(runtime: TenantRuntime) -> object:
     return runtime.notion_api
 
@@ -111,4 +141,5 @@ SOURCES = {
     "notion_new": Source(_new_items, _read_item, "get_item", "page_id", _notion_api),
     "notion_changed": Source(_changed_items, _read_item, "get_item", "page_id", _notion_api),
     "form_answer": Source(_answers, _read_answer, "read_form_responses", "response_id"),
+    "drive_file": Source(_new_files, _read_file, "read_file", "file_id"),
 }

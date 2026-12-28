@@ -59,12 +59,15 @@ class EventKind:
     """One kind of thing that starts work, in people's words. ``trigger_sources`` reads it."""
 
     words: str  # when it starts, before the name of what it watches
-    source: str  # what it watches: "list" or "form"
+    source: str  # what it watches: "list", "form" or "folder"
     thing: str  # one of what comes in
     connector: str
     system: str  # the connector's name
     not_ours: str = ""  # what it leaves out because an agent did it
     stored_id: Callable[[str], str] = str.strip  # how the ID of what it watches is stored
+    unwatched: str = ""  # what else the review says it leaves out
+    # Its looks tell what is new only by what was seen before, so that stays while it is watched.
+    keeps_seen: bool = False
 
 
 KINDS = {
@@ -86,6 +89,16 @@ KINDS = {
         not_ours="changes an agent made",
         stored_id=plain_id,
     ),
+    "drive_file": EventKind(
+        words="each time a file comes into",
+        source="folder",
+        thing="new file",
+        connector="drive",
+        system="Google Drive",
+        not_ours="files an agent made",
+        unwatched="sub-folders aren't watched",
+        keeps_seen=True,
+    ),
     "form_answer": EventKind(
         words="each time someone answers",
         source="form",
@@ -94,6 +107,10 @@ KINDS = {
         system="Google Drive",
     ),
 }
+
+
+# Begins the name of a watch of which what was seen is never removed by age (``retention``).
+KEPT = "kept:"
 
 
 def _sha256(parts: list[Any]) -> str:
@@ -174,10 +191,10 @@ class TriggerSchedule:
 
 @dataclass(frozen=True)
 class TriggerWhen:
-    """Something that happens in a list or form the agent was granted."""
+    """Something that happens in a list, form or folder the agent was granted."""
 
     kind: str  # a key of ``KINDS``
-    source: str  # the ID of the list or form, as ``EventKind.stored_id`` writes it
+    source: str  # the ID of the list, form or folder, as ``EventKind.stored_id`` writes it
 
     @property
     def event(self) -> EventKind:
@@ -189,7 +206,8 @@ class TriggerWhen:
     @cached_property
     def sha256(self) -> str:
         """Names what is watched: another kind or source is another watch."""
-        return _sha256([self.kind, self.source])
+        kept = KEPT if self.event.keeps_seen else ""
+        return kept + _sha256([self.kind, self.source])
 
 
 @dataclass(frozen=True)
@@ -269,7 +287,7 @@ def _parse_when(raw: Any) -> TriggerWhen:
     if not isinstance(kind, str) or kind not in KINDS:
         raise BadTrigger(f"'kind' must be one of {', '.join(KINDS)}")
     if not isinstance(source, str) or not source.strip():
-        raise BadTrigger("'source' must be the ID of a list or form the agent uses")
+        raise BadTrigger("'source' must be the ID of a list, form or folder the agent uses")
     return TriggerWhen(kind, KINDS[kind].stored_id(source))
 
 

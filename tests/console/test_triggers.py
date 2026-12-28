@@ -33,9 +33,11 @@ from tests.helpers.triggers import (
     CHANGED_ITEM,
     FORM,
     MONDAY,
+    NEW_FILE,
     block,
     by_event,
     entry,
+    with_folder,
     with_form,
 )
 
@@ -336,12 +338,19 @@ def test_work_that_watches_another_list_of_the_same_name_is_a_change():
     [
         (CHANGED_ITEM, "an item changes in IT requests (not for changes an agent made), set up"),
         (ANSWER, f"someone answers Survey (ID {FORM}), set up"),
+        (
+            NEW_FILE,
+            (
+                "a file comes into Team folder (not for files an agent made; sub-folders aren't "
+                "watched), set up"
+            ),
+        ),
     ],
 )
 def test_the_review_says_what_starts_the_work_and_what_does_not(when, said):
     """Fails if a reviewer can't tell which of two forms of one name is watched, reads an
     exception that does not apply, or isn't told that agents' own changes don't count."""
-    grants = with_form()
+    grants = with_form() | {"drive": with_folder()["drive"]}
     grants["forms"].append({"id": "another-form-0002", "name": "Survey"})
     definition = block(by_event(id="tr-0000000a", owner="U_ANA", when=when), grants=grants)
     [line] = trigger_changes(None, parse_agent(AGENT, definition, 1))

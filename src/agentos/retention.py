@@ -19,7 +19,8 @@ object means the defaults below. What is purged:
 * the reasons a second person gave for declining a change (``approval_reasons``), older than
   the messages limit;
 * runs of work agents do by themselves (``trigger_runs``) and the items that started them
-  (``trigger_events``), older than the messages limit;
+  (``trigger_events``), older than the messages limit; what was seen in a folder that is still
+  watched stays;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
@@ -85,6 +86,7 @@ from agentos.config import (
 from agentos.stores import tenant_transaction
 from agentos.temporal_client import build_temporal_client
 from agentos.tenant_store import load_stored_tenants
+from agentos.triggers import KEPT
 
 log = logging.getLogger("agentos.retention")
 
@@ -491,7 +493,8 @@ class PostgresRetentionStore:
             )
             counts.trigger_runs = cur.rowcount
             # What waits is kept for the pass, which tells its owner before it drops it. What was
-            # seen since shortly before the last look would come up again as new.
+            # seen since shortly before the last look would come up again as new, and in a
+            # folder that is watched, everything seen would.
             cur = await conn.execute(
                 """
                 DELETE FROM trigger_events
@@ -501,10 +504,16 @@ class PostgresRetentionStore:
                   LEFT JOIN trigger_watches w USING (tenant_id, agent_id, trigger_id, what_sha256)
                   WHERE e.tenant_id = %(t)s AND e.seen_at < %(cutoff)s
                     AND (w.tenant_id IS NULL
-                         OR (e.run_key <> '' AND e.seen_at < w.cursor - interval '1 hour'))
+                         OR (e.run_key <> '' AND e.seen_at < w.cursor - interval '1 hour'
+                             AND NOT starts_with(e.what_sha256, %(kept)s)))
                   LIMIT %(limit)s)
                 """,
-                {"t": tenant_id, "cutoff": now - timedelta(days=days), "limit": limit},
+                {
+                    "t": tenant_id,
+                    "cutoff": now - timedelta(days=days),
+                    "limit": limit,
+                    "kept": KEPT,
+                },
             )
             counts.trigger_events = cur.rowcount
             cur = await conn.execute(

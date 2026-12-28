@@ -9,6 +9,8 @@ NEW_ITEM = {"kind": "notion_new", "source": DB_ID}
 CHANGED_ITEM = {"kind": "notion_changed", "source": DB_ID}
 FORM = "1FAIpQL-Survey_0001"  # Google's IDs tell a capital from a small letter
 ANSWER = {"kind": "form_answer", "source": FORM}
+FOLDER = "watched-folder-0001"
+NEW_FILE = {"kind": "drive_file", "source": FOLDER}
 
 
 def entry(**over) -> dict:
@@ -26,6 +28,12 @@ def by_event(**over) -> dict:
 def with_form(name: str = "Survey") -> dict:
     """The helper's grants, and a form."""
     return helper_block()["grants"] | {"forms": [{"id": FORM, "name": name}]}
+
+
+def with_folder(*templates: dict) -> dict:
+    """The helper's grants, and a folder, with templates whose copies go there."""
+    drive = {"folders": [{"id": FOLDER, "name": "Team folder"}], "templates": list(templates)}
+    return helper_block()["grants"] | {"drive": drive}
 
 
 def block(*triggers: dict, **over) -> dict:

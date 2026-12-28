@@ -40,6 +40,7 @@ from agentos.connectors.google_iam import (
     DocEdit,
     DriveFile,
     DriveSection,
+    FolderFile,
     GoogleError,
     HeaderAt,
     RealGoogleAccounts,
@@ -592,6 +593,38 @@ async def test_list_children_pages_through_and_returns_metadata(deployment_key):
     assert len(lists) == 2
     assert "folder-1" in lists[0].path_url and "trashed" in lists[0].path_url
     assert lists[0].headers["Authorization"] == "Bearer tenant-token"
+
+
+async def test_a_folder_s_files_are_listed_whole_with_when_each_was_made_and_our_mark(
+    deployment_key,
+):
+    """Fails if the look for new files stops at the first page, asks for what is in the bin, or
+    doesn't ask when a file was made and which marks we put on it."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        file = {"mimeType": MIME_DOC, "createdTime": "2026-12-21T01:02:03.456Z"}
+        if "pageToken=p2" in request.path_url:
+            marked = file | {"id": "f2", "appProperties": {"agentos_write": "abc"}}
+            return reply(request, 200, {"files": [marked]})
+        return reply(request, 200, {"files": [file | {"id": "f1"}], "nextPageToken": "p2"})
+
+    client, sent = client_with(handler, deployment_key)
+    made = datetime(2026, 12, 21, 1, 2, 3, 456000, tzinfo=UTC)
+    assert await client.list_folder_files(EMAIL, "folder-1") == [
+        FolderFile("f1", MIME_DOC, made),
+        FolderFile("f2", MIME_DOC, made, frozenset({"agentos_write"})),
+    ]
+    lists = [r for r in sent if r.path_url.startswith("/drive/v3/files")]
+    assert len(lists) == 2
+    for request in lists:
+        asked = parse_qs(urlsplit(request.path_url).query)
+        assert asked["q"] == ["'folder-1' in parents and trashed=false"]
+        assert asked["fields"] == ["nextPageToken,files(id,mimeType,createdTime,appProperties)"]
+        assert asked["includeItemsFromAllDrives"] == asked["supportsAllDrives"] == ["true"]
+        assert request.headers["Authorization"] == "Bearer tenant-token"
 
 
 @pytest.mark.parametrize(("status", "gone"), [(200, False), (404, True), (403, True)])

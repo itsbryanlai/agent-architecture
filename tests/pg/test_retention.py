@@ -18,9 +18,12 @@ from agentos.retention import (
     run_set,
     set_limits,
 )
+from agentos.triggers import TriggerWhen
 from tests.pg.conftest import TestDatabase
 
 NOW = datetime(2026, 11, 16, 4, 0, tzinfo=UTC)
+# What a watch of a folder is named, and one of a folder that is not watched.
+FOLDER_WATCH, OTHER_WATCH = (TriggerWhen("drive_file", f).sha256 for f in ("folder-1", "folder-2"))
 
 
 def ago(days: float) -> datetime:
@@ -201,6 +204,20 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
             "AS e (what, item, at, run)",
             (tenant, ago(401), ago(400), ago(401), ago(364), ago(366)),
         )
+        # A watched folder, and what was seen in one that is not watched any more.
+        c.execute(
+            "INSERT INTO trigger_watches (tenant_id, agent_id, trigger_id, what_sha256, since, "
+            "cursor, next_look_at) VALUES (%s, 'aa', 'tr-00000002', %s, %s, %s, now())",
+            (tenant, FOLDER_WATCH, ago(500), ago(1)),
+        )
+        c.execute(
+            "INSERT INTO trigger_events (tenant_id, agent_id, trigger_id, what_sha256, item, "
+            "seen_at, run_key) SELECT %s, 'aa', 'tr-00000002', what, item, %s, run "
+            "FROM (VALUES (%s, 'there before', 'before'), (%s, 'taken', 'r'), "
+            "(%s, 'left out', 'expired'), (%s, 'old folder', 'r')) "
+            "AS e (what, item, run)",
+            (tenant, ago(400), FOLDER_WATCH, FOLDER_WATCH, FOLDER_WATCH, OTHER_WATCH),
+        )
         c.execute(
             "INSERT INTO usage_events (tenant_id, usage_key, kind, model, at) "
             "VALUES (%s, 'k', 'embedding', 'm', %s)",
@@ -269,8 +286,10 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["approval_reasons"] == {"kept"}  # a person's words, as long as messages
     assert after["sessions"] == {"just-expired", "valid"}
     assert after["trigger_runs"] == {"kept"}
-    # What the next look may find again, and what its owner was not told of, stays.
-    assert after["trigger_events"] == {"last look", "waits", "young"}
+    # What the next look may find again, and what its owner was not told of, stays: in a folder
+    # that is everything seen in it.
+    folder = {"there before", "taken", "left out"}
+    assert after["trigger_events"] == {"last look", "waits", "young"} | folder
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
     assert after["audit"] == {"e"} and after["usage"] == {"k"}
     assert (total.messages, total.tool_outputs, total.idempotency, total.sessions) == (2, 1, 1, 1)
@@ -421,7 +440,7 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
         "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
         "assistant_connections=1 finding_messages=1 approval_reasons=1 trigger_runs=1 "
-        "trigger_events=2"
+        "trigger_events=3"
     )
 
 

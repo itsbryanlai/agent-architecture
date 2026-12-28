@@ -594,7 +594,7 @@ async def unreadable(h):
         (ran(1, "tr-0000000b", unknown=True), "On", "Everything agents do by themselves here"),
         (closed_channel, "On", "The agent is paused in that channel."),
         (notion_off, "Not running", "Notion is turned off here, so it can't start until an admin"),
-        (unreadable, "Not running", "The list can't be read, so it can't start. Check that"),
+        (unreadable, "On", "The list can't be read, so nothing new is found. Check that"),
     ],
     ids=[
         "nothing",

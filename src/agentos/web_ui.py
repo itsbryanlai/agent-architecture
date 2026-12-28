@@ -1638,7 +1638,7 @@ class WebUI:
                     w.trigger, works=ctx.plane.triggers_on, events=ctx.plane.event_triggers_on
                 )
                 or quiet
-                or source_problem(shown, w.trigger, w.watch.failures, w.held_up),
+                or source_problem(shown, w.trigger, w.held_up),
                 may_pause=w.may_pause,
                 owners=zones.get(w.trigger.owner, UTC),
                 watch=w.watch,

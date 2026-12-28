@@ -173,10 +173,8 @@ def turned_off_here(trigger: Trigger, *, works: bool, events: bool) -> str:
     return ""
 
 
-def source_problem(
-    agent: AgentVersion, trigger: Trigger, failed_looks: int = 0, held_up: str = ""
-) -> str:
-    """Why what this work watches can't be read, and what to do about it, or ""."""
+def source_problem(agent: AgentVersion, trigger: Trigger, held_up: str = "") -> str:
+    """Why this work isn't started by what it watches, and what to do about it, or ""."""
     if trigger.when is None:
         return ""
     event = trigger.when.event
@@ -187,13 +185,20 @@ def source_problem(
         )
     if held_up == SWITCHED_OFF:
         return f"{event.system} is turned off here, so it can't start until an admin turns it on."
-    if failed_looks >= FAILURES_TO_TELL:
-        return (
-            f"The {event.source} can't be read, so it can't start. Check that {event.system} is "
-            f"connected and that the {event.source} is still shared with it. What comes in "
-            "meanwhile is not lost."
-        )
     return ""
+
+
+def unread_words(trigger: Trigger, failed_looks: int) -> str:
+    """That nothing new is found because the looks fail, and what to do about it, or "". What
+    came in before still starts a run."""
+    if trigger.when is None or failed_looks < FAILURES_TO_TELL:
+        return ""
+    event = trigger.when.event
+    return (
+        f"The {event.source} can't be read, so nothing new is found. Check that {event.system} is "
+        f"connected and that the {event.source} is still shared with it. What comes in meanwhile "
+        "is not lost."
+    )
 
 
 def waits_words(trigger: Trigger, count: int, held_up: str) -> str:
@@ -271,6 +276,8 @@ def work_row(
         return replace(row, state="Paused", tone="warn", why=why)
     if why := stopped or zone_problem(trigger):
         return replace(row, state="Not running", tone="warn", why=why)
+    if why := unread_words(trigger, watch.failures):
+        return replace(row, state="On", tone="warn", why=why)
     due = None if trigger.schedule is None else trigger.schedule.next_after(now)
     when = "" if due is None else f"{due:%A} {_when(due, due.tzinfo or UTC)}"
     return replace(row, state="On", tone="ok", next=when)

@@ -189,6 +189,29 @@ async def test_work_is_added_only_as_the_page_would_take_it(over, args, member, 
     assert done.is_error == (not said.startswith("Added"))
 
 
+async def test_work_asked_for_again_after_the_draft_moved_it_is_said_to_be_added():
+    """Fails if the person is told that nothing changed when the draft now holds both."""
+    t = await harness(on=True, definition=block(entry(id="tr-0000000a", owner=OWNER)))
+    await call(t, "set_scheduled_work", {**ASKED, "time": "10:00", "id": "tr-0000000a"})
+
+    done = await call(t, "set_scheduled_work", ASKED)
+
+    assert done.text == ADDED
+    assert await work(t) == [monday(time="10:00"), monday()]
+
+
+async def test_a_removal_that_runs_again_says_it_is_removed():
+    """Fails if a removal whose answer was lost is told as one that failed."""
+    t = await harness(on=True, definition=block(entry(id="tr-0000000a", owner=OWNER)))
+    asked = await shown(t)
+
+    first = await run_tool(asked, "remove_scheduled_work", {"id": "tr-0000000a"})
+    again = await run_tool(asked, "remove_scheduled_work", {"id": "tr-0000000a"})
+
+    assert (again.text, again.is_error) == (first.text, False)
+    assert await work(t) == []
+
+
 async def test_removing_takes_out_the_one_named_and_no_other():
     """Fails if a removal takes another entry, an unknown ID changes anything, or the person
     is told that work which is on stopped already."""

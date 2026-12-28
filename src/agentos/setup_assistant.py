@@ -578,7 +578,8 @@ async def _work_result(
     approvers = list(agent.approval.approvers.values())
     await names.resolve(channels=[trigger.post_to], users=approvers, groups=approvers)
     when = f"{trigger.schedule.words(city=True)}, {_where(trigger.post_to, names)}"
-    if live is not None and there(live.agent().triggers):
+    on = None if live is None else there(live.agent().triggers)
+    if on is not None and on.trigger_id == trigger.trigger_id:
         return f"Already set up: {when}. It is part of the agent as it is on now."
     tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
     may = may_propose_words(agent, tools, trigger, names.approver)
@@ -593,7 +594,11 @@ async def _work_result(
 
 async def _remove_scheduled_work(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     record = await ctx.chat.current(ctx.tenant_id, ctx.member_id, ctx.agent_id)
-    gone = next((t for t in record.agent().triggers if t.trigger_id == args["id"]), None)
+    live = live_version(await ctx.plane.versions(ctx.tenant_id, ctx.member_id, ctx.agent_id))
+    on = () if live is None else live.agent().triggers
+    running = next((t for t in on if t.trigger_id == args["id"]), None)
+    in_draft = next((t for t in record.agent().triggers if t.trigger_id == args["id"]), None)
+    gone = in_draft or running
     if gone is None:
         return _no_such_work()
 
@@ -601,11 +606,8 @@ async def _remove_scheduled_work(ctx: ToolCallContext, args: dict) -> ToolOutcom
         entries = definition.get("triggers") or []
         return {"triggers": [e for e in entries if e["id"] != gone.trigger_id]}
 
-    saved = await ctx.edit(change)
-    live = live_version(await ctx.plane.versions(ctx.tenant_id, ctx.member_id, ctx.agent_id))
-    running = live is not None and any(
-        t.trigger_id == gone.trigger_id for t in live.agent().triggers
-    )
+    # A call that runs again finds it gone from the draft already.
+    base = None if in_draft is None else (await ctx.edit(change)).base
     names = ctx.plane.page_names(ctx.tenant_id)
     await names.resolve(channels=[gone.post_to])
     after = (
@@ -614,7 +616,7 @@ async def _remove_scheduled_work(ctx: ToolCallContext, args: dict) -> ToolOutcom
         else "It was not on yet, so it never runs."
     )
     when = f"{gone.schedule.words(city=True)}, {_where(gone.post_to, names)}"
-    return ToolOutcome(f"Removed: {when}. {after}", base=saved.base)
+    return ToolOutcome(f"Removed: {when}. {after}", base=base)
 
 
 # --- cards ------------------------------------------------------------------------------

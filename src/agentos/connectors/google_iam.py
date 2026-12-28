@@ -3599,7 +3599,6 @@ class FakeGoogleAccounts:
         # fill failure injections live in ``_after_write``.
         self.drive_app_properties: dict[str, dict[str, str]] = {}
         self.drive_created: dict[str, datetime] = {}
-        self.doc_read_errors: dict[str, Exception] = {}
         self.drive_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.copy_calls: list[tuple[str, str]] = []
         self.app_search_calls: list[tuple[str, str]] = []
@@ -4470,8 +4469,6 @@ class FakeGoogleAccounts:
             raise GoogleError("not_found", status=404)
         if file_id in self.viewer_only:
             raise view_only_error(email, suggestions=suggestions)
-        if file_id in self.doc_read_errors:
-            raise self.doc_read_errors[file_id]
         doc = self.docs.get(file_id)
         if doc is None:
             # A Doc added without a structural model: its export text as normal paragraphs.

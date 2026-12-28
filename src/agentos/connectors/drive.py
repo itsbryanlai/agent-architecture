@@ -1905,25 +1905,23 @@ class DriveConnector:
 
     async def granted_file_text(self, file_id: str) -> tuple[DriveFile, str | None]:
         """A granted file and, for a Doc or a deck, its text now; None when that can't be read.
-        Raises when the connection is lost or Google says to try again."""
+        Raises when the connection is lost or Google says to try again. The text is Drive's
+        export: the reads made for an edit refuse a file that is shared for viewing only."""
         if self._reader is None:
             raise ConnectorError(NOT_CONNECTED_TEXT)
         file = await self._granted_file(file_id)
         grant = self._grants.get(file.id)
         if grant is not None and grant.kind == "template":
             raise UnknownItem(_UNKNOWN_FILE)
+        if file.mime_type not in (MIME_DOC, MIME_SLIDES):
+            return file, None
         try:
-            if file.mime_type == MIME_DOC:
-                doc = await self._reader.read_doc(file.id)
-                return file, "".join(segment.text for segment in doc.segments)
-            if file.mime_type == MIME_SLIDES:
-                deck = await self._reader.read_deck(file.id)
-                texts = (e.text.strip() for slide in deck.slides for e in slide.elements)
-                return file, "\n".join(texts)
+            sections = await self._reader.export_file(file.id, file.mime_type)
         except GoogleError as err:
             if drive_errors.classify(err) != ITEM:
                 raise
-        return file, None
+            return file, None
+        return file, "\n".join(s.text for s in sections).removeprefix("\ufeff")
 
     def grant_for(self, target_id: str) -> DriveGrant:
         grant = self._grants.get(target_id or "")

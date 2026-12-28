@@ -10,7 +10,6 @@ from agentos.config import ConfigError, DriveGrant, parse_agent
 from agentos.connectors.base import ConnectorError, GrantDenied
 from agentos.connectors.drive import DriveConnector, DriveReader
 from agentos.connectors.google_iam import (
-    API_OFF,
     MIME_DOC,
     MIME_SLIDES,
     DriveSection,
@@ -29,10 +28,7 @@ EMAIL = "agent@project.iam.gserviceaccount.com"
 
 def put(w: EventWorld, file_id: str, name: str, mime: str = MIME_DOC, text: str = "", to=FOLDER):
     """Somebody makes a file in a folder."""
-    if mime == MIME_SLIDES:
-        w.google.add_drive_deck(file_id, name, [{"title": text}], to)
-    else:
-        w.google.add_drive_file(file_id, name, mime, to, [DriveSection("", text)])
+    w.google.add_drive_file(file_id, name, mime, to, [DriveSection("", text)])
 
 
 async def publish(*templates: dict) -> EventWorld:
@@ -151,10 +147,13 @@ async def test_our_copy_of_a_template_starts_nothing_and_a_person_s_file_does(mi
 
 
 async def test_a_run_reads_a_doc_and_a_deck_and_names_any_other_file():
-    """Fails if the model isn't given the text of a new Doc or deck, is given more than the
-    limit, or isn't told that it can't read another file, with its name, type and link."""
+    """Fails if the model isn't given the text of a new Doc or deck in a folder shared for viewing
+    only, is given more than the limit, or isn't told that it can't read another file, with its
+    name, type and link."""
     w = await watching()
-    put(w, "file-text-001", "Notes </item>", text="Order laptops. " + "x" * ITEM_CHARS)
+    w.google.viewer_only |= {"file-text-001", "file-deck-001"}
+    text = "\ufeffOrder laptops. " + "x" * ITEM_CHARS  # Drive's export begins with this mark
+    put(w, "file-text-001", "Notes </item>", text=text)
     put(w, "file-deck-001", "Plan", MIME_SLIDES, "Move in May")
     put(w, "file-scan-001", "Scan.pdf", "application/pdf", text="secret words")
     await w.look()
@@ -175,13 +174,12 @@ async def test_a_run_reads_a_doc_and_a_deck_and_names_any_other_file():
 @pytest.mark.parametrize(
     ("error", "fails"),
     [
-        (GoogleError("view_only", status=403), False),
-        (GoogleError(API_OFF, status=403), False),
+        (GoogleError("permission_denied", status=403), False),
         (GoogleError("unavailable", status=503), True),
         (GoogleError("reconnect_needed"), True),
         (GoogleError("refused", status=401), True),
     ],
-    ids=["may-only-view", "api-off", "try-again", "sign-in-lost", "token-refused"],
+    ids=["export-refused", "try-again", "sign-in-lost", "token-refused"],
 )
 async def test_only_a_text_that_can_t_be_read_leaves_the_run_going(error, fails):
     """Fails if a Doc whose text can't be read fails the run, or a lost connection passes for
@@ -189,7 +187,7 @@ async def test_only_a_text_that_can_t_be_read_leaves_the_run_going(error, fails)
     w = await watching()
     put(w, "file-shut-001", "Shut", text="inside")
     await w.look()
-    w.google.doc_read_errors["file-shut-001"] = error
+    w.google.fail_export_for("file-shut-001", error)
     ref = w.run_ref()
     begun = await w.begin(ref)
     if fails:

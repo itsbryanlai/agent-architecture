@@ -310,6 +310,36 @@ async def test_what_was_made_in_a_list_is_read_to_the_last_page_with_who_made_it
     assert asked == [{"filter": made_since}, {"filter": made_since, "start_cursor": "more"}]
 
 
+@pytest.mark.parametrize(
+    ("made_by", "counts_as"), [("former-bot", "b071"), ("ana-1", "ana1")], ids=["ours", "a copy"]
+)
+async def test_an_item_with_our_mark_is_ours_unless_a_person_made_it(agents, made_by, counts_as):
+    """Fails if what an agent made before Notion was connected again starts work, or an item that
+    a person copied from one of an agent's is missed."""
+    mark = {"id": "reqid1", "type": "rich_text", "rich_text": [{"plain_text": "acme:one"}]}
+    item = listed("item-1", 5, made_by) | {"properties": {"Agent request ID": mark}}
+    users = [
+        {"object": "user", "id": "ana-1", "type": "person", "person": {}},
+        {"object": "user", "id": "b07-1", "type": "bot", "bot": {}},
+        {"object": "user", "id": "former-bot", "type": "bot", "bot": {}},
+    ]
+
+    def notion(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/users/me":
+            return httpx.Response(200, json=users[1])
+        found = users if request.url.path == "/v1/users" else [item]
+        page = {"object": "list", "results": found, "has_more": False, "next_cursor": None}
+        return httpx.Response(200, json=page)
+
+    api, _ = api_with(notion)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+
+    found = await lists.new_items(DB, datetime(2026, 3, 2, 9, tzinfo=UTC))
+
+    assert [i.made_by for i in found.items] == [counts_as]
+    assert found.own_id == "b071"
+
+
 async def test_a_list_that_is_not_granted_is_not_asked_for(agents):
     """Fails if any request goes to Notion for a list the agent was not given."""
     api, requests = api_with(lambda _request: httpx.Response(200, json={}))

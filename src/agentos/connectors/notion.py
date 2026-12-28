@@ -1582,15 +1582,20 @@ class NotionConnector:
         pages = await self._api.query_database(
             grant.id, {"timestamp": "created_time", "created_time": made_after}
         )
-        items = [
-            MadeItem(
-                normalize_id(page["id"]),
-                datetime.fromisoformat(page["created_time"]),
-                normalize_id((page.get("created_by") or {}).get("id") or ""),
-            )
-            for page in pages
-        ]
-        return NewItems(normalize_id(own_id), items)
+        own_id = normalize_id(own_id)
+        people: set[str] | None = None
+        items = []
+        for page in pages:
+            by = normalize_id((page.get("created_by") or {}).get("id") or "")
+            if by != own_id and self._request_id(grant, page):
+                # An agent made it through a former connection, or a person copied such an item.
+                if people is None:
+                    users = await self._api.list_users()
+                    people = {normalize_id(u["id"]) for u in users if "person" in u}
+                by = by if by in people else own_id
+            made_at = datetime.fromisoformat(page["created_time"])
+            items.append(MadeItem(normalize_id(page["id"]), made_at, by))
+        return NewItems(own_id, items)
 
     async def granted_page(self, page_id: str) -> dict:
         """The page object of an item in a granted list; ``UnknownItem`` for any other page."""
@@ -1718,6 +1723,14 @@ class NotionConnector:
 
     async def _notion_user_id(self, email: str | None) -> str | None:
         return await self.users.user_id(self._api, email)
+
+    @staticmethod
+    def _request_id(grant: NotionDatabaseGrant, page: dict) -> str:
+        """The key ``create_item`` leaves on what an agent makes; empty on anything else."""
+        for prop in (page.get("properties") or {}).values():
+            if isinstance(prop, dict) and prop.get("id") == grant.request_id_prop_id:
+                return _plain(prop.get("rich_text") or [])
+        return ""
 
     @staticmethod
     def _to_item(grant: NotionDatabaseGrant, page: dict) -> NotionItem:

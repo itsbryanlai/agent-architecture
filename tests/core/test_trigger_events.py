@@ -57,6 +57,20 @@ async def test_only_what_came_after_the_publish_starts_work():
     assert w.started() == 1
 
 
+async def test_after_a_long_outage_only_the_last_week_is_read():
+    """Fails if the first look after an outage reads everything since it began, which on a busy
+    list never ends in time, so the work never starts again."""
+    w = await EventWorld.publish()
+    await w.events.refresh()
+    w.item("Would be dropped anyway")
+    w.later(days=20)
+    recent = w.item("Recent")
+
+    await w.look()
+
+    assert await items_of(w) == [recent]
+
+
 async def test_what_our_own_connection_made_starts_nothing():
     """Fails if an item an agent made starts work, also one of the connection the workspace had
     before, so that agents start each other for ever."""

@@ -3,17 +3,28 @@
 from datetime import UTC, date, datetime
 
 import pytest
+from temporalio.converter import DataConverter
 
 from agentos.agent_store import InMemoryAgentStore
-from agentos.config import ConfigError, agent_definition, parse_agent, parse_agents_config
+from agentos.config import (
+    AgentVersion,
+    ConfigError,
+    agent_definition,
+    parse_agent,
+    parse_agents_config,
+)
 from agentos.triggers import TriggerSchedule
-from tests.conftest import TENANT, agents_dict
+from tests.conftest import DB_ID, OTHER_DB_ID, TENANT, agents_dict
 from tests.helpers.agents import helper_block
-from tests.helpers.triggers import MONDAY, block, entry
+from tests.helpers.triggers import MONDAY, NEW_ITEM, block, by_event, entry
 
 
 def stored(**over) -> dict:
     return entry(id="tr-0000000a", owner="U_ANA") | over
+
+
+def event(**over) -> dict:
+    return by_event(id="tr-0000000a", owner="U_ANA") | over
 
 
 def on(**over) -> dict:
@@ -76,6 +87,12 @@ def test_a_schedule_is_read_and_survives_being_stored(given, words):
         ([on(timezone="Mars/Base")], "there is no time zone"),
         ([on(timezone="../etc")], "there is no time zone"),
         ([on(timezone="")], "'timezone' must be"),
+        ([event(schedule=MONDAY)], "either 'schedule' or 'when'"),
+        ([{k: v for k, v in event().items() if k != "when"}], "either 'schedule' or 'when'"),
+        ([event(when=NEW_ITEM | {"kind": "notion_changed"})], "'kind' must be notion_new"),
+        ([event(when=NEW_ITEM | {"source": 7})], "'source' must be"),
+        ([event(when=NEW_ITEM | {"every": 5})], "unknown field 'every'"),
+        ([event(when=NEW_ITEM | {"source": OTHER_DB_ID})], "needs that list"),
     ],
 )
 def test_a_malformed_trigger_is_refused(triggers, why):
@@ -84,6 +101,18 @@ def test_a_malformed_trigger_is_refused(triggers, why):
     with pytest.raises(ConfigError, match="it-helper") as refused:
         parse_agent("it-helper", block() | {"triggers": triggers}, 1)
     assert why in str(refused.value)
+
+
+@pytest.mark.parametrize("written", [DB_ID, DB_ID.replace("-", "").upper()])
+def test_work_that_starts_by_an_event_is_read_and_survives_being_stored(written):
+    """Fails if the list's ID is one watch when it is written with hyphens and another without,
+    or the stored definition reads back as another one."""
+    agent = parse_agent("it-helper", block(event(when=NEW_ITEM | {"source": written})), 1)
+    [trigger] = agent.triggers
+    plain = parse_agent("it-helper", block(event()), 1).triggers[0]
+    assert trigger.when is not None and trigger.when.sha256 == plain.when.sha256
+    assert agent.starts_words(trigger, str) == "each time a new item comes into IT requests"
+    assert parse_agent("it-helper", agent_definition(agent), 1) == agent
 
 
 def test_a_time_zone_that_is_gone_leaves_the_stored_agent_readable():
@@ -189,3 +218,13 @@ def test_the_day_daylight_saving_skips(days, time, zone, skipped):
     """Fails if the page warns of a day that is not skipped, or misses the one that is."""
     now = datetime(2026, 12, 28, tzinfo=UTC)
     assert TriggerSchedule(days, time, zone).skipped_day(now) == skipped
+
+
+@pytest.mark.parametrize("given", [stored(), event()], ids=["schedule", "event"])
+async def test_a_task_gets_the_agent_with_its_work_back_from_temporal(given):
+    """Fails if a change of an agent that does work by itself stops at its first step, because
+    what starts that work can't be read from the task's history."""
+    agent = parse_agent("it-helper", block(given, version=1))
+    converter = DataConverter.default
+    [back] = await converter.decode(await converter.encode([agent]), [AgentVersion])
+    assert back.triggers == agent.triggers

@@ -90,13 +90,14 @@ def _when(at: datetime, zone: tzinfo) -> str:
     return f"{local.day} {local:%B %Y}, {local:%H:%M}"
 
 
-def _zone(trigger: Trigger) -> tzinfo:
-    return trigger.schedule.zone or UTC
+def _zone(trigger: Trigger, owners: tzinfo) -> tzinfo:
+    """The time zone of the work: its schedule's, or for work with none its owner's."""
+    return owners if trigger.schedule is None else trigger.schedule.zone or UTC
 
 
-def run_row(run: store.TriggerRun, trigger: Trigger, now: datetime) -> RunRow:
+def run_row(run: store.TriggerRun, trigger: Trigger, now: datetime, owners: tzinfo = UTC) -> RunRow:
     """When a run was, in the time zone of the work, and how it ended."""
-    when = _when(run.started_at, _zone(trigger))
+    when = _when(run.started_at, _zone(trigger, owners))
     reason = run.reason or ""
     if run.outcome == store.POSTED:
         return RunRow(when, "Posted.")
@@ -112,11 +113,17 @@ def run_row(run: store.TriggerRun, trigger: Trigger, now: datetime) -> RunRow:
     return RunRow(when, "Stopped, and how it ended isn't known.")
 
 
-def pause_words(state: store.TriggerState, trigger: Trigger, name: Callable[[str], str]) -> str:
+def pause_words(
+    state: store.TriggerState,
+    trigger: Trigger,
+    name: Callable[[str], str],
+    owners: tzinfo = UTC,
+) -> str:
     """Why work is paused and what to do about it."""
     match state.paused_reason:
         case store.BY_PERSON:
-            at = "" if state.paused_at is None else f" on {_when(state.paused_at, _zone(trigger))}"
+            paused = state.paused_at
+            at = "" if paused is None else f" on {_when(paused, _zone(trigger, owners))}"
             return f"{name(state.paused_by or '')} paused it{at}."
         case store.KEPT_FAILING:
             return (
@@ -136,9 +143,18 @@ def pause_words(state: store.TriggerState, trigger: Trigger, name: Callable[[str
     return "Resume it to let it run again."
 
 
+def turned_off_here(trigger: Trigger, *, works: bool, events: bool) -> str:
+    """Why nothing of this kind runs in this deployment, or ""."""
+    if not works:
+        return "Work agents do by themselves is turned off here."
+    if trigger.when is not None and not events:
+        return "Work that starts when something happens is turned off here."
+    return ""
+
+
 def zone_problem(trigger: Trigger) -> str:
     """What to do about a stored time zone that is not known any more, or ""."""
-    if trigger.schedule.zone is not None:
+    if trigger.schedule is None or trigger.schedule.zone is not None:
         return ""
     return (
         f"The time zone {trigger.schedule.timezone} isn't known here, so it can't run. Remove it "
@@ -165,8 +181,8 @@ def may_propose_words(
 
 def skipped_hour(trigger: Trigger, now: datetime) -> str:
     """The day on which daylight saving skips the time of this work, or ""."""
-    day = trigger.schedule.skipped_day(now)
-    if day is None:
+    day = None if trigger.schedule is None else trigger.schedule.skipped_day(now)
+    if trigger.schedule is None or day is None:
         return ""
     return (
         f"The clocks there skip {trigger.schedule.time} on {day.day} {day:%B %Y}, so it doesn't "
@@ -183,20 +199,23 @@ def work_row(
     *,
     stopped: str = "",
     may_pause: bool = False,
+    owners: tzinfo = UTC,
 ) -> WorkRow:
-    """Work in the published version. ``stopped`` is why none of the agent's runs now."""
+    """Work in the published version. ``stopped`` is why it doesn't run now, ``owners`` the time
+    zone of whoever set it up."""
     paused = state.paused_reason is not None
     row = WorkRow(
         trigger,
-        runs=tuple(run_row(run, trigger, now) for run in newest),
+        runs=tuple(run_row(run, trigger, now, owners) for run in newest),
         paused=paused,
         may_pause=may_pause,
     )
     if paused:
-        return replace(row, state="Paused", tone="warn", why=pause_words(state, trigger, name))
+        why = pause_words(state, trigger, name, owners)
+        return replace(row, state="Paused", tone="warn", why=why)
     if why := stopped or zone_problem(trigger):
         return replace(row, state="Not running", tone="warn", why=why)
-    due = trigger.schedule.next_after(now)
+    due = None if trigger.schedule is None else trigger.schedule.next_after(now)
     when = "" if due is None else f"{due:%A} {_when(due, due.tzinfo or UTC)}"
     return replace(row, state="On", tone="ok", next=when)
 

@@ -18,7 +18,8 @@ object means the defaults below. What is purged:
 * the drafts of a task whose newest revision is older than the tool-output limit;
 * the reasons a second person gave for declining a change (``approval_reasons``), older than
   the messages limit;
-* runs of work agents do by themselves (``trigger_runs``), older than the messages limit;
+* runs of work agents do by themselves (``trigger_runs``) and the items that started them
+  (``trigger_events``), older than the messages limit;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
@@ -224,6 +225,7 @@ class PurgeCounts:
     finding_messages: int = 0
     approval_reasons: int = 0
     trigger_runs: int = 0
+    trigger_events: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -245,6 +247,7 @@ class PurgeCounts:
         self.finding_messages += other.finding_messages
         self.approval_reasons += other.approval_reasons
         self.trigger_runs += other.trigger_runs
+        self.trigger_events += other.trigger_events
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -487,6 +490,23 @@ class PostgresRetentionStore:
                 {"t": tenant_id, "cutoff": now - timedelta(days=days), "limit": limit},
             )
             counts.trigger_runs = cur.rowcount
+            # What waits is kept for the pass, which tells its owner before it drops it. What was
+            # seen since shortly before the last look would come up again as new.
+            cur = await conn.execute(
+                """
+                DELETE FROM trigger_events
+                WHERE (tenant_id, agent_id, trigger_id, what_sha256, item) IN (
+                  SELECT e.tenant_id, e.agent_id, e.trigger_id, e.what_sha256, e.item
+                  FROM trigger_events e
+                  LEFT JOIN trigger_watches w USING (tenant_id, agent_id, trigger_id, what_sha256)
+                  WHERE e.tenant_id = %(t)s AND e.seen_at < %(cutoff)s
+                    AND (w.tenant_id IS NULL
+                         OR (e.run_key <> '' AND e.seen_at < w.cursor - interval '1 hour'))
+                  LIMIT %(limit)s)
+                """,
+                {"t": tenant_id, "cutoff": now - timedelta(days=days), "limit": limit},
+            )
+            counts.trigger_events = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM sessions

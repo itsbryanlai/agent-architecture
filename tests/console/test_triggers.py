@@ -17,8 +17,8 @@ from agentos.connectors.manifest import TOOLS
 from agentos.control import Forbidden
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import DirectoryEntry
-from agentos.triggers import Trigger, TriggerSchedule
-from tests.conftest import TEAM, TENANT
+from agentos.triggers import Trigger, TriggerSchedule, TriggerWhen, plain_id
+from tests.conftest import DB_ID, OTHER_DB_ID, TEAM, TENANT
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
@@ -28,7 +28,7 @@ from tests.helpers.console_harness import (
     fake_slack_for,
     using,
 )
-from tests.helpers.triggers import MONDAY, block, entry
+from tests.helpers.triggers import MONDAY, block, by_event, entry
 
 AGENT = "it-helper"
 
@@ -294,7 +294,49 @@ LINE = (
 def test_what_an_agent_does_by_itself_is_a_line_of_the_review(old, new, expected):
     """Fails if a new or changed trigger is not shown whole as more access, or one that is
     removed counts as that."""
-    assert [(c.kind, c.what, c.widens) for c in trigger_changes(old, new)] == expected
+    before, after = (replace(_works(None), triggers=t) for t in (old, new))
+    assert [(c.kind, c.what, c.widens) for c in trigger_changes(before, after)] == expected
+
+
+def test_work_that_watches_another_list_of_the_same_name_is_a_change():
+    """Fails if the review shows an ID or a schedule for work an event starts, or hides that it
+    now watches another list because both have one name."""
+    other = OTHER_DB_ID.replace("-", "")
+    agent = _works(None)
+    [grant] = agent.grants.notion_databases
+    both = replace(
+        agent, grants=replace(agent.grants, notion_databases=[grant, replace(grant, id=other)])
+    )
+    watched = [
+        replace(BASE, schedule=None, when=TriggerWhen("notion_new", i))
+        for i in (plain_id(DB_ID), other)
+    ]
+    old, new = (replace(both, triggers=(w,)) for w in watched)
+
+    [alone] = trigger_changes(None, replace(agent, triggers=(watched[0],)))
+    assert alone.what.startswith(
+        "by itself each time a new item comes into IT requests (not for items an agent made), set"
+    )
+    [moved] = trigger_changes(old, new)
+    assert (moved.kind, moved.widens) == ("changed", True)
+    assert f"IT requests (ID {other})" in moved.what and "before: by itself" in moved.what
+
+
+async def test_work_an_event_starts_needs_its_own_setting():
+    """Fails if a definition with such work is saved while a process that can't read it may still
+    run, or what is there can't be taken out."""
+    h = await console(event_triggers_on=False)
+    with pytest.raises(ConfigError, match="starts when something happens isn't turned on"):
+        await h.plane.add_agent(TENANT, OWNER, AGENT, block(by_event()))
+
+    stored = block(by_event(id="tr-0000000a", owner=OWNER))
+    await h.agents.create_agent(TENANT, AGENT, stored, OWNER)
+    emptied = await save(h, OWNER, 1, block())
+    assert emptied.agent().triggers == ()
+
+    on = await console(event_triggers_on=True)
+    await on.plane.add_agent(TENANT, OWNER, AGENT, block(by_event()))
+    assert owners(await on.agents.get_version(TENANT, AGENT, 1)) == [(ASK, OWNER)]
 
 
 def _works(approvers: dict | None, actions=("create_item",), work=True) -> AgentVersion:

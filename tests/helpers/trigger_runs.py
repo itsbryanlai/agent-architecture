@@ -122,10 +122,13 @@ class TriggerWorld:
         self.slack = TriggerSlack(lambda: self.now)
         poster = RealSlackPoster("fake")
         poster._client = poster._lookup_client = self.slack
-        self.registry = TenantRegistry({TENANT: runtime_for(config, poster, make_fake_notion())})
-        self.llm, self.agents = ScriptedLLMClient(), InMemoryAgentStore()
+        self.notion = make_fake_notion()
+        self.notion.clock = lambda: self.now
+        self.registry = TenantRegistry({TENANT: runtime_for(config, poster, self.notion)})
+        self.llm, self.agents = ScriptedLLMClient(), InMemoryAgentStore(clock=lambda: self.now)
         self.usage = LosingUsage()
-        self.store = InMemoryTriggerStore(self.usage)
+        self.writes = InMemoryExternalWriteStore(clock=lambda: self.now)
+        self.store = InMemoryTriggerStore(self.usage, self.writes)
 
         async def no_wait(_seconds: float) -> None:
             return None
@@ -141,7 +144,7 @@ class TriggerWorld:
             audit=InMemoryAuditStore(),
             agents=self.agents,
             members=InMemoryMemberStore(),
-            external_writes=InMemoryExternalWriteStore(clock=lambda: self.now),
+            external_writes=self.writes,
             usage=UsageRecorder(self.usage, run_prices(), clock=lambda: self.now, sleep=no_wait),
             triggers=self.store,
         )

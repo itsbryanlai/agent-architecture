@@ -7,6 +7,7 @@ from agentos.config import (
     AlertChannel,
     ConfigError,
     Settings,
+    event_triggers_on,
     load_settings,
     triggers_on,
 )
@@ -116,6 +117,22 @@ def test_the_trigger_settings_are_read(monkeypatch):
     assert (settings.trigger_limit_usd, settings.trigger_org_limit_usd) == (Decimal("0.5"), 7)
     with pytest.raises(ConfigError, match="AGENTOS_TRIGGERS"):
         triggers_on(Settings(triggers="yes"))
+
+
+@pytest.mark.parametrize(
+    ("works", "events", "expected"),
+    [("1", "1", True), ("1", "", False), ("0", "1", False), ("1", "yes", "refused")],
+)
+def test_work_by_event_has_a_switch_of_its_own(monkeypatch, works, events, expected):
+    """Fails if work that starts by an event is on without both switches, or a switch that is
+    neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_TRIGGERS", works)
+    monkeypatch.setenv("AGENTOS_EVENT_TRIGGERS", events)
+    if expected == "refused":
+        with pytest.raises(ConfigError, match="AGENTOS_EVENT_TRIGGERS"):
+            event_triggers_on(load_settings())
+    else:
+        assert event_triggers_on(load_settings()) is expected
 
 
 @pytest.mark.parametrize(

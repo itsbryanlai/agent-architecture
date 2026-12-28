@@ -1,7 +1,7 @@
 """The Temporal schedules that start the work agents do by themselves, kept in step with the
 published versions.
 
-One schedule per trigger. Its ID names the trigger and its time, so one that exists is right as it
+One schedule per trigger that has a time. Its ID names the trigger and its time, so one that exists is right as it
 is: a trigger that is moved gets another schedule, and the old one is deleted. A run that an old
 schedule starts meanwhile is skipped, because the live version decides (``trigger_runs``).
 """
@@ -29,7 +29,7 @@ from agentos.agent_store import AgentStore
 from agentos.config import TASK_QUEUE
 from agentos.tenants import TenantRegistry
 from agentos.trigger_runs import LATE_AFTER
-from agentos.triggers import WEEK, Trigger
+from agentos.triggers import WEEK, Trigger, TriggerSchedule
 from agentos.workflows.trigger_run import TriggerRunWorkflow
 
 log = logging.getLogger("agentos.trigger_schedules")
@@ -38,14 +38,16 @@ log = logging.getLogger("agentos.trigger_schedules")
 Listing = Callable[[], Awaitable[list[str]]]
 
 
-def trigger_schedule(tenant_id: str, agent_id: str, trigger: Trigger) -> Schedule:
-    hour, _, minute = trigger.schedule.time.partition(":")
+def trigger_schedule(
+    tenant_id: str, agent_id: str, trigger: Trigger, times: TriggerSchedule
+) -> Schedule:
+    hour, _, minute = times.time.partition(":")
     # Temporal counts the days from Sunday, 0.
-    days = [(list(WEEK).index(day) + 1) % 7 for day in trigger.schedule.days]
+    days = [(list(WEEK).index(day) + 1) % 7 for day in times.days]
     return Schedule(
         action=ScheduleActionStartWorkflow(
             TriggerRunWorkflow.run,
-            args=[tenant_id, agent_id, trigger.trigger_id, trigger.schedule.sha256],
+            args=[tenant_id, agent_id, trigger.trigger_id, times.sha256],
             id=ids.trigger_workflow_id(tenant_id, agent_id, trigger.trigger_id),
             task_queue=TASK_QUEUE,
         ),
@@ -57,7 +59,7 @@ def trigger_schedule(tenant_id: str, agent_id: str, trigger: Trigger) -> Schedul
                     minute=[ScheduleRange(int(minute))],
                 )
             ],
-            time_zone_name=trigger.schedule.timezone,
+            time_zone_name=times.timezone,
         ),
         policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP, catchup_window=LATE_AFTER),
     )
@@ -111,9 +113,11 @@ class TriggerSchedules:
             ids.trigger_schedule_id(tenant_id, agent_id, t.trigger_id, t.schedule.sha256): (
                 agent_id,
                 t,
+                t.schedule,
             )
             for agent_id, agent in (await agents.published_all(tenant_id)).items()
             for t in agent.triggers
+            if t.schedule is not None
         }
         if self._in_place.get(tenant_id) == frozenset(wanted):
             return
@@ -123,10 +127,10 @@ class TriggerSchedules:
         for schedule_id in there - set(wanted):
             await _delete(client, schedule_id)
         for schedule_id in set(wanted) - there:
-            agent_id, trigger = wanted[schedule_id]
+            agent_id, trigger, times = wanted[schedule_id]
             try:
                 await client.create_schedule(
-                    schedule_id, trigger_schedule(tenant_id, agent_id, trigger)
+                    schedule_id, trigger_schedule(tenant_id, agent_id, trigger, times)
                 )
             except ScheduleAlreadyRunningError:
                 pass  # another worker made the same one

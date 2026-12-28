@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -32,7 +33,13 @@ from agentos.connectors.google_calendar import CALENDAR_ID
 from agentos.connectors.google_forms import FORM_ID
 from agentos.connectors.google_slides import SLIDES
 from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_action_names
-from agentos.triggers import BadTrigger, Trigger, parse_triggers, trigger_entry
+from agentos.triggers import (
+    BadTrigger,
+    Trigger,
+    parse_triggers,
+    plain_id,
+    trigger_entry,
+)
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -234,6 +241,8 @@ class Settings:
     # Work agents do by themselves (``triggers_on``), as typed, and its limits: runs of one
     # trigger a UTC day, and what one trigger and all of a tenant's may cost a UTC month.
     triggers: str | None = None
+    # Whether such work may also start when something happens (``event_triggers_on``), as typed.
+    event_triggers: str | None = None
     trigger_runs_a_day: int = DEFAULT_TRIGGER_RUNS_A_DAY
     trigger_limit_usd: Decimal = DEFAULT_TRIGGER_LIMIT_USD
     trigger_org_limit_usd: Decimal = DEFAULT_TRIGGER_ORG_LIMIT_USD
@@ -412,6 +421,7 @@ def load_settings() -> Settings:
         own_assistant_callbacks=env.get("AGENTOS_OWN_ASSISTANT_CALLBACKS") or None,
         custom_connectors=env.get("AGENTOS_CUSTOM_CONNECTORS") or None,
         triggers=env.get("AGENTOS_TRIGGERS") or None,
+        event_triggers=env.get("AGENTOS_EVENT_TRIGGERS") or None,
         trigger_runs_a_day=_parse_positive_int(
             env, "AGENTOS_TRIGGER_RUNS_A_DAY", DEFAULT_TRIGGER_RUNS_A_DAY
         ),
@@ -431,9 +441,25 @@ def load_settings() -> Settings:
 
 def triggers_on(settings: Settings) -> bool:
     """Whether agents may do work by themselves on this deployment."""
-    switch = (settings.triggers or "").strip()
+    return _switched_on("AGENTOS_TRIGGERS", settings.triggers)
+
+
+def event_triggers_on(settings: Settings) -> bool:
+    """Whether work agents do by themselves may start when something happens. The release before
+    can't read a definition with such work, so this has a switch of its own."""
+    on = _switched_on("AGENTOS_EVENT_TRIGGERS", settings.event_triggers)
+    return triggers_on(settings) and on
+
+
+def works_here(settings: Settings, trigger: Trigger) -> bool:
+    """Whether work of this trigger's kind is turned on in this deployment."""
+    return triggers_on(settings) if trigger.when is None else event_triggers_on(settings)
+
+
+def _switched_on(name: str, typed: str | None) -> bool:
+    switch = (typed or "").strip()
     if switch not in ("", "0", "1"):
-        raise ConfigError(f"AGENTOS_TRIGGERS must be 1 or unset; got {switch!r}")
+        raise ConfigError(f"{name} must be 1 or unset; got {switch!r}")
     return switch == "1"
 
 
@@ -708,8 +734,17 @@ class AgentVersion:
     # which offers every action its grants allow. Published versions never change, so such
     # a version keeps this. ``effective_actions`` is the one reading of it.
     actions: frozenset[str] | None = None
-    # What the agent does by itself, on a schedule. Left out of the stored definition when empty.
+    # What the agent does by itself. Left out of the stored definition when empty.
     triggers: tuple[Trigger, ...] = ()
+
+    def starts_words(
+        self, trigger: Trigger, escape: Callable[[str], str], city: bool = False
+    ) -> str:
+        """When work of this version runs. A list's name is what people called it, so
+        ``escape`` makes it safe for where the words go."""
+        source = "" if trigger.when is None else trigger.when.source
+        names = (g.name for g in self.grants.notion_databases if plain_id(g.id) == source)
+        return trigger.words(escape(" ".join(next(names, "a list").split())), city)
 
 
 # What a version with no ``actions`` list may use: the eight actions that existed when actions
@@ -1249,7 +1284,9 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     return approvers
 
 
-def _parse_triggers(where: str, raw: Any, strict: bool) -> tuple[Trigger, ...]:
+def _parse_triggers(
+    where: str, raw: Any, strict: bool, lists: list[NotionDatabaseGrant]
+) -> tuple[Trigger, ...]:
     where = f"{where} triggers"
     try:
         triggers = parse_triggers(raw, strict=strict)
@@ -1260,6 +1297,11 @@ def _parse_triggers(where: str, raw: Any, strict: bool) -> tuple[Trigger, ...]:
             raise ConfigError(f"{where}: {trigger.owner!r} is not a Slack user ID")
         if trigger.post_to and not CHANNEL_ID.fullmatch(trigger.post_to):
             raise ConfigError(f"{where}: {trigger.post_to!r} is not a Slack channel ID")
+        if strict and trigger.when and trigger.when.source not in {plain_id(g.id) for g in lists}:
+            raise ConfigError(
+                f"{where}: work that starts when a new item comes into a list needs that list. "
+                "Give the agent the list, or take that work out."
+            )
     return triggers
 
 
@@ -1324,7 +1366,7 @@ def parse_agent(
         team=_parse_team(where, raw.get("team")),
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
         actions=_parse_actions(where, raw.get("actions"), strict),
-        triggers=_parse_triggers(where, raw.get("triggers"), strict),
+        triggers=_parse_triggers(where, raw.get("triggers"), strict, databases),
     )
 
 

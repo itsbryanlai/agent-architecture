@@ -139,14 +139,17 @@ async def fetch_page(api: NotionAPI, page_id: str) -> dict:
     return page
 
 
-async def read_page(api: NotionAPI, page_id: str, page: dict) -> PageContent:
+async def read_page(
+    api: NotionAPI, page_id: str, page: dict, enough: int | None = None
+) -> PageContent:
     """A page's title, link, text blocks, sub-page IDs and child database IDs.
 
     ``page`` is what ``fetch_page`` returned. Blocks are read depth first, following
     ``has_children`` up to depth 5 (see ``MAX_BLOCK_DEPTH``). A ``child_page`` block is
     returned as a sub-page ID and a ``child_database`` block as a database ID, and neither
     is read here; any other block type contributes no text. The page of a database row
-    starts with its properties as text.
+    starts with its properties as text. ``enough``: no further block is opened once that many
+    characters were read.
     """
     ref = parent_ref(page)
     content = PageContent(
@@ -157,7 +160,7 @@ async def read_page(api: NotionAPI, page_id: str, page: dict) -> PageContent:
     )
     if (page.get("parent") or {}).get("type") in _DATABASE_PARENTS:
         content.blocks.extend(row_properties(page))
-    await _read_children(api, page_id, 1, content)
+    await _read_children(api, page_id, 1, content, enough)
     return content
 
 
@@ -169,7 +172,9 @@ async def page_text(api: NotionAPI, page_id: str) -> PageContent:
     return await read_page(api, page_id, await fetch_page(api, page_id))
 
 
-async def _read_children(api: NotionAPI, block_id: str, depth: int, out: PageContent) -> None:
+async def _read_children(
+    api: NotionAPI, block_id: str, depth: int, out: PageContent, enough: int | None
+) -> None:
     for block in await api.list_child_blocks(block_id):
         if block.get("type") == "child_page":
             out.child_page_ids.append(normalize_id(block["id"]))
@@ -180,8 +185,10 @@ async def _read_children(api: NotionAPI, block_id: str, depth: int, out: PageCon
         text = _block_text(block)
         if text is not None:
             out.blocks.append(text)
+        if enough is not None and sum(len(b.text) for b in out.blocks) >= enough:
+            return
         if block.get("has_children") and depth < MAX_BLOCK_DEPTH:
-            await _read_children(api, block["id"], depth + 1, out)
+            await _read_children(api, block["id"], depth + 1, out, enough)
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")

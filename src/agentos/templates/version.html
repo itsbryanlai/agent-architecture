@@ -268,10 +268,10 @@
 {% if work or triggers_on or work_form %}
 <section class="card part" id="by-itself"><h2>Runs by itself</h2>
   {{ notice_box(work_notice) }}
-  <p class="muted">Work it does at a set time, without anybody asking. It reads what it can read and posts one message, or none when there is nothing to tell. A change it proposes is made only once whoever must approve it says yes.</p>
+  <p class="muted">Work it does without anybody asking. It reads what it can read and posts one message, or none when there is nothing to tell. A change it proposes is made only once whoever must approve it says yes.</p>
   <ul class="rows gap">
   {% for t in work %}
-  <li><div class="line"><div class="grow"><p>{{ t.ask | reveal }}</p><p class="small muted">{{ when_and_where(t, ctx.names) }}</p><p class="small">{{ may_propose(t) | reveal }}</p></div>
+  <li><div class="line"><div class="grow"><p>{{ t.ask | reveal }}</p><p class="small muted">{{ when_and_where(t, agent, ctx.names) }}</p><p class="small">{{ may_propose(t) | reveal }}</p></div>
     {% if editing %}{{ post_button(version_url ~ "/by-itself/remove", ctx.csrf, "Remove", {"trigger_id": t.trigger_id, "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", t.ask | truncate(60, True)) }}{% endif %}</div>
     {% set note = work_note(t) %}{% if note %}<p class="small">{{ note }}</p>{% endif %}</li>
   {% else %}<li class="muted">Nothing yet.</li>{% endfor %}

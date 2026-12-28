@@ -113,7 +113,7 @@
 <div class="part-of">{{ part("What it can do", "#actions") }}
   <ul><li>Answer questions</li>{% for s in action_sections %}{% for a in s.rows if a.on %}<li>{{ a.label }} <span class="muted">{{ s.service }}</span></li>{% endfor %}{% endfor %}</ul></div>
 {% if agent.triggers %}<div class="part-of">{{ part("What it does by itself", "#by-itself") }}
-  <ul>{% for t in agent.triggers %}<li>{{ t.ask | truncate(100, True) | reveal }} <span class="muted">{{ when_and_where(t, ctx.names) }}</span></li>{% endfor %}</ul></div>{% endif %}
+  <ul>{% for t in agent.triggers %}<li>{{ t.ask | truncate(100, True) | reveal }} <span class="muted">{{ when_and_where(t, agent, ctx.names) }}</span></li>{% endfor %}</ul></div>{% endif %}
 <div class="part-of">{{ part("Who can use it", "#audience") }}
   <ul>
   {% if audience.dm_everyone %}<li>Everyone, by direct message</li>

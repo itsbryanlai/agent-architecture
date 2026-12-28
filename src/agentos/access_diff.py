@@ -50,7 +50,7 @@ from agentos.connectors.manifest import (
 )
 from agentos.connectors.notion import normalize_id
 from agentos.proposals import labels_by_approver, proposable
-from agentos.triggers import Trigger
+from agentos.triggers import Trigger, plain_id
 
 
 class WideningNotAcknowledged(Exception):
@@ -600,13 +600,29 @@ def _trigger_place(trigger: Trigger) -> str:
     return "sent to that person by direct message"
 
 
-def trigger_changes(old: tuple[Trigger, ...], new: tuple[Trigger, ...]) -> list[AccessChange]:
+def _starts(agent: AgentVersion, trigger: Trigger, twins: Mapping[GrantKey, str]) -> str:
+    said = agent.starts_words(trigger, str)
+    if trigger.when is None:
+        return said
+    twin = next((k for k in twins if plain_id(k[1]) == trigger.when.source), None)
+    named = said if twin is None else f"{said} (ID {twin[1]})"
+    return f"{named} (not for items an agent made)"
+
+
+def trigger_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:
     """What the agent does by itself: when, for whom, where and what. Nobody is asked before
     such a run, so any of the four that is new counts as more access."""
+    before_it = new if old is None else old
+    twins = same_name(before_it, new)
 
     def line(kind: str, widens: bool, trigger: Trigger, was: Trigger) -> AccessChange:
+        now_in, was_in = (old if kind == "removed" else new), (new if kind == "added" else old)
+        assert now_in is not None and was_in is not None
         parts = [
-            (f"by itself {trigger.schedule.words()}", f"by itself {was.schedule.words()}"),
+            (
+                f"by itself {_starts(now_in, trigger, twins)}",
+                f"by itself {_starts(was_in, was, twins)}",
+            ),
             (f"set up by {trigger.owner}", f"set up by {was.owner}"),
             (_trigger_place(trigger), _trigger_place(was)),
             (f"what it does: {trigger.ask}", f"what it does: {was.ask}"),
@@ -615,8 +631,8 @@ def trigger_changes(old: tuple[Trigger, ...], new: tuple[Trigger, ...]) -> list[
         named = dict.fromkeys((trigger.owner, was.owner, trigger.post_to, was.post_to))
         return AccessChange(kind, ", ".join(said), widens, people=tuple(i for i in named if i))
 
-    before = {t.trigger_id: t for t in old}
-    after = {t.trigger_id: t for t in new}
+    before = {} if old is None else {t.trigger_id: t for t in old.triggers}
+    after = {t.trigger_id: t for t in new.triggers}
     changes = []
     for trigger_id, trigger in after.items():
         was = before.get(trigger_id)
@@ -805,7 +821,7 @@ def diff_access(
     changes += approver_changes(
         old.approval.approvers if baseline else {}, new.approval.approvers, tools
     )
-    changes += trigger_changes(old.triggers if baseline else (), new.triggers)
+    changes += trigger_changes(old if baseline else None, new)
     changes += proposal_changes(old if baseline else None, new, tools)
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(

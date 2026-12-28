@@ -127,6 +127,7 @@ from agentos.config import (
     embed_max_distance,
     is_user_group,
     triggers_on,
+    works_here,
 )
 from agentos.connector_health import (
     BROKEN as CONNECTOR_BROKEN,
@@ -693,9 +694,6 @@ class AgentActivities:
         triggers: TriggerStore | None = None,
     ):
         self.settings = settings
-        # What happened to the work agents do by themselves: a run's limits, whose thread a
-        # posted answer is.
-        self.triggers = triggers or InMemoryTriggerStore()
         # Which tools exist for an agent: the one answer that offering, a call, a read, a
         # draft and the look before a write share.
         if catalog is None:
@@ -719,6 +717,9 @@ class AgentActivities:
         self.clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self._versions: OrderedDict[tuple[str, str, int], AgentVersion] = OrderedDict()
         self.writes = external_writes or InMemoryExternalWriteStore()
+        # What happened to the work agents do by themselves: a run's limits, whose thread a
+        # posted answer is.
+        self.triggers = triggers or InMemoryTriggerStore(writes=self.writes)
         self.custom_writes = (
             None
             if systems is None
@@ -939,6 +940,13 @@ class AgentActivities:
     def _connector_for(self, tenant_id: str, agent: AgentVersion, connector: str) -> Connector:
         """The named connector, limited to the grants of this version of the agent."""
         return connector_for(connector, self._runtime(tenant_id), agent, self._connections)
+
+    async def reader(self, tenant_id: str, agent: AgentVersion, connector: str) -> Connector | None:
+        """The connector with the grants of this version, for a read no model asked for. None
+        while a switch or the agent's health stops its reads."""
+        if await self._gate_refusal(tenant_id, agent.agent_id, Effect.READ, connector):
+            return None
+        return self._connector_for(tenant_id, agent, connector)
 
     async def _connector(self, tenant_id: str, agent_id: str, connector: str) -> Connector:
         return self._connector_for(tenant_id, await self._agent(tenant_id, agent_id), connector)
@@ -1225,7 +1233,7 @@ class AgentActivities:
         """The agent's name, when it does the work and who set it up, as the run began."""
         agent = await self._pinned(spec.ctx)
         trigger = proposals.find_trigger(agent, spec.ctx.trigger_id)
-        when = "" if trigger is None else trigger.schedule.words(city=True)
+        when = "" if trigger is None else agent.starts_words(trigger, escape_slack, city=True)
         try:
             user = await self._runtime(spec.ctx.tenant_id).slack.user_info(spec.set_up_by)
             name = user.display_name
@@ -2339,6 +2347,25 @@ class AgentActivities:
             conversation_id=conversation_id,
             output_sha256=output_sha256,
         )
+
+    async def record_run_read(
+        self, ctx: TurnContext, conversation_id: str, item: str, text: str | None
+    ) -> None:
+        """An item a run read by itself, or could not read any more (``text`` None)."""
+        await self._record(
+            ctx,
+            "tool_call",
+            ids.audit_tool_call_key(conversation_id, item),
+            outcome="error" if text is None else "ok",
+            conversation_id=conversation_id,
+            tool="get_item",
+            input_sha256=canonical_sha256({"page_id": item}),
+            output_sha256=None if text is None else canonical_sha256(text),
+        )
+
+    async def note_read_error(self, tenant_id: str, connector: str, err: Exception) -> None:
+        """A read no model asked for failed: a lost sign-in marks the connector broken."""
+        await self._note_connector_error(tenant_id, connector, err)
 
     @activity.defn(name="post_placeholder")
     async def post_placeholder(self, ctx: TurnContext, idem_key: str) -> str:
@@ -4163,7 +4190,7 @@ class AgentActivities:
                 return DraftOutcome(error=str(err))
         else:
             return DraftOutcome(error=f"Unknown tool '{call.name}'.")
-        if already := await self._already_proposed(ctx, call):
+        if already := await self._already_proposed(ctx, conversation_id, call):
             return DraftOutcome(error=already)
         if run is not None:
             # Asked before the run posts: a change nobody can approve is never spoken of.
@@ -4176,7 +4203,11 @@ class AgentActivities:
             await self.idem.put_if_absent(
                 ctx.tenant_id,
                 ids.proposed_change_key(task_id),
-                {"tool": call.name, "input_sha256": call.input_sha256},
+                {
+                    "tool": call.name,
+                    "input_sha256": call.input_sha256,
+                    "items": await self.triggers.items(ctx.tenant_id, run.run_key),
+                },
             )
         await self.content.put_draft(ctx.tenant_id, task_id, 1, payload)
         outcome = DraftOutcome(
@@ -4188,17 +4219,27 @@ class AgentActivities:
             )
         return outcome
 
-    async def _already_proposed(self, ctx: TurnContext, call: ToolCallRef) -> str:
+    async def _already_proposed(
+        self, ctx: TurnContext, conversation_id: str, call: ToolCallRef
+    ) -> str:
         """The refusal of a change that waits for approval already, or "": one this work
         proposed before, or one the agent proposed by itself in the thread somebody asks in."""
+        items: list[str] | None = None
         if ctx.trigger_id:
             waiting = await self.waiting_changes(ctx.tenant_id, ctx.trigger_id)
+            # The same words for another item are another change.
+            items = await self.triggers.items(ctx.tenant_id, conversation_id)
         else:
             rows = await self.tasks.proposals_in_thread(ctx.tenant_id, ctx.channel, ctx.thread_ts)
             waiting = [r for r in rows if r.state in OPEN_STATES]
         for row in waiting:
             made = await self.idem.get(ctx.tenant_id, ids.proposed_change_key(row.task_id))
-            if made == {"tool": call.name, "input_sha256": call.input_sha256}:
+            if made is None or (made["tool"], made["input_sha256"]) != (
+                call.name,
+                call.input_sha256,
+            ):
+                continue
+            if items is None or made.get("items", []) == items:
                 names = await self.approver_names(ctx.tenant_id, {row.approver_id} - {""})
                 return proposals.already_waits(names.get(row.approver_id) or "the approver")
         return ""
@@ -5656,6 +5697,8 @@ class AgentActivities:
         trigger = proposals.find_trigger(agent, ctx.trigger_id)
         if agent is None or trigger is None:
             return proposals.WORK_GONE
+        if not works_here(self.settings, trigger):
+            return proposals.WORK_OFF
         state = await self.triggers.state(ctx.tenant_id, ctx.agent_id, ctx.trigger_id)
         if state.paused_reason is not None:
             return proposals.WORK_PAUSED

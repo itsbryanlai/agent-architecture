@@ -59,6 +59,7 @@ from agentos.config import (
     ConfigError,
     Settings,
     TenantsConfig,
+    event_triggers_on,
     load_settings,
     triggers_on,
     validate_worker_capacity,
@@ -124,9 +125,11 @@ from agentos.tenant_store import PostgresTenantStore, TenantDirectory, TenantSou
 from agentos.tenants import RegistrySync, TenantRegistry, build_registry
 from agentos.test_sets import PostgresTestSetStore
 from agentos.threads import PostgresOwnerPingStore, PostgresThreadStore
+from agentos.trigger_events import PASS_SECONDS, TriggerEvents
 from agentos.trigger_runs import TriggerRunActivities
 from agentos.trigger_schedules import TriggerSchedules
 from agentos.trigger_store import PostgresTriggerStore
+from agentos.trigger_watches import PostgresWatchStore
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import PostgresUsageStore, Prices, UsageRecorder, load_prices, utcnow
 from agentos.weekly_findings import WeeklyFindingsActivities
@@ -516,6 +519,7 @@ async def main() -> None:
             SystemCheckWorkflow,
             TriggerRunWorkflow,
         ]
+        trigger_runs = TriggerRunActivities(activities, settings.console_url)
         all_activities = (
             activities.all()
             + watch.all()
@@ -539,7 +543,7 @@ async def main() -> None:
                 health_checker,
             ).all()
             + SystemCheckActivities(registry, systems).all()
-            + TriggerRunActivities(activities, settings.console_url).all()
+            + trigger_runs.all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.
@@ -577,6 +581,7 @@ async def main() -> None:
         # its ID and retried on the next pass; it never stops start-up or serving.
         ensured_schedules: dict[str, tuple[tuple[str, str], ...]] = {}
         trigger_schedules = TriggerSchedules(triggers_on(settings))
+        event_triggers_on(settings)  # a switch that is neither on nor off stops the start
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(
@@ -715,6 +720,9 @@ async def main() -> None:
                 ),
             )
         ]
+        # Work that starts when something happens: what its lists hold, and the runs for it.
+        by_event = TriggerEvents(trigger_runs, PostgresWatchStore(pool), client)
+        event_pass = asyncio.create_task(keep_looking(by_event.refresh, PASS_SECONDS))
         try:
             await asyncio.gather(
                 worker.run(), test_worker.run(), setup_worker.run(), directory_worker.run()
@@ -728,6 +736,8 @@ async def main() -> None:
             for check in alert_checks:
                 check.cancel()
             stopped.extend(alert_checks)
+            event_pass.cancel()
+            stopped.append(event_pass)
             if key_refresh is not None:
                 key_refresh.cancel()
                 stopped.append(key_refresh)

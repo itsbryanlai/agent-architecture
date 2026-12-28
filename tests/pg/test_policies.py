@@ -156,6 +156,12 @@ SEEDS = {
     "(tenant_id, run_key, agent_id, trigger_id, event_key, agent_version, owner, "
     "conversation_id, started_at) "
     "VALUES (%(t)s, 'k', 'aa', 'tr-00000001', 'e', 1, 'u', 'c', now())",
+    "trigger_watches": "INSERT INTO trigger_watches "
+    "(tenant_id, agent_id, trigger_id, what_sha256, since, cursor, next_look_at) "
+    "VALUES (%(t)s, 'aa', 'tr-00000001', 'w', now(), now(), now())",
+    "trigger_events": "INSERT INTO trigger_events "
+    "(tenant_id, agent_id, trigger_id, what_sha256, item, seen_at) "
+    "VALUES (%(t)s, 'aa', 'tr-00000001', 'w', 'i', now())",
     "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
     "VALUES (%(t)s || '@acme.test', %(t)s)",
 }
@@ -227,6 +233,8 @@ PRIVILEGES = {
     "custom_tools": "SELECT INSERT UPDATE DELETE",
     "trigger_state": "SELECT INSERT UPDATE",
     "trigger_runs": "SELECT INSERT UPDATE DELETE",
+    "trigger_watches": "SELECT INSERT UPDATE DELETE",
+    "trigger_events": "SELECT INSERT UPDATE DELETE",
     "audit_kinds": "",
     "schema_migrations": "SELECT",
 }

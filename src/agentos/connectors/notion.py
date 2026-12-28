@@ -445,9 +445,13 @@ class FakeNotionAPI:
     Filters and page creation take property IDs and resolve them through the
     schema set with ``set_schema``; an ID the schema does not know is an error,
     as it is in Notion. Only the filter forms the connector uses are understood.
+    ``clock`` says when a page is made; as in Notion, a page shows the whole minute.
     """
 
-    def __init__(self, users: list[dict] | None = None):
+    def __init__(
+        self, users: list[dict] | None = None, clock: Callable[[], datetime] | None = None
+    ):
+        self.clock = clock or (lambda: datetime.now(UTC))
         self.databases: dict[str, dict[str, dict]] = {}
         self.schemas: dict[str, dict[str, dict]] = {}
         self.users: list[dict] = list(users or [])
@@ -578,7 +582,7 @@ class FakeNotionAPI:
             for name, prop in schema.items()
         }
 
-    def add_page(self, database_id: str, properties: dict) -> dict:
+    def add_page(self, database_id: str, properties: dict, made_by: str = "a-person") -> dict:
         """Store a page. Property keys may be IDs or current names."""
         db_key = normalize_id(database_id)
         page_id = str(uuid.uuid4())
@@ -591,6 +595,8 @@ class FakeNotionAPI:
                 "data_source_id": f"ds-{db_key}",
                 "database_id": database_id,
             },
+            "created_time": self.clock().strftime("%Y-%m-%dT%H:%M:00.000Z"),
+            "created_by": {"object": "user", "id": made_by},
             "properties": self._to_response_properties(db_key, properties),
         }
         self.databases.setdefault(db_key, {})[page_id] = page
@@ -728,7 +734,8 @@ class FakeNotionAPI:
             error, self._fail_next_query = self._fail_next_query, None
             raise error
         db_key = normalize_id(database_id)
-        name = self._name_for_id(db_key, filter["property"]) if filter else None
+        by_property = bool(filter) and "timestamp" not in filter
+        name = self._name_for_id(db_key, filter["property"]) if by_property else None
         pages = self.databases.get(db_key, {}).values()
         found = [
             copy.deepcopy(p)
@@ -749,7 +756,7 @@ class FakeNotionAPI:
         for child in children:
             for item in child[child["type"]]["rich_text"]:
                 _check_text_length(item["text"]["content"])
-        page = self.add_page(database_id, properties)
+        page = self.add_page(database_id, properties, made_by=self.bot_id)
         self.bodies[normalize_id(page["id"])] = copy.deepcopy(children)
         if self._visibility_delay:
             self._hidden[page["id"]] = self._visibility_delay
@@ -1077,6 +1084,9 @@ def _plain(rich: list[dict]) -> str:
 def _matches(page: dict, prop_name: str | None, filter: dict | None) -> bool:
     if not filter:
         return True
+    if filter.get("timestamp") == "created_time":
+        since = datetime.fromisoformat(filter["created_time"]["on_or_after"])
+        return datetime.fromisoformat(page["created_time"]) >= since
     prop = page["properties"].get(prop_name, {})
     if "title" in filter:
         return filter["title"]["contains"].lower() in _plain(prop.get("title", [])).lower()
@@ -1386,6 +1396,19 @@ class NotionUserCache:
 UNKNOWN_PAGE_TEXT = "I couldn't open that Notion page."
 
 
+@dataclass(frozen=True)
+class MadeItem:
+    item_id: str
+    made_at: datetime  # Notion shows whole minutes
+    made_by: str
+
+
+@dataclass(frozen=True)
+class NewItems:
+    own_id: str  # the integration's own user, which is who made what an agent made
+    items: list[MadeItem]
+
+
 class NotionConnector:
     errors = notion_errors
 
@@ -1550,6 +1573,28 @@ class NotionConnector:
     async def _granted_page(self, page_id: str) -> tuple[NotionDatabaseGrant, NotionItem]:
         grant, page = await self._granted_raw_page(page_id)
         return grant, self._to_item(grant, page)
+
+    async def new_items(self, database_id: str, since: datetime) -> NewItems:
+        """What was made in a granted list at or after ``since``, and who we are in Notion now."""
+        grant = self.grant_for(database_id)
+        own_id = await self._api.bot_user_id()
+        made_after = {"on_or_after": since.astimezone(UTC).isoformat()}
+        pages = await self._api.query_database(
+            grant.id, {"timestamp": "created_time", "created_time": made_after}
+        )
+        items = [
+            MadeItem(
+                normalize_id(page["id"]),
+                datetime.fromisoformat(page["created_time"]),
+                normalize_id((page.get("created_by") or {}).get("id") or ""),
+            )
+            for page in pages
+        ]
+        return NewItems(normalize_id(own_id), items)
+
+    async def granted_page(self, page_id: str) -> dict:
+        """The page object of an item in a granted list; ``UnknownItem`` for any other page."""
+        return (await self._granted_raw_page(page_id))[1]
 
     async def _granted_raw_page(self, page_id: str) -> tuple[NotionDatabaseGrant, dict]:
         try:

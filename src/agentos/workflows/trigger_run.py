@@ -1,8 +1,9 @@
 """TriggerRunWorkflow: one run of the work an agent does by itself.
 
-Started by the trigger's Temporal schedule (``agentos.trigger_schedules``). It waits for a place,
-lets the model work with the same steps and reads as a turn, posts the answer once and ends the
-run's row. Nobody asked, so there is no placeholder, requester's card or hand-off.
+Started by the trigger's Temporal schedule (``agentos.trigger_schedules``), or for what an event
+brought (``agentos.trigger_events``): then it takes the items that wait and reads them first. It waits
+for a place, lets the model work with the same steps and reads as a turn, posts the answer once
+and ends the run's row. Nobody asked, so there is no placeholder, requester's card or hand-off.
 
 * Only reads run here. A change is drafted, and after the message is posted a ``TaskWorkflow``
   of its own asks whoever an admin named to approve it. A run without a posted message offers
@@ -45,7 +46,7 @@ with workflow.unsafe.imports_passed_through():
     )
     from agentos.proposals import NO_MORE, PROPOSED, OfferedAt, ProposedChange, proposed_spec
     from agentos.tool_names import STAY_SILENT_TOOL
-    from agentos.trigger_runs import Begun, Ended, RunRef, TriggerRunActivities
+    from agentos.trigger_runs import Begun, Ended, EventsRead, RunRef, TriggerRunActivities
     from agentos.trigger_store import (
         ERROR,
         FAILED,
@@ -72,6 +73,9 @@ with workflow.unsafe.imports_passed_through():
 
 RUN_LIMIT = timedelta(minutes=30)
 WAIT_FOR_A_PLACE = timedelta(seconds=30)
+# Up to twenty items, behind the tenant's other reads, and one that is very long.
+READ_EVENTS_TIMEOUT = timedelta(minutes=8)
+READ_ONE_TIMEOUT = timedelta(minutes=2)
 # How a model's turn ends when it said all it wanted to.
 _ENDED_NORMALLY = ("end_turn", "stop_sequence")
 
@@ -86,7 +90,12 @@ class TriggerRunWorkflow:
 
     @workflow.run
     async def run(
-        self, tenant_id: str, agent_id: str, trigger_id: str, schedule_sha256: str
+        self,
+        tenant_id: str,
+        agent_id: str,
+        trigger_id: str,
+        schedule_sha256: str,
+        what_sha256: str = "",
     ) -> Ended:
         info = workflow.info()
         ref = RunRef(
@@ -96,6 +105,7 @@ class TriggerRunWorkflow:
             schedule_sha256,
             ids.trigger_run_key(info.workflow_id, info.run_id),
             info.start_time,
+            what_sha256,
         )
         try:
             ended = await self._run(ref)
@@ -231,6 +241,16 @@ class TriggerRunWorkflow:
         """The key of the step that holds the answer and whether it was cut short, or how the
         run ends without one. A run that drafted a change and says nothing has failed: nobody
         would learn what is proposed."""
+        if ref.what_sha256:
+            read: EventsRead = await workflow.execute_activity_method(
+                TriggerRunActivities.read_trigger_events,
+                args=[ref, ctx],
+                start_to_close_timeout=READ_EVENTS_TIMEOUT,
+                heartbeat_timeout=READ_ONE_TIMEOUT,
+                retry_policy=RETRY,
+            )
+            if read.reason:
+                return Ended(SKIPPED, read.reason)
         for step in range(max_steps):
             key = f"s{step}"
             outcome: StepResult = await workflow.execute_activity_method(

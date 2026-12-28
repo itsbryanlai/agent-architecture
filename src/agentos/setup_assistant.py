@@ -352,7 +352,7 @@ def _work_lines(ctx: ToolCallContext, agent: AgentVersion, names: PageNames) -> 
     if not agent.triggers and not ctx.plane.triggers_on:
         return []
     work = [
-        f"{item(t.ask, id=t.trigger_id)} {t.schedule.words()}, {_where(t.post_to, names)}, "
+        f"{item(t.ask, id=t.trigger_id)} {agent.starts_words(t, item)}, {_where(t.post_to, names)}, "
         f"set up by {item(names.users.get(t.owner, t.owner))}"
         for t in agent.triggers
     ]
@@ -509,9 +509,15 @@ async def _set_scheduled_work(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     replaced = next((t for t in record.agent().triggers if t.trigger_id == replaced_id), None)
     if replaced_id is not None and replaced is None:
         return _no_such_work()
+    if replaced is not None and replaced.schedule is None:
+        return _error(
+            "not_on_a_schedule",
+            "That work starts when something happens, not at a time, so it can't be changed "
+            "here. It can only be removed. Nothing was changed.",
+        )
     zone = args.get("time_zone")
     # A change that names no zone keeps the one the work has, so that it doesn't move.
-    if not zone and replaced is not None:
+    if not zone and replaced is not None and replaced.schedule is not None:
         zone = replaced.schedule.timezone
     zone = zone or await ctx.plane.page_names(ctx.tenant_id).time_zone(ctx.member_id)
     if not zone:
@@ -577,7 +583,7 @@ async def _work_result(
     names = ctx.plane.page_names(ctx.tenant_id)
     approvers = list(agent.approval.approvers.values())
     await names.resolve(channels=[trigger.post_to], users=approvers, groups=approvers)
-    when = f"{trigger.schedule.words(city=True)}, {_where(trigger.post_to, names)}"
+    when = f"{agent.starts_words(trigger, item, city=True)}, {_where(trigger.post_to, names)}"
     on = None if live is None else there(live.agent().triggers)
     if on is not None and on.trigger_id == trigger.trigger_id:
         return f"Already set up: {when}. It is part of the agent as it is on now."
@@ -615,7 +621,8 @@ async def _remove_scheduled_work(ctx: ToolCallContext, args: dict) -> ToolOutcom
         if running
         else "It was not on yet, so it never runs."
     )
-    when = f"{gone.schedule.words(city=True)}, {_where(gone.post_to, names)}"
+    had = record.agent() if in_draft or live is None else live.agent()
+    when = f"{had.starts_words(gone, item, city=True)}, {_where(gone.post_to, names)}"
     return ToolOutcome(f"Removed: {when}. {after}", base=base)
 
 

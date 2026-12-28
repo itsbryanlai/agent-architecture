@@ -27,6 +27,6 @@
 </dl>
 {% endmacro %}
 {# When, where and for whom work is done that nobody asks for. #}
-{% macro when_and_where(t, names) -%}
-{{ t.schedule.words(city=True) | capitalize_first }}, {% if t.post_to %}in {{ channel(t.post_to, names) }}{% else %}by direct message to {{ person(t.owner, names) }}{% endif %}. Set up by {{ person(t.owner, names) }}.
+{% macro when_and_where(t, agent, names) -%}
+{{ agent.starts_words(t, as_is, city=True) | capitalize_first | reveal }}, {% if t.post_to %}in {{ channel(t.post_to, names) }}{% else %}by direct message to {{ person(t.owner, names) }}{% endif %}. Set up by {{ person(t.owner, names) }}.
 {%- endmacro %}

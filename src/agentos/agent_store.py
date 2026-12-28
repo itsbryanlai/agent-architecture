@@ -1082,7 +1082,10 @@ class PostgresAgentStore:
 class InMemoryAgentStore:
     """The same lifecycle in memory, for tests. It mirrors the database trigger."""
 
-    def __init__(self, audit: AuditStore | None = None) -> None:
+    def __init__(
+        self, audit: AuditStore | None = None, clock: Callable[[], datetime] | None = None
+    ) -> None:
+        self._clock = clock or (lambda: datetime.now(UTC))
         self._agents: dict[tuple[str, str], list[AgentVersionRecord]] = {}
         # The Postgres store writes audit rows in its own transaction; this stands in.
         self._audit = audit
@@ -1135,7 +1138,7 @@ class InMemoryAgentStore:
                     )
                 return
         if definition is not None:
-            now = datetime.now(UTC)
+            now = self._clock()
             rows.append(
                 AgentVersionRecord(
                     tenant_id,
@@ -1231,7 +1234,7 @@ class InMemoryAgentStore:
     ) -> None:
         for row in list(self._rows(tenant_id, agent_id)):
             if row.status in (DRAFT, PENDING) and _grants_a_page(row, page_ids):
-                self._set(row, changed_at=datetime.now(UTC), changed_by=changed_by)
+                self._set(row, changed_at=self._clock(), changed_by=changed_by)
 
     async def get_agent(
         self, tenant_id: str, agent_id: str, conn: Any = None
@@ -1276,7 +1279,7 @@ class InMemoryAgentStore:
         self, tenant_id: str, agent_id: str, definition: dict[str, Any], created_by: str
     ) -> AgentVersionRecord:
         rows = self._agents[(tenant_id, agent_id)]
-        now = datetime.now(UTC)
+        now = self._clock()
         row = AgentVersionRecord(
             tenant_id,
             agent_id,
@@ -1355,9 +1358,7 @@ class InMemoryAgentStore:
         _require_draft(row, base_sha256)
         if _already_holds(row, stored, base_sha256):
             return row
-        return self._set(
-            row, definition=stored, changed_at=datetime.now(UTC), changed_by=changed_by
-        )
+        return self._set(row, definition=stored, changed_at=self._clock(), changed_by=changed_by)
 
     async def update_draft(
         self,
@@ -1395,9 +1396,9 @@ class InMemoryAgentStore:
             row,
             status=PENDING,
             submitted_by=submitted_by,
-            submitted_at=datetime.now(UTC),
+            submitted_at=self._clock(),
             definition_sha256=canonical_sha256(row.definition),
-            changed_at=datetime.now(UTC),
+            changed_at=self._clock(),
             changed_by=submitted_by,
         )
 
@@ -1416,7 +1417,7 @@ class InMemoryAgentStore:
             row,
             status=DRAFT,
             definition_sha256=None,
-            changed_at=datetime.now(UTC),
+            changed_at=self._clock(),
             changed_by=changed_by,
         )
 
@@ -1445,7 +1446,7 @@ class InMemoryAgentStore:
             self._find(tenant_id, agent_id, version),
             status=PUBLISHED,
             approved_by=approved_by,
-            published_at=datetime.now(UTC),
+            published_at=self._clock(),
         )
 
     async def import_agents(
@@ -1457,7 +1458,7 @@ class InMemoryAgentStore:
         new = {aid: a for aid, a in agents.items() if (tenant_id, aid) not in self._agents}
         result.skipped = [aid for aid in agents if aid not in new]
         check_front_doors({**await self.published_all(tenant_id), **new})
-        now = datetime.now(UTC)
+        now = self._clock()
         for agent_id, agent in new.items():
             definition = agent_definition(agent)
             self._agents[(tenant_id, agent_id)] = [

@@ -150,6 +150,7 @@ class ConsoleHarness:
         systems=None,
         audit=None,
         triggers_on=False,
+        event_triggers_on=False,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -233,6 +234,7 @@ class ConsoleHarness:
             findings=self.findings,
             systems=systems,
             triggers_on=triggers_on,
+            event_triggers_on=event_triggers_on,
             triggers=self.triggers,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)

@@ -13,7 +13,7 @@ from tests.conftest import TEAM, TENANT
 from tests.helpers.console_harness import OWNER, ROOT, ConsoleHarness, fake_slack_for, using
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.setup_chat import TalkHarness, says, talk_harness, uses
-from tests.helpers.triggers import block, entry
+from tests.helpers.triggers import block, by_event, entry
 
 AGENT = "it-helper"
 ASK = "Summarise open requests"
@@ -301,3 +301,18 @@ async def test_the_page_beside_the_conversation_shows_the_work_as_it_is_in_the_d
         "What it does by itself Sum up &lt;b&gt;it&lt;/b&gt;. Every Monday at 09:00 (Singapore), "
         "in #it. Set up by Olive." in seen
     )
+
+
+async def test_work_that_starts_by_an_event_can_only_be_removed_here():
+    """Fails if the assistant turns such work into a scheduled one, doesn't say what it is, or
+    can't take it out."""
+    t = await harness(block(by_event(id="tr-0000000a", owner=OWNER)), event_triggers_on=True)
+
+    changed = await call(t, "set_scheduled_work", ASKED | {"id": "tr-0000000a"})
+    [still] = max(await versions(t), key=lambda v: v.version).agent().triggers
+    removed = await call(t, "remove_scheduled_work", {"id": "tr-0000000a"})
+
+    assert changed.is_error and "starts when something happens, not at a time" in changed.text
+    assert still.when is not None
+    assert removed.text.startswith("Removed: each time a new item comes into <item>IT requests")
+    assert await work(t) == []

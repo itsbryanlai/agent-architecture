@@ -1,6 +1,7 @@
 """A run nobody asked for that wants to change something: what it may draft, that nobody hears of
 a change before its message is posted, and what a reply under that message can and can't do."""
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -8,12 +9,16 @@ import pytest
 from agentos import ids
 from agentos import trigger_store as ts
 from agentos.config import TASK_QUEUE
+from agentos.connectors.notion import normalize_id
 from agentos.models import ApproverDecision, ConversationRef, InboundMessage
 from agentos.slack_client import SlackHistoryUnavailable
 from agentos.trigger_runs import Ended
+from agentos.trigger_watches import InMemoryWatchStore, Seen, Watched
+from agentos.triggers import parse_triggers
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.task import TaskWorkflow
-from tests.conftest import ALICE, DB_ID, TENANT, eventually
+from agentos.workflows.trigger_run import TriggerRunWorkflow
+from tests.conftest import ALICE, DB_ID, TENANT, eventually, title_prop
 from tests.helpers.proposals import (
     DANA,
     cards,
@@ -24,6 +29,7 @@ from tests.helpers.proposals import (
     works_by_itself,
 )
 from tests.helpers.trigger_runs import AGENT, OWNER, calls, says, silent
+from tests.helpers.triggers import by_event
 
 CHANNEL = "C_GENERAL"
 
@@ -318,3 +324,30 @@ async def test_a_reply_does_not_approve_the_change_or_draft_it_again(harness):
     assert "New monitor" in told[2][0]
     assert items(h) == []
     assert [c["to"] for c in cards(h) if c["to"] == f"D-{DANA}"] == [f"D-{DANA}"]
+
+
+async def test_the_same_words_for_another_item_are_another_change(harness):
+    """Fails if a change is refused as waiting already although it is about another new item."""
+    h = harness
+    work = by_event(id="tr-0000000a", owner=OWNER, post_to=CHANNEL)
+    await works_by_itself(h, triggers=[work], max_writes_per_turn=1)
+    h.acts.settings = replace(h.acts.settings, event_triggers="1")
+    now = await h.wf_env.server.get_current_time()
+    h.acts.clock = h.notion.clock = lambda: now
+    (parsed,) = parse_triggers([work])
+    what, watches = parsed.starts.sha256, InMemoryWatchStore(h.acts.triggers)
+    await watches.keep(TENANT, [Watched(AGENT, "tr-0000000a", what, now)])
+    look = await watches.take(TENANT, now)
+    found = [h.notion.add_page(DB_ID, {"Name": title_prop(t)})["id"] for t in ("One", "Two")]
+    await watches.looked(look, [Seen(normalize_id(i), True) for i in found], "bot", now)
+    h.llm.queue(creates("New chair"), says("I propose a chair."))
+    h.llm.queue(creates("New chair"), says("And one more."))
+    for number in (1, 2):
+        run = await h.client.execute_workflow(
+            TriggerRunWorkflow.run,
+            args=[TENANT, AGENT, "tr-0000000a", "", what],
+            id=f"{ids.trigger_workflow_id(TENANT, AGENT, 'tr-0000000a')}-{number}",
+            task_queue=TASK_QUEUE,
+        )
+        assert run == Ended(ts.POSTED)
+        assert len(await rows(h)) == number

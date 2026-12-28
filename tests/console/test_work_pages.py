@@ -24,7 +24,7 @@ from tests.helpers.console_harness import (
     using,
     words_in,
 )
-from tests.helpers.triggers import block, entry
+from tests.helpers.triggers import block, by_event, entry
 
 AGENT = "it-helper"
 PAGE = f"/ui/{TENANT}/agents/{AGENT}"
@@ -372,6 +372,31 @@ REASONS = [
     *((ts.SKIPPED, r) for r in ("switched_off", "budget_reached", "spend_unknown", "no_agent")),
     *((ts.FAILED, r) for r in (ts.TOO_LONG, ts.STEP_LIMIT, ts.NO_ANSWER, ts.SPEND_NOT_STORED)),
 ]
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_the_pages_say_what_starts_work_and_when_it_ran_for_its_owner(on):
+    """Fails if work that starts by an event reads as scheduled or names a next run, its runs are
+    told in another zone than its owner's, or nobody learns that it is turned off here."""
+    h = await console(event_triggers_on=on)
+    work = "tr-0000000a"
+    definition = block(by_event(id=work, owner=OWNER))
+    await h.agents.create_agent(TENANT, AGENT, definition, OWNER)
+    await h.agents.submit(TENANT, AGENT, 1, OWNER)
+    await h.agents.publish(TENANT, AGENT, 1, ROOT)
+    run = a_run(h, work)
+    await h.triggers.skip(run, ts.LATE)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        version = section_in((await c.get(DRAFT)).text)
+        told = work_in((await c.get(PAGE)).text, work)
+    for said in (version, told):
+        assert "ach time a new item comes into IT requests" in said
+        off = "Work that starts when something happens is turned off here." in said
+        assert off is not on
+    assert "Next:" not in told
+    in_singapore = run.started_at.astimezone(ZoneInfo("Asia/Singapore"))
+    assert f"{in_singapore:%H:%M}" in told
 
 
 async def test_every_reason_has_words_of_its_own():

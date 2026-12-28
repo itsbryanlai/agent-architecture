@@ -225,11 +225,12 @@ from agentos.trigger_view import (
     WorkRow,
     may_propose_words,
     skipped_hour,
+    turned_off_here,
     work_row,
     zone_choices,
     zone_problem,
 )
-from agentos.triggers import MAX_TRIGGERS, WEEK
+from agentos.triggers import MAX_TRIGGERS, WEEK, known_zone
 from agentos.usage import NO_TEAM
 
 log = logging.getLogger("agentos.web_ui")
@@ -426,6 +427,7 @@ _env.globals["asset_version"] = ASSET_VERSION
 _env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
 _env.globals["week"] = WEEK
+_env.globals["as_is"] = str  # for words the page escapes itself
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
 _env.filters["day"] = lambda value: _day(value)
 _env.filters["initials"] = lambda name: "".join(word[0] for word in name.split()[:2]).upper()
@@ -1616,11 +1618,11 @@ class WebUI:
             users=[u for w in work for u in (w.trigger.owner, w.state.paused_by)],
             channels=[w.trigger.post_to for w in work],
         )
-        stopped = ""
-        if not ctx.plane.triggers_on:
-            stopped = "Work agents do by themselves is turned off here."
-        elif not now.answering:
-            stopped = "The agent isn't answering now."
+        quiet = "" if now.answering else "The agent isn't answering now."
+        zones = {
+            owner: known_zone(await ctx.names.time_zone(owner)) or UTC
+            for owner in {w.trigger.owner for w in work if w.trigger.when is not None}
+        }
         return [
             work_row(
                 w.trigger,
@@ -1628,8 +1630,12 @@ class WebUI:
                 w.runs,
                 ctx.now,
                 ctx.person,
-                stopped=stopped,
+                stopped=turned_off_here(
+                    w.trigger, works=ctx.plane.triggers_on, events=ctx.plane.event_triggers_on
+                )
+                or quiet,
                 may_pause=w.may_pause,
+                owners=zones.get(w.trigger.owner, UTC),
             )
             for w in work
         ]
@@ -1988,7 +1994,14 @@ class WebUI:
             work_form=work_form,
             work_full=len(agent.triggers) >= MAX_TRIGGERS,
             zones=zone_choices(work_form.timezone) if may_add_work else {},
-            work_note=lambda trigger: zone_problem(trigger) or skipped_hour(trigger, ctx.now),
+            work_note=lambda t: (
+                (
+                    ctx.plane.triggers_on
+                    and turned_off_here(t, works=True, events=ctx.plane.event_triggers_on)
+                )
+                or zone_problem(t)
+                or skipped_hour(t, ctx.now)
+            ),
             may_propose=lambda t: may_propose_words(agent, tools, t, ctx.names.approver),
             triggers_on=ctx.plane.triggers_on,
             work_notice=WORK_NOTICES.get(request.query_params.get("done", "")),

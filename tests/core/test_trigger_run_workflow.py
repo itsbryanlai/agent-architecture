@@ -84,8 +84,8 @@ async def test_a_cost_that_could_not_be_stored_is_kept_when_the_run_ends(tempora
         ended = await (await w.start(temporal_scope)).result()
     assert ended.outcome == ts.FAILED
     assert len(w.llm.calls) == 1
-    w.later(days=1)
-    assert (await w.begin(w.ref("2"))).reason == ts.TRIGGER_LIMIT
+    # Not by a run of the next day: the server's clock may be at the end of a month.
+    assert (await w.store.month_spend(TENANT, w.now, (AGENT, TRIGGER))).unknown
 
 
 async def test_a_run_gets_its_end_after_an_outage(temporal_scope):

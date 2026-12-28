@@ -775,7 +775,7 @@ def _require_trigger_places(agent: AgentVersion) -> None:
         if not answers_by_itself(agent, trigger.post_to):
             raise ConfigError(
                 f"This agent posts by itself {_posting_place(trigger)}, but its audience leaves "
-                f"that out ({trigger.schedule.words()}). Add the place under who can use it, or "
+                f"that out ({agent.starts_words(trigger, str)}). Add the place under who can use it, or "
                 "take that work out."
             )
 
@@ -916,6 +916,7 @@ class ControlPlane:
         catalog: ToolCatalog | None = None,
         systems: CustomSystems | None = None,
         triggers_on: bool = False,
+        event_triggers_on: bool = False,
         triggers: TriggerStore | None = None,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
@@ -925,6 +926,7 @@ class ControlPlane:
         self.catalog = catalog
         # Whether a draft may be given new work an agent does by itself.
         self.triggers_on = triggers_on
+        self.event_triggers_on = event_triggers_on
         # The runs of that work, which the worker writes, and its pauses.
         self._triggers = InMemoryTriggerStore() if triggers is None else triggers
         # How a change came in, when not from this process's own pages (see ``through``).
@@ -1803,7 +1805,7 @@ class ControlPlane:
             if place_refusal(audience, trigger.post_to or None):
                 raise TriggerOutsideAudience(
                     f"This agent posts by itself {_posting_place(trigger)}, where it answers "
-                    f"nobody ({trigger.schedule.words()}). Let it answer there, or remove that "
+                    f"nobody ({agent.starts_words(trigger, str)}). Let it answer there, or remove that "
                     "work and add it again for another place.",
                     (trigger.post_to,),
                 )
@@ -1822,7 +1824,8 @@ class ControlPlane:
                 if not let_in:
                     raise TriggerOutsideAudience(
                         f"This agent posts by itself {_posting_place(trigger)} for "
-                        f"{trigger.owner}, who may not use it there ({trigger.schedule.words()}). "
+                        f"{trigger.owner}, who may not use it there "
+                        f"({agent.starts_words(trigger, str)}). "
                         "To keep that work, remove it from the agent and add it again: it is "
                         "then set up by you.",
                         (trigger.owner, trigger.post_to),
@@ -1902,10 +1905,16 @@ class ControlPlane:
     ) -> None:
         """The release before triggers can't read a definition that holds one, so none is added
         while they are off. What is there already may stay or go."""
-        if not self.triggers_on and set(triggers) - set(before):
+        added = set(triggers) - set(before)
+        if not self.triggers_on and added:
             raise ConfigError(
                 "Work an agent does by itself isn't turned on here, so it can't be added or "
                 "changed."
+            )
+        if not self.event_triggers_on and any(t.when for t in added):
+            raise ConfigError(
+                "Work that starts when something happens isn't turned on here, so it can't be "
+                "added or changed."
             )
 
     async def add_agent(

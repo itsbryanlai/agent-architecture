@@ -1,6 +1,7 @@
-"""Work an agent does by itself, on a schedule: what a definition says about it.
+"""Work an agent does by itself: what a definition says about it.
 
-A trigger is what to do (``ask``), when (``schedule``), where to post it (``post_to``, or a
+A trigger is what to do (``ask``), what starts it (``starts``: a time, or something that happens in
+a system the agent reads), where to post it (``post_to``, or a
 direct message to its owner) and whose access to the agent it runs under (``owner``). The
 owner is never what a form or a file says: ``settle`` sets it to the person who saves a
 trigger that is new or changed. ``config.parse_agent`` reads the stored shape through
@@ -35,8 +36,27 @@ MAX_ASK = 2000
 TRIGGER_ID = re.compile(r"tr-[0-9a-f]{8}")
 _TIME = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 _MINUTES_A_DAY = 24 * 60
-_TRIGGER_KEYS = frozenset({"id", "owner", "schedule", "ask", "post_to"})
+_TRIGGER_KEYS = frozenset({"id", "owner", "schedule", "when", "ask", "post_to"})
 _SCHEDULE_KEYS = frozenset({"days", "time", "timezone"})
+_WHEN_KEYS = frozenset({"kind", "source"})
+NOTION_NEW = "notion_new"  # an item appears in a Notion list
+
+
+def known_zone(name: str) -> ZoneInfo | None:
+    """None when this machine doesn't know the zone."""
+    try:
+        return ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return None
+
+
+def plain_id(notion_id: str) -> str:
+    """Notion writes one ID with and without hyphens."""
+    return notion_id.replace("-", "").strip().lower()
+
+
+def _sha256(parts: list[Any]) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
 class BadTrigger(ValueError):
@@ -52,8 +72,7 @@ class TriggerSchedule:
     @cached_property
     def sha256(self) -> str:
         """Names this schedule, so that a run started for another one can tell."""
-        text = json.dumps([list(self.days), self.time, self.timezone], separators=(",", ":"))
-        return hashlib.sha256(text.encode()).hexdigest()
+        return _sha256([list(self.days), self.time, self.timezone])
 
     def words(self, city: bool = False) -> str:
         """For example "every Monday at 09:00 (Asia/Singapore)"; with ``city`` the zone is
@@ -89,10 +108,7 @@ class TriggerSchedule:
     @property
     def zone(self) -> ZoneInfo | None:
         """None when this machine doesn't know the zone, which a stored one may be."""
-        try:
-            return ZoneInfo(self.timezone)
-        except (KeyError, ValueError, OSError):
-            return None
+        return known_zone(self.timezone)
 
     def _ahead(self, now: datetime, count: int) -> Iterator[tuple[date, datetime | None]]:
         """Its days among the next ``count``, today first, each with its ``_moment``."""
@@ -116,12 +132,46 @@ class TriggerSchedule:
 
 
 @dataclass(frozen=True)
+class TriggerWhen:
+    """Something that happens in a list the agent was granted."""
+
+    kind: str  # ``NOTION_NEW``
+    source: str  # the list's ID, without hyphens
+
+    @cached_property
+    def sha256(self) -> str:
+        """Names what is watched: another kind or list is another watch."""
+        return _sha256([self.kind, self.source])
+
+
+@dataclass(frozen=True)
 class Trigger:
+    """``starts`` is its schedule or what it watches: exactly one of the two fields is set.
+    Histories of tasks hold an agent's triggers, so a field here is never renamed."""
+
     trigger_id: str
     owner: str  # a Slack user ID, written by the runtime
-    schedule: TriggerSchedule
+    schedule: TriggerSchedule | None
     ask: str
     post_to: str = ""  # a channel ID, or empty for a direct message to the owner
+    when: TriggerWhen | None = None
+
+    def __post_init__(self) -> None:
+        if (self.schedule is None) == (self.when is None):
+            raise ValueError("a trigger has a schedule or a when, exactly one")
+
+    @property
+    def starts(self) -> TriggerSchedule | TriggerWhen:
+        starts = self.schedule or self.when
+        assert starts is not None
+        return starts
+
+    def words(self, source: str, city: bool = False) -> str:
+        """When it runs. ``source`` is the name of the list it watches, which people wrote:
+        the caller has escaped it for where the words go (``AgentVersion.starts_words``)."""
+        if self.schedule is not None:
+            return self.schedule.words(city)
+        return f"each time a new item comes into {source}"
 
 
 def _fields(what: str, raw: Any, allowed: frozenset[str]) -> dict[str, Any]:
@@ -164,6 +214,24 @@ def _parse_schedule(raw: Any, strict: bool) -> TriggerSchedule:
     )
 
 
+def _parse_when(raw: Any) -> TriggerWhen:
+    block = _fields("'when'", raw, _WHEN_KEYS)
+    if block.get("kind") != NOTION_NEW:
+        raise BadTrigger(f"'kind' must be {NOTION_NEW}")
+    source = block.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise BadTrigger("'source' must be the ID of a list the agent uses")
+    return TriggerWhen(NOTION_NEW, plain_id(source))
+
+
+def _parse_starts(block: dict[str, Any], strict: bool) -> TriggerSchedule | TriggerWhen:
+    if ("schedule" in block) == ("when" in block):
+        raise BadTrigger("each one needs either 'schedule' or 'when'")
+    if "when" in block:
+        return _parse_when(block["when"])
+    return _parse_schedule(block["schedule"], strict)
+
+
 def _parse_trigger(raw: dict[str, Any], strict: bool) -> Trigger:
     block = _fields("each one", raw, _TRIGGER_KEYS)
     trigger_id, owner, ask = block.get("id"), block.get("owner"), block.get("ask")
@@ -176,8 +244,9 @@ def _parse_trigger(raw: dict[str, Any], strict: bool) -> Trigger:
     post_to = block.get("post_to") or ""
     if not isinstance(post_to, str):
         raise BadTrigger("'post_to' must be a Slack channel ID")
-    schedule = _parse_schedule(block.get("schedule"), strict)
-    return Trigger(trigger_id, owner, schedule, ask.strip(), post_to)
+    starts = _parse_starts(block, strict)
+    schedule, when = (starts, None) if isinstance(starts, TriggerSchedule) else (None, starts)
+    return Trigger(trigger_id, owner, schedule, ask.strip(), post_to, when)
 
 
 def _entries(raw: Any) -> list[Any]:
@@ -201,15 +270,22 @@ def parse_triggers(raw: Any, *, strict: bool = True) -> tuple[Trigger, ...]:
 
 def trigger_entry(trigger: Trigger) -> dict[str, Any]:
     """The stored shape, the inverse of ``parse_triggers`` for one."""
-    schedule = trigger.schedule
+    starts: dict[str, Any]
+    if isinstance(trigger.starts, TriggerWhen):
+        starts = {"when": {"kind": trigger.starts.kind, "source": trigger.starts.source}}
+    else:
+        schedule = trigger.starts
+        starts = {
+            "schedule": {
+                "days": list(schedule.days),
+                "time": schedule.time,
+                "timezone": schedule.timezone,
+            }
+        }
     return {
         "id": trigger.trigger_id,
         "owner": trigger.owner,
-        "schedule": {
-            "days": list(schedule.days),
-            "time": schedule.time,
-            "timezone": schedule.timezone,
-        },
+        **starts,
         "ask": trigger.ask,
         **({"post_to": trigger.post_to} if trigger.post_to else {}),
     }

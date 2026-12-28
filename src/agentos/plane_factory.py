@@ -24,7 +24,13 @@ from agentos.audience import SlackAudienceInspector
 from agentos.audience_pauses import PostgresPauseStore
 from agentos.audit import PostgresAuditStore
 from agentos.budgets import BudgetGuard, PostgresBudgetStore
-from agentos.config import SETUP_TASK_QUEUE, TEST_TASK_QUEUE, Settings, triggers_on
+from agentos.config import (
+    SETUP_TASK_QUEUE,
+    TEST_TASK_QUEUE,
+    Settings,
+    event_triggers_on,
+    triggers_on,
+)
 from agentos.connector_health import ConnectorHealthChecker, PostgresConnectorHealthStore
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import RealNotionAPI
@@ -224,6 +230,7 @@ def build_plane(
             else None
         ),
         triggers_on=triggers_on(settings),
+        event_triggers_on=event_triggers_on(settings),
         triggers=PostgresTriggerStore(pool),
     )
     store = PostgresSetupStore(pool, keys)

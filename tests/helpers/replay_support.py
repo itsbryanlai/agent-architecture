@@ -116,7 +116,16 @@ from agentos.test_sets import (
 )
 from agentos.trigger_runs import Ended, TriggerRunActivities
 from agentos.trigger_store import FAILED as RUN_FAILED
-from agentos.trigger_store import PLACES, POSTED, SILENT, TriggerLimits, TriggerRun
+from agentos.trigger_store import (
+    NO_EVENTS,
+    PLACES,
+    POSTED,
+    SILENT,
+    SKIPPED,
+    TriggerLimits,
+    TriggerRun,
+)
+from agentos.trigger_watches import InMemoryWatchStore, Seen, Watched
 from agentos.triggers import parse_triggers
 from agentos.usage import InMemoryUsageStore, PriceEntry, Prices, UsageEvent, UsageRecorder
 from agentos.weekly_findings import FindingsRun, WeeklyFindingsActivities
@@ -2624,6 +2633,42 @@ async def trigger_run(r: Rig) -> list[Recorded]:
     return [posted, await current(r, "failed", workflow_id)]
 
 
+async def trigger_event_run(r: Rig) -> list[Recorded]:
+    """Work an agent does when a new item comes into its list: a run that posts about the item,
+    and one that finds nothing waiting."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "when": {"kind": "notion_new", "source": DB_ID},
+        "ask": "Say what came in",
+    }
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    r.notion.clock = lambda: started
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1", event_triggers="1")
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger]))
+    (parsed,) = parse_triggers([trigger])
+    watches = InMemoryWatchStore(r.acts.triggers)
+    what = parsed.starts.sha256
+    await watches.keep(TENANT, [Watched("it-helper", "tr-0000000a", what, started)])
+    made = r.notion.add_page(DB_ID, {"Name": {"title": [{"text": {"content": "New chair"}}]}})
+    look = await watches.take(TENANT, started)
+    await watches.looked(look, [Seen(normalize_id(made["id"]), True)], r.notion.bot_id, started)
+    r.llm.queue(answer("A chair was asked for."))
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    recorded = []
+    for name, end in (("posted", Ended(POSTED)), ("nothing", Ended(SKIPPED, NO_EVENTS))):
+        ended = await r.client.execute_workflow(
+            TriggerRunWorkflow.run,
+            args=[TENANT, "it-helper", "tr-0000000a", "", what],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+        assert ended == end
+        recorded.append(await current(r, name, workflow_id))
+    return recorded
+
+
 async def proposed(r: Rig) -> list[Recorded]:
     """A run that proposes two changes: the approver's yes files one, and the other's work is
     paused between her yes and the write."""
@@ -3002,6 +3047,7 @@ SCENARIOS["findings"] = findings
 SCENARIOS["system_check"] = system_check
 # Work an agent does by itself carries IDs, codes and counts only: one shape.
 SCENARIOS["trigger_run"] = trigger_run
+SCENARIOS["trigger_event_run"] = trigger_event_run
 SCENARIOS["proposed"] = proposed
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn

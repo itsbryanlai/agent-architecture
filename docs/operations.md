@@ -1599,6 +1599,36 @@ and that is not only the person who set the work up. With nobody named it can on
 - **Alerts:** the check for a nightly run that is missing leaves these schedules out, because they
   don't fire every day.
 
+### Work that starts when a new item comes in
+
+Off unless `AGENTOS_EVENT_TRIGGERS=1` is set as well, for the console and the worker. A trigger then
+holds a `when` in place of a schedule: `{"kind": "notion_new", "source": <a list the agent is
+granted>}`. No form offers it yet; a definition can hold one, and the pages show it. Off, it can't be
+added or changed, only removed, and no list is read for it.
+
+- **What counts as new:** an item made after the publish that first had the trigger watch this list.
+  Notion shows whole minutes, so one made in the publish's own minute may count. An item that an
+  agent made does not, also when it was filed for a person, and neither does an older one that is
+  moved into the list. Another list, or work that was away for a publish, begins again.
+- **How soon:** the worker looks at each such list every 5 minutes (`trigger_watches`). One run
+  takes up to 20 items that wait (`trigger_events`), the oldest first, and no more than the changes it
+  may still propose. The rest waits for the next run. Both tables hold IDs and times, never what an
+  item says.
+- **When it can't start:** the items wait while the work is paused, turned off or at a limit. After
+  half of the day's runs the others are spread over what is left of the UTC day.
+  What waited 7 days is dropped, and the owner is told, once a day at most.
+- **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
+  row the owner is told once; check the Notion connection and that the list is still shared.
+- **When a run fails or is skipped:** its items go back and wait for the next run, unless its message
+  may have been sent. A run whose workflow is gone is ended by the worker within minutes.
+
+Order of the release: migration `061_trigger_events.sql` as the owner role, then the new release
+everywhere, then the setting. The release before can't read a definition with `when`: before
+going back, remove such work from every draft and waiting version, and publish the agents that had it
+without it.
+
+### Owners, limits and releases
+
 Whoever adds or changes one is its owner, whatever the definition says, and an admin's publish
 approves it like any other change that gives an agent more access. The publish asks Slack whether
 the owner may use the agent at that place, so it needs the Slack connection. The agents file can't
@@ -1611,7 +1641,8 @@ hold triggers.
 | `AGENTOS_TRIGGER_ORG_LIMIT_USD` | 10 | What all runs of an organisation may cost, a UTC month |
 
 The limits are read before each model call, so one can be passed by one call per run under way: at
-most five calls. When one is reached the owner is told, once a month.
+most five calls. When one of the two in USD is reached the owner is told, once a month; of the
+day's limit too, by a message of its own.
 
 A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
 reprice`), and one that could not be recorded at all until the month ends.
@@ -2052,6 +2083,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
+| `AGENTOS_EVENT_TRIGGERS` | console, worker | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when a new item comes in](#work-that-starts-when-a-new-item-comes-in)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

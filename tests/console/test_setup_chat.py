@@ -237,6 +237,12 @@ CALLS = {
         "place": "direct_message",
         "time_zone": "Asia/Singapore",
     },
+    "set_event_work": {
+        "what": "Sum up what came in",
+        "happens": "notion_new",
+        "source_id": DB_ID,
+        "place": "direct_message",
+    },
     "remove_scheduled_work": {},  # its ID is the one of the work added for it
 }
 
@@ -249,7 +255,7 @@ async def test_no_tool_turns_an_agent_on_or_changes_who_decides(h, monkeypatch, 
         monkeypatch.setenv(NOTION_ENV, "made-up")
     agent = await h.draft(member=ADMIN2)
     c = h.console
-    c.plane.triggers_on = True
+    c.plane.triggers_on = c.plane.event_triggers_on = True
     if tool == "remove_scheduled_work":
         seen = await c.plane.get_version(TENANT, ADMIN2, agent, 1)
         schedule = {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"}

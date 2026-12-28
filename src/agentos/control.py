@@ -226,6 +226,7 @@ from agentos.config import (
     ConfigError,
     NotionDatabaseGrant,
     NotionPageGrant,
+    Settings,
     TenantsConfig,
     agent_definition,
     channel_audience_problems,
@@ -356,6 +357,7 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.own_assistant_store import AssistantStore, InMemoryAssistantStore
+from agentos.proposals import WAITS_AT_MOST, free_changes, proposable
 from agentos.request_lists import (
     Answers,
     ListPlan,
@@ -377,12 +379,14 @@ from agentos.switches import (
     CALENDAR,
     CONNECTORS,
     DRIVE,
+    SWITCHED_OFF,
     InMemorySwitchStore,
     SwitchesView,
     SwitchStore,
     read_state,
     set_switch,
 )
+from agentos.tasks import InMemoryTaskStore, TaskStore
 from agentos.tenant_store import TenantSource, TenantStore, as_source
 from agentos.test_sets import (
     EXPECT_KINDS,
@@ -405,11 +409,15 @@ from agentos.test_sets import (
 from agentos.tool_catalog import ManifestCatalog, ToolCatalog
 from agentos.trigger_store import (
     BY_PERSON,
+    NO_CHANGES,
+    PLACE_PAUSED,
     InMemoryTriggerStore,
+    TriggerLimits,
     TriggerRun,
     TriggerState,
     TriggerStore,
 )
+from agentos.trigger_watches import InMemoryWatchStore, Standing, WatchStore
 from agentos.triggers import BadTrigger, Trigger, settle, settle_copy, trigger_entry
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
@@ -509,12 +517,15 @@ class PausedChannel:
 @dataclass(frozen=True)
 class WorkByItself:
     """One thing the published version does by itself, with its newest runs, newest first.
-    ``may_pause`` is whether the reader may pause and resume it."""
+    ``may_pause`` is whether the reader may pause and resume it. For work that starts when
+    something happens: ``watch``, and ``held_up``, the code of why no run may start now, or ""."""
 
     trigger: Trigger
     state: TriggerState
     runs: list[TriggerRun]
     may_pause: bool
+    watch: Standing
+    held_up: str
 
 
 @dataclass(frozen=True)
@@ -918,6 +929,9 @@ class ControlPlane:
         triggers_on: bool = False,
         event_triggers_on: bool = False,
         triggers: TriggerStore | None = None,
+        watches: WatchStore | None = None,
+        trigger_limits: TriggerLimits | None = None,
+        tasks: TaskStore | None = None,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
@@ -928,7 +942,12 @@ class ControlPlane:
         self.triggers_on = triggers_on
         self.event_triggers_on = event_triggers_on
         # The runs of that work, which the worker writes, and its pauses.
-        self._triggers = InMemoryTriggerStore() if triggers is None else triggers
+        in_memory = InMemoryTriggerStore()
+        self._triggers = in_memory if triggers is None else triggers
+        # What such work waits for, and why no run may start now.
+        self._watches = InMemoryWatchStore(in_memory) if watches is None else watches
+        self._trigger_limits = trigger_limits or TriggerLimits.of(Settings())
+        self._tasks = InMemoryTaskStore() if tasks is None else tasks
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -1643,15 +1662,53 @@ class ControlPlane:
         runs = await self._triggers.runs(
             tenant_id, agent_id, [t.trigger_id for t in published.triggers]
         )
+        by_event = any(t.when for t in published.triggers)
+        watches = (
+            await self._watches.standing(tenant_id, agent_id, self._clock()) if by_event else {}
+        )
+        waited_for = {trigger_id for trigger_id, w in watches.items() if w.waits}
         return [
             WorkByItself(
                 t,
                 states.get(t.trigger_id, TriggerState()),
                 runs.get(t.trigger_id, []),
                 who.role == ADMIN or t.owner == who.user_id,
+                watches.get(t.trigger_id, Standing()),
+                await self._held_up(tenant_id, published, t, t.trigger_id in waited_for),
             )
             for t in published.triggers
         ]
+
+    async def _held_up(
+        self, tenant_id: str, agent: AgentVersion, trigger: Trigger, waited_for: bool
+    ) -> str:
+        """Why nothing that came in may start this work now, as the worker finds it
+        (``TriggerRunActivities.event_refusal``), beside what stops the whole agent. A system
+        that is turned off isn't looked at either, so that is told also when nothing waits."""
+        if trigger.when is None:
+            return ""
+        switches = await read_state(self._switches, tenant_id)
+        if switches.connector_off(trigger.when.event.connector):
+            return SWITCHED_OFF
+        if not waited_for:
+            return ""
+        if trigger.post_to and await self._pauses.get_active(
+            tenant_id, agent.agent_id, trigger.post_to
+        ):
+            return PLACE_PAUSED
+        now = self._clock()
+        if proposable(agent, await self.catalog.tools(tenant_id, agent), trigger.owner):
+            waiting = await self._tasks.waiting_proposals(
+                tenant_id,
+                ids.proposed_tasks_prefix(tenant_id, trigger.trigger_id),
+                now - WAITS_AT_MOST,
+            )
+            if free_changes(agent, len(waiting)) == 0:
+                return NO_CHANGES
+        refused = await self._triggers.refusal(
+            tenant_id, agent.agent_id, trigger.trigger_id, self._trigger_limits, now
+        )
+        return refused or ""
 
     async def pause_work(
         self,

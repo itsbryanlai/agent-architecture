@@ -52,6 +52,7 @@ from agentos.trigger_store import (
     AGENT_UNAVAILABLE,
     ENDED,
     LATE,
+    NO_CHANGES,
     NOT_LIVE,
     NOT_SERVED,
     OFF,
@@ -72,7 +73,6 @@ log = logging.getLogger("agentos.trigger_runs")
 
 LATE_AFTER = timedelta(minutes=60)
 EVENTS_A_RUN = 20
-NO_CHANGES = "no_changes"  # as many proposed changes wait as may
 
 _PAUSES = (OWNER_GONE, PLACE)
 _LIMITS = (store.DAY_LIMIT, store.TRIGGER_LIMIT, store.TENANT_LIMIT)
@@ -149,10 +149,6 @@ def first_message(agent: AgentVersion, trigger: Trigger, waiting: Sequence[str] 
         f"{f'{proposals.waiting_text(waiting)}{chr(10) * 2}' if waiting else ''}"
         f"The work, in the words of whoever set it up:\n{trigger.ask}"
     )
-
-
-def _free_changes(agent: AgentVersion, waiting: int) -> int:
-    return max(0, min(agent.max_writes_per_turn, proposals.MAX_CHANGES - waiting))
 
 
 class TriggerRunActivities:
@@ -285,7 +281,7 @@ class TriggerRunActivities:
         return Begun(
             self._context(ref, agent, trigger),
             agent.max_steps,
-            max_changes=_free_changes(agent, len(waiting)),
+            max_changes=proposals.free_changes(agent, len(waiting)),
         )
 
     async def _ask(self, ref: RunRef, text: str) -> None:
@@ -304,7 +300,7 @@ class TriggerRunActivities:
         if not proposals.proposable(agent, tools, trigger.owner):
             return EVENTS_A_RUN
         waiting = await self.turn.waiting_changes(tenant_id, trigger.trigger_id)
-        return _free_changes(agent, len(waiting))
+        return proposals.free_changes(agent, len(waiting))
 
     async def event_refusal(self, ref: RunRef) -> str:
         """Why no run may start for what waits, or "". What ``begin_trigger_run`` asks, and also

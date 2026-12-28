@@ -22,7 +22,6 @@ line by line.
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -49,6 +48,7 @@ from agentos.connectors.manifest import (
     tool_label,
 )
 from agentos.connectors.notion import normalize_id
+from agentos.hidden_text import read_as
 from agentos.proposals import labels_by_approver, proposable
 from agentos.triggers import Trigger
 
@@ -218,11 +218,6 @@ def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[Gr
     if key in twins:
         return f"{said}, a different {twins[key]} with the same name (ID {key[1]})"
     return f"{said} (ID {key[1]})" if key in swapped else said
-
-
-def read_as(label: str) -> str:
-    """``label`` as a person reads it: case and surrounding or repeated spaces don't count."""
-    return " ".join(unicodedata.normalize("NFC", label).casefold().split())
 
 
 def drive_key(grant: DriveGrant) -> GrantKey:

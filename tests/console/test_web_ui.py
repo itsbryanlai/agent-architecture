@@ -1263,6 +1263,8 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     run = TriggerRun(TENANT, "run-1", "it-helper", "tr-0000000a", "e", 1, OWNER, "run-1", h.clock())
     await h.triggers.skip(run, "late")
     seed_event(h, "tool_call", tool="search_items", conversation="run-1", requester="")
+    for read in ("get_item", "read_form_responses", "read_file"):
+        seed_event(h, "tool_call", tool=read, conversation="run-1", requester="")
     seed_event(h, "answer", conversation="run-1", requester="")
     decided = {"conversation": "run-1", "requester": "", "approver": OWNER}
     seed_event(h, "approval", tool="create_item", **decided)
@@ -1276,7 +1278,8 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     async with using(c):
         page = html.unescape((await c.get(f"{UI}/activity")).text)
     told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
-    assert told[:9] == [
+    looked = "looked something up by itself, set up by Olive Owner"
+    assert told[:12] == [
         ("Olive Owner", "resumed work IT helper does by itself"),
         ("Olive Owner", "paused work IT helper does by itself"),
         ("IT helper", "posted by itself"),
@@ -1285,7 +1288,10 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
         ("IT helper", f"made a change it proposed {BY_ITSELF}: Create Notion items"),
         ("Olive Owner", f"approved a change IT helper proposed {BY_ITSELF}: Create Notion items"),
         ("IT helper", "posted by itself, set up by Olive Owner"),
-        ("IT helper", "looked something up by itself, set up by Olive Owner: Search Notion items"),
+        ("IT helper", f"{looked}: Read a Drive file"),
+        ("IT helper", f"{looked}: Read the answers of a Google Form"),
+        ("IT helper", f"{looked}: Read a Notion item"),
+        ("IT helper", f"{looked}: Search Notion items"),
     ]
 
 

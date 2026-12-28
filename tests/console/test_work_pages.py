@@ -7,11 +7,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytest
 
+from agentos import ids
 from agentos import trigger_store as ts
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
+from agentos.tasks import TaskRecord
 from agentos.trigger_store import TriggerRun
 from agentos.trigger_view import run_row
-from tests.conftest import TEAM, TENANT
+from agentos.trigger_watches import LOOK_EVERY, Seen, Watched
+from agentos.triggers import plain_id
+from tests.conftest import DB_ID, TEAM, TENANT
+from tests.helpers.agents import helper_block
 from tests.helpers.console_harness import (
     OTHER,
     OWNER,
@@ -24,7 +29,7 @@ from tests.helpers.console_harness import (
     using,
     words_in,
 )
-from tests.helpers.triggers import block, by_event, entry
+from tests.helpers.triggers import FOLDER, FORM, block, by_event, entry, with_all
 
 AGENT = "it-helper"
 PAGE = f"/ui/{TENANT}/agents/{AGENT}"
@@ -179,6 +184,131 @@ async def test_an_incomplete_form_is_refused_with_what_was_typed(over, refusal):
     }
     assert [k for k, there in kept.items() if there not in form] == [*over]
     assert await stored(h) == ()
+
+
+def choices_in(page: str) -> list[str]:
+    """What the form offers that work can wait for."""
+    found = re.search(r'<select id="work-happens".*?</select>', page, re.DOTALL)
+    return re.findall(r"<option[^>]*>(.*?)</option>", found.group(0)) if found else []
+
+
+@pytest.mark.parametrize(
+    ("kind", "source", "said"),
+    [
+        ("notion_new", DB_ID, "Each time a new item comes into IT requests"),
+        ("notion_changed", DB_ID, "Each time an item changes in IT requests"),
+        ("drive_file", FOLDER, "Each time a file comes into Team folder"),
+        ("form_answer", FORM, "Each time someone answers Survey"),
+    ],
+)
+async def test_work_that_waits_for_something_is_added_in_one_step(kind, source, said):
+    """Fails if one submit without days, time or zone doesn't add the work, it waits for
+    something else than was chosen, or the list doesn't say what it waits for."""
+    h = await console(event_triggers_on=True)
+    await h.plane.add_agent(TENANT, OWNER, AGENT, block(grants=with_all()))
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        page = (await c.get(DRAFT)).text
+        [value] = re.findall(rf'<option value="([^"]+)">{said}</option>', page)
+        typed = {"starts": "event", "happens": value, "day": [], "time": "", "timezone": ""}
+        added = await add(c, page, **typed)
+        shown = section_in((await c.get(added.headers["location"])).text)
+    [work] = await stored(h)
+    assert (work.owner, work.schedule, work.post_to) == (OWNER, None, "C_IT")
+    assert work.when.kind == kind and work.when.watches(source)
+    assert f"Say what is late {said}, in #it" in shown
+
+
+LOOKS = "It looks every five minutes."
+NO_LIST = {"notion": {"pages": [{"id": "ab" * 16, "name": "Handbook"}]}}
+
+
+@pytest.mark.parametrize(
+    ("grants", "on", "offered", "told"),
+    [
+        (
+            helper_block()["grants"],
+            True,
+            [
+                "Choose what it waits for",
+                "Each time a new item comes into IT requests",
+                "Each time an item changes in IT requests",
+            ],
+            LOOKS
+            + " Items an agent made don't count. Changes an agent made don't count. A changed item "
+            "counts once nobody has changed it for five minutes. Days",
+        ),
+        (
+            NO_LIST | {"drive": with_all()["drive"]},
+            True,
+            ["Each time a file comes into Team folder"],
+            LOOKS + " Files an agent made don't count. Sub-folders aren't watched. Days",
+        ),
+        (NO_LIST, True, [], "first let it use a list, a form or a folder, under What it can read"),
+        (with_all(), False, [], ""),
+    ],
+    ids=["a list", "a folder", "nothing", "turned off"],
+)
+async def test_the_form_offers_only_what_this_agent_can_wait_for(grants, on, offered, told):
+    """Fails if somebody is offered a kind the agent has nothing for, or one that is turned off,
+    isn't told what doesn't count, or isn't told what to add when there is nothing."""
+    h = await console(event_triggers_on=on)
+    await h.plane.add_agent(TENANT, OWNER, AGENT, block(grants=grants))
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        form = form_in((await c.get(DRAFT)).text)
+    assert choices_in(form) == offered
+    assert told in words_in(form)
+    assert ("something happens" in form) == on
+    assert ('<a href="#access">' in form) == (on and not offered)
+
+
+@pytest.mark.parametrize(
+    ("over", "refusal", "chosen"),
+    [
+        ({"happens": ""}, "Choose what it waits for.", None),
+        ({"place": ""}, "Choose where it posts.", "Each time a file comes into Team folder"),
+        ({"happens": "notion_new:" + "0" * 32}, "needs that list.", "No longer in this draft"),
+    ],
+    ids=["nothing chosen", "no place", "not the agent's"],
+)
+async def test_a_refused_choice_is_given_back(over, refusal, chosen):
+    """Fails if work without something to wait for, or on what the agent doesn't use, is saved,
+    or somebody has to choose again what they had chosen."""
+    h = await console(event_triggers_on=True)
+    await h.plane.add_agent(TENANT, OWNER, AGENT, block(grants=with_all()))
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        typed = {"starts": "event", "happens": f"drive_file:{FOLDER}"} | over
+        refused = await add(c, (await c.get(DRAFT)).text, **typed)
+    form = form_in(refused.text)
+    assert refused.status_code == 422 and refusal in words_in(form)
+    assert "triggers" not in words_in(form)
+    assert re.search(r'value="event" checked', form)
+    assert "Say what is late</textarea>" in form
+    select = re.search(r'<select id="work-happens".*?</select>', form, re.DOTALL).group(0)
+    assert re.findall(r" selected>(.*?)</option>", select) == ([chosen] if chosen else [])
+    assert await stored(h) == ()
+
+
+async def test_names_that_try_to_mislead_are_told_apart_in_the_choice():
+    """Fails if a list's name can write its own HTML, hide a character, or pass for another
+    list of the agent."""
+    h = await console(event_triggers_on=True)
+    grants = helper_block()["grants"]
+    [first] = grants["notion"]["databases"]
+    grants["notion"]["databases"] = [
+        {**first, "name": "Asks</option>\u200b"},
+        {**first, "id": "ab" * 16, "name": "asks</option>\u200b"},
+    ]
+    await h.agents.create_agent(TENANT, AGENT, block(grants=grants), OWNER)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        offered = choices_in((await c.get(DRAFT)).text)
+    assert offered[1:3] == [
+        f"Each time a new item comes into Asks&lt;/option&gt;[U+200B] (ID {plain_id(DB_ID)})",
+        f"Each time a new item comes into asks&lt;/option&gt;[U+200B] (ID {'ab' * 16})",
+    ]
 
 
 async def test_a_form_from_an_older_page_is_refused_and_can_be_sent_again():
@@ -397,6 +527,153 @@ async def test_the_pages_say_what_starts_work_and_when_it_ran_for_its_owner(on):
     assert "Next:" not in told
     in_singapore = run.started_at.astimezone(ZoneInfo("Asia/Singapore"))
     assert f"{in_singapore:%H:%M}" in told
+
+
+WAITING = "tr-0000000a"
+
+
+async def waiting(h, count=3, **over) -> None:
+    """The creator's agent, on, with work for which ``count`` new items came in."""
+    definition = block(by_event(id=WAITING, owner=OWNER), **over)
+    await h.agents.create_agent(TENANT, AGENT, definition, OWNER)
+    await h.agents.submit(TENANT, AGENT, 1, OWNER)
+    await h.agents.publish(TENANT, AGENT, 1, ROOT)
+    [work] = await stored(h)
+    await h.watches.keep(TENANT, [Watched(AGENT, WAITING, work.when.sha256, h.clock())])
+    look = await h.watches.take(TENANT, h.clock())
+    await h.watches.looked(look, [Seen(f"i{n}", True) for n in range(count)], [], h.clock())
+
+
+LIMITS = ts.TriggerLimits(24, 100, 100)
+
+
+def ran(times: int, work: str = WAITING, ended: bool = True, unknown: bool = False):
+    async def happen(h):
+        for n in range(times):
+            run = TriggerRun(TENANT, f"r{n}", AGENT, work, f"r{n}", 1, OWNER, f"r{n}", h.clock())
+            await h.triggers.claim(run, LIMITS)
+            if ended:
+                await h.triggers.finish(TENANT, run.run_key, ts.POSTED, None, h.clock())
+            if unknown:
+                await h.triggers.mark_spend_unknown(TENANT, run.run_key)
+
+    return happen
+
+
+async def as_it_should(h):
+    pass
+
+
+async def paused(h):
+    await h.plane.pause_work(TENANT, ROOT, AGENT, WAITING)
+
+
+async def closed_channel(h):
+    await h.pauses.open_pause(TENANT, AGENT, "C_IT", "channel_shared", h.clock())
+
+
+async def notion_off(h):
+    await h.plane.turn_off(TENANT, ROOT, "connector", "notion")
+
+
+async def unreadable(h):
+    for _ in range(3):
+        h.clock.advance(seconds=LOOK_EVERY.total_seconds())
+        await h.watches.look_failed(await h.watches.take(TENANT, h.clock()), h.clock())
+
+
+@pytest.mark.parametrize(
+    ("happened", "state", "why"),
+    [
+        (as_it_should, "On", ""),
+        (paused, "Paused", ""),
+        (ran(24), "On", "It has run as often as it may in a day. It starts again the next day."),
+        (ran(12), "On", "It has had half of the day's runs, so the rest are spread over the day."),
+        (ran(5, "tr-0000000b", ended=False), "On", "Too much other work is under way."),
+        (ran(1, unknown=True), "On", "It reached its limit for the month"),
+        (ran(1, "tr-0000000b", unknown=True), "On", "Everything agents do by themselves here"),
+        (closed_channel, "On", "The agent is paused in that channel."),
+        (notion_off, "Not running", "Notion is turned off here, so it can't start until an admin"),
+        (unreadable, "Not running", "The list can't be read, so it can't start. Check that"),
+    ],
+    ids=[
+        "nothing",
+        "paused",
+        "day limit",
+        "spread out",
+        "no room",
+        "its limit",
+        "everybody's limit",
+        "channel paused",
+        "Notion off",
+        "looks fail",
+    ],
+)
+async def test_the_agent_s_page_says_what_waits_and_why_it_does_not_start(happened, state, why):
+    """Fails if somebody can't see that items came in, or reads that work is on while nothing
+    starts, without the reason."""
+    h = await console(event_triggers_on=True)
+    await waiting(h)
+    await happened(h)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        told = work_in((await c.get(PAGE)).text, WAITING)
+    assert f" {state} " in told
+    assert "3 new items wait for the next run." in told and why in told
+
+
+def proposal(h, n: int) -> TaskRecord:
+    task_id = f"{ids.proposed_tasks_prefix(TENANT, WAITING)}{n}"
+    place = ("https://notion.example/p", "p", "awaiting_approval", "", h.clock(), "C_IT", "1.1")
+    return TaskRecord(TENANT, task_id, "", AGENT, "New monitor", *place)
+
+
+async def test_the_page_says_when_proposed_changes_hold_the_work_up():
+    """Fails if work that waits for somebody to approve what it proposed doesn't say so."""
+    h = await console(event_triggers_on=True)
+    approval = {"approvers": {"*": ROOT}}
+    await waiting(h, count=1, actions=["create_item"], approval=approval)
+    pages = []
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        for n in range(4):
+            pages.append(work_in((await c.get(PAGE)).text, WAITING))
+            await h.tasks.record(proposal(h, n))
+    held_up = "Changes it proposed still wait for approval."
+    assert [held_up in page for page in pages] == [False, False, False, True]
+    assert "1 new item waits for the next run." in pages[0]
+
+
+async def test_work_whose_list_was_taken_away_says_how_to_put_it_right():
+    """Fails if work that can never start again reads as on, or nobody is told what to do."""
+    h = await console(event_triggers_on=True)
+    await waiting(h)
+    # No save allows it: a stored version that an operator changed.
+    (await h.agents.get_version(TENANT, AGENT, 1)).definition["grants"] = NO_LIST
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        version = section_in((await c.get(DRAFT)).text)
+        told = work_in((await c.get(PAGE)).text, WAITING)
+    for said in (version, told):
+        assert "Let it use that list again, or remove this." in said
+    assert " Not running " in told
+
+
+async def test_with_this_kind_turned_off_saved_work_can_be_paused_and_removed():
+    """Fails if somebody can't stop work that waits for something while it is turned off."""
+    h = await console()
+    await waiting(h)
+    c = await h.signed_in(OWNER)
+    async with using(c):
+        token = csrf_in((await c.get(PAGE)).text)
+        await post(c, f"{PAGE}/by-itself/{WAITING}/pause", token)
+        told = work_in((await c.get(PAGE)).text, WAITING)
+        opened = await post(c, f"{PAGE}/drafts", token)
+        page = (await c.get(opened.headers["location"])).text
+        fields = {"trigger_id": WAITING, "base_sha256": base_in(page)}
+        await post(c, f"{PAGE}/versions/2/by-itself/remove", token, **fields)
+    assert " Paused Resume" in told
+    assert await stored(h, 2) == ()
 
 
 async def test_every_reason_has_words_of_its_own():

@@ -66,8 +66,20 @@ class EventKind:
     not_ours: str = ""  # what it leaves out because an agent did it
     stored_id: Callable[[str], str] = str.strip  # how the ID of what it watches is stored
     unwatched: str = ""  # what else the review says it leaves out
+    counts: str = ""  # when one that came in counts, if not at once
     # Its looks tell what is new only by what was seen before, so that stays while it is watched.
     keeps_seen: bool = False
+
+    def some(self, count: int) -> str:
+        """For example "1 new item" or "3 new items"."""
+        return f"{count} {self.thing}{'' if count == 1 else 's'}"
+
+    @property
+    def notes(self) -> list[str]:
+        """What whoever sets it up should know of what counts, one sentence each."""
+        left_out = f"{self.not_ours} don't count" if self.not_ours else ""
+        said = (left_out, self.counts, self.unwatched)
+        return [f"{s[:1].upper()}{s[1:]}." for s in said if s]
 
 
 KINDS = {
@@ -87,6 +99,7 @@ KINDS = {
         connector="notion",
         system="Notion",
         not_ours="changes an agent made",
+        counts="a changed item counts once nobody has changed it for five minutes",
         stored_id=plain_id,
     ),
     "drive_file": EventKind(

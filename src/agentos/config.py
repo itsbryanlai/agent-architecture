@@ -34,6 +34,7 @@ from agentos.connectors.google_forms import FORM_ID
 from agentos.connectors.google_slides import SLIDES
 from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_action_names
 from agentos.triggers import (
+    KINDS,
     BadTrigger,
     Trigger,
     TriggerWhen,
@@ -641,15 +642,24 @@ class Grants:
     forms: list[FormGrant] = field(default_factory=list)
 
 
-def watched_name(grants: Grants, when: TriggerWhen) -> str | None:
-    """What people call the list, form or folder that ``when`` watches; None when it is not
-    granted. A granted file or shared drive is no folder."""
+def watchable(grants: Grants) -> list[tuple[TriggerWhen, str]]:
+    """Everything that may start work of an agent with these grants, each with what people call
+    the list, form or folder. A granted file or shared drive is no folder."""
     granted = {
         "list": grants.notion_databases,
         "form": grants.forms,
         "folder": [g for g in grants.drive if g.kind == "folder"],
-    }[when.event.source]
-    return next((g.name for g in granted if when.watches(g.id)), None)
+    }
+    return [
+        (TriggerWhen(kind, event.stored_id(g.id)), g.name)
+        for kind, event in KINDS.items()
+        for g in granted[event.source]
+    ]
+
+
+def watched_name(grants: Grants, when: TriggerWhen) -> str | None:
+    """What people call what ``when`` watches; None when it is not granted."""
+    return next((name for known, name in watchable(grants) if known == when), None)
 
 
 # The most an agent definition may ask for. A task lives at most one approval window plus one
@@ -1299,11 +1309,10 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
 
 
 def _parse_triggers(where: str, raw: Any, strict: bool, grants: Grants) -> tuple[Trigger, ...]:
-    where = f"{where} triggers"
     try:
         triggers = parse_triggers(raw, strict=strict)
     except BadTrigger as err:
-        raise ConfigError(f"{where}: {err}") from err
+        raise ConfigError(f"{where} triggers: {err}") from err
     for trigger in triggers:
         if not _USER_ID.fullmatch(trigger.owner):
             raise ConfigError(f"{where}: {trigger.owner!r} is not a Slack user ID")

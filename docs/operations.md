@@ -1604,8 +1604,9 @@ and that is not only the person who set the work up. With nobody named it can on
 Off unless `AGENTOS_EVENT_TRIGGERS=1` is set as well, for the console and the worker. A trigger then
 holds a `when` in place of a schedule, `{"kind": <kind>, "source": <ID>}`, where the source is a
 list, form or Drive folder the agent is granted. A file or a shared drive granted as such is no
-folder. No form in the console offers it yet; a definition can hold one, and the
-pages show it. Off, it can't be added or changed, only removed, and nothing is read for it.
+folder. The form under "Runs by itself" and the setup assistant offer it, for what the agent uses
+now only. Off, neither offers it, it can't be added or changed, only paused and removed, and nothing
+is read for it.
 
 | Kind | Starts each time |
 |---|---|
@@ -1639,6 +1640,9 @@ pages show it. Off, it can't be added or changed, only removed, and nothing is r
 - **When it can't start:** the items wait while the work is paused, turned off or at a limit. After
   half of the day's runs the others are spread over what is left of the UTC day.
   What waited 7 days is dropped, and the owner is told, once a day at most.
+- **What the agent's page says:** how much waits for the next run, and why it starts nothing now: a
+  limit, no free place, proposed changes that wait for approval, a paused channel, a system that is
+  turned off, or three looks in a row that failed.
 - **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
   row the owner is told once; check the Notion or Google Drive connection and that the list, form or
   folder is still shared.

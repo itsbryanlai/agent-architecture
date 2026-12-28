@@ -31,6 +31,8 @@ from agentos.unit_of_work import TENANT_LOCK_SQL
 LOOK_EVERY = timedelta(minutes=5)
 # A look may take a minute; a lease that outlives it by one is a worker that is gone.
 LEASE = timedelta(minutes=2)
+# So many looks in a row that fail are told to whoever set the work up.
+FAILURES_TO_TELL = 3
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,14 @@ class Seen:
     is_new: bool  # else it only counts as seen
 
 
+@dataclass(frozen=True)
+class Standing:
+    """How a watch stands, for the agent's page."""
+
+    waits: int = 0  # items, without the ones that waited too long
+    failures: int = 0  # looks, in a row
+
+
 class WatchStore(Protocol):
     async def keep(self, tenant_id: str, live: Collection[Watched]) -> None:
         """Watch exactly ``live``. One that watches something else now, or was away, begins
@@ -91,6 +101,10 @@ class WatchStore(Protocol):
 
     async def waiting(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
         """How many items wait for each (agent, trigger), without the ones that waited too long."""
+        ...
+
+    async def standing(self, tenant_id: str, agent_id: str, now: datetime) -> dict[str, Standing]:
+        """How each watch of an agent stands, by trigger ID."""
         ...
 
     async def overdue(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
@@ -196,6 +210,14 @@ class InMemoryWatchStore:
 
     async def waiting(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
         return self._count(tenant_id, now, False)
+
+    async def standing(self, tenant_id: str, agent_id: str, now: datetime) -> dict[str, Standing]:
+        waits = self._count(tenant_id, now, False)
+        return {
+            trigger: Standing(waits.get((agent, trigger), 0), row.failures)
+            for (tenant, agent, trigger), row in self._rows.items()
+            if (tenant, agent) == (tenant_id, agent_id)
+        }
 
     async def overdue(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
         return self._count(tenant_id, now, True)
@@ -360,6 +382,21 @@ class PostgresWatchStore:
 
     async def waiting(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
         return await self._count(tenant_id, now, False)
+
+    async def standing(self, tenant_id: str, agent_id: str, now: datetime) -> dict[str, Standing]:
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                """
+                SELECT w.trigger_id, count(e.item), w.failures
+                FROM trigger_watches w LEFT JOIN trigger_events e
+                  ON e.tenant_id = w.tenant_id AND e.agent_id = w.agent_id
+                  AND e.trigger_id = w.trigger_id AND e.run_key = '' AND e.seen_at > %s
+                WHERE w.tenant_id = %s AND w.agent_id = %s
+                GROUP BY w.trigger_id, w.failures
+                """,
+                (now - EVENTS_WAIT, tenant_id, agent_id),
+            )
+            return {trigger: Standing(*counts) for trigger, *counts in await cur.fetchall()}
 
     async def overdue(self, tenant_id: str, now: datetime) -> dict[tuple[str, str], int]:
         return await self._count(tenant_id, now, True)

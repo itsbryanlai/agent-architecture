@@ -130,6 +130,14 @@ span.error { display: inline; padding: 0; margin: 0; background: none; box-shado
 .join { display: flex; gap: var(--space-2); }
 .join input[type=text], .join input[type=search] { flex: 1; width: auto; min-width: 0; }
 .join button { flex: none; }
+/* The form that adds work shows only the fields and the notes that fit what is chosen; a browser
+   that can't tell shows them all. */
+#add-work:has([name=starts][value=event]:checked) .by-time,
+#add-work:has([name=starts][value=schedule]:checked) .by-event,
+#add-work:has(option[value^="notion_new:"]:checked) [data-kind]:not([data-kind=notion_new]),
+#add-work:has(option[value^="notion_changed:"]:checked) [data-kind]:not([data-kind=notion_changed]),
+#add-work:has(option[value^="drive_file:"]:checked) [data-kind]:not([data-kind=drive_file]),
+#add-work:has(option[value^="form_answer:"]:checked) [data-kind]:not([data-kind=form_answer]) { display: none; }
 .days { display: flex; flex-wrap: wrap; gap: 0 var(--space-5); }
 .search { margin-bottom: var(--space-2); }
 .filters { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; margin-bottom: var(--space-4); }

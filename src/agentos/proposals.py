@@ -271,6 +271,11 @@ def _titles(titles: Iterable[str]) -> str:
     return "; ".join('"' + " ".join(t.split()).replace('"', "'")[:150] + '"' for t in titles)
 
 
+def free_changes(agent: AgentVersion, waiting: int) -> int:
+    """How many changes a run may still propose while ``waiting`` others wait."""
+    return max(0, min(agent.max_writes_per_turn, MAX_CHANGES - waiting))
+
+
 def waiting_text(titles: Iterable[str]) -> str:
     """What a run's model is told of changes that earlier runs proposed."""
     return (

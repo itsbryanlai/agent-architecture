@@ -49,6 +49,7 @@
       <p class="small muted">{{ when_and_where(t, agent, ctx.names) }}</p></div>
       {% if w.state %}<div class="end">{{ state(w.state, w.tone) }}{% if w.may_pause %}{{ post_button(agent_url ~ "/by-itself/" ~ t.trigger_id ~ ("/resume" if w.paused else "/pause"), ctx.csrf, "Resume" if w.paused else "Pause", {"request_id": new_token()}, "quiet", about) }}{% endif %}</div>{% endif %}</div>
       {% if w.why %}<p class="small">{{ w.why }}</p>{% endif %}
+      {% if w.waits %}<p class="small">{{ w.waits }}</p>{% endif %}
       {% if w.next %}<p class="small">Next: {{ w.next }}</p>{% endif %}
       {% if w.runs %}<p class="small">Last: {{ w.runs[0].when }}. {{ w.runs[0].words }}</p>
       {% if w.runs | length > 1 %}<details><summary class="link">{% if w.runs | length < 10 %}All {{ w.runs | length }} runs{% else %}Last 10 runs{% endif %}<span class="sr">: {{ about | reveal }}</span></summary>

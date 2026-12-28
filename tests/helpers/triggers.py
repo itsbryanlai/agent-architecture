@@ -36,6 +36,11 @@ def with_folder(*templates: dict) -> dict:
     return helper_block()["grants"] | {"drive": drive}
 
 
+def with_all() -> dict:
+    """A list, a form and a folder: something of every kind that work can wait for."""
+    return with_folder() | {"forms": with_form()["forms"]}
+
+
 def block(*triggers: dict, **over) -> dict:
     audience = {"channels": ["C_IT", "C_HR"], "dm": "everyone"}
     return {

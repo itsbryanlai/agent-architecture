@@ -26,6 +26,7 @@ from agentos.trigger_watches import (
     InMemoryWatchStore,
     PostgresWatchStore,
     Seen,
+    Standing,
     Watched,
 )
 
@@ -263,6 +264,29 @@ async def test_our_former_connections_are_remembered(watches, tenant):
     await watches.keep(tenant, [LIST, more])
     looks = [await watches.take(tenant, NOW + 2 * LOOK_EVERY) for _ in range(2)]
     assert [x.own_ids for x in looks] == [{"bot-1", "bot-2"}] * 2
+
+
+async def test_how_an_agent_s_watches_stand(store, watches, tenant, other_tenant):
+    """Fails if the page counts what a run took, what was there before or waited too long, leaves
+    out a watch nothing waits for, or counts another agent's or tenant's."""
+    quiet = replace(LIST, trigger_id="tr-0000000b")
+    await watches.keep(tenant, [LIST, quiet, replace(LIST, agent_id="hr-helper")])
+    await watches.keep(other_tenant, [LIST])
+    for owner in (other_tenant, tenant):
+        while held := await watches.take(owner, NOW):
+            if held.trigger_id == quiet.trigger_id:
+                await watches.look_failed(held, NOW)
+            else:
+                await watches.looked(
+                    held, [Seen(i, i != "old") for i in ("a", "b", "old")], [], NOW
+                )
+    await claim(store, tenant, "one", most=1)
+
+    agent, _ = IT
+    failing = {quiet.trigger_id: Standing(0, 1)}
+    assert await watches.standing(tenant, agent, NOW) == {IT[1]: Standing(1, 0)} | failing
+    week = NOW + timedelta(days=7)
+    assert await watches.standing(tenant, agent, week) == {IT[1]: Standing(0, 0)} | failing
 
 
 async def test_an_item_that_waited_a_week_starts_nothing(store, watches, tenant):

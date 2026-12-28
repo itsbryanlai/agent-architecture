@@ -34,14 +34,13 @@ from agentos.proposals import find_trigger
 from agentos.tenants import TenantDisabled, UnknownTenant
 from agentos.trigger_runs import Ended, RunRef, TriggerRunActivities
 from agentos.trigger_sources import SOURCES
-from agentos.trigger_watches import Look, Watched, WatchStore
+from agentos.trigger_watches import FAILURES_TO_TELL, Look, Watched, WatchStore
 from agentos.triggers import BadTrigger, EventKind, Trigger, parse_triggers
 from agentos.workflows.trigger_run import TriggerRunWorkflow
 
 log = logging.getLogger("agentos.trigger_events")
 
 PASS_SECONDS = 30.0
-FAILURES_TO_TELL = 3
 RUN_AT_MOST = timedelta(hours=3)
 TENANTS_AT_ONCE = 10
 LOOKS_AT_ONCE = 5
@@ -257,11 +256,9 @@ class TriggerEvents:
         """Tell the owner, at most once a day, then drop what waited too long."""
         now = self._turn.clock()
         assert trigger.when is not None
-        thing = trigger.when.event.thing
-        items = f"1 {thing}" if count == 1 else f"{count} {thing}s"
         words = (
-            f"left out {items}: nothing could start for {store.EVENTS_WAIT.days} days. See why on "
-            "the agent's page."
+            f"left out {trigger.when.event.some(count)}: nothing could start for "
+            f"{store.EVENTS_WAIT.days} days. See why on the agent's page."
         )
         day = now.astimezone(UTC).date().isoformat()
         await self._notify(tenant_id, agent, trigger, "expired", day, words, now)

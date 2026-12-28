@@ -46,7 +46,6 @@ from agentos.access_diff import (
     WideningNotAcknowledged,
     drive_key,
     listed,
-    read_as,
     same_name,
 )
 from agentos.actions_view import (
@@ -139,7 +138,7 @@ from agentos.google_signin import (
 )
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
-from agentos.hidden_text import has_hidden, mark_hidden
+from agentos.hidden_text import has_hidden, mark_hidden, read_as
 from agentos.knowledge.reads import CONTENT_FULL_TEXT
 from agentos.members import (
     ADMIN,
@@ -221,10 +220,14 @@ from agentos.test_sets import (
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
 from agentos.tool_names import action_words
 from agentos.trigger_view import (
+    LOOKS,
     WorkForm,
     WorkRow,
+    happens_choices,
+    happens_notes,
     may_propose_words,
     skipped_hour,
+    source_problem,
     turned_off_here,
     work_row,
     zone_choices,
@@ -427,6 +430,7 @@ _env.globals["asset_version"] = ASSET_VERSION
 _env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
 _env.globals["week"] = WEEK
+_env.globals["looks"] = LOOKS
 _env.globals["as_is"] = str  # for words the page escapes itself
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
 _env.filters["day"] = lambda value: _day(value)
@@ -1633,9 +1637,12 @@ class WebUI:
                 stopped=turned_off_here(
                     w.trigger, works=ctx.plane.triggers_on, events=ctx.plane.event_triggers_on
                 )
-                or quiet,
+                or quiet
+                or source_problem(shown, w.trigger, w.watch.failures, w.held_up),
                 may_pause=w.may_pause,
                 owners=zones.get(w.trigger.owner, UTC),
+                watch=w.watch,
+                held_up=w.held_up,
             )
             for w in work
         ]
@@ -1994,11 +2001,15 @@ class WebUI:
             work_form=work_form,
             work_full=len(agent.triggers) >= MAX_TRIGGERS,
             zones=zone_choices(work_form.timezone) if may_add_work else {},
+            may_wait=ctx.plane.event_triggers_on,
+            happens=happens_choices(agent) if ctx.plane.event_triggers_on else {},
+            happens_notes=happens_notes(agent),
             work_note=lambda t: (
                 (
                     ctx.plane.triggers_on
                     and turned_off_here(t, works=True, events=ctx.plane.event_triggers_on)
                 )
+                or source_problem(agent, t)
                 or zone_problem(t)
                 or skipped_hour(t, ctx.now)
             ),
@@ -2178,6 +2189,8 @@ class WebUI:
             ctx.get("timezone"),
             ctx.get("place"),
             ctx.get("ask").replace("\r\n", "\n"),
+            starts=ctx.get("starts"),
+            happens=ctx.get("happens"),
         )
 
         def added(entries: list[dict[str, Any]], base: str) -> list[dict[str, Any]]:

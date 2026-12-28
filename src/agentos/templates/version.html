@@ -283,10 +283,21 @@
     {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": page_base} | merge(along)) }}
     {% if work_form.refusal %}<p class="error" id="work-refused" tabindex="-1" autofocus>{{ work_form.refusal }}</p>{% endif %}
     <div class="field"><label for="work-ask">What it should do</label><textarea class="prose" id="work-ask" name="ask" rows="3" maxlength="2000" required placeholder="Sum up the requests that are still open">{{ work_form.ask }}</textarea></div>
-    <fieldset class="field"><legend>Days</legend><div class="days">
+    {% if happens %}{% set waits = work_form.starts == "event" %}
+    <fieldset class="field"><legend>When it runs</legend>
+      <label class="opt"><input type="radio" name="starts" value="schedule"{% if not waits %} checked{% endif %}><span>On a schedule</span></label>
+      <label class="opt"><input type="radio" name="starts" value="event"{% if waits %} checked{% endif %}><span>When something happens</span></label></fieldset>
+    <div class="field by-event"><label for="work-happens">What it waits for</label><select id="work-happens" name="happens" aria-describedby="work-counts">
+      {% if happens | length > 1 %}<option value="">Choose what it waits for</option>{% endif %}
+      {% if work_form.happens and work_form.happens not in happens %}<option value="{{ work_form.happens }}" selected>No longer in this draft</option>{% endif %}
+      {% for value, said in happens.items() %}<option value="{{ value }}"{% if value == work_form.happens %} selected{% endif %}>{{ said }}</option>{% endfor %}
+    </select><ul class="short small muted" id="work-counts"><li>{{ looks }}</li>
+      {% for kind, notes in happens_notes.items() %}{% for note in notes %}<li data-kind="{{ kind }}">{{ note }}</li>{% endfor %}{% endfor %}</ul></div>
+    {% elif may_wait %}<p class="field small muted">It can also start when something happens, such as a new item in a list. For that, first let it use a list, a form or a folder, under <a href="#access">What it can read</a>.</p>{% endif %}
+    <fieldset class="field by-time"><legend>Days</legend><div class="days">
       {% for key, name in week.items() %}<label class="opt"><input type="checkbox" name="day" value="{{ key }}"{% if key in work_form.days %} checked{% endif %}><span>{{ name }}</span></label>{% endfor %}</div></fieldset>
-    <div class="field"><label for="work-time">Time</label><input type="time" id="work-time" name="time" value="{{ work_form.time }}" required></div>
-    <div class="field"><label for="work-zone">Time zone</label><select id="work-zone" name="timezone" required>
+    <div class="field by-time"><label for="work-time">Time</label><input type="time" id="work-time" name="time" value="{{ work_form.time }}"{% if not happens %} required{% endif %}></div>
+    <div class="field by-time"><label for="work-zone">Time zone</label><select id="work-zone" name="timezone"{% if not happens %} required{% endif %}>
       <option value="">Choose a time zone</option>
       {% for region, names in zones.items() %}{% if region %}<optgroup label="{{ region }}">{% endif %}{% for z in names %}<option value="{{ z }}"{% if z == work_form.timezone %} selected{% endif %}>{{ (z.partition("/")[2] or z) | replace("_", " ") }}</option>{% endfor %}{% if region %}</optgroup>{% endif %}{% endfor %}
     </select></div>

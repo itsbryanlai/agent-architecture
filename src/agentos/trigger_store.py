@@ -51,6 +51,7 @@ TENANT_LIMIT = "tenant_limit"
 NO_PLACE = "no_place"  # too many runs are under way: ask again later
 NO_EVENTS = "no_events"  # nothing waits for this run
 SPACED = "spaced"  # what is left of the day's runs is spread over the day
+NO_CHANGES = "no_changes"  # as many proposed changes wait as may
 
 # What ``trigger_events.run_key`` says beside the run that took an item.
 WAITS = ""

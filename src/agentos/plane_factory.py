@@ -60,10 +60,12 @@ from agentos.slack_client import RealSlackPoster, SlackPoster
 from agentos.slack_directory import PostgresSlackDirectoryStore
 from agentos.stores import PostgresExternalWriteStore, PostgresIdempotencyStore
 from agentos.switches import PostgresSwitchStore
+from agentos.tasks import PostgresTaskStore
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory
 from agentos.tenants import require_tenant_secret
 from agentos.test_sets import RUN_LIMIT, PostgresTestSetStore
-from agentos.trigger_store import PostgresTriggerStore
+from agentos.trigger_store import PostgresTriggerStore, TriggerLimits
+from agentos.trigger_watches import PostgresWatchStore
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import PostgresUsageStore
 
@@ -232,6 +234,9 @@ def build_plane(
         triggers_on=triggers_on(settings),
         event_triggers_on=event_triggers_on(settings),
         triggers=PostgresTriggerStore(pool),
+        watches=PostgresWatchStore(pool),
+        trigger_limits=TriggerLimits.of(settings),
+        tasks=PostgresTaskStore(pool),
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)

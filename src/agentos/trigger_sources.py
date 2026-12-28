@@ -20,10 +20,13 @@ from agentos.hidden_text import mark_hidden
 from agentos.knowledge.notion_text import read_page
 from agentos.tenants import TenantRuntime
 from agentos.trigger_watches import Look, Seen
+from agentos.triggers import TriggerWhen, plain_id
 
 LOOK_BACK = timedelta(minutes=10)
 # A changed item counts once nobody has changed it for this long.
 QUIET = timedelta(minutes=5)
+# How long after ``QUIET`` a look asked for by a change comes: clocks and Notion's times differ.
+QUIET_SPARE = timedelta(seconds=30)
 ITEM_CHARS = 4_000  # of one thing, that a run reads
 
 
@@ -57,6 +60,13 @@ class Source:
 def _at(thing: str, at: datetime) -> str:
     """Names a thing that counts again each time it changes."""
     return f"{thing}:{at.astimezone(UTC).isoformat()}"
+
+
+def looks_wanted(list_id: str, now: datetime) -> dict[str, datetime]:
+    """When to look, by ``TriggerWhen.sha256``, after Notion said something in this list
+    changed: for new items at once, for changed ones when it has been quiet."""
+    after = {"notion_new": now, "notion_changed": now + QUIET + QUIET_SPARE}
+    return {TriggerWhen(kind, plain_id(list_id)).sha256: at for kind, at in after.items()}
 
 
 def thing_of(item: str) -> str:

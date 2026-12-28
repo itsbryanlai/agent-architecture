@@ -96,7 +96,8 @@ Knowledge settings, used only when an agent has a Notion page grant:
 ## Notion webhook (optional)
 
 The webhook makes a task notice a finished Notion item sooner than the 15-minute
-poll. Notion signs every event, and the gateway refuses any event whose
+poll, and makes [work that starts when something happens](#work-that-starts-when-something-happens)
+start sooner. Notion signs every event, and the gateway refuses any event whose
 signature it cannot check, so set it up in this order:
 
 1. In the Notion integration, add a webhook subscription that points at
@@ -1650,8 +1651,19 @@ is read for it.
 - **When a run fails or is skipped:** its items go back and wait for the next run, unless its message
   may have been sent. A run whose workflow is gone is ended by the worker within minutes.
 
-Order of the release: migration `061_trigger_events.sql` as the owner role, then the new release
-everywhere, then the setting. The release before can't read a definition with `when`: before
+**Sooner with Notion's webhook (optional).** Everything works without it, within the 5 minutes
+above. With the [Notion webhook](#notion-webhook-optional) set up, and `AGENTOS_TRIGGERS=1` and
+`AGENTOS_EVENT_TRIGGERS=1` set for the gateway too, an event about an item of a list brings the next
+look at that list forward. In the Notion integration's webhook subscription, tick the page events
+**created**, **properties updated**, **content updated**, **moved** and **undeleted**. A new item is
+then looked for at the worker's next pass (30 seconds at most apart), a changed one once it has been
+quiet. The event is only a hint: nothing of it is kept, what is new is read from Notion, and one that
+names no list, or gets lost, changes nothing. However many events come, one list gets at most one
+early look in 30 seconds, and none while its looks fail.
+
+Order of the release: migrations `061_trigger_events.sql` and `062_trigger_look_again.sql` as the
+owner role, then the new release everywhere, then the setting. The release before can't read a
+definition with `when`: before
 going back, remove such work from every draft and waiting version, and publish the agents that had it
 without it.
 
@@ -2111,7 +2123,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
-| `AGENTOS_EVENT_TRIGGERS` | console, worker | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
+| `AGENTOS_EVENT_TRIGGERS` | console, worker; gateway for Notion's webhook, with `AGENTOS_TRIGGERS` | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

@@ -362,6 +362,7 @@ class WatchRow:
     lease_token: str | None = None
     failures: int = 0
     own_ids: frozenset[str] = frozenset()
+    look_again_at: datetime | None = None  # when ``WatchStore.ask_sooner`` asked for a look
 
 
 class InMemoryTriggerStore:

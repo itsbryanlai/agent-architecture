@@ -23,6 +23,7 @@ from agentos.trigger_store import (
 from agentos.trigger_watches import (
     LEASE,
     LOOK_EVERY,
+    LOOK_GAP,
     InMemoryWatchStore,
     PostgresWatchStore,
     Seen,
@@ -358,3 +359,106 @@ async def test_the_first_look_of_a_watch_can_be_told_from_the_later_ones(watches
     await watches.looked(first, [], [], NOW + LOOK_EVERY)
     later = await watches.take(tenant, NOW + 2 * LOOK_EVERY)
     assert later.cursor != later.since
+
+
+SECOND = timedelta(seconds=1)
+
+
+async def due_from(watches, tenant, at) -> bool:
+    """True when a look is due at ``at`` and was not a second before."""
+    early = await watches.take(tenant, at - SECOND)
+    return early is None and await watches.take(tenant, at) is not None
+
+
+@pytest.mark.parametrize(
+    ("asked", "due"),
+    [
+        (timedelta(seconds=1), LOOK_GAP),
+        (timedelta(minutes=1), timedelta(minutes=1)),
+        (timedelta(minutes=8), LOOK_EVERY),
+    ],
+    ids=["right-after-a-look", "between-looks", "after-the-next-look"],
+)
+async def test_an_asked_look_comes_sooner_and_never_later(watches, tenant, asked, due):
+    """Fails if a look that was asked for doesn't come sooner, comes within half a minute of the
+    last one, or puts the next one off."""
+    await watches.keep(tenant, [LIST])
+    await look(watches, tenant)
+    await watches.ask_sooner(tenant, {"list": NOW + asked})
+    assert await due_from(watches, tenant, NOW + due)
+
+
+@pytest.mark.parametrize(
+    ("asked", "due"),
+    [
+        (-timedelta(minutes=1), LOOK_EVERY),
+        (timedelta(seconds=10), LOOK_GAP),
+        (timedelta(minutes=1), timedelta(minutes=1)),
+        (timedelta(minutes=8), LOOK_EVERY),
+    ],
+    ids=["before-it-began", "just-after", "a-minute-after", "after-the-next-look"],
+)
+async def test_a_look_under_way_does_not_forget_what_was_asked(watches, tenant, asked, due):
+    """Fails if the end of a look drops a time asked for that it did not cover, or keeps to one
+    it did cover."""
+    await watches.keep(tenant, [LIST])
+    held = await watches.take(tenant, NOW)
+    await watches.ask_sooner(tenant, {"list": NOW + asked})
+    await watches.looked(held, [], [BOT], NOW)
+    assert await due_from(watches, tenant, NOW + due)
+
+
+async def test_a_time_after_the_next_look_is_kept_for_the_one_after(watches, tenant):
+    """Fails if a change that counts only after the next look is looked for five minutes after
+    that one, or an earlier time asked for later takes its place."""
+    await watches.keep(tenant, [LIST])
+    await look(watches, tenant)
+    late = NOW + LOOK_EVERY + timedelta(minutes=2)
+    await watches.ask_sooner(tenant, {"list": late})
+    await watches.ask_sooner(tenant, {"list": NOW + LOOK_EVERY + timedelta(minutes=1)})
+    await look(watches, tenant, at=NOW + LOOK_EVERY)
+    assert await due_from(watches, tenant, late)
+
+
+async def test_a_burst_is_one_early_look_also_from_two_gateways(watches, tenant):
+    """Fails if many events, also handled at once, bring a look within half a minute of the last
+    one, also of a look that was put off."""
+    await watches.keep(tenant, [LIST])
+    await look(watches, tenant)
+
+    async def burst(last):
+        asks = (watches.ask_sooner(tenant, {"list": last + k * SECOND}) for k in (1, 2, 3))
+        await asyncio.gather(*asks)
+        assert await watches.take(tenant, last + LOOK_GAP - SECOND) is None
+        return await watches.take(tenant, last + LOOK_GAP)
+
+    early = await burst(NOW)
+    await watches.looked(early, [], [BOT], NOW + LOOK_GAP)
+    await watches.put_off(await burst(NOW + LOOK_GAP), NOW + 2 * LOOK_GAP)
+    assert await burst(NOW + 2 * LOOK_GAP) is not None
+
+
+async def test_only_the_asked_tenant_s_watches_of_that_list_are_asked(
+    watches, tenant, other_tenant
+):
+    """Fails if asking for one list brings forward another list's watch, or another tenant's
+    watch of the same one."""
+    elsewhere = replace(LIST, trigger_id="tr-0000000b", what_sha256="other")
+    await watches.keep(tenant, [LIST, elsewhere])
+    await watches.keep(other_tenant, [LIST])
+    for owner in (tenant, tenant, other_tenant):
+        await look(watches, owner)
+    await watches.ask_sooner(tenant, {"list": NOW + timedelta(minutes=1)})
+    at = NOW + timedelta(minutes=1)
+    assert await watches.take(other_tenant, at) is None
+    assert (await watches.take(tenant, at)).trigger_id == IT[1]
+    assert await watches.take(tenant, at) is None
+
+
+async def test_a_watch_whose_looks_fail_keeps_its_pace(watches, tenant):
+    """Fails if events make a source that can't be read be asked more often, and its failure be
+    told of after a minute."""
+    await watches.keep(tenant, [LIST])
+    await watches.look_failed(await watches.take(tenant, NOW), NOW)
+    await watches.ask_sooner(tenant, {"list": NOW + timedelta(minutes=1)})
+    assert await due_from(watches, tenant, NOW + LOOK_EVERY)

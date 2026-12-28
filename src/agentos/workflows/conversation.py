@@ -78,6 +78,9 @@ from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
+
+    # Read from the sandbox's own modules when an ``AgentVersion`` with triggers is decoded.
+    from agentos import triggers as _triggers  # noqa: F401
     from agentos.activities import (
         FIXED_STOP_REASONS,
         HAND_OFF_TOOL,

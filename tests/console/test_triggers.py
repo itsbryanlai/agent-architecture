@@ -304,7 +304,7 @@ def _works(approvers: dict | None, actions=("create_item",), work=True) -> Agent
     return replace(agent, triggers=(BASE,) if work else ())
 
 
-MAY = "by itself it may propose: Create Notion items ({} approves)"
+MAY = "by itself it may propose, and {} approves: Create Notion items"
 ONLY_POST = ("added", "by itself it can only post", False)
 
 

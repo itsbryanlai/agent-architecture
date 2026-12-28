@@ -49,7 +49,7 @@ from agentos.connectors.manifest import (
     tool_label,
 )
 from agentos.connectors.notion import normalize_id
-from agentos.proposals import proposable
+from agentos.proposals import labels_by_approver, proposable
 from agentos.triggers import Trigger
 
 
@@ -642,16 +642,20 @@ def proposal_changes(
 
     was, now = by_itself(old), by_itself(new)
 
-    def line(kind: str, action: str, who: str, widens: bool) -> AccessChange:
-        what = f"by itself it may propose: {tool_label(tools, action)} ({who} approves)"
-        return AccessChange(kind, what, widens, people=(who,))
+    def lines(kind: str, may: dict[str, str], widens: bool) -> list[AccessChange]:
+        return [
+            AccessChange(
+                kind,
+                f"by itself it may propose, and {who} approves: {', '.join(labels)}",
+                widens,
+                people=(who,),
+            )
+            for who, labels in labels_by_approver(may, tools).items()
+        ]
 
-    changes = [
-        line("changed" if action in was else "added", action, who, True)
-        for action, who in now.items()
-        if was.get(action) != who
-    ]
-    changes += [line("removed", a, who, False) for a, who in was.items() if a not in now]
+    changes = lines("added", {a: who for a, who in now.items() if a not in was}, True)
+    changes += lines("changed", {a: w for a, w in now.items() if was.get(a, w) != w}, True)
+    changes += lines("removed", {a: who for a, who in was.items() if a not in now}, False)
     if new.triggers and not now and (was or old is None or not old.triggers):
         changes.append(AccessChange("added", "by itself it can only post", False))
     return changes

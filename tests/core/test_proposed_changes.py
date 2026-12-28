@@ -128,8 +128,17 @@ async def action_gone(h) -> None:
     await named(h, DANA, actions=["search_items"])
 
 
-async def owner_not_let_in(h) -> None:
+async def place_closed(h) -> None:
     await named(h, DANA, audience={"channels": ["C_HR"], "dm": "everyone"})
+
+
+async def channel_paused(h) -> None:
+    now = h.acts.clock()
+    await h.acts.pauses.open_pause(TENANT, AGENT, "C_GENERAL", "channel_shared", now)
+
+
+async def owner_left(h) -> None:
+    h.slack.users[OWNER] = replace(h.slack.users[OWNER], deleted=True)
 
 
 STOPS = [
@@ -140,7 +149,9 @@ STOPS = [
     setting_off,
     agent_off,
     action_gone,
-    owner_not_let_in,
+    place_closed,
+    channel_paused,
+    owner_left,
 ]
 
 
@@ -369,8 +380,16 @@ async def test_an_end_without_the_change_is_told_to_whoever_set_the_work_up(
     [
         (work_paused, "The work this came from is paused. Nothing was changed."),
         (approver_gone, "Nobody who may approve this has. Nothing was changed."),
+        (
+            channel_paused,
+            (
+                "The agent is paused in the channel this work posts in. Nothing was changed. "
+                "An admin has to confirm who can see it there."
+            ),
+        ),
+        (place_closed, "The agent may no longer post where this work does. Nothing was changed."),
     ],
-    ids=["paused", "approver gone"],
+    ids=["paused", "approver gone", "channel paused", "place closed"],
 )
 async def test_what_changes_between_the_yes_and_the_write_stops_it(harness, change, why):
     """Fails if a change is made that was stopped after its approver's yes, or nobody is told."""

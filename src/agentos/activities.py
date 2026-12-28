@@ -5670,9 +5670,8 @@ class AgentActivities:
             channel_kind="channel" if trigger.post_to else "im",
             trigger_id="",
         )
-        if not (await self.audience_decision(owner, agent)).allowed:
-            return proposals.OWNER_NOT_LET_IN
-        return ""
+        decision = await self.audience_decision(owner, agent)
+        return "" if decision.allowed else proposals.not_let_in(decision.reason)
 
     async def _proposal_refusal(self, spec: TaskSpec) -> Exception | None:
         """The last look before a proposed change is sent: somebody said yes, who may still

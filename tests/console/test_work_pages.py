@@ -65,7 +65,7 @@ async def stored(h, version=1):
 @pytest.mark.parametrize(
     ("approver", "said"),
     [
-        (ROOT, "It may propose: Create Notion items (Ruth approves)."),
+        (ROOT, "It may propose, and Ruth approves: Create Notion items."),
         (OWNER, "It can only post."),
         ("", "It can only post."),
     ],

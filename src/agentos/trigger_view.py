@@ -19,8 +19,8 @@ from agentos.assistant import NO_AGENT
 from agentos.budgets import SPEND_UNKNOWN
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
 from agentos.config import AgentVersion, ConfigError
-from agentos.connectors.manifest import ToolSpec, tool_label
-from agentos.proposals import proposable
+from agentos.connectors.manifest import ToolSpec
+from agentos.proposals import labels_by_approver, proposable
 from agentos.switches import SWITCHED_OFF
 from agentos.triggers import MAX_ASK, WEEK, Trigger
 
@@ -156,8 +156,11 @@ def may_propose_words(
     may = proposable(agent, tools, trigger.owner)
     if not may:
         return "It can only post."
-    said = [f"{tool_label(tools, name)} ({approver(who)} approves)" for name, who in may.items()]
-    return f"It may propose: {', '.join(said)}."
+    said = [
+        f"It may propose, and {approver(who)} approves: {', '.join(labels)}."
+        for who, labels in labels_by_approver(may, tools).items()
+    ]
+    return " ".join(said)
 
 
 def skipped_hour(trigger: Trigger, now: datetime) -> str:

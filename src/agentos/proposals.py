@@ -12,9 +12,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 
-from agentos import custom_writes, task_notices
+from agentos import audience, custom_writes, task_notices
 from agentos.config import MAX_APPROVAL_EXPIRES_HOURS, AgentVersion
-from agentos.connectors.manifest import ToolSpec
+from agentos.connectors.manifest import ToolSpec, tool_label
 from agentos.models import TaskSpec, TurnContext
 from agentos.slack_format import escape_slack
 from agentos.tool_catalog import may_use
@@ -39,6 +39,11 @@ NOT_APPROVED = f"Nobody who may approve this has. {NOTHING_CHANGED}"
 WORK_OFF = f"The work agents do by themselves is turned off. {NOTHING_CHANGED}"
 WORK_GONE = f"The agent no longer does the work this came from. {NOTHING_CHANGED}"
 WORK_PAUSED = f"The work this came from is paused. {NOTHING_CHANGED}"
+CHANNEL_PAUSED = (
+    f"The agent is paused in the channel this work posts in. {NOTHING_CHANGED} An admin has to "
+    "confirm who can see it there."
+)
+PLACE_CLOSED = f"The agent may no longer post where this work does. {NOTHING_CHANGED}"
 OWNER_NOT_LET_IN = f"Whoever set this work up may no longer use the agent there. {NOTHING_CHANGED}"
 
 
@@ -109,6 +114,24 @@ def proposable(
         for action in sorted(tools)
         if may_propose(agent, tools, action, set_up_by)
     }
+
+
+def labels_by_approver(
+    may: Mapping[str, str], tools: Mapping[str, ToolSpec]
+) -> dict[str, list[str]]:
+    """What ``proposable`` found, as each approver with what the actions are called."""
+    found: dict[str, list[str]] = {}
+    for action, who in may.items():
+        found.setdefault(who, []).append(tool_label(tools, action))
+    return found
+
+
+def not_let_in(reason: str) -> str:
+    """Why the audience stops a proposed change, from the reason it gives for refusing whoever
+    set the work up."""
+    if reason == audience.PAUSED:
+        return CHANNEL_PAUSED
+    return PLACE_CLOSED if reason in (audience.CHANNEL, audience.DM) else OWNER_NOT_LET_IN
 
 
 # --- the words ----------------------------------------------------------------------------

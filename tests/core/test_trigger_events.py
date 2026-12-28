@@ -57,18 +57,16 @@ async def test_only_what_came_after_the_publish_starts_work():
     assert w.started() == 1
 
 
-async def test_after_a_long_outage_only_the_last_week_is_read():
-    """Fails if the first look after an outage reads everything since it began, which on a busy
-    list never ends in time, so the work never starts again."""
+async def test_after_a_long_outage_nothing_that_came_in_is_lost():
+    """Fails if the first look after an outage leaves out what came in when it began."""
     w = await EventWorld.publish()
     await w.events.refresh()
-    w.item("Would be dropped anyway")
+    first = w.item("Just after the outage began")
     w.later(days=20)
-    recent = w.item("Recent")
 
     await w.look()
 
-    assert await items_of(w) == [recent]
+    assert await items_of(w) == [first]
 
 
 async def test_what_our_own_connection_made_starts_nothing():

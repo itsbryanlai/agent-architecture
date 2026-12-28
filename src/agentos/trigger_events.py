@@ -198,10 +198,8 @@ class TriggerEvents:
                 if not isinstance(reader, NotionConnector):
                     await self._watches.put_off(look, now)
                     return
-                # What is older than this would be dropped, and reading it all could take too long.
-                since = max(look.cursor - LOOK_BACK, now - store.EVENTS_WAIT)
                 with reader.bulk_priority():
-                    found = await reader.new_items(trigger.when.source, since)
+                    found = await reader.new_items(trigger.when.source, look.cursor - LOOK_BACK)
                 if self._turn.registry.get(look.tenant_id).notion_api is not runtime.notion_api:
                     # Who made an item was compared with a connection that is gone.
                     raise ConnectionError("the connection changed during the look")

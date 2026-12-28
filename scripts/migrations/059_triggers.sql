@@ -72,7 +72,4 @@ CREATE POLICY tenant_isolation ON trigger_runs
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
--- A person pausing or resuming one.
-INSERT INTO audit_kinds (kind) VALUES ('work_pause'), ('work_resume') ON CONFLICT DO NOTHING;
-
 INSERT INTO schema_migrations (version) VALUES ('059') ON CONFLICT DO NOTHING;

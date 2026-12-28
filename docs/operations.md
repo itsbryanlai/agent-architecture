@@ -1600,9 +1600,10 @@ most five calls. When one is reached the owner is told, once a month.
 A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
 reprice`), and one that could not be recorded at all until the month ends.
 
-Order of the release: apply migration `059_triggers.sql` as the owner role, then start the new
-release everywhere, and only then set `AGENTOS_TRIGGERS=1`. The release before can't read a
-definition that holds a trigger, so none may be saved while a process still runs it.
+Order of the release: apply migrations `059_triggers.sql` and `060_trigger_pauses.sql` as the
+owner role, then start the new release everywhere, and only then set `AGENTOS_TRIGGERS=1`. The
+release before can't read a definition that holds a trigger, so none may be saved while a process
+still runs it.
 
 Going back to that release: remove every trigger from every draft and every waiting version, publish
 the agents that had one without it, and only then start the old release. Setting `AGENTOS_TRIGGERS=0`

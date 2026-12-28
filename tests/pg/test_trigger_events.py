@@ -64,7 +64,7 @@ async def look(watches, tenant, *new: str, before: tuple[str, ...] = (), at=NOW,
     held = await watches.take(tenant, at)
     assert held is not None
     seen = [Seen(i, True) for i in new] + [Seen(i, False) for i in before]
-    return await watches.looked(held, seen, own, at)
+    return await watches.looked(held, seen, [own], at)
 
 
 async def claim(store, tenant, key, at=NOW, most=20, what="list", limits=LIMITS):
@@ -125,10 +125,10 @@ async def test_two_workers_never_look_at_once(watches, tenant):
     late = NOW + LEASE
     second = await watches.take(tenant, late)
     assert second is not None and second.cursor == SINCE
-    assert not await watches.looked(first, [Seen("a", True)], BOT, NOW)
+    assert not await watches.looked(first, [Seen("a", True)], [BOT], NOW)
     assert await watches.look_failed(first, late) == 0
     assert await watches.waiting(tenant, late) == {}
-    assert await watches.looked(second, [Seen("a", True)], BOT, late)
+    assert await watches.looked(second, [Seen("a", True)], [BOT], late)
     assert await watches.waiting(tenant, late) == {IT: 1}
     assert await watches.take(tenant, late + LOOK_EVERY - timedelta(seconds=1)) is None
 
@@ -145,7 +145,7 @@ async def test_a_look_that_fails_moves_nothing(watches, tenant):
     at += LOOK_EVERY
     held = await watches.take(tenant, at)
     assert (counted, held.cursor) == ([1, 2, 3], SINCE)
-    await watches.looked(held, [], BOT, at)
+    await watches.looked(held, [], [BOT], at)
     after = await watches.take(tenant, at + LOOK_EVERY)
     assert after.cursor == at
     assert await watches.look_failed(after, at + LOOK_EVERY) == 1

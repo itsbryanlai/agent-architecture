@@ -37,10 +37,8 @@ from agentos.audience import CHANNEL, DEACTIVATED, DM, EXTERNAL, GUEST
 from agentos.audience import PAUSED as AUDIENCE_PAUSED
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
 from agentos.config import AgentVersion, works_here
-from agentos.connectors.base import UnknownItem
+from agentos.connectors.base import GrantDenied, UnknownItem
 from agentos.connectors.manifest import tool_label
-from agentos.connectors.notion import NotionConnector
-from agentos.knowledge.notion_text import read_page
 from agentos.knowledge.search import without_markers
 from agentos.models import Citation, TurnContext
 from agentos.proposals import OfferedAt, ProposedChange, find_trigger
@@ -48,6 +46,7 @@ from agentos.slack_client import SlackHistoryUnavailable, SlackLookupError
 from agentos.slack_format import escape_slack, name_as_code
 from agentos.switches import SWITCHED_OFF, AgentOff
 from agentos.tenants import TenantDisabled, UnknownTenant
+from agentos.trigger_sources import ITEM_CHARS, SOURCES, thing_of
 from agentos.trigger_store import (
     AGENT_OFF,
     AGENT_UNAVAILABLE,
@@ -74,8 +73,6 @@ log = logging.getLogger("agentos.trigger_runs")
 LATE_AFTER = timedelta(minutes=60)
 EVENTS_A_RUN = 20
 NO_CHANGES = "no_changes"  # as many proposed changes wait as may
-ITEM_CHARS = 4_000  # of one item, that a run reads
-EVENT_SYSTEM = "notion"  # where the items of ``triggers.NOTION_NEW`` are
 
 _PAUSES = (OWNER_GONE, PLACE)
 _LIMITS = (store.DAY_LIMIT, store.TRIGGER_LIMIT, store.TENANT_LIMIT)
@@ -324,41 +321,44 @@ class TriggerRunActivities:
         budgets = self.turn.budgets
         if budgets is not None and await budgets.stopped_by(ref.tenant_id, ref.agent_id):
             return BUDGET_REACHED
-        if await self.turn.reader(ref.tenant_id, agent, EVENT_SYSTEM) is None:
+        if trigger.when is not None and not await self.turn.reader(
+            ref.tenant_id, agent, trigger.when.event.connector
+        ):
             return SWITCHED_OFF
         return await self._may_run(ref)
 
     @activity.defn(name="read_trigger_events")
     async def read_trigger_events(self, ref: RunRef, ctx: TurnContext) -> EventsRead:
         """Store what the model is asked, with the items the run took. Each is read now, with
-        the grants of the live version; the workflow learns how many there are."""
+        the grants of the live version, and once, however often it changed; the workflow learns
+        how many there are."""
         turn = self.turn
         _, began_with, trigger = await self._began(ref)
+        assert trigger.when is not None
+        source, connector = SOURCES[trigger.when.kind], trigger.when.event.connector
         items = await self._store.items(ref.tenant_id, ref.run_key)
         live = await turn.agents.published(ref.tenant_id, ref.agent_id)
-        reader = None if live is None else await turn.reader(ref.tenant_id, live, EVENT_SYSTEM)
-        if not isinstance(reader, NotionConnector):
+        reader = None if live is None else await turn.reader(ref.tenant_id, live, connector)
+        if reader is None:
             return EventsRead(0, SWITCHED_OFF)
-        api = turn.registry.get(ref.tenant_id).notion_api
         shown = []
-        for item in items:
+        for thing in dict.fromkeys(thing_of(item) for item in items):
             activity.heartbeat()
+            text = None
             try:
-                page = await reader.granted_page(item)
-                read = await read_page(api, item, page, enough=ITEM_CHARS)
-            except UnknownItem:
+                read = await source.read(reader, trigger.when.source, thing)
+            except (UnknownItem, GrantDenied):
                 shown.append("<item>It is gone, or the agent may no longer read it.</item>")
-                await turn.record_run_read(ctx, ref.run_key, item, None)
-                continue
             except Exception as err:
-                await turn.note_read_error(ref.tenant_id, EVENT_SYSTEM, err)
+                await turn.note_read_error(ref.tenant_id, connector, err)
                 raise
-            text = "\n".join([read.title or "Untitled", *(b.text for b in read.blocks)])
-            text = text[:ITEM_CHARS]
-            shown.append(
-                f'<item link="{escape_attribute(read.url)}">{escape_untrusted(text)}</item>'
+            else:
+                text = read.text[:ITEM_CHARS]
+                link = f' link="{escape_attribute(read.link)}"' if read.link else ""
+                shown.append(f"<item{link}>{escape_untrusted(text)}</item>")
+            await turn.record_run_read(
+                ctx, ref.run_key, source.tool, {source.id_name: thing}, thing, text
             )
-            await turn.record_run_read(ctx, ref.run_key, item, text)
         await self._ask(
             ref,
             f"{first_message(began_with, trigger)}\n\n"

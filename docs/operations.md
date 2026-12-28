@@ -1599,18 +1599,31 @@ and that is not only the person who set the work up. With nobody named it can on
 - **Alerts:** the check for a nightly run that is missing leaves these schedules out, because they
   don't fire every day.
 
-### Work that starts when a new item comes in
+### Work that starts when something happens
 
 Off unless `AGENTOS_EVENT_TRIGGERS=1` is set as well, for the console and the worker. A trigger then
-holds a `when` in place of a schedule: `{"kind": "notion_new", "source": <a list the agent is
-granted>}`. No form offers it yet; a definition can hold one, and the pages show it. Off, it can't be
-added or changed, only removed, and no list is read for it.
+holds a `when` in place of a schedule, `{"kind": <kind>, "source": <ID>}`, where the source is a list
+or form the agent is granted. No form in the console offers it yet; a definition can hold one, and the
+pages show it. Off, it can't be added or changed, only removed, and nothing is read for it.
 
-- **What counts as new:** an item made after the publish that first had the trigger watch this list.
-  Notion shows whole minutes, so one made in the publish's own minute may count. An item that an
-  agent made does not, also when it was filed for a person, and neither does an older one that is
-  moved into the list. Another list, or work that was away for a publish, begins again.
-- **How soon:** the worker looks at each such list every 5 minutes (`trigger_watches`). One run
+| Kind | Starts each time |
+|---|---|
+| `notion_new` | a new item comes into the Notion list |
+| `notion_changed` | an item of the Notion list changes |
+| `form_answer` | someone answers the Google Form, or edits an answer |
+
+- **What counts:** what happened after the publish that first had the trigger watch this source.
+  Times are compared by the minute, so what happened in the publish's own minute may count. Another
+  source, or work that was away for a publish, begins again.
+- **New items:** an item that an agent made does not count, also when it was filed for a person, and
+  neither does an older one that is moved into the list.
+- **Changed items:** a change counts once nobody has changed the item again for 5 minutes, so many in
+  a row are one. A person's change of an item an agent made counts; a change an agent made doesn't. Notion
+  names only the last person who changed an item, so a person's change that an agent's follows before
+  it counted is not seen. An item last changed in the minute it was made is only a new item.
+- **Answers:** each is read by its ID, with the form's questions. An edited answer counts again.
+- **How soon:** the worker looks at each source every 5 minutes (`trigger_watches`), and each time 10
+  minutes further back than it must, for what Notion or Google shows late. One run
   takes up to 20 items that wait (`trigger_events`), the oldest first, and no more than the changes it
   may still propose. The rest waits for the next run. Both tables hold IDs and times, never what an
   item says.
@@ -1618,7 +1631,8 @@ added or changed, only removed, and no list is read for it.
   half of the day's runs the others are spread over what is left of the UTC day.
   What waited 7 days is dropped, and the owner is told, once a day at most.
 - **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
-  row the owner is told once; check the Notion connection and that the list is still shared.
+  row the owner is told once; check the Notion or Google Drive connection and that the list or form
+  is still shared.
 - **When a run fails or is skipped:** its items go back and wait for the next run, unless its message
   may have been sent. A run whose workflow is gone is ended by the worker within minutes.
 
@@ -2083,7 +2097,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
-| `AGENTOS_EVENT_TRIGGERS` | console, worker | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when a new item comes in](#work-that-starts-when-a-new-item-comes-in)) |
+| `AGENTOS_EVENT_TRIGGERS` | console, worker | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

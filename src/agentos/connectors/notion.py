@@ -445,7 +445,7 @@ class FakeNotionAPI:
     Filters and page creation take property IDs and resolve them through the
     schema set with ``set_schema``; an ID the schema does not know is an error,
     as it is in Notion. Only the filter forms the connector uses are understood.
-    ``clock`` says when a page is made; as in Notion, a page shows the whole minute.
+    ``clock`` says when a page is made or changed; as in Notion, a page shows the whole minute.
     """
 
     def __init__(
@@ -599,8 +599,24 @@ class FakeNotionAPI:
             "created_by": {"object": "user", "id": made_by},
             "properties": self._to_response_properties(db_key, properties),
         }
+        page |= {
+            "last_edited_time": page["created_time"],
+            "last_edited_by": {"object": "user", "id": made_by},
+        }
         self.databases.setdefault(db_key, {})[page_id] = page
         return copy.deepcopy(page)
+
+    def edit_item(self, page_id: str, by: str = "a-person", title: str | None = None) -> None:
+        """Somebody changes an item of a list."""
+        for key, pages in self.databases.items():
+            for page in pages.values():
+                if normalize_id(page["id"]) != normalize_id(page_id):
+                    continue
+                page["last_edited_time"] = self.clock().strftime("%Y-%m-%dT%H:%M:00.000Z")
+                page["last_edited_by"] = {"object": "user", "id": by}
+                if title is not None:
+                    name = {"title": [{"text": {"content": title}}]}
+                    page["properties"] |= self._to_response_properties(key, {"Name": name})
 
     def add_free_page(
         self, page_id: str, title: str = "Page", parent: dict | None = None, in_trash: bool = False
@@ -1084,9 +1100,9 @@ def _plain(rich: list[dict]) -> str:
 def _matches(page: dict, prop_name: str | None, filter: dict | None) -> bool:
     if not filter:
         return True
-    if filter.get("timestamp") == "created_time":
-        since = datetime.fromisoformat(filter["created_time"]["on_or_after"])
-        return datetime.fromisoformat(page["created_time"]) >= since
+    if timestamp := filter.get("timestamp"):
+        since = datetime.fromisoformat(filter[timestamp]["on_or_after"])
+        return datetime.fromisoformat(page[timestamp]) >= since
     prop = page["properties"].get(prop_name, {})
     if "title" in filter:
         return filter["title"]["contains"].lower() in _plain(prop.get("title", [])).lower()
@@ -1397,16 +1413,16 @@ UNKNOWN_PAGE_TEXT = "I couldn't open that Notion page."
 
 
 @dataclass(frozen=True)
-class MadeItem:
+class ListItem:
     item_id: str
-    made_at: datetime  # Notion shows whole minutes
-    made_by: str
+    at: datetime  # when it was made or last changed; Notion shows whole minutes
+    by: str
 
 
 @dataclass(frozen=True)
-class NewItems:
-    own_id: str  # the integration's own user, which is who made what an agent made
-    items: list[MadeItem]
+class ListItems:
+    own_id: str  # the integration's own user, which is who did what an agent did
+    items: list[ListItem]
 
 
 class NotionConnector:
@@ -1434,6 +1450,10 @@ class NotionConnector:
     @property
     def name(self) -> str:
         return self.manifest.connector
+
+    @property
+    def api(self) -> NotionAPI:
+        return self._api
 
     @property
     def grants(self) -> list[NotionDatabaseGrant]:
@@ -1574,15 +1594,43 @@ class NotionConnector:
         grant, page = await self._granted_raw_page(page_id)
         return grant, self._to_item(grant, page)
 
-    async def new_items(self, database_id: str, since: datetime) -> NewItems:
-        """What was made in a granted list at or after ``since``, and who we are in Notion now."""
+    async def _list_since(
+        self, database_id: str, timestamp: str, since: datetime
+    ) -> tuple[NotionDatabaseGrant, str, list[dict]]:
+        """A granted list, who we are in Notion now, and the pages whose ``timestamp`` is at or
+        after ``since``."""
         grant = self.grant_for(database_id)
         own_id = await self._api.bot_user_id()
-        made_after = {"on_or_after": since.astimezone(UTC).isoformat()}
         pages = await self._api.query_database(
-            grant.id, {"timestamp": "created_time", "created_time": made_after}
+            grant.id,
+            {
+                "timestamp": timestamp,
+                timestamp: {"on_or_after": since.astimezone(UTC).isoformat()},
+            },
         )
-        own_id = normalize_id(own_id)
+        return grant, normalize_id(own_id), pages
+
+    async def changed_items(self, database_id: str, since: datetime) -> ListItems:
+        """What was last changed in a granted list at or after ``since``, and by whom. Only the
+        author says whether a change is ours: the request ID stays when a person changes an
+        agent's item. An item nobody changed since the minute it was made is not there."""
+        _, own_id, pages = await self._list_since(database_id, "last_edited_time", since)
+        return ListItems(
+            own_id,
+            [
+                ListItem(
+                    normalize_id(page["id"]),
+                    datetime.fromisoformat(page["last_edited_time"]),
+                    normalize_id((page.get("last_edited_by") or {}).get("id") or ""),
+                )
+                for page in pages
+                if page["last_edited_time"] != page["created_time"]
+            ],
+        )
+
+    async def new_items(self, database_id: str, since: datetime) -> ListItems:
+        """What was made in a granted list at or after ``since``, and by whom."""
+        grant, own_id, pages = await self._list_since(database_id, "created_time", since)
         people: set[str] | None = None
         items = []
         for page in pages:
@@ -1594,8 +1642,8 @@ class NotionConnector:
                     people = {normalize_id(u["id"]) for u in users if "person" in u}
                 by = by if by in people else own_id
             made_at = datetime.fromisoformat(page["created_time"])
-            items.append(MadeItem(normalize_id(page["id"]), made_at, by))
-        return NewItems(own_id, items)
+            items.append(ListItem(normalize_id(page["id"]), made_at, by))
+        return ListItems(own_id, items)
 
     async def granted_page(self, page_id: str) -> dict:
         """The page object of an item in a granted list; ``UnknownItem`` for any other page."""

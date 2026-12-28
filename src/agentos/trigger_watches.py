@@ -74,8 +74,10 @@ class WatchStore(Protocol):
         """The next look that is due, for ``LEASE``; None when none is, or others have them."""
         ...
 
-    async def looked(self, look: Look, seen: Collection[Seen], own_id: str, now: datetime) -> bool:
-        """Store what a look that began at ``now`` saw, and that it looked as ``own_id``. False
+    async def looked(
+        self, look: Look, seen: Collection[Seen], own_ids: Collection[str], now: datetime
+    ) -> bool:
+        """Store what a look that began at ``now`` saw, and who we were in its source. False
         when the lease is somebody else's, or the watch another one: then nothing is stored."""
         ...
 
@@ -143,7 +145,9 @@ class InMemoryWatchStore:
         row = self._rows.get(key)
         return None if row is None or row.lease_token != look.token else (key, row)
 
-    async def looked(self, look: Look, seen: Collection[Seen], own_id: str, now: datetime) -> bool:
+    async def looked(
+        self, look: Look, seen: Collection[Seen], own_ids: Collection[str], now: datetime
+    ) -> bool:
         if (held := self._held(look)) is None:
             return False
         key, row = held
@@ -154,7 +158,7 @@ class InMemoryWatchStore:
             lease_until=None,
             lease_token=None,
             failures=0,
-            own_ids=row.own_ids | {own_id},
+            own_ids=row.own_ids | set(own_ids),
         )
         for s in seen:
             self._events.setdefault(
@@ -298,14 +302,16 @@ class PostgresWatchStore:
         )
         return await cur.fetchone()
 
-    async def looked(self, look: Look, seen: Collection[Seen], own_id: str, now: datetime) -> bool:
+    async def looked(
+        self, look: Look, seen: Collection[Seen], own_ids: Collection[str], now: datetime
+    ) -> bool:
         async with tenant_transaction(self._pool, look.tenant_id) as db:
             held = await self._end(
                 db,
                 look,
                 "cursor = %(now)s, failures = 0, own_ids = "
-                "ARRAY(SELECT DISTINCT unnest(own_ids || %(own)s::text))",
-                {"now": now, "next": now + LOOK_EVERY, "own": own_id},
+                "ARRAY(SELECT DISTINCT unnest(own_ids || %(own)s::text[]))",
+                {"now": now, "next": now + LOOK_EVERY, "own": list(own_ids)},
             )
             if held is None:
                 return False

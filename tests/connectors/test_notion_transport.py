@@ -8,7 +8,7 @@ import pytest
 from notion_client.errors import APIResponseError, RequestTimeoutError
 
 from agentos.connectors.base import GrantDenied, UnknownItem
-from agentos.connectors.notion import MadeItem, NotionConnector, RealNotionAPI
+from agentos.connectors.notion import ListItem, NotionConnector, RealNotionAPI
 from agentos.request_lists import RequestListRefused, RequestLists
 from agentos.stores import InMemoryExternalWriteStore
 
@@ -298,8 +298,8 @@ async def test_what_was_made_in_a_list_is_read_to_the_last_page_with_who_made_it
     found = await lists.new_items(DB, since)
 
     assert found.items == [
-        MadeItem("item1", since, "ana1"),
-        MadeItem("aaaaaaaa000000000000000000000002", since.replace(minute=7), "b071"),
+        ListItem("item1", since, "ana1"),
+        ListItem("aaaaaaaa000000000000000000000002", since.replace(minute=7), "b071"),
     ]
     assert found.own_id == "b071"
     asked = [json.loads(r.content) for r in requests if r.url.path.endswith("/query")]
@@ -308,6 +308,49 @@ async def test_what_was_made_in_a_list_is_read_to_the_last_page_with_who_made_it
         "created_time": {"on_or_after": "2026-03-02T09:05:00+00:00"},
     }
     assert asked == [{"filter": made_since}, {"filter": made_since, "start_cursor": "more"}]
+
+
+async def test_what_changed_in_a_list_is_read_with_who_changed_it_last(agents):
+    """Fails if a look asks for other than what changed since, misses the second page, takes an
+    item nobody touched since it was made, or takes a person's change of an agent's item for the
+    agent's because of the mark it carries."""
+    mark = {"id": "reqid1", "type": "rich_text", "rich_text": [{"plain_text": "acme:one"}]}
+
+    def changed(name: str, minute: int, by: str) -> dict:
+        return listed(name, 5, "b07-1") | {
+            "last_edited_time": f"2026-03-02T09:{minute:02}:00.000Z",
+            "last_edited_by": {"object": "user", "id": by},
+            "properties": {"Agent request ID": mark},
+        }
+
+    def notion(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/users/me":
+            return httpx.Response(200, json={"object": "user", "id": "b07-1", "type": "bot"})
+        last = "start_cursor" in json.loads(request.content)
+        found = (
+            [changed("item-3", 9, "b07-1")]
+            if last
+            else [changed("item-1", 5, "ana-1"), changed("item-2", 7, "ana-1")]
+        )
+        page = {"object": "list", "results": found, "has_more": not last}
+        return httpx.Response(200, json=page | {"next_cursor": None if last else "more"})
+
+    api, requests = api_with(notion)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+    since = datetime(2026, 3, 2, 9, 5, tzinfo=UTC)
+
+    found = await lists.changed_items(DB, since)
+
+    assert found.items == [
+        ListItem("item2", since.replace(minute=7), "ana1"),
+        ListItem("item3", since.replace(minute=9), "b071"),
+    ]
+    asked = [json.loads(r.content) for r in requests if r.url.path.endswith("/query")]
+    changed_since = {
+        "timestamp": "last_edited_time",
+        "last_edited_time": {"on_or_after": "2026-03-02T09:05:00+00:00"},
+    }
+    assert asked == [{"filter": changed_since}, {"filter": changed_since, "start_cursor": "more"}]
 
 
 @pytest.mark.parametrize(
@@ -336,7 +379,7 @@ async def test_an_item_with_our_mark_is_ours_unless_a_person_made_it(agents, mad
 
     found = await lists.new_items(DB, datetime(2026, 3, 2, 9, tzinfo=UTC))
 
-    assert [i.made_by for i in found.items] == [counts_as]
+    assert [i.by for i in found.items] == [counts_as]
     assert found.own_id == "b071"
 
 

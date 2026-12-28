@@ -48,7 +48,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -1593,6 +1593,12 @@ class DriveReader:
     ) -> tuple[list[FormAnswer], bool]:
         return await self._google.list_form_answers(self._email, form, since, most)
 
+    async def list_answer_times(self, form: str, since: datetime) -> dict[str, datetime]:
+        return await self._google.list_answer_times(self._email, form, since)
+
+    async def read_form_answer(self, form: str, answer: str) -> FormAnswer:
+        return await self._google.read_form_answer(self._email, form, answer)
+
     async def read_deck(self, file_id: str) -> DeckRead:
         return await self._google.read_deck(self._email, file_id)
 
@@ -1636,19 +1642,33 @@ def _since(value: object) -> datetime | None:
     raise ConnectorError(FORM_SINCE_TEXT)
 
 
-def _answer_text(answer: FormAnswer, questions: dict[str, str]) -> str:
-    email = f' email="{escape_attribute(mark_hidden(answer.email))}"' if answer.email else ""
-    # In the form's order; an answer to a question that was taken out comes last.
+def _said(answer: FormAnswer, questions: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Each question and what was answered, in the form's order; an answer to a question that
+    was taken out comes last. Not escaped."""
     order = {question: n for n, question in enumerate(questions)}
-    lines = [f'<response sent="{answer.sent_at:%Y-%m-%d %H:%M} UTC"{email}>']
     for question in sorted(answer.values, key=lambda q: order.get(q, len(order))):
         asked = questions.get(question, "(a question the form no longer has)") or "(no title)"
         said = "; ".join(answer.values[question])
         if len(said) > _FORM_VALUE_MAX:
             said = f"{said[:_FORM_VALUE_MAX]} (cut here)"
-        shown = escape_untrusted(mark_hidden(said))
-        lines.append(f"{escape_attribute(mark_hidden(asked))}: {shown}")
+        yield " ".join(mark_hidden(asked).split()), mark_hidden(said)
+
+
+def _answer_text(answer: FormAnswer, questions: dict[str, str]) -> str:
+    email = f' email="{escape_attribute(mark_hidden(answer.email))}"' if answer.email else ""
+    lines = [f'<response sent="{answer.sent_at:%Y-%m-%d %H:%M} UTC"{email}>']
+    lines += [
+        f"{escape_attribute(asked)}: {escape_untrusted(said)}"
+        for asked, said in _said(answer, questions)
+    ]
     return "\n".join([*lines, "</response>"])
+
+
+def plain_answer(answer: FormAnswer, questions: dict[str, str]) -> str:
+    """One answer with its questions, for a caller that escapes it."""
+    by = f" by {mark_hidden(answer.email)}" if answer.email else ""
+    sent = f"Sent {answer.sent_at:%Y-%m-%d %H:%M} UTC{by}"
+    return "\n".join([sent, *(f"{asked}: {said}" for asked, said in _said(answer, questions))])
 
 
 def format_form_answers(found: FormAnswers, limit: int) -> str:
@@ -1721,6 +1741,7 @@ class DriveConnector:
         self._grants = {g.id: g for g in grants}
         # Apart from the rest, so nothing that looks a file up by its grants finds a form.
         self._forms = {g.id: g for g in forms}
+        self._questions: dict[str, dict[str, str]] = {}  # of the forms ``answer`` read
         self.manifest = manifest or load_manifest(MANIFEST_DIR / "drive.yaml")
 
     @property
@@ -1831,6 +1852,31 @@ class DriveConnector:
             raise
         found = sorted(found, key=lambda a: a.sent_at, reverse=True)
         return FormAnswers(read, tuple(found), complete)
+
+    def _reader_of_form(self, form: str) -> DriveReader:
+        if form not in self._forms:
+            raise GrantDenied(FORM_NOT_GRANTED_TEXT)
+        if self._reader is None:
+            raise ConnectorError(FORM_GONE_TEXT)
+        return self._reader
+
+    async def answer_times(self, form: str, since: datetime) -> dict[str, datetime]:
+        """Every answer of a granted form that was sent, or sent again, at or after ``since``:
+        its ID and when."""
+        return await self._reader_of_form(form).list_answer_times(form, since)
+
+    async def answer(self, form: str, answer_id: str) -> str:
+        """One answer of a granted form as it is now, with the form's questions, not escaped."""
+        reader = self._reader_of_form(form)
+        try:
+            if form not in self._questions:
+                self._questions[form] = (await reader.read_form(form)).questions
+            answer = await reader.read_form_answer(form, answer_id)
+        except GoogleError as err:
+            if drive_errors.is_gone(err):
+                raise UnknownItem(FORM_GONE_TEXT) from err
+            raise
+        return plain_answer(answer, self._questions[form])
 
     def grant_for(self, target_id: str) -> DriveGrant:
         grant = self._grants.get(target_id or "")

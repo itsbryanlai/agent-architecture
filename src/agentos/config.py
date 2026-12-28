@@ -36,8 +36,8 @@ from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_acti
 from agentos.triggers import (
     BadTrigger,
     Trigger,
+    TriggerWhen,
     parse_triggers,
-    plain_id,
     trigger_entry,
 )
 
@@ -641,6 +641,12 @@ class Grants:
     forms: list[FormGrant] = field(default_factory=list)
 
 
+def watched_name(grants: Grants, when: TriggerWhen) -> str | None:
+    """What people call the list or form that ``when`` watches; None when it is not granted."""
+    granted = {"list": grants.notion_databases, "form": grants.forms}[when.event.source]
+    return next((g.name for g in granted if when.watches(g.id)), None)
+
+
 # The most an agent definition may ask for. A task lives at most one approval window plus one
 # watch, so these bound how long a row a live task reads must be kept (see ``agentos.retention``).
 MAX_APPROVAL_EXPIRES_HOURS = 168
@@ -740,11 +746,14 @@ class AgentVersion:
     def starts_words(
         self, trigger: Trigger, escape: Callable[[str], str], city: bool = False
     ) -> str:
-        """When work of this version runs. A list's name is what people called it, so
-        ``escape`` makes it safe for where the words go."""
-        source = "" if trigger.when is None else trigger.when.source
-        names = (g.name for g in self.grants.notion_databases if plain_id(g.id) == source)
-        return trigger.words(escape(" ".join(next(names, "a list").split())), city)
+        """When work of this version runs. The name of what it watches is what people called
+        it, so ``escape`` makes it safe for where the words go."""
+        if trigger.when is None:
+            return trigger.words("", city)
+        name = watched_name(self.grants, trigger.when)
+        if name is None:
+            name = f"a {trigger.when.event.source}"
+        return trigger.words(escape(" ".join(name.split())), city)
 
 
 # What a version with no ``actions`` list may use: the eight actions that existed when actions
@@ -1284,9 +1293,7 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     return approvers
 
 
-def _parse_triggers(
-    where: str, raw: Any, strict: bool, lists: list[NotionDatabaseGrant]
-) -> tuple[Trigger, ...]:
+def _parse_triggers(where: str, raw: Any, strict: bool, grants: Grants) -> tuple[Trigger, ...]:
     where = f"{where} triggers"
     try:
         triggers = parse_triggers(raw, strict=strict)
@@ -1297,10 +1304,11 @@ def _parse_triggers(
             raise ConfigError(f"{where}: {trigger.owner!r} is not a Slack user ID")
         if trigger.post_to and not CHANNEL_ID.fullmatch(trigger.post_to):
             raise ConfigError(f"{where}: {trigger.post_to!r} is not a Slack channel ID")
-        if strict and trigger.when and trigger.when.source not in {plain_id(g.id) for g in lists}:
+        if strict and trigger.when and watched_name(grants, trigger.when) is None:
+            source = trigger.when.event.source
             raise ConfigError(
-                f"{where}: work that starts when a new item comes into a list needs that list. "
-                "Give the agent the list, or take that work out."
+                f"{where}: work that starts {trigger.words(f'a {source}')} needs that {source}. "
+                f"Give the agent the {source}, or take that work out."
             )
     return triggers
 
@@ -1334,7 +1342,13 @@ def parse_agent(
         _parse_page_grant(agent_id, pg, i)
         for i, pg in enumerate(_list_of(f"{where} grants.notion.pages", notion.get("pages")))
     ]
-    drive = _parse_drive_grants(agent_id, grants_raw.get("drive"))
+    grants = Grants(
+        notion_databases=databases,
+        notion_pages=pages,
+        drive=_parse_drive_grants(agent_id, grants_raw.get("drive")),
+        calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
+        forms=_parse_form_grants(agent_id, grants_raw.get("forms")),
+    )
     description = raw.get("description")
     if description is not None and not isinstance(description, str):
         raise ConfigError(f"{where}: 'description' must be text")
@@ -1345,13 +1359,7 @@ def parse_agent(
         name=_text(where, "name", _require(raw, "name", where)),
         system_prompt=_text(where, "system_prompt", _require(raw, "system_prompt", where)),
         max_steps=_whole(where, "max_steps", _require(raw, "max_steps", where), *MAX_STEPS_RANGE),
-        grants=Grants(
-            notion_databases=databases,
-            notion_pages=pages,
-            drive=drive,
-            calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
-            forms=_parse_form_grants(agent_id, grants_raw.get("forms")),
-        ),
+        grants=grants,
         follow_up=_parse_policy(
             f"{where} follow_up",
             raw.get("follow_up"),
@@ -1366,7 +1374,7 @@ def parse_agent(
         team=_parse_team(where, raw.get("team")),
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
         actions=_parse_actions(where, raw.get("actions"), strict),
-        triggers=_parse_triggers(where, raw.get("triggers"), strict, databases),
+        triggers=_parse_triggers(where, raw.get("triggers"), strict, grants),
     )
 
 

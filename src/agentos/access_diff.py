@@ -50,7 +50,7 @@ from agentos.connectors.manifest import (
 )
 from agentos.connectors.notion import normalize_id
 from agentos.proposals import labels_by_approver, proposable
-from agentos.triggers import Trigger, plain_id
+from agentos.triggers import Trigger
 
 
 class WideningNotAcknowledged(Exception):
@@ -604,9 +604,10 @@ def _starts(agent: AgentVersion, trigger: Trigger, twins: Mapping[GrantKey, str]
     said = agent.starts_words(trigger, str)
     if trigger.when is None:
         return said
-    twin = next((k for k in twins if plain_id(k[1]) == trigger.when.source), None)
+    twin = next((k for k in twins if trigger.when.watches(k[1])), None)
     named = said if twin is None else f"{said} (ID {twin[1]})"
-    return f"{named} (not for items an agent made)"
+    not_ours = trigger.when.event.not_ours
+    return f"{named} (not for {not_ours})" if not_ours else named
 
 
 def trigger_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:

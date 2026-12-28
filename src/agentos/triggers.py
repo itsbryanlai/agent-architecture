@@ -39,7 +39,6 @@ _MINUTES_A_DAY = 24 * 60
 _TRIGGER_KEYS = frozenset({"id", "owner", "schedule", "when", "ask", "post_to"})
 _SCHEDULE_KEYS = frozenset({"days", "time", "timezone"})
 _WHEN_KEYS = frozenset({"kind", "source"})
-NOTION_NEW = "notion_new"  # an item appears in a Notion list
 
 
 def known_zone(name: str) -> ZoneInfo | None:
@@ -53,6 +52,48 @@ def known_zone(name: str) -> ZoneInfo | None:
 def plain_id(notion_id: str) -> str:
     """Notion writes one ID with and without hyphens."""
     return notion_id.replace("-", "").strip().lower()
+
+
+@dataclass(frozen=True)
+class EventKind:
+    """One kind of thing that starts work, in people's words. ``trigger_sources`` reads it."""
+
+    words: str  # when it starts, before the name of what it watches
+    source: str  # what it watches: "list" or "form"
+    thing: str  # one of what comes in
+    connector: str
+    system: str  # the connector's name
+    not_ours: str = ""  # what it leaves out because an agent did it
+    stored_id: Callable[[str], str] = str.strip  # how the ID of what it watches is stored
+
+
+KINDS = {
+    "notion_new": EventKind(
+        words="each time a new item comes into",
+        source="list",
+        thing="new item",
+        connector="notion",
+        system="Notion",
+        not_ours="items an agent made",
+        stored_id=plain_id,
+    ),
+    "notion_changed": EventKind(
+        words="each time an item changes in",
+        source="list",
+        thing="changed item",
+        connector="notion",
+        system="Notion",
+        not_ours="changes an agent made",
+        stored_id=plain_id,
+    ),
+    "form_answer": EventKind(
+        words="each time someone answers",
+        source="form",
+        thing="answer",
+        connector="drive",
+        system="Google Drive",
+    ),
+}
 
 
 def _sha256(parts: list[Any]) -> str:
@@ -133,14 +174,21 @@ class TriggerSchedule:
 
 @dataclass(frozen=True)
 class TriggerWhen:
-    """Something that happens in a list the agent was granted."""
+    """Something that happens in a list or form the agent was granted."""
 
-    kind: str  # ``NOTION_NEW``
-    source: str  # the list's ID, without hyphens
+    kind: str  # a key of ``KINDS``
+    source: str  # the ID of the list or form, as ``EventKind.stored_id`` writes it
+
+    @property
+    def event(self) -> EventKind:
+        return KINDS[self.kind]
+
+    def watches(self, grant_id: str) -> bool:
+        return self.event.stored_id(grant_id) == self.source
 
     @cached_property
     def sha256(self) -> str:
-        """Names what is watched: another kind or list is another watch."""
+        """Names what is watched: another kind or source is another watch."""
         return _sha256([self.kind, self.source])
 
 
@@ -167,11 +215,12 @@ class Trigger:
         return starts
 
     def words(self, source: str, city: bool = False) -> str:
-        """When it runs. ``source`` is the name of the list it watches, which people wrote:
+        """When it runs. ``source`` is the name of what it watches, which people wrote:
         the caller has escaped it for where the words go (``AgentVersion.starts_words``)."""
-        if self.schedule is not None:
-            return self.schedule.words(city)
-        return f"each time a new item comes into {source}"
+        if self.when is not None:
+            return f"{self.when.event.words} {source}"
+        assert self.schedule is not None
+        return self.schedule.words(city)
 
 
 def _fields(what: str, raw: Any, allowed: frozenset[str]) -> dict[str, Any]:
@@ -216,12 +265,12 @@ def _parse_schedule(raw: Any, strict: bool) -> TriggerSchedule:
 
 def _parse_when(raw: Any) -> TriggerWhen:
     block = _fields("'when'", raw, _WHEN_KEYS)
-    if block.get("kind") != NOTION_NEW:
-        raise BadTrigger(f"'kind' must be {NOTION_NEW}")
-    source = block.get("source")
+    kind, source = block.get("kind"), block.get("source")
+    if not isinstance(kind, str) or kind not in KINDS:
+        raise BadTrigger(f"'kind' must be one of {', '.join(KINDS)}")
     if not isinstance(source, str) or not source.strip():
-        raise BadTrigger("'source' must be the ID of a list the agent uses")
-    return TriggerWhen(NOTION_NEW, plain_id(source))
+        raise BadTrigger("'source' must be the ID of a list or form the agent uses")
+    return TriggerWhen(kind, KINDS[kind].stored_id(source))
 
 
 def _parse_starts(block: dict[str, Any], strict: bool) -> TriggerSchedule | TriggerWhen:

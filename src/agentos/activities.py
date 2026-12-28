@@ -2349,17 +2349,24 @@ class AgentActivities:
         )
 
     async def record_run_read(
-        self, ctx: TurnContext, conversation_id: str, item: str, text: str | None
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        tool: str,
+        tool_input: dict[str, str],
+        item: str,
+        text: str | None,
     ) -> None:
-        """An item a run read by itself, or could not read any more (``text`` None)."""
+        """An item a run read by itself, or could not read any more (``text`` None), as the read
+        with ``tool`` that it was."""
         await self._record(
             ctx,
             "tool_call",
             ids.audit_tool_call_key(conversation_id, item),
             outcome="error" if text is None else "ok",
             conversation_id=conversation_id,
-            tool="get_item",
-            input_sha256=canonical_sha256({"page_id": item}),
+            tool=tool,
+            input_sha256=canonical_sha256(tool_input),
             output_sha256=None if text is None else canonical_sha256(text),
         )
 

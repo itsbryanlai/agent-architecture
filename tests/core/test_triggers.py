@@ -16,7 +16,17 @@ from agentos.config import (
 from agentos.triggers import TriggerSchedule
 from tests.conftest import DB_ID, OTHER_DB_ID, TENANT, agents_dict
 from tests.helpers.agents import helper_block
-from tests.helpers.triggers import MONDAY, NEW_ITEM, block, by_event, entry
+from tests.helpers.triggers import (
+    ANSWER,
+    CHANGED_ITEM,
+    FORM,
+    MONDAY,
+    NEW_ITEM,
+    block,
+    by_event,
+    entry,
+    with_form,
+)
 
 
 def stored(**over) -> dict:
@@ -89,10 +99,14 @@ def test_a_schedule_is_read_and_survives_being_stored(given, words):
         ([on(timezone="")], "'timezone' must be"),
         ([event(schedule=MONDAY)], "either 'schedule' or 'when'"),
         ([{k: v for k, v in event().items() if k != "when"}], "either 'schedule' or 'when'"),
-        ([event(when=NEW_ITEM | {"kind": "notion_changed"})], "'kind' must be notion_new"),
+        ([event(when=NEW_ITEM | {"kind": "sheet_row"})], "'kind' must be one of notion_new"),
+        ([event(when=NEW_ITEM | {"kind": ["notion_new"]})], "'kind' must be one of notion_new"),
         ([event(when=NEW_ITEM | {"source": 7})], "'source' must be"),
         ([event(when=NEW_ITEM | {"every": 5})], "unknown field 'every'"),
         ([event(when=NEW_ITEM | {"source": OTHER_DB_ID})], "needs that list"),
+        ([event(when=CHANGED_ITEM | {"source": OTHER_DB_ID})], "needs that list"),
+        ([event(when=ANSWER)], "someone answers a form needs that form"),
+        ([event(when=ANSWER | {"source": DB_ID})], "needs that form"),
     ],
 )
 def test_a_malformed_trigger_is_refused(triggers, why):
@@ -101,6 +115,24 @@ def test_a_malformed_trigger_is_refused(triggers, why):
     with pytest.raises(ConfigError, match="it-helper") as refused:
         parse_agent("it-helper", block() | {"triggers": triggers}, 1)
     assert why in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("when", "words"),
+    [
+        (CHANGED_ITEM, "each time an item changes in IT requests"),
+        (ANSWER, "each time someone answers Survey"),
+    ],
+)
+def test_each_kind_of_event_is_said_in_its_words_and_survives_being_stored(when, words):
+    """Fails if work is told of as another kind, without the name of its form, or a form's ID is
+    changed when it is stored, so that Google no longer knows it."""
+    agent = parse_agent("it-helper", block(event(when=when), grants=with_form()), 1)
+    assert agent.starts_words(agent.triggers[0], str) == words
+    again = parse_agent("it-helper", agent_definition(agent), 1)
+    assert again == agent
+    if when is ANSWER:
+        assert again.triggers[0].when.source == FORM
 
 
 @pytest.mark.parametrize("written", [DB_ID, DB_ID.replace("-", "").upper()])

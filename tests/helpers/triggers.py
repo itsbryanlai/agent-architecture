@@ -6,6 +6,9 @@ from tests.helpers.agents import helper_block
 MONDAY = {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"}
 
 NEW_ITEM = {"kind": "notion_new", "source": DB_ID}
+CHANGED_ITEM = {"kind": "notion_changed", "source": DB_ID}
+FORM = "1FAIpQL-Survey_0001"  # Google's IDs tell a capital from a small letter
+ANSWER = {"kind": "form_answer", "source": FORM}
 
 
 def entry(**over) -> dict:
@@ -18,6 +21,11 @@ def by_event(**over) -> dict:
     given = entry(when=dict(NEW_ITEM)) | over
     del given["schedule"]
     return given
+
+
+def with_form(name: str = "Survey") -> dict:
+    """The helper's grants, and a form."""
+    return helper_block()["grants"] | {"forms": [{"id": FORM, "name": name}]}
 
 
 def block(*triggers: dict, **over) -> dict:

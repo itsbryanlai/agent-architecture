@@ -1,9 +1,10 @@
-"""One tenant whose agent works when a new item comes into its list: the real pass and the real
+"""One tenant whose agent works when something happens in its list or form: the real pass and the real
 steps of a run, over the in-memory stores, on a clock the test moves."""
 
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 
 from temporalio.client import WorkflowExecutionStatus
@@ -12,6 +13,9 @@ from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.config import Settings
+from agentos.connectors.drive import DriveReader
+from agentos.connectors.google_forms import FormAnswer, GoogleForm
+from agentos.connectors.google_iam import FakeGoogleAccounts
 from agentos.trigger_events import TriggerEvents
 from agentos.trigger_runs import Ended, RunRef
 from agentos.trigger_watches import LOOK_EVERY, InMemoryWatchStore
@@ -56,6 +60,11 @@ class EventWorld(TriggerWorld):
         self.temporal = Starts()
         self.watches = InMemoryWatchStore(self.store)
         self.events = TriggerEvents(self.runs, self.watches, self.temporal)
+        self.google = FakeGoogleAccounts()
+        self.google.add_form(GoogleForm(triggers.FORM, "Survey", {"q1": "Your <team>?"}))
+        runtime = self.registry.get(TENANT)
+        drive = DriveReader(self.google, "agent@project.iam.gserviceaccount.com")
+        self.registry.set(TENANT, replace(runtime, drive=drive))
 
     @classmethod
     async def publish(cls, *work: dict, settings: Settings | None = None, **over):
@@ -72,6 +81,12 @@ class EventWorld(TriggerWorld):
             database, {"Name": {"title": [{"text": {"content": title}}]}}, made_by=by
         )
         return made["id"].replace("-", "")
+
+    def answer(self, answer_id: str, said: str, at: datetime | None = None) -> None:
+        """Somebody sends an answer to the form, or sends it again."""
+        _, answers = self.google.forms[triggers.FORM]
+        answers[:] = [a for a in answers if a.id != answer_id]
+        answers.append(FormAnswer(answer_id, at or self.now, "ana@acme.test", {"q1": (said,)}))
 
     async def look(self) -> None:
         """A pass, late enough for the next look."""

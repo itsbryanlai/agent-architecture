@@ -52,7 +52,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple, Protocol
@@ -876,6 +876,17 @@ class GoogleAccounts(Protocol):
     ) -> tuple[list[FormAnswer], bool]:
         """Up to ``most`` answers sent at or after ``since``, in no promised order, and whether
         those are all."""
+        ...
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        """Every answer sent, or sent again, at or after ``since``: its ID and when. Google is
+        asked for nothing that a person wrote."""
+        ...
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        """One answer as it is now."""
         ...
 
 
@@ -2512,21 +2523,53 @@ class RealGoogleAccounts:
     async def list_form_answers(
         self, email: str, form_id: str, since: datetime | None, most: int
     ) -> tuple[list[FormAnswer], bool]:
+        params = {"pageSize": str(min(most, FORM_PAGE_SIZE))}
+        if since is not None:
+            params |= _sent_since(since)
+        found: list[FormAnswer] = []
+        complete = True
+        async for page, more in self._form_answer_pages(email, form_id, params):
+            found += page
+            if len(found) >= most:
+                complete = not more and len(found) == most
+                break
+        return found[:most], complete
+
+    async def _form_answer_pages(
+        self, email: str, form_id: str, params: dict[str, str]
+    ) -> AsyncIterator[tuple[list[FormAnswer], bool]]:
+        """Each page of a form's answers, and whether another follows."""
+
         def parse(body: dict) -> tuple[list[FormAnswer], str]:
             page = [parse_answer(answer) for answer in body.get("responses", [])]
             return page, body.get("nextPageToken", "")
 
-        params = {"pageSize": str(min(most, FORM_PAGE_SIZE))}
-        if since is not None:
-            params["filter"] = f"timestamp >= {since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
         url = f"{FORMS}/forms/{quote(form_id, safe='')}/responses"
-        found: list[FormAnswer] = []
+        following = ""
         while True:
-            page, following = await self._drive_json(email, "GET", url, parse, params=params)
-            found += page
-            if not following or len(found) >= most:
-                return found[:most], not following and len(found) <= most
-            params = {**params, "pageToken": following}
+            asked = {**params, "pageToken": following} if following else params
+            page, following = await self._drive_json(email, "GET", url, parse, params=asked)
+            yield page, bool(following)
+            if not following:
+                return
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        fields = "responses(responseId,createTime,lastSubmittedTime),nextPageToken"
+        params = {"pageSize": str(FORM_PAGE_SIZE), "fields": fields, **_sent_since(since)}
+        pages = self._form_answer_pages(email, form_id, params)
+        return {answer.id: answer.sent_at async for page, _ in pages for answer in page}
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        answers = f"{FORMS}/forms/{quote(form_id, safe='')}/responses"
+        return await self._drive_json(
+            email, "GET", f"{answers}/{quote(answer_id, safe='')}", parse_answer
+        )
+
+
+def _sent_since(since: datetime) -> dict[str, str]:
+    return {"filter": f"timestamp >= {since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"}
 
 
 SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."
@@ -4521,6 +4564,17 @@ class FakeGoogleAccounts:
     ) -> tuple[list[FormAnswer], bool]:
         found = [a for a in self._form(email, form_id)[1] if since is None or a.sent_at >= since]
         return found[:most], len(found) <= most
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        return {a.id: a.sent_at for a in self._form(email, form_id)[1] if a.sent_at >= since}
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        for answer in self._form(email, form_id)[1]:
+            if answer.id == answer_id:
+                return answer
+        raise GoogleError("not_found", status=404)
 
     def accept_suggestions(self, file_id: str, only: str | None = None) -> None:
         """The Doc's owner accepting every pending suggestion, or ``only`` the changes that

@@ -2653,7 +2653,7 @@ async def trigger_event_run(r: Rig) -> list[Recorded]:
     await watches.keep(TENANT, [Watched("it-helper", "tr-0000000a", what, started)])
     made = r.notion.add_page(DB_ID, {"Name": {"title": [{"text": {"content": "New chair"}}]}})
     look = await watches.take(TENANT, started)
-    await watches.looked(look, [Seen(normalize_id(made["id"]), True)], r.notion.bot_id, started)
+    await watches.looked(look, [Seen(normalize_id(made["id"]), True)], [r.notion.bot_id], started)
     r.llm.queue(answer("A chair was asked for."))
     workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
     recorded = []

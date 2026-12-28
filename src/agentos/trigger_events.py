@@ -1,15 +1,16 @@
 """Work that starts when something happens: the worker's pass over what the live triggers watch.
 
 For each tenant, in turn: watch what the published versions say, give an end to runs whose
-workflow is gone, drop what waited too long, look at the lists that are due, and start a run where
-items wait and nothing refuses. A pass may stop at any point and another worker may make the
-same one: a look has a lease (``trigger_watches``), a trigger has one workflow ID, and a run takes
-its items under the tenant's lock (``trigger_store``).
+workflow is gone, drop what waited too long, look at the lists and forms that are due
+(``trigger_sources`` says what is new there), and start a run where items wait and nothing refuses.
+A pass may stop at any point and another worker may make the same one: a look has a lease
+(``trigger_watches``), a trigger has one workflow ID, and a run takes its items under the tenant's
+lock (``trigger_store``).
 
 * ``since`` is the publish from which every published version has the trigger with the same
   source. Notion shows whole minutes, so it is rounded down to one.
-* What our own connection made, now or before, only counts as seen. So the agents never start
-  each other.
+* What our own connection made or changed, now or before, only counts as seen. So the agents
+  never start each other.
 * A look that may not read moves nothing, and one that fails is made again from the same time.
 """
 
@@ -29,19 +30,17 @@ from agentos import ids
 from agentos import trigger_store as store
 from agentos.config import TASK_QUEUE, AgentVersion, event_triggers_on
 from agentos.connectors.base import GrantDenied
-from agentos.connectors.notion import NotionConnector
 from agentos.proposals import find_trigger
 from agentos.tenants import TenantDisabled, UnknownTenant
-from agentos.trigger_runs import EVENT_SYSTEM, Ended, RunRef, TriggerRunActivities
-from agentos.trigger_watches import Look, Seen, Watched, WatchStore
-from agentos.triggers import BadTrigger, Trigger, parse_triggers
+from agentos.trigger_runs import Ended, RunRef, TriggerRunActivities
+from agentos.trigger_sources import SOURCES
+from agentos.trigger_watches import Look, Watched, WatchStore
+from agentos.triggers import BadTrigger, EventKind, Trigger, parse_triggers
 from agentos.workflows.trigger_run import TriggerRunWorkflow
 
 log = logging.getLogger("agentos.trigger_events")
 
 PASS_SECONDS = 30.0
-# Each look goes back this far, for what Notion shows late.
-LOOK_BACK = timedelta(minutes=10)
 FAILURES_TO_TELL = 3
 RUN_AT_MOST = timedelta(hours=3)
 TENANTS_AT_ONCE = 10
@@ -191,17 +190,18 @@ class TriggerEvents:
         ):
             await self._watches.put_off(look, now)
             return
+        event, source = trigger.when.event, SOURCES[trigger.when.kind]
         try:
             async with asyncio.timeout(LOOK_LIMIT):
-                runtime = self._turn.registry.get(look.tenant_id)
-                reader = await self._turn.reader(look.tenant_id, agent, EVENT_SYSTEM)
-                if not isinstance(reader, NotionConnector):
+                connection = source.connection(self._turn.registry.get(look.tenant_id))
+                reader = await self._turn.reader(look.tenant_id, agent, event.connector)
+                if reader is None:
                     await self._watches.put_off(look, now)
                     return
                 with reader.bulk_priority():
-                    found = await reader.new_items(trigger.when.source, look.cursor - LOOK_BACK)
-                if self._turn.registry.get(look.tenant_id).notion_api is not runtime.notion_api:
-                    # Who made an item was compared with a connection that is gone.
+                    found = await source.look(reader, trigger.when.source, look, now)
+                if source.connection(self._turn.registry.get(look.tenant_id)) is not connection:
+                    # Who did what was compared with a connection that is gone.
                     raise ConnectionError("the connection changed during the look")
         except (GrantDenied, TenantDisabled, UnknownTenant):
             await self._watches.put_off(look, now)
@@ -214,24 +214,21 @@ class TriggerEvents:
                 look.trigger_id,
                 type(err).__name__,
             )
-            await self._turn.note_read_error(look.tenant_id, EVENT_SYSTEM, err)
+            await self._turn.note_read_error(look.tenant_id, event.connector, err)
             if await self._watches.look_failed(look, now) >= FAILURES_TO_TELL:
-                await self._tell_of_failing(look, agent, trigger, now)
+                await self._tell_of_failing(look, agent, trigger, event, now)
             return
-        ours = look.own_ids | {found.own_id}
-        seen = [
-            Seen(i.item_id, i.made_at >= look.since and i.made_by not in ours) for i in found.items
-        ]
-        await self._watches.looked(look, seen, found.own_id, now)
+        await self._watches.looked(look, found.seen, found.own_ids, now)
 
     async def _tell_of_failing(
-        self, look: Look, agent: AgentVersion, trigger: Trigger, now: datetime
+        self, look: Look, agent: AgentVersion, trigger: Trigger, event: EventKind, now: datetime
     ) -> None:
         since = look.cursor.astimezone(UTC).isoformat()
         words = (
-            f"can't start now: the list could not be read {FAILURES_TO_TELL} times in a row. It "
-            "keeps trying, and what comes in meanwhile is not lost. If this goes on, ask an admin "
-            "to check the Notion connection and that the list is still shared with it."
+            f"can't start now: the {event.source} could not be read {FAILURES_TO_TELL} times in a "
+            "row. It keeps trying, and what comes in meanwhile is not lost. If this goes on, ask an "
+            f"admin to check the {event.system} connection and that the {event.source} is still "
+            "shared with it."
         )
         await self._notify(look.tenant_id, agent, trigger, "looks", since, words, now)
 
@@ -259,7 +256,9 @@ class TriggerEvents:
     ) -> None:
         """Tell the owner, at most once a day, then drop what waited too long."""
         now = self._turn.clock()
-        items = "1 new item" if count == 1 else f"{count} new items"
+        assert trigger.when is not None
+        thing = trigger.when.event.thing
+        items = f"1 {thing}" if count == 1 else f"{count} {thing}s"
         words = (
             f"left out {items}: nothing could start for {store.EVENTS_WAIT.days} days. See why on "
             "the agent's page."

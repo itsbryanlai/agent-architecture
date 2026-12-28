@@ -339,7 +339,7 @@ async def test_the_same_words_for_another_item_are_another_change(harness):
     await watches.keep(TENANT, [Watched(AGENT, "tr-0000000a", what, now)])
     look = await watches.take(TENANT, now)
     found = [h.notion.add_page(DB_ID, {"Name": title_prop(t)})["id"] for t in ("One", "Two")]
-    await watches.looked(look, [Seen(normalize_id(i), True) for i in found], "bot", now)
+    await watches.looked(look, [Seen(normalize_id(i), True) for i in found], ["bot"], now)
     h.llm.queue(creates("New chair"), says("I propose a chair."))
     h.llm.queue(creates("New chair"), says("And one more."))
     for number in (1, 2):

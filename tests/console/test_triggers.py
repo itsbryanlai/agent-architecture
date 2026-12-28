@@ -28,7 +28,16 @@ from tests.helpers.console_harness import (
     fake_slack_for,
     using,
 )
-from tests.helpers.triggers import MONDAY, block, by_event, entry
+from tests.helpers.triggers import (
+    ANSWER,
+    CHANGED_ITEM,
+    FORM,
+    MONDAY,
+    block,
+    by_event,
+    entry,
+    with_form,
+)
 
 AGENT = "it-helper"
 
@@ -320,6 +329,23 @@ def test_work_that_watches_another_list_of_the_same_name_is_a_change():
     [moved] = trigger_changes(old, new)
     assert (moved.kind, moved.widens) == ("changed", True)
     assert f"IT requests (ID {other})" in moved.what and "before: by itself" in moved.what
+
+
+@pytest.mark.parametrize(
+    ("when", "said"),
+    [
+        (CHANGED_ITEM, "an item changes in IT requests (not for changes an agent made), set up"),
+        (ANSWER, f"someone answers Survey (ID {FORM}), set up"),
+    ],
+)
+def test_the_review_says_what_starts_the_work_and_what_does_not(when, said):
+    """Fails if a reviewer can't tell which of two forms of one name is watched, reads an
+    exception that does not apply, or isn't told that agents' own changes don't count."""
+    grants = with_form()
+    grants["forms"].append({"id": "another-form-0002", "name": "Survey"})
+    definition = block(by_event(id="tr-0000000a", owner="U_ANA", when=when), grants=grants)
+    [line] = trigger_changes(None, parse_agent(AGENT, definition, 1))
+    assert line.what.startswith(f"by itself each time {said}")
 
 
 async def test_work_an_event_starts_needs_its_own_setting():

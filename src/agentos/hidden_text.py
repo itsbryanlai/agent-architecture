@@ -140,6 +140,11 @@ def _spelled_out(text: str, at: int) -> bool:
     return 1 + beside(-2) + beside(2) >= _SPELLED_OUT
 
 
+def read_as(label: str) -> str:
+    """``label`` as a person reads it: case and surrounding or repeated spaces don't count."""
+    return " ".join(unicodedata.normalize("NFC", label).casefold().split())
+
+
 def mark_hidden(text: str, wrap: Callable[[str], str] = str, strict: bool = False) -> str:
     """``text`` with each run of hidden characters written as ``[U+200B]`` codes. ``wrap``
     is given the codes of one run, for a page that sets them apart. ``strict`` shows what

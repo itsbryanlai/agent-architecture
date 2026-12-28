@@ -20,11 +20,10 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from agentos.access_diff import read_as
 from agentos.connectors import registry
 from agentos.connectors.mcp_client import OutsideTool
 from agentos.connectors.outside_http import Address
-from agentos.hidden_text import without_hidden
+from agentos.hidden_text import read_as, without_hidden
 from agentos.stores import joined_transaction, tenant_transaction
 from agentos.usage import utcnow
 

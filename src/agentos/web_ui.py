@@ -223,6 +223,7 @@ from agentos.tool_names import action_words
 from agentos.trigger_view import (
     WorkForm,
     WorkRow,
+    may_propose_words,
     skipped_hour,
     work_row,
     zone_choices,
@@ -1988,6 +1989,7 @@ class WebUI:
             work_full=len(agent.triggers) >= MAX_TRIGGERS,
             zones=zone_choices(work_form.timezone) if may_add_work else {},
             work_note=lambda trigger: zone_problem(trigger) or skipped_hour(trigger, ctx.now),
+            may_propose=lambda t: may_propose_words(agent, tools, t, ctx.names.approver),
             triggers_on=ctx.plane.triggers_on,
             work_notice=WORK_NOTICES.get(request.query_params.get("done", "")),
             approver_rows=approver_rows(agent, tools),

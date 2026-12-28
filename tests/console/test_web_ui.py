@@ -1253,6 +1253,9 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     assert len(re.findall("data-event=", page)) == len(h.audit.events)
 
 
+BY_ITSELF = "by itself, set up by Olive Owner"
+
+
 async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     """Fails if work nobody asked for reads as somebody's request, or hides who set it up."""
     h = await named_harness(directory())
@@ -1261,6 +1264,11 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     await h.triggers.skip(run, "late")
     seed_event(h, "tool_call", tool="search_items", conversation="run-1", requester="")
     seed_event(h, "answer", conversation="run-1", requester="")
+    decided = {"conversation": "run-1", "requester": "", "approver": OWNER}
+    seed_event(h, "approval", tool="create_item", **decided)
+    seed_event(h, "write", tool="create_item", **decided)
+    seed_event(h, "approval_closed", tool="declined_by_approver", **decided)
+    seed_event(h, "approval_closed", tool="expired_at_approver", **decided)
     seed_event(h, "answer", conversation="deleted since", requester="")
     seed_event(h, "work_pause", requester=OWNER)
     seed_event(h, "work_resume", requester=OWNER)
@@ -1268,10 +1276,14 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     async with using(c):
         page = html.unescape((await c.get(f"{UI}/activity")).text)
     told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
-    assert told[:5] == [
+    assert told[:9] == [
         ("Olive Owner", "resumed work IT helper does by itself"),
         ("Olive Owner", "paused work IT helper does by itself"),
         ("IT helper", "posted by itself"),
+        ("IT helper", f"stopped waiting for the approver of a change it proposed {BY_ITSELF}"),
+        ("Olive Owner", f"declined a change IT helper proposed {BY_ITSELF}"),
+        ("IT helper", f"made a change it proposed {BY_ITSELF}: Create Notion items"),
+        ("Olive Owner", f"approved a change IT helper proposed {BY_ITSELF}: Create Notion items"),
         ("IT helper", "posted by itself, set up by Olive Owner"),
         ("IT helper", "looked something up by itself, set up by Olive Owner: Search Notion items"),
     ]

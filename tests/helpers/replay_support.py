@@ -2624,6 +2624,68 @@ async def trigger_run(r: Rig) -> list[Recorded]:
     return [posted, await current(r, "failed", workflow_id)]
 
 
+async def proposed(r: Rig) -> list[Recorded]:
+    """A run that proposes two changes: the approver's yes files one, and the other's work is
+    paused between her yes and the write."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Order what is missing",
+    }
+    approval = {"approvers": {"*": "U_DANA"}}
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger], approval=approval)
+    )
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    changes = [
+        ToolCall(f"t{n}", "create_item", {"title": title, "details": "We have none left."})
+        for n, title in enumerate(("New chair", "New monitor"))
+    ]
+    r.llm.queue(tool_turn(*changes), answer("I propose two."))
+    (parsed,) = parse_triggers([trigger])
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run,
+        args=[TENANT, "it-helper", "tr-0000000a", parsed.schedule.sha256],
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+    )
+    assert ended == Ended(POSTED)
+    run = await current(r, "run", workflow_id)
+
+    def asked() -> list[dict]:
+        found = [
+            json.loads(block["elements"][0]["value"])
+            for post in r.slack.posts()
+            for block in post.get("blocks") or []
+            if block["type"] == "actions"
+        ]
+        return sorted(found, key=lambda card: card["task_id"]) if len(found) == 2 else []
+
+    async def says_yes(card: dict):
+        handle = r.client.get_workflow_handle_for(TaskWorkflow.run, card["task_id"])
+        yes = ApproverDecision(card["nonce"], "U_DANA", True)
+        await handle.signal(TaskWorkflow.approver_decision, yes)
+        return handle
+
+    first, second = await eventually(asked, timeout=30)
+    assert await (await says_yes(first)).result() == "done"
+    hang = r.slack.hang_next_update()
+    handle = await says_yes(second)
+    await hang.reached.wait()
+    await r.acts.triggers.pause(TENANT, "it-helper", "tr-0000000a", "by_hand", started, by=ALICE)
+    hang.release()
+    assert await handle.result() == "cancelled"
+    return [
+        run,
+        await current(r, "approved", first["task_id"]),
+        await current(r, "stopped", second["task_id"]),
+    ]
+
+
 async def system_check(r: Rig) -> list[Recorded]:
     """One nightly run over two systems that don't answer: the first doesn't stop the second."""
     done = await r.client.execute_workflow(
@@ -2940,6 +3002,7 @@ SCENARIOS["findings"] = findings
 SCENARIOS["system_check"] = system_check
 # Work an agent does by itself carries IDs, codes and counts only: one shape.
 SCENARIOS["trigger_run"] = trigger_run
+SCENARIOS["proposed"] = proposed
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.

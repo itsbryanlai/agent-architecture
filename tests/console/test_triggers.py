@@ -4,10 +4,16 @@ from dataclasses import replace
 
 import pytest
 
-from agentos.access_diff import AccessChanged, WideningNotAcknowledged, trigger_changes
+from agentos.access_diff import (
+    AccessChanged,
+    WideningNotAcknowledged,
+    proposal_changes,
+    trigger_changes,
+)
 from agentos.agent_store import AgentStoreError, DraftChanged, Replaces
 from agentos.audience import AudienceCheckUnavailable, TriggerOutsideAudience
-from agentos.config import ConfigError
+from agentos.config import AgentVersion, ConfigError, parse_agent
+from agentos.connectors.manifest import TOOLS
 from agentos.control import Forbidden
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import DirectoryEntry
@@ -289,6 +295,48 @@ def test_what_an_agent_does_by_itself_is_a_line_of_the_review(old, new, expected
     """Fails if a new or changed trigger is not shown whole as more access, or one that is
     removed counts as that."""
     assert [(c.kind, c.what, c.widens) for c in trigger_changes(old, new)] == expected
+
+
+def _works(approvers: dict | None, actions=("create_item",), work=True) -> AgentVersion:
+    """An agent with these actions and approvers, and the work Ana set up unless not."""
+    definition = block(actions=list(actions), approval={"approvers": approvers or {}})
+    agent = parse_agent(AGENT, definition, 1)
+    return replace(agent, triggers=(BASE,) if work else ())
+
+
+MAY = "by itself it may propose: Create Notion items ({} approves)"
+ONLY_POST = ("added", "by itself it can only post", False)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        (_works(None), _works({"*": "U_BO"}), [("added", MAY.format("U_BO"), True)]),
+        (_works({"*": "U_BO"}, ()), _works({"*": "U_BO"}), [("added", MAY.format("U_BO"), True)]),
+        (
+            _works({"*": "U_BO"}, work=False),
+            _works({"*": "U_BO"}),
+            [("added", MAY.format("U_BO"), True)],
+        ),
+        (
+            _works({"*": "U_BO"}),
+            _works({"*": "U_CY"}),
+            [("changed", MAY.format("U_CY"), True)],
+        ),
+        (
+            _works({"*": "U_BO"}),
+            _works({"*": "U_ANA"}),
+            [("removed", MAY.format("U_BO"), False), ONLY_POST],
+        ),
+        (_works(None, work=False), _works(None), [ONLY_POST]),
+        (_works({"*": "U_BO"}), _works({"*": "U_BO"}), []),
+    ],
+    ids=["approver", "action", "work", "another approver", "its owner", "nobody", "same"],
+)
+def test_what_an_agent_may_propose_by_itself_is_a_line_of_the_review(old, new, expected):
+    """Fails if an approver or an action that lets an agent start a change with nobody asking is
+    not shown as more access, or a page promises a change the runtime refuses."""
+    assert [(c.kind, c.what, c.widens) for c in proposal_changes(old, new, TOOLS)] == expected
 
 
 async def test_the_admin_reads_the_line_in_names_and_agrees_to_it():

@@ -34,6 +34,22 @@ def task_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:task:{uuid}"
 
 
+def proposed_tasks_prefix(tenant: str, trigger: str) -> str:
+    """What the ID of every task that a trigger's runs proposed starts with."""
+    return f"{task_id(tenant, trigger)}:"
+
+
+def proposed_task_id(tenant: str, trigger: str, run_key: str, step: int, position: int) -> str:
+    """The task of the call at this place of a run: the same whenever the step is looked at."""
+    run = hashlib.sha256(run_key.encode()).hexdigest()[:20]
+    return f"{proposed_tasks_prefix(tenant, trigger)}{run}:{step}-{position}"
+
+
+def proposed_change_key(task: str) -> str:
+    """What a proposed change is, to tell the same one proposed again."""
+    return f"{task}:proposed"
+
+
 def knowledge_scope(page_id: str) -> str:
     """The scope name for a granted root page: every page under it shares it."""
     return f"notion:page:{normalize_id(page_id)}"

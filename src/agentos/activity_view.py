@@ -178,6 +178,18 @@ def _by_itself(event: AuditEvent, names: Namer) -> Line | None:
         case "tool_call":
             ended = "Could not finish" if event.outcome == "error" else ""
             return Line(agent, f"looked something up {how}: {_tool(event)}", ended)
+        case "approval":
+            what = f"approved a change {agent} proposed {how}: {_tool(event)}"
+            return Line(names.person(event.approver_user_id or ""), what, "")
+        case "approval_closed" if event.tool == "expired_at_approver":
+            what = f"stopped waiting for the approver of a change it proposed {how}"
+            return Line(agent, what, "Not done")
+        case "approval_closed":
+            what = f"declined a change {agent} proposed {how}"
+            return Line(names.person(event.approver_user_id or ""), what, "Not done")
+        case "write":
+            ended = "Not done" if event.outcome == "error" else "Done"
+            return Line(agent, f"made a change it proposed {how}: {_tool(event)}", ended)
     return None
 
 

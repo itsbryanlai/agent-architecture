@@ -62,6 +62,32 @@ async def stored(h, version=1):
     return (await h.agents.get_version(TENANT, AGENT, version)).agent().triggers
 
 
+@pytest.mark.parametrize(
+    ("approver", "said"),
+    [
+        (ROOT, "It may propose: Create Notion items (Ruth approves)."),
+        (OWNER, "It can only post."),
+        ("", "It can only post."),
+    ],
+)
+async def test_the_page_says_what_the_work_may_do_besides_posting(approver, said):
+    """Fails if the page of a version promises changes the runtime refuses, or hides that the
+    work may propose one and who decides."""
+    h = await console()
+    approval = {"approvers": {"*": approver}} if approver else {}
+    work = block(entry(), actions=["create_item"], approval=approval)
+    await h.plane.add_agent(TENANT, ROOT, AGENT, block())
+    draft = await h.agents.get_version(TENANT, AGENT, 1)
+    work["triggers"] = [
+        {**entry(), "id": "tr-0000000a", "owner": OWNER},
+    ]
+    await h.agents.replace_draft(TENANT, AGENT, draft.version, work)
+    c = await h.signed_in(ROOT)
+    async with using(c):
+        section = section_in((await c.get(DRAFT)).text)
+    assert said in section
+
+
 async def publish(h, version=1):
     await h.plane.submit_version(TENANT, ROOT, AGENT, version)
     await h.plane.publish_version(TENANT, ROOT, AGENT, version, acknowledge_widening=True)

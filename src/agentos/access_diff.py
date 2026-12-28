@@ -49,6 +49,7 @@ from agentos.connectors.manifest import (
     tool_label,
 )
 from agentos.connectors.notion import normalize_id
+from agentos.proposals import proposable
 from agentos.triggers import Trigger
 
 
@@ -627,6 +628,35 @@ def trigger_changes(old: tuple[Trigger, ...], new: tuple[Trigger, ...]) -> list[
     return changes
 
 
+def proposal_changes(
+    old: AgentVersion | None, new: AgentVersion, tools: Mapping[str, ToolSpec]
+) -> list[AccessChange]:
+    """What the agent may propose by itself, and to whom. An action or an approver that is new
+    there counts as more access: the change then starts with nobody asking for it."""
+
+    def by_itself(agent: AgentVersion | None) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for trigger in () if agent is None else agent.triggers:
+            found |= proposable(agent, tools, trigger.owner)
+        return found
+
+    was, now = by_itself(old), by_itself(new)
+
+    def line(kind: str, action: str, who: str, widens: bool) -> AccessChange:
+        what = f"by itself it may propose: {tool_label(tools, action)} ({who} approves)"
+        return AccessChange(kind, what, widens, people=(who,))
+
+    changes = [
+        line("changed" if action in was else "added", action, who, True)
+        for action, who in now.items()
+        if was.get(action) != who
+    ]
+    changes += [line("removed", a, who, False) for a, who in was.items() if a not in now]
+    if new.triggers and not now and (was or old is None or not old.triggers):
+        changes.append(AccessChange("added", "by itself it can only post", False))
+    return changes
+
+
 def diff_access(
     old: AgentVersion | None,
     new: AgentVersion,
@@ -772,6 +802,7 @@ def diff_access(
         old.approval.approvers if baseline else {}, new.approval.approvers, tools
     )
     changes += trigger_changes(old.triggers if baseline else (), new.triggers)
+    changes += proposal_changes(old if baseline else None, new, tools)
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
         baseline=baseline,

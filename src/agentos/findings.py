@@ -712,6 +712,7 @@ _CARDS_SQL = """
 SELECT at, agent_version, kind, tool, target, task_id
 FROM audit_events
 WHERE tenant_id = %(t)s AND agent_id = %(a)s AND at >= %(since)s AND task_id IS NOT NULL
+  AND requester_user_id <> ''
   AND (kind = 'approval' OR (kind = 'approval_closed' AND tool = ANY(%(closed)s)))
 ORDER BY at, seq
 """
@@ -1038,6 +1039,7 @@ class InMemoryFindingsStore:
             _CardEvent(e.at, e.agent_version, e.kind, e.tool, e.target, e.task_id)
             for e in events
             if e.task_id
+            and e.requester_user_id  # what an agent proposed by itself is nobody's request
             and (e.kind == "approval" or (e.kind == "approval_closed" and e.tool in CARD_CLOSED))
         ]
         drafts: dict[str, list[tuple[datetime, dict]]] = defaultdict(list)

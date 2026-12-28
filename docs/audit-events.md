@@ -37,7 +37,8 @@ retries without a request ID (noted per kind).
 ## Conversation and tools
 
 Work an agent does by itself has no requester: `requester_user_id` is empty in its `answer` and
-`tool_call` rows, and `conversation_id` is the run's key (`<tenant>:trigger:...`), which leads to
+`tool_call` rows, and in the `approval`, `write` and `approval_closed` rows of a change it proposed.
+In all of them `conversation_id` is the run's key (`<tenant>:trigger:...`), which leads to
 its row in `trigger_runs` and so to who set it up.
 
 Written by the worker's activities, as the agent: identity is always `agent:<agent id>`, requester
@@ -84,6 +85,8 @@ A nudge (D-41) records one `approval` with tool `nudge` and one `write` per effe
 `nudge_dm` row. A DM Slack refuses for good (a gone channel or user, an inactive account) records
 `write` with `error` and is not retried; a DM that failed after the comment with a transient error
 records no row (the thread line says so).
+A change an agent proposed by itself has one `approval` row, the approver's, written when the write
+starts. Nothing is recorded as its card goes out, and a `write` with `ok` always names an approver.
 `approval_closed` is the exception: it is written when no approved write is carried out (a decline
 or an expiry), with its own tool, target and approver as its row states.
 
@@ -378,6 +381,9 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
   agent was switched off between approval and write: `approval`, then `write` with `error`.
 - The same with a second approver: `approval` by the requester, `approval` by the approver, then
   `write`. When the approver declines: the requester's `approval`, then `approval_closed`
+  (`declined_by_approver`).
+- A change an agent proposed by itself: `answer`, then `approval` and `write` with an empty requester
+  and the run's key in `conversation_id`. Declined: `answer`, then `approval_closed`
   (`declined_by_approver`).
 - A comment on the requester's own item with the admin's approval policy off: `write` with `policy`
   and no `approval` row; an admin's switch change earlier: `policy_change` (target `none`).

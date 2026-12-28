@@ -43,12 +43,14 @@ from agentos.stores import (
 )
 from agentos.switches import InMemorySwitchStore
 from agentos.tenants import TenantRegistry, runtime_for
+from agentos.trigger_runs import TriggerRunActivities
 from agentos.usage import InMemoryUsageStore
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.task import TaskWorkflow
+from agentos.workflows.trigger_run import TriggerRunWorkflow
 from tests.helpers.temporal import (
     TemporalScope,
     current_server,
@@ -246,11 +248,12 @@ async def harness(agents, temporal_scope):
     h.acts = acts
     # The tests wait for no real seconds: a take-over looks again at once.
     acts.visibility_interval = 0
+    runs = TriggerRunActivities(acts, "https://console.example")
     worker = Worker(
         wf_env.client,
         task_queue=wf_env.task_queue,
-        workflows=[ConversationWorkflow, TaskWorkflow],
-        activities=acts.all(),
+        workflows=[ConversationWorkflow, TaskWorkflow, TriggerRunWorkflow],
+        activities=acts.all() + runs.all(),
         interceptors=[wf_env.children],
     )
     async with worker:

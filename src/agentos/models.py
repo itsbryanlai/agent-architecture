@@ -380,6 +380,10 @@ class TaskSpec:
     # The connector the write goes through, from the tool the draft was made for. Empty on a
     # task recorded before it: ``RECORDED_TOOLS`` says it then.
     connector: str = ""
+    # Set when an agent proposed this by itself: who set the work up, from the run's row. Then
+    # there is no requester and somebody an admin named must approve. ``run_key`` is the run.
+    set_up_by: str = ""
+    run_key: str = ""
 
 
 @dataclass

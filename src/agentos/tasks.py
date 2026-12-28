@@ -4,7 +4,8 @@ A task's state lives in its workflow, but the model cannot query a workflow. The
 ``tasks`` table is the runtime's copy: the task workflow records each state change
 through ``record_task_state`` (an upsert by task ID), and the ``my_tasks`` read tool
 lists the asker's rows. The requester comes from the runtime, never the model, so a
-person sees only their own requests.
+person sees only their own requests. A change an agent proposed by itself has no requester:
+whoever may use the agent in the thread it was proposed in sees it there.
 
 A row holds short metadata only: the item's title and link, its last known status,
 the thread it lives in and the page it watches (a reference for the poke). Never
@@ -116,6 +117,20 @@ class TaskStore(Protocol):
         """The requester's newest watching task in this thread, or None."""
         ...
 
+    async def waiting_proposals(
+        self, tenant_id: str, id_prefix: str, since: datetime
+    ) -> list[TaskRecord]:
+        """The open changes agents proposed by themselves whose task ID starts so and that last
+        reported at ``since`` or later, oldest first."""
+        ...
+
+    async def proposals_in_thread(
+        self, tenant_id: str, channel: str, thread_ts: str, limit: int = MAX_MY_TASKS
+    ) -> list[TaskRecord]:
+        """The changes an agent proposed by itself in this thread, in the order of
+        ``list_for_requester``."""
+        ...
+
 
 class InMemoryTaskStore:
     def __init__(self) -> None:
@@ -154,6 +169,22 @@ class InMemoryTaskStore:
             and r.state == WATCHING
         ]
         return max(rows, key=lambda r: r.updated_at, default=None)
+
+    async def waiting_proposals(
+        self, tenant_id: str, id_prefix: str, since: datetime
+    ) -> list[TaskRecord]:
+        rows = [
+            r
+            for r in await self.list_for_requester(tenant_id, "", len(self._rows))
+            if r.task_id.startswith(id_prefix) and r.state in OPEN_STATES and r.updated_at >= since
+        ]
+        return sorted(rows, key=lambda r: (r.updated_at, r.task_id))
+
+    async def proposals_in_thread(
+        self, tenant_id: str, channel: str, thread_ts: str, limit: int = MAX_MY_TASKS
+    ) -> list[TaskRecord]:
+        rows = await self.list_for_requester(tenant_id, "", len(self._rows))
+        return [r for r in rows if (r.channel, r.thread_ts) == (channel, thread_ts)][:limit]
 
 
 _COLUMNS = (
@@ -244,6 +275,37 @@ class PostgresTaskStore:
             )
             row = await cur.fetchone()
         return None if row is None else TaskRecord(*row)
+
+    async def waiting_proposals(
+        self, tenant_id: str, id_prefix: str, since: datetime
+    ) -> list[TaskRecord]:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_COLUMNS} FROM tasks
+                WHERE tenant_id = %s AND requester_user_id = '' AND updated_at >= %s
+                  AND starts_with(task_id, %s) AND state = ANY(%s)
+                ORDER BY updated_at, task_id
+                """,
+                (tenant_id, since, id_prefix, list(OPEN_STATES)),
+            )
+            return [TaskRecord(*row) for row in await cur.fetchall()]
+
+    async def proposals_in_thread(
+        self, tenant_id: str, channel: str, thread_ts: str, limit: int = MAX_MY_TASKS
+    ) -> list[TaskRecord]:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT {_COLUMNS} FROM tasks
+                WHERE tenant_id = %s AND channel = %s AND thread_ts = %s
+                  AND requester_user_id = ''
+                ORDER BY (state = ANY(%s)) DESC, (state = %s) DESC, updated_at DESC
+                LIMIT %s
+                """,
+                (tenant_id, channel, thread_ts, list(OPEN_STATES), UNTRACKED, limit),
+            )
+            return [TaskRecord(*row) for row in await cur.fetchall()]
 
 
 UNTRACKED_NOTE = (

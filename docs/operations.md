@@ -1554,9 +1554,25 @@ to do, and the channel to post in (or a direct message to its owner). Off unless
 starting.
 
 At its time a trigger starts one run (`TriggerRunWorkflow`). The agent reads with its own access and
-posts one message, or nothing when it has nothing worth saying. It can't change anything, use a list
-that is somebody's own, or hand off, because nobody asked. A reply in the thread under the message
-is an ordinary conversation with that agent.
+posts one message, or nothing when it has nothing worth saying. It can't use a list that is
+somebody's own, or hand off, because nobody asked. A reply in the thread under the message is an
+ordinary conversation with that agent.
+
+A run may propose a change where an admin named who approves that action ("Who else must approve"),
+and that is not only the person who set the work up. With nobody named it can only post.
+
+- **What happens:** the run posts its message, which ends with who must approve. Then one
+  `TaskWorkflow` per change starts and sends the approvers their card. Nothing is changed without
+  their yes; the low-risk setting that turns approval off doesn't count here, and a reply in the
+  thread approves nothing. A run that posts nothing proposes nothing.
+- **How many:** at most three per run, no more than the agent may make in a turn, and at most three
+  per trigger that wait at once. The same change isn't proposed again while it waits.
+- **What stops one that waits:** the setting, the workspace, the agent's switch or health, the
+  trigger paused or removed, the action taken away, or its owner no longer let in at the trigger's
+  place. It is asked at the approver's click, at the reminder, once a day and right before the write.
+- **How it ends:** in the thread under the message: done, declined, expired, stopped, waiting for a
+  connection, or not known. An end without the change mentions the owner. When Slack doesn't show
+  where the message is, these lines go to the owner's direct messages.
 
 - **Schedules:** each trigger has its own Temporal schedule, `<tenant>:trigger-schedule:...`. The
   worker makes, moves and deletes them within a minute of a publish, and deletes them when a
@@ -1599,6 +1615,10 @@ most five calls. When one is reached the owner is told, once a month.
 
 A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
 reprice`), and one that could not be recorded at all until the month ends.
+
+Leave `AGENTOS_TRIGGERS` off until the release in which a run can propose changes, with the review
+of what it may propose on the publish page, runs everywhere. No published trigger then starts to
+propose without an admin having seen that it may.
 
 Order of the release: apply migrations `059_triggers.sql` and `060_trigger_pauses.sql` as the
 owner role, then start the new release everywhere, and only then set `AGENTOS_TRIGGERS=1`. The

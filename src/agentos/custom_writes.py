@@ -403,15 +403,15 @@ def outcome_text(verdict: str, draft: dict) -> str:
     return _ENDED[verdict].format(system=system, label=label)
 
 
-def outcome_blocks(verdict: str, draft: dict, answer: str) -> list[dict] | None:
-    """``outcome_text`` with what the system answered, set apart as its own words. None when it
-    said nothing."""
+def outcome_blocks(verdict: str, draft: dict, answer: str, text: str) -> list[dict] | None:
+    """``text`` with what the system answered, set apart as its own words. None when it said
+    nothing."""
     if verdict not in (DONE, TOOL_ERROR) or not answer:
         return None
     said = answer[:_SHOWN_ANSWER] + (" (cut here)" if len(answer) > _SHOWN_ANSWER else "")
     system = escape_slack(draft["system"])
     return [
-        {"type": "section", "text": {"type": "mrkdwn", "text": outcome_text(verdict, draft)}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": text}},
         _plain(said),
         {
             "type": "context",

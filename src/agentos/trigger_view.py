@@ -18,7 +18,9 @@ from agentos import trigger_store as store
 from agentos.assistant import NO_AGENT
 from agentos.budgets import SPEND_UNKNOWN
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
-from agentos.config import ConfigError
+from agentos.config import AgentVersion, ConfigError
+from agentos.connectors.manifest import ToolSpec, tool_label
+from agentos.proposals import proposable
 from agentos.switches import SWITCHED_OFF
 from agentos.triggers import MAX_ASK, WEEK, Trigger
 
@@ -142,6 +144,20 @@ def zone_problem(trigger: Trigger) -> str:
         f"The time zone {trigger.schedule.timezone} isn't known here, so it can't run. Remove it "
         "and add it again with another one."
     )
+
+
+def may_propose_words(
+    agent: AgentVersion,
+    tools: Mapping[str, ToolSpec],
+    trigger: Trigger,
+    approver: Callable[[str], str],
+) -> str:
+    """What this work may do besides posting, and who approves each of it."""
+    may = proposable(agent, tools, trigger.owner)
+    if not may:
+        return "It can only post."
+    said = [f"{tool_label(tools, name)} ({approver(who)} approves)" for name, who in may.items()]
+    return f"It may propose: {', '.join(said)}."
 
 
 def skipped_hour(trigger: Trigger, now: datetime) -> str:

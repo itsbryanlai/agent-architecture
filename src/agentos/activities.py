@@ -67,13 +67,14 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Literal, NoReturn, TypeVar, cast
 
 from slack_sdk.errors import SlackApiError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError, ApplicationErrorCategory
 
-from agentos import custom_writes, ids, task_notices
+from agentos import custom_writes, ids, proposals, task_notices
 from agentos.agent_health import (
     UNAVAILABLE as HEALTH_UNAVAILABLE,
 )
@@ -125,6 +126,7 @@ from agentos.config import (
     effective_actions,
     embed_max_distance,
     is_user_group,
+    triggers_on,
 )
 from agentos.connector_health import (
     BROKEN as CONNECTOR_BROKEN,
@@ -292,6 +294,7 @@ from agentos.switches import (
 )
 from agentos.tasks import (
     AWAITING_APPROVAL,
+    OPEN_STATES,
     REFRESH_WAIT,
     InMemoryTaskStore,
     TaskRecord,
@@ -634,6 +637,12 @@ def _needs_a_person(spec: ToolSpec) -> bool:
 
 
 NOBODY_ASKED = "Nobody asked for this, so it can't be done here."
+
+
+def _set_up_by(agent: AgentVersion, trigger_id: str) -> str:
+    """Who set up this work of ``agent``, or empty when that version doesn't have it."""
+    trigger = proposals.find_trigger(agent, trigger_id)
+    return "" if trigger is None else trigger.owner
 
 
 @dataclass(frozen=True)
@@ -1087,13 +1096,15 @@ class AgentActivities:
         A write under the policy (D-43) had no approval, so only the refusal is audited.
         ``write_key`` is the write's ``external_writes`` key when it is not ``idem_key``.
         A write an earlier attempt may have sent is retried instead (``_raise_if_sent``).
+        A change nobody asked for is also refused unless somebody who may still approve it has
+        (``_proposal_refusal``).
         """
         ctx = spec.ctx
         write_key = write_key or idem_key
         async with self._unless_sent(ctx.tenant_id, write_key):
             refusal = await self._gate_refusal(
                 ctx.tenant_id, ctx.agent_id, Effect.WRITE, _spec_connector(spec)
-            )
+            ) or await self._proposal_refusal(spec)
         if refusal is None:
             return
         await self._raise_if_sent(ctx.tenant_id, write_key, refusal)
@@ -1209,6 +1220,34 @@ class AgentActivities:
                 await self._record_approval(spec, payload, task_id, target)
             await self._record_write(spec, payload, task_id, idem_key, target, "error")
             raise _non_retryable(err) from err
+
+    async def _proposed_by(self, spec: TaskSpec) -> tuple[str, str, str]:
+        """The agent's name, when it does the work and who set it up, as the run began."""
+        agent = await self._pinned(spec.ctx)
+        trigger = proposals.find_trigger(agent, spec.ctx.trigger_id)
+        when = "" if trigger is None else trigger.schedule.words(city=True)
+        try:
+            user = await self._runtime(spec.ctx.tenant_id).slack.user_info(spec.set_up_by)
+            name = user.display_name
+        except SlackLookupError:
+            name = ""
+        return agent.name, when, name or "someone"
+
+    async def _item_person(self, spec: TaskSpec, task_id: str, agent: AgentVersion) -> dict:
+        """Who an item names as its origin, in the shape of ``_requester``. A change nobody
+        asked for names nobody as its requester: its line says who proposed it, kept as the
+        card first showed it."""
+        if not spec.set_up_by:
+            return await self._requester(spec, task_id, agent)
+        key = f"{task_id}:requester"
+        stored = await self.idem.get(spec.ctx.tenant_id, key)
+        if stored is not None:
+            return stored
+        name, _, owner = await self._proposed_by(spec)
+        line = proposals.page_line(name[:REQUESTER_NAME_MAX], owner[:REQUESTER_NAME_MAX])
+        return await self.idem.put_if_absent(
+            spec.ctx.tenant_id, key, {"notion_user_id": None, "line": line}
+        )
 
     async def _requester(self, spec: TaskSpec, task_id: str, agent: AgentVersion) -> dict:
         """Who asked, as Notion will show it: ``{"notion_user_id", "line"}``.
@@ -1371,9 +1410,10 @@ class AgentActivities:
         The task workflow accepts a decision only from the requester, and an approver's only
         after ``may_decide``. Nothing reaches this activity until then.
         ``payload`` is the revision the approval named; the event holds its hash.
+        Nobody asked for a proposed change, so only the approver's yes is there to record.
         """
         ctx = spec.ctx
-        said_yes = [(spec.approval_nonce, ctx.requester_user_id)]
+        said_yes = [] if spec.set_up_by else [(spec.approval_nonce, ctx.requester_user_id)]
         if spec.approved_by:
             said_yes.append((spec.approver_nonce, spec.approved_by))
         for nonce, user_id in said_yes:
@@ -1381,6 +1421,7 @@ class AgentActivities:
                 ctx,
                 "approval",
                 ids.audit_approval_key(task_id, nonce),
+                conversation_id=spec.run_key or None,
                 task_id=task_id,
                 tool=tool or _spec_tool(spec),
                 target=target,
@@ -1400,6 +1441,10 @@ class AgentActivities:
         tool: str | None = None,
     ) -> None:
         ctx = spec.ctx
+        if spec.set_up_by and not spec.approved_by and outcome != "error":
+            raise ApplicationError(
+                "a change nobody approved was written", type="ValueError", non_retryable=True
+            )
         await self._record(
             ctx,
             "write",
@@ -1410,6 +1455,7 @@ class AgentActivities:
                 spec.approval_nonce if spec.reoffered and outcome == "error" else "",
             ),
             outcome=outcome,
+            conversation_id=spec.run_key or None,
             task_id=task_id,
             tool=tool or _spec_tool(spec),
             target=target,
@@ -1419,7 +1465,7 @@ class AgentActivities:
             # second approver it names them; the requester approved too, and has a column.
             approver_user_id=None
             if spec.under_policy
-            else spec.approved_by or ctx.requester_user_id,
+            else spec.approved_by or ctx.requester_user_id or None,
         )
 
     def _write_outcome(self, spec: TaskSpec) -> str:
@@ -1841,13 +1887,19 @@ class AgentActivities:
         tools += custom
         tools = [t for t in tools if may_use(catalog, agent, t["name"])]
         if ctx.trigger_id:
-            tools = [t for t in tools if not _needs_a_person(catalog[t["name"]])]
+            owner = _set_up_by(agent, ctx.trigger_id)
+            tools = [
+                t
+                for t in tools
+                if not _needs_a_person(catalog[t["name"]])
+                or proposals.may_propose(agent, catalog, t["name"], owner)
+            ]
         offers_write = any(catalog[t["name"]].is_write for t in tools)
         if any(catalog[t["name"]].own_user for t in tools) and not await self._has_own_user(
             ctx.tenant_id
         ):
             tools = [t for t in tools if not catalog[t["name"]].own_user]
-        if _can_write(agent, catalog) and offers_write:
+        if _can_write(agent, catalog) and offers_write and not ctx.trigger_id:
             # Only an agent that can write somewhere and is offered a write action starts tasks,
             # so only it has any to list.
             tools = tools + [catalog[MY_TASKS_TOOL].llm_definition()]
@@ -1899,13 +1951,19 @@ class AgentActivities:
     ) -> tuple[str, str]:
         """The kind of a call the model made, and why it is refused ("" when it is not). A tool
         the agent may not use is refused like input that does not fit (D-52). With
-        ``trigger_id`` nobody asked, so what needs a person is refused too."""
+        ``trigger_id`` nobody asked, so what needs a person is refused too, but for a change
+        somebody is named to approve."""
         tools = await self.catalog.tools(tenant_id, agent)
         kind, problem = screen(tools, name, tool_input)
         if (kind or is_custom_action(name)) and not may_use(tools, agent, name):
             problem = not_allowed_text(tools, name)
         if trigger_id and (
-            name == HAND_OFF_TOOL or (name in tools and _needs_a_person(tools[name]))
+            name == HAND_OFF_TOOL
+            or (
+                name in tools
+                and _needs_a_person(tools[name])
+                and not proposals.may_propose(agent, tools, name, _set_up_by(agent, trigger_id))
+            )
         ):
             problem = NOBODY_ASKED
         if name == STAY_SILENT_TOOL and not trigger_id:
@@ -2789,12 +2847,17 @@ class AgentActivities:
             return "This agent isn't set up to make requests, so it has none to list.", True
         records = await self.tasks.list_for_requester(ctx.tenant_id, ctx.requester_user_id)
         team_id = self._runtime(ctx.tenant_id).config.slack_team_id
-        approvers = await self._approver_names(
-            ctx.tenant_id, {r.approver_id for r in records if r.approver_id}
+        proposed = await self.tasks.proposals_in_thread(ctx.tenant_id, ctx.channel, ctx.thread_ts)
+        approvers = await self.approver_names(
+            ctx.tenant_id, {r.approver_id for r in (*records, *proposed) if r.approver_id}
         )
-        return format_task_list(records, team_id=team_id, approvers=approvers), False
+        listed = format_task_list(records, team_id=team_id, approvers=approvers)
+        if proposed:
+            own = format_task_list(proposed, team_id=team_id, approvers=approvers)
+            listed += f"\nChanges this agent proposed by itself in this thread:\n{own}"
+        return listed, False
 
-    async def _approver_names(self, tenant_id: str, approver_ids: set[str]) -> dict[str, str]:
+    async def approver_names(self, tenant_id: str, approver_ids: set[str]) -> dict[str, str]:
         """What to call each approver in a list. One Slack can't name is left out."""
         names = {}
         for approver_id in sorted(approver_ids):
@@ -3451,7 +3514,7 @@ class AgentActivities:
             *EVENT_KINDS,
         ):
             return None
-        return (await self._requester(spec, task_id, agent))["line"]
+        return (await self._item_person(spec, task_id, agent))["line"]
 
     @activity.defn(name="update_card")
     async def update_card(self, spec: TaskSpec, task_id: str, card_ts: str, text: str) -> None:
@@ -3473,6 +3536,8 @@ class AgentActivities:
 
     async def _replace_card(self, spec: TaskSpec, task_id: str, card_ts: str, text: str) -> None:
         ctx = spec.ctx
+        if spec.set_up_by:
+            return  # nobody asked, so there is no requester's card
         self._log("update_card", ctx.tenant_id, ctx.agent_id)
         record = await self.idem.get(ctx.tenant_id, f"{task_id}:card")
         slack = self._runtime(ctx.tenant_id).slack
@@ -3796,9 +3861,13 @@ class AgentActivities:
         the line for the model when the input cannot be a task.
         """
         self._log("draft_task", ctx.tenant_id, ctx.agent_id, tool=call.kind)
-        if not ctx.requester_user_id:
-            raise ApplicationError(NOBODY_ASKED, type="ValueError", non_retryable=True)
         refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
+        run = None
+        if not ctx.requester_user_id:
+            if ctx.trigger_id:
+                run = await self.triggers.run(ctx.tenant_id, conversation_id)
+            if run is None or run.trigger_id != ctx.trigger_id or run.finished_at is not None:
+                raise ApplicationError(NOBODY_ASKED, type="ValueError", non_retryable=True)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
         if refusal is not None:
             if isinstance(refusal, AgentOff):
@@ -3810,6 +3879,8 @@ class AgentActivities:
         if not may_use(tools, agent, call.name):
             # The version published since the call may no longer have the action.
             return DraftOutcome(error=not_allowed_text(tools, call.name))
+        if run is not None and not proposals.may_propose(agent, tools, call.name, run.owner):
+            return DraftOutcome(error=NOBODY_ASKED)
         # A broken connector refuses the draft too (D-55): the model gets the cause and the
         # fix and can tell the user, before any card. Its reads still run.
         connector_name = tools[call.name].connector
@@ -4092,15 +4163,62 @@ class AgentActivities:
                 return DraftOutcome(error=str(err))
         else:
             return DraftOutcome(error=f"Unknown tool '{call.name}'.")
+        if already := await self._already_proposed(ctx, call):
+            return DraftOutcome(error=already)
+        if run is not None:
+            # Asked before the run posts: a change nobody can approve is never spoken of.
+            change = proposals.ProposedChange(task_id, kind, call.name, 1, connector=connector_name)
+            check = await self._approver_check(
+                proposals.proposed_spec(change, ctx, run.owner, run.run_key)
+            )
+            if check.refusal:
+                return DraftOutcome(error=check.refusal)
+            await self.idem.put_if_absent(
+                ctx.tenant_id,
+                ids.proposed_change_key(task_id),
+                {"tool": call.name, "input_sha256": call.input_sha256},
+            )
         await self.content.put_draft(ctx.tenant_id, task_id, 1, payload)
         outcome = DraftOutcome(
             revision=1, database_id=payload.get("database_id", ""), connector=connector_name
         )
-        if call.name in ("add_comment", SUGGEST_EDIT_TOOL):
+        if run is None and call.name in ("add_comment", SUGGEST_EDIT_TOOL):
             outcome.approval = await self._drafted_approval(
                 ctx, connector_name, call.name, kind, payload
             )
         return outcome
+
+    async def _already_proposed(self, ctx: TurnContext, call: ToolCallRef) -> str:
+        """The refusal of a change that waits for approval already, or "": one this work
+        proposed before, or one the agent proposed by itself in the thread somebody asks in."""
+        if ctx.trigger_id:
+            waiting = await self.waiting_changes(ctx.tenant_id, ctx.trigger_id)
+        else:
+            rows = await self.tasks.proposals_in_thread(ctx.tenant_id, ctx.channel, ctx.thread_ts)
+            waiting = [r for r in rows if r.state in OPEN_STATES]
+        for row in waiting:
+            made = await self.idem.get(ctx.tenant_id, ids.proposed_change_key(row.task_id))
+            if made == {"tool": call.name, "input_sha256": call.input_sha256}:
+                names = await self.approver_names(ctx.tenant_id, {row.approver_id} - {""})
+                return proposals.already_waits(names.get(row.approver_id) or "the approver")
+        return ""
+
+    async def waiting_changes(self, tenant_id: str, trigger_id: str) -> list[TaskRecord]:
+        """The changes earlier runs of a trigger proposed that still wait."""
+        return await self.tasks.waiting_proposals(
+            tenant_id,
+            ids.proposed_tasks_prefix(tenant_id, trigger_id),
+            self.clock() - proposals.WAITS_AT_MOST,
+        )
+
+    async def list_proposal(self, spec: TaskSpec, task_id: str) -> None:
+        """Store the row of a change that is about to be offered, unless its task has reported
+        already. From then on the same change isn't proposed again."""
+        if await self.tasks.get(spec.ctx.tenant_id, task_id) is None:
+            agent = await self.agents.published(spec.ctx.tenant_id, spec.ctx.agent_id)
+            approver = "" if agent is None else agent.approval.approver(_spec_action(spec))
+            asked = replace(spec, approver=approver, approver_nonce=task_id)
+            await self.record_task_state(asked, task_id, "awaiting_approval", "", self.clock())
 
     @activity.defn(name="apply_edit")
     async def apply_edit(self, spec: TaskSpec, edit_id: str) -> bool:
@@ -4234,13 +4352,16 @@ class AgentActivities:
         if kind == task_notices.CALL_ENDED:
             # ``status`` is the code of how it ended.
             answer = await self._calls().answer(self._call_key(spec, task_id))
+            text = custom_writes.outcome_text(status, payload)
+            if spec.set_up_by:
+                text = proposals.call_ended(status, payload, spec)
             return await self._post_once(
                 ctx.tenant_id,
                 idem_key,
                 ctx.channel,
-                custom_writes.outcome_text(status, payload),
+                text,
                 ctx.thread_ts,
-                custom_writes.outcome_blocks(status, payload, answer),
+                custom_writes.outcome_blocks(status, payload, answer, text),
             )
         subject, url = task_notices.subject(spec.tool_name, payload), payload.get("item_url", "")
         approver = spec.approver
@@ -4259,7 +4380,10 @@ class AgentActivities:
             url = payload.get("event_url", "") if stored is None else _event_from_ref(stored).url
         if kind == task_notices.NUDGE_NO_DM:
             kind = await self._failed_dm_notice(spec, task_id, payload)
-        text = task_notices.notice_text(
+        written = (
+            partial(proposals.notice, spec=spec) if spec.set_up_by else task_notices.notice_text
+        )
+        text = written(
             kind,
             subject=subject,
             reason=reason,
@@ -4580,7 +4704,7 @@ class AgentActivities:
         await self._record_approval(spec, payload, task_id, database_id)
         async with self._write_failures(spec, payload, task_id, idem_key, database_id) as on_claim:
             connector.grant_for(database_id)
-            requester = await self._requester(spec, task_id, agent)
+            requester = await self._item_person(spec, task_id, agent)
             item = cast(
                 NotionItem,
                 await self._write_once(
@@ -5408,6 +5532,9 @@ class AgentActivities:
         """Why ``agent``, its current published version, may not make this change for this
         person any more, or None."""
         ctx = spec.ctx
+        if spec.set_up_by:
+            refused = await self._proposal_refusal(spec)
+            return None if refused is None else str(refused)
         if not (await self.audience_decision(ctx, agent)).allowed:
             return no_longer_act_text(agent.name)
         tools = await self.catalog.tools(ctx.tenant_id, agent)
@@ -5483,7 +5610,7 @@ class AgentActivities:
         if refusal is None:
             # Raises for a tenant that removed the app.
             self._runtime(spec.ctx.tenant_id)
-            return ""
+            return "" if await self._proposal_refusal(spec) is None else custom_writes.NOT_ALLOWED
         return custom_writes.refusal_code(refusal)
 
     def _calls(self) -> custom_writes.CustomWrites:
@@ -5508,6 +5635,57 @@ class AgentActivities:
             outcome = "ok" if verdict == custom_writes.DONE else "error"
             await self._record_write(spec, payload, task_id, idem_key, target, outcome)
 
+    # --- a change nobody asked for ---------------------------------------------------
+
+    async def _work_stopped(self, spec: TaskSpec) -> str:
+        """Why a proposed change may not go on now, whoever approves it, or "". Asked when its
+        approvers are looked up, at their click and reminder, and right before every send.
+
+        The work's words, time and place may have changed since. Raises when Slack can't say
+        who set it up."""
+        ctx = spec.ctx
+        if not triggers_on(self.settings):
+            return proposals.WORK_OFF
+        self._runtime(ctx.tenant_id)
+        refusal = await self.agent_refusal(ctx.tenant_id, ctx.agent_id)
+        if refusal is not None:
+            name = (await self._agent(ctx.tenant_id, ctx.agent_id)).name
+            off = isinstance(refusal, AgentOff)
+            return agent_off_card_text(name) if off else agent_unavailable_text(name)
+        agent = await self.agents.published(ctx.tenant_id, ctx.agent_id)
+        trigger = proposals.find_trigger(agent, ctx.trigger_id)
+        if agent is None or trigger is None:
+            return proposals.WORK_GONE
+        state = await self.triggers.state(ctx.tenant_id, ctx.agent_id, ctx.trigger_id)
+        if state.paused_reason is not None:
+            return proposals.WORK_PAUSED
+        action = _spec_action(spec)
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if not may_use(tools, agent, action):
+            return f"{not_allowed_text(tools, action)} {proposals.NOTHING_CHANGED}"
+        owner = replace(
+            ctx,
+            requester_user_id=spec.set_up_by,
+            channel=trigger.post_to,
+            channel_kind="channel" if trigger.post_to else "im",
+            trigger_id="",
+        )
+        if not (await self.audience_decision(owner, agent)).allowed:
+            return proposals.OWNER_NOT_LET_IN
+        return ""
+
+    async def _proposal_refusal(self, spec: TaskSpec) -> Exception | None:
+        """The last look before a proposed change is sent: somebody said yes, who may still
+        approve it, and nothing has stopped it. None for a change somebody asked for."""
+        if not spec.set_up_by:
+            return None
+        if stopped := await self._work_stopped(spec):
+            return proposals.ChangeStopped(stopped)
+        agent = await self._agent(spec.ctx.tenant_id, spec.ctx.agent_id)
+        if not await self._approver_agreed(spec, agent):
+            return proposals.ChangeStopped(proposals.NOT_APPROVED)
+        return None
+
     # --- the second person's approval ------------------------------------------------
 
     @activity.defn(name="approver_for")
@@ -5519,30 +5697,34 @@ class AgentActivities:
 
     async def _approver_check(self, spec: TaskSpec) -> ApproverCheck:
         ctx = spec.ctx
+        if spec.set_up_by and (stopped := await self._work_stopped(spec)):
+            return ApproverCheck(refusal=stopped)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
         approver = agent.approval.approver(_spec_action(spec))
         if not approver:
-            return ApproverCheck()
-        people = await self._approver_candidates(ctx, approver)
+            return ApproverCheck(refusal=proposals.NOBODY_NAMED if spec.set_up_by else "")
+        people = await self._approver_candidates(spec, approver)
         if len(people) > MAX_APPROVERS:
             return ApproverCheck(refusal=APPROVER_GROUP_TOO_LARGE_TEXT)
         for user_id in people:
             if await self._is_full_member(ctx.tenant_id, user_id):
                 return ApproverCheck(approver=approver)
-        return ApproverCheck(refusal=NO_APPROVER_TEXT)
+        return ApproverCheck(refusal=proposals.NOBODY_CAN if spec.set_up_by else NO_APPROVER_TEXT)
 
-    async def _approver_candidates(self, ctx: TurnContext, approver: str) -> list[str]:
-        """The people ``approver`` names now, without the requester, from Slack itself."""
+    async def _approver_candidates(self, spec: TaskSpec, approver: str) -> list[str]:
+        """The people ``approver`` names now, from Slack itself, without whoever the change is
+        from: its requester, or who set up the work that proposed it."""
         people = [approver]
         if is_user_group(approver):
-            slack = self._runtime(ctx.tenant_id).slack
+            slack = self._runtime(spec.ctx.tenant_id).slack
             try:
                 people = await slack.usergroup_members(approver)
             except SlackLookupError as err:
                 if err.code not in _SLACK_NOBODY:
                     raise
                 people = []
-        return [u for u in dict.fromkeys(people) if u != ctx.requester_user_id]
+        theirs = spec.set_up_by or spec.ctx.requester_user_id
+        return [u for u in dict.fromkeys(people) if u != theirs]
 
     async def _is_full_member(self, tenant_id: str, user_id: str) -> bool:
         """An active, full member of the tenant's own workspace: no guest, no bot. Asked of
@@ -5557,24 +5739,24 @@ class AgentActivities:
         refused = person_refusal(user, runtime.config.slack_team_id, guests=False)
         return refused is None and not user.is_bot and user_id != SLACKBOT
 
-    async def _can_approve(self, ctx: TurnContext, approver: str, user_id: str) -> bool:
+    async def _can_approve(self, spec: TaskSpec, approver: str, user_id: str) -> bool:
         return user_id in await self._approver_candidates(
-            ctx, approver
-        ) and await self._is_full_member(ctx.tenant_id, user_id)
+            spec, approver
+        ) and await self._is_full_member(spec.ctx.tenant_id, user_id)
 
     async def _approver_agreed(self, spec: TaskSpec, agent: AgentVersion) -> bool:
         """The last look before a write: nobody else must approve now, or somebody who still
-        may has. Raises when Slack cannot say."""
+        may has. A change nobody asked for always needs somebody. Raises when Slack cannot
+        say."""
         required = agent.approval.approver(_spec_action(spec))
         if not required:
-            return True
-        return bool(spec.approved_by) and await self._can_approve(
-            spec.ctx, required, spec.approved_by
-        )
+            return not spec.set_up_by
+        return bool(spec.approved_by) and await self._can_approve(spec, required, spec.approved_by)
 
     @activity.defn(name="open_approver_stage")
     async def open_approver_stage(self, spec: TaskSpec, task_id: str) -> list[ApproverCard]:
-        """Record the requester's yes and give each person who may approve their own card.
+        """Record the requester's yes, if there is one, and give each person who may approve
+        their own card.
 
         One post per person and nonce, so a retry posts no second card. Who is asked is kept
         first, so a retry asks the same people and ``close_approver_cards`` finds every card,
@@ -5598,13 +5780,14 @@ class AgentActivities:
             grant_name,
             requester_line=await self._card_requester_line(spec, task_id, agent),
             payload=payload,
+            proposed_by=await self._card_proposer(spec),
         )
         asked = await self.idem.get(
             ctx.tenant_id, ids.approvers_asked_key(task_id, spec.approver_nonce)
         )
         if asked is None:
             people = []
-            for user_id in await self._approver_candidates(ctx, spec.approver):
+            for user_id in await self._approver_candidates(spec, spec.approver):
                 _beat()
                 if await self._is_full_member(ctx.tenant_id, user_id):
                     people.append(user_id)
@@ -5643,9 +5826,23 @@ class AgentActivities:
                 continue
             posted = await self.idem.get(ctx.tenant_id, key)
             cards.append(ApproverCard(user_id, posted["channel"], posted["ts"]))
-        if cards:
+        if cards and not spec.set_up_by:
             await self._say_who_must_approve(spec, task_id, payload)
         return cards
+
+    async def _card_proposer(self, spec: TaskSpec) -> str:
+        """Who proposed the change and where to read why, for the approver's card; "" for one
+        somebody asked for. The run's answer itself is not repeated there."""
+        if not spec.set_up_by:
+            return ""
+        ctx = spec.ctx
+        who = proposals.who_proposes(*await self._proposed_by(spec))
+        team = self._runtime(ctx.tenant_id).config.slack_team_id
+        link = f"https://slack.com/app_redirect?team={team}&channel={ctx.channel}"
+        if not ctx.thread_ts or ctx.channel_kind == "im":
+            # That message is in the direct messages of whoever set it up.
+            return who
+        return f"{who} <{link}&message_ts={ctx.thread_ts}|Read its message>."
 
     async def _say_who_must_approve(self, spec: TaskSpec, task_id: str, payload: dict) -> None:
         """Tell the requester, in the thread, whom the request waits for now."""
@@ -5673,17 +5870,20 @@ class AgentActivities:
     ) -> Literal["yes", "no", "changed", "unknown"]:
         """May this person decide for the approver, asked of Slack and the agent now?
 
-        ``changed``: an admin named somebody else, or nobody, since the cards were posted.
+        ``changed``: an admin named somebody else, or nobody, since the cards were posted, or
+        the work that proposed the change was stopped.
         ``unknown``: Slack can't say, so the click waits.
         """
         ctx = spec.ctx
         await self._gate(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
         self._log("may_decide", ctx.tenant_id, ctx.agent_id)
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
-        if agent.approval.approver(_spec_action(spec)) != spec.approver:
-            return "changed"
         try:
-            return "yes" if await self._can_approve(ctx, spec.approver, user_id) else "no"
+            if spec.set_up_by and await self._work_stopped(spec):
+                return "changed"
+            if agent.approval.approver(_spec_action(spec)) != spec.approver:
+                return "changed"
+            return "yes" if await self._can_approve(spec, spec.approver, user_id) else "no"
         except SlackLookupError as err:
             log.warning(
                 "approver not checked tenant_id=%s agent_id=%s code=%s",
@@ -5701,8 +5901,11 @@ class AgentActivities:
         ctx = spec.ctx
         await self._gate(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
         self._log("remind_approvers", ctx.tenant_id, ctx.agent_id)
-        still = await self._approver_candidates(ctx, spec.approver)
+        still = await self._approver_candidates(spec, spec.approver)
         text = f"Reminder: a request from <@{ctx.requester_user_id}> is waiting for your approval."
+        if spec.set_up_by:
+            who = proposals.who_proposes(*await self._proposed_by(spec))
+            text = f"Reminder: {who} It is waiting for your approval."
         for card in cards:
             _beat()
             if card.user_id not in still:
@@ -5782,6 +5985,7 @@ class AgentActivities:
             ctx,
             "approval_closed",
             ids.audit_approval_closed_key(task_id, spec.approver_nonce),
+            conversation_id=spec.run_key or None,
             task_id=task_id,
             tool=tool,
             target=_spec_tool(spec),
@@ -6113,8 +6317,10 @@ def approver_card_blocks(
     db_name: str,
     requester_line: str | None = None,
     payload: dict | None = None,
+    proposed_by: str = "",
 ) -> list:
     """The approver's card: what the requester approved, who asked and through which agent.
+    ``proposed_by`` says instead where a change came from that nobody asked for.
 
     Its buttons carry ``approver_nonce`` and their own action IDs, so a click here can never
     count as the requester's."""
@@ -6133,6 +6339,13 @@ def approver_card_blocks(
             f"{escape_slack(agent_name)} agent and approved it. "
             f"{task_notices.MAY_BE_WRITTEN.capitalize()}. Approving never writes it twice."
         )
+    if proposed_by:
+        said = f"{proposed_by} Nothing happens until you approve it."
+        if spec.no_edit:
+            said = (
+                f"{proposed_by} {task_notices.MAY_BE_WRITTEN.capitalize()}. "
+                "Approving never writes it twice."
+            )
     return [
         *shown,
         {"type": "context", "elements": [{"type": "mrkdwn", "text": said}]},

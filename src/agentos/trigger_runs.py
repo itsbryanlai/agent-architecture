@@ -10,6 +10,8 @@ Rules kept here:
   counts as posted.
 * An owner who left, or a place the agent may no longer post in, pauses the work. Everything else
   that stops a run skips it, and the next one is tried again.
+* A change a run drafted is offered only once its message is posted: ``offer_trigger_changes``
+  reads that from the run's row, and nothing before it tells anybody of the change.
 * Whoever is told is told once: of a pause once per pause, of a limit once a month.
 * Temporal history and log lines carry IDs and codes, never what was asked or answered.
 """
@@ -17,6 +19,7 @@ Rules kept here:
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
@@ -25,14 +28,16 @@ from slack_sdk.errors import SlackApiError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from agentos import ids
+from agentos import ids, proposals
 from agentos import trigger_store as store
 from agentos.activities import AgentActivities
 from agentos.audience import CHANNEL, DEACTIVATED, DM, EXTERNAL, GUEST
 from agentos.audience import PAUSED as AUDIENCE_PAUSED
 from agentos.config import AgentVersion, triggers_on
+from agentos.connectors.manifest import tool_label
 from agentos.knowledge.search import without_markers
 from agentos.models import Citation, TurnContext
+from agentos.proposals import OfferedAt, ProposedChange, find_trigger
 from agentos.slack_client import SlackHistoryUnavailable, SlackLookupError
 from agentos.slack_format import escape_slack, name_as_code
 from agentos.switches import AgentOff
@@ -94,6 +99,7 @@ class Begun:
     max_steps: int = 0
     wait: bool = False
     reason: str = ""
+    max_changes: int = 0  # how many changes it may propose
 
 
 @dataclass
@@ -108,20 +114,17 @@ class _Refused(Exception):
         self.reason = reason
 
 
-def _find(agent: AgentVersion | None, trigger_id: str) -> Trigger | None:
-    triggers = () if agent is None else agent.triggers
-    return next((t for t in triggers if t.trigger_id == trigger_id), None)
-
-
-def first_message(trigger: Trigger) -> str:
+def first_message(trigger: Trigger, waiting: Sequence[str] = ()) -> str:
     """What the model is asked. It doesn't name the tool for staying silent: a name the asker
-    used is left standing in the answer (``without_tool_names``)."""
+    used is left standing in the answer (``without_tool_names``). ``waiting`` are the titles of
+    changes that earlier runs proposed."""
     place = "the channel" if trigger.post_to else "the person who set this up"
     return (
         f"You do this work by yourself, {trigger.schedule.words(city=True)}. Nobody is asking "
         "you now and nobody will answer, so don't ask questions and don't offer to do more. Do "
         f"the work, then answer with the one message to post for {place}. If there is nothing "
         "worth telling anyone, use the tool that posts nothing.\n\n"
+        f"{f'{proposals.waiting_text(waiting)}{chr(10) * 2}' if waiting else ''}"
         f"The work, in the words of whoever set it up:\n{trigger.ask}"
     )
 
@@ -136,6 +139,8 @@ class TriggerRunActivities:
         return [
             self.begin_trigger_run,
             self.post_trigger_answer,
+            self.post_trigger_changes,
+            self.offer_trigger_changes,
             self.prepare_trigger_thread,
             self.finish_trigger_run,
             self.tell_about_trigger,
@@ -152,7 +157,7 @@ class TriggerRunActivities:
         except (TenantDisabled, UnknownTenant):
             return None, None, NOT_SERVED
         agent = await turn.agents.published(ref.tenant_id, ref.agent_id)
-        trigger = _find(agent, ref.trigger_id)
+        trigger = find_trigger(agent, ref.trigger_id)
         if agent is None or trigger is None:
             return None, None, NOT_LIVE
         return agent, trigger, await self._stopped(ref, trigger)
@@ -239,14 +244,22 @@ class TriggerRunActivities:
             if reason != store.ALREADY:
                 await self._store.skip(run, reason)
             return Begun(reason=reason)
+        waiting = await self._turn.waiting_changes(ref.tenant_id, ref.trigger_id)
         await self._turn.history.append(
             ref.tenant_id,
             ref.run_key,
             f"{ref.run_key}:ask",
             "user",
-            [{"type": "text", "text": first_message(trigger)}],
+            [{"type": "text", "text": first_message(trigger, [r.title for r in waiting])}],
         )
-        return Begun(self._context(ref, agent, trigger), agent.max_steps)
+        return Begun(
+            self._context(ref, agent, trigger),
+            agent.max_steps,
+            max_changes=max(
+                0,
+                min(agent.max_writes_per_turn, proposals.MAX_CHANGES - len(waiting)),
+            ),
+        )
 
     async def _began(self, ref: RunRef) -> tuple[TriggerRun, AgentVersion, Trigger]:
         """The run's row, and the version and the trigger it started with."""
@@ -257,7 +270,7 @@ class TriggerRunActivities:
             else await self._turn.agents.get_version(ref.tenant_id, ref.agent_id, run.agent_version)
         )
         agent = None if record is None else record.agent()
-        trigger = _find(agent, ref.trigger_id)
+        trigger = find_trigger(agent, ref.trigger_id)
         if run is None or agent is None or trigger is None:
             raise ApplicationError("the run is not stored", type="ValueError", non_retryable=True)
         return run, agent, trigger
@@ -272,17 +285,63 @@ class TriggerRunActivities:
         cut_short: bool,
     ) -> Ended:
         """Post the answer stored under ``step_key``, once, if it may still be posted."""
+        return await self._answer(ref, ctx, step_key, citations, cut_short, [])
+
+    @activity.defn(name="post_trigger_changes")
+    async def post_trigger_changes(
+        self,
+        ref: RunRef,
+        ctx: TurnContext,
+        step_key: str,
+        citations: list[Citation],
+        cut_short: bool,
+        changes: list[ProposedChange],
+    ) -> Ended:
+        """``post_trigger_answer`` for a run that proposes ``changes``: the message ends with who
+        must approve them."""
+        return await self._answer(ref, ctx, step_key, citations, cut_short, changes)
+
+    async def _answer(
+        self,
+        ref: RunRef,
+        ctx: TurnContext,
+        step_key: str,
+        citations: list[Citation],
+        cut_short: bool,
+        changes: list[ProposedChange],
+    ) -> Ended:
         run, _, trigger = await self._began(ref)
         text, sha256 = await self._turn.run_answer(ctx, ref.run_key, step_key, citations, cut_short)
         if run.outcome != store.POSTED:
             try:
-                await self._post(ref, run, trigger, text)
+                await self._post(ref, run, trigger, text, await self._approvals(ref, changes))
             except _Refused as refused:
                 return Ended(store.SKIPPED, refused.reason)
         await self._turn.record_run_answer(ctx, ref.run_key, sha256)
         return Ended(store.POSTED)
 
-    async def _post(self, ref: RunRef, run: TriggerRun, trigger: Trigger, text: str) -> None:
+    async def _approvals(self, ref: RunRef, changes: list[ProposedChange]) -> str:
+        """Who must approve the changes, by the version that is live now."""
+        if not changes:
+            return ""
+        agent = await self._turn.agents.published(ref.tenant_id, ref.agent_id)
+        if agent is None:
+            return ""  # the run is refused before anything is sent
+        tools = await self._turn.catalog.tools(ref.tenant_id, agent)
+        approvers = {c.tool: agent.approval.approver(c.tool) for c in changes}
+        names = await self._turn.approver_names(ref.tenant_id, set(approvers.values()) - {""})
+        lines = [
+            (
+                names.get(approvers[c.tool]) or "The approver" if approvers[c.tool] else "",
+                tool_label(tools, c.tool),
+            )
+            for c in changes
+        ]
+        return f"\n{proposals.approvals_line(lines)}"
+
+    async def _post(
+        self, ref: RunRef, run: TriggerRun, trigger: Trigger, text: str, approvals: str
+    ) -> None:
         async def before_send() -> None:
             now = await self._store.run(ref.tenant_id, ref.run_key)
             if now is None or now.finished_at is not None:
@@ -296,7 +355,7 @@ class TriggerRunActivities:
         how = "reply in this thread and mention me" if trigger.post_to else "reply in this thread"
         said = (
             f"{text}\n\nPosted by itself, {trigger.schedule.words(city=True)}. "
-            f"Set up by {name}. To ask about it, {how}."
+            f"Set up by {name}. To ask about it, {how}.{approvals}"
         )
         message_ts: str | None = None
         try:
@@ -323,6 +382,31 @@ class TriggerRunActivities:
             return "someone"
         return user.display_name or "someone"
 
+    @activity.defn(name="offer_trigger_changes")
+    async def offer_trigger_changes(
+        self, ref: RunRef, ctx: TurnContext, changes: list[ProposedChange]
+    ) -> OfferedAt:
+        """Where the tasks of ``changes`` are to work, with a row stored for each.
+
+        The run's row decides, not how the step that posts ended: that can fail after the
+        message is there. Nothing posted: nothing is stored or offered. Posted, but nobody knows
+        where: the owner's direct messages stand in for the thread."""
+        run, _, trigger = await self._began(ref)
+        if run.outcome != store.POSTED or run.channel is None:
+            return OfferedAt()
+        if run.message_ts is not None:
+            kind = "channel" if trigger.post_to else "im"
+            place = replace(ctx, channel=run.channel, thread_ts=run.message_ts, channel_kind=kind)
+        else:
+            slack = self._turn.registry.get(ref.tenant_id).slack
+            place = replace(
+                ctx, channel=await slack.open_dm(run.owner), thread_ts="", channel_kind="im"
+            )
+        for change in changes:
+            spec = proposals.proposed_spec(change, place, run.owner, ref.run_key)
+            await self._turn.list_proposal(spec, change.task_id)
+        return OfferedAt(place, run.owner)
+
     @activity.defn(name="prepare_trigger_thread")
     async def prepare_trigger_thread(
         self, ref: RunRef, step_key: str, citations: list[Citation]
@@ -335,11 +419,17 @@ class TriggerRunActivities:
         if run.channel is None or run.message_ts is None or step is None:
             return
         answer = without_markers(step.reply_text or "", citations)
+        proposed = await self._turn.tasks.proposals_in_thread(
+            ref.tenant_id, run.channel, run.message_ts
+        )
+        ask = trigger.ask
+        if proposed:
+            ask = f"{ask}\n\n{proposals.thread_note([r.title for r in proposed])}"
         await self._turn.history.begin_with(
             ref.tenant_id,
             ids.conversation_id(ref.tenant_id, run.channel, run.message_ts),
             [
-                (f"{ref.run_key}:ask", "user", [{"type": "text", "text": trigger.ask}]),
+                (f"{ref.run_key}:ask", "user", [{"type": "text", "text": ask}]),
                 (f"{ref.run_key}:answer", "assistant", [{"type": "text", "text": answer}]),
             ],
         )

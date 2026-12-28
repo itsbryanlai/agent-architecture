@@ -581,6 +581,12 @@ def _check_blocks(blocks: list[dict] | None) -> None:
             )
 
 
+def _check_named(*names: str) -> None:
+    """Slack refuses a call that leaves out whom or what it is about."""
+    if not all(names):
+        raise SlackLookupError("invalid_arguments")
+
+
 class FakeSlack:
     """Test fake. Every call is appended to ``calls`` as (method, kwargs).
 
@@ -688,6 +694,7 @@ class FakeSlack:
         self._history_refusal = error
 
     async def post_message(self, channel, text, thread_ts=None, blocks=None, metadata=None) -> str:
+        _check_named(channel)
         _check_blocks(blocks)
         if self._fail_next_post is not None and self._post_fail_channel in (None, channel):
             error = self._fail_next_post
@@ -728,6 +735,7 @@ class FakeSlack:
         return None
 
     async def update_message(self, channel, ts, text, blocks=None) -> None:
+        _check_named(channel, ts)
         _check_blocks(blocks)
         if self._fail_next_update is not None:
             error = self._fail_next_update
@@ -744,6 +752,7 @@ class FakeSlack:
         )
 
     async def post_ephemeral(self, channel, user_id, text, thread_ts=None) -> None:
+        _check_named(channel, user_id)
         self.calls.append(
             (
                 "post_ephemeral",
@@ -752,6 +761,7 @@ class FakeSlack:
         )
 
     async def open_dm(self, user_id: str) -> str:
+        _check_named(user_id)
         self.calls.append(("open_dm", {"user_id": user_id}))
         if self._fail_next_open_dm is not None:
             error = self._fail_next_open_dm
@@ -763,6 +773,7 @@ class FakeSlack:
         return f"D-{user_id}"
 
     async def user_email(self, user_id: str) -> str | None:
+        _check_named(user_id)
         self.calls.append(("user_email", {"user_id": user_id}))
         return self.emails.get(user_id)
 
@@ -789,6 +800,7 @@ class FakeSlack:
         raise self._lookup_error
 
     async def user_info(self, user_id: str) -> SlackUser:
+        _check_named(user_id)
         self.calls.append(("user_info", {"user_id": user_id}))
         self._check_lookup()
         return self.users.get(user_id) or SlackUser(user_id, self.team_id)

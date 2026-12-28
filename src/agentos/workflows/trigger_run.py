@@ -2,10 +2,12 @@
 
 Started by the trigger's Temporal schedule (``agentos.trigger_schedules``). It waits for a place,
 lets the model work with the same steps and reads as a turn, posts the answer once and ends the
-run's row. Nobody asked, so there is no placeholder, card, task or hand-off.
+run's row. Nobody asked, so there is no placeholder, requester's card or hand-off.
 
-* Only reads run here. ``judge`` has refused everything else, and a call of another kind is
-  answered as unknown.
+* Only reads run here. A change is drafted, and after the message is posted a ``TaskWorkflow``
+  of its own asks whoever an admin named to approve it. A run without a posted message offers
+  nothing. ``judge`` has refused every other call, and one of another kind is answered as
+  unknown.
 * Its work ends after ``RUN_LIMIT``. The post and what follows are outside that limit: an attempt
   to post that is cut off half-way could not be told from one that was never made.
 * What comes after the post changes no outcome: a thread that could not be prepared, or a person
@@ -18,19 +20,30 @@ import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
-from temporalio.exceptions import ActivityError, ApplicationError, is_cancelled_exception
+from temporalio.common import WorkflowIDReusePolicy
+from temporalio.exceptions import (
+    ActivityError,
+    ApplicationError,
+    FailureError,
+    WorkflowAlreadyStartedError,
+    is_cancelled_exception,
+)
+from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
     from agentos.activities import FIXED_STOP_REASONS, AgentActivities
     from agentos.models import (
+        EDITABLE_FIELDS,
         READ_KIND,
         Citation,
+        DraftOutcome,
         StepResult,
         ToolCallRef,
         ToolResult,
         TurnContext,
     )
+    from agentos.proposals import NO_MORE, PROPOSED, OfferedAt, ProposedChange, proposed_spec
     from agentos.tool_names import STAY_SILENT_TOOL
     from agentos.trigger_runs import Begun, Ended, RunRef, TriggerRunActivities
     from agentos.trigger_store import (
@@ -54,7 +67,8 @@ with workflow.unsafe.imports_passed_through():
         is_tenant_disabled,
         look_timeout,
     )
-    from agentos.workflows.conversation import CUT_OFF, MAX_TOKENS_STOP
+    from agentos.workflows.conversation import CUT_OFF, DUPLICATE_WRITE, MAX_TOKENS_STOP
+    from agentos.workflows.task import TaskWorkflow
 
 RUN_LIMIT = timedelta(minutes=30)
 WAIT_FOR_A_PLACE = timedelta(seconds=30)
@@ -66,6 +80,9 @@ _ENDED_NORMALLY = ("end_turn", "stop_sequence")
 class TriggerRunWorkflow:
     def __init__(self) -> None:
         self._citations: list[Citation] = []
+        # The changes ``draft_task`` accepted, and the (tool, input) of each.
+        self._changes: list[ProposedChange] = []
+        self._proposed: set[tuple[str, str]] = set()
 
     @workflow.run
     async def run(
@@ -119,24 +136,71 @@ class TriggerRunWorkflow:
             return Ended(SKIPPED, begun.reason)
         try:
             done = await asyncio.wait_for(
-                self._work(ref, begun.ctx, begun.max_steps), RUN_LIMIT.total_seconds()
+                self._work(ref, begun.ctx, begun.max_steps, begun.max_changes),
+                RUN_LIMIT.total_seconds(),
             )
         except TimeoutError:
             return Ended(FAILED, TOO_LONG)
         if isinstance(done, Ended):
             return done
         step_key, cut_short = done
-        ended: Ended = await workflow.execute_activity_method(
-            TriggerRunActivities.post_trigger_answer,
-            args=[ref, begun.ctx, step_key, self._citations, cut_short],
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
-            retry_policy=RETRY,
-        )
+        said = [ref, begun.ctx, step_key, self._citations, cut_short]
+        if self._changes:
+            ended = await self._post_and_offer(ref, begun.ctx, said)
+        else:
+            ended = await workflow.execute_activity_method(
+                TriggerRunActivities.post_trigger_answer,
+                args=said,
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=RETRY,
+            )
         if ended.outcome == POSTED:
             await self._try(
                 TriggerRunActivities.prepare_trigger_thread, ref, step_key, self._citations
             )
         return ended
+
+    async def _post_and_offer(self, ref: RunRef, ctx: TurnContext, said: list) -> Ended:
+        """Post the message, then start the task of each change it proposes. The step that
+        posts may fail after the message is there, so the run's row is asked either way."""
+        try:
+            return await workflow.execute_activity_method(
+                TriggerRunActivities.post_trigger_changes,
+                args=[*said, self._changes],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                retry_policy=RETRY,
+            )
+        finally:
+            await self._offer_changes(ref, ctx)
+
+    async def _offer_changes(self, ref: RunRef, ctx: TurnContext) -> None:
+        try:
+            at: OfferedAt = await workflow.execute_activity_method(
+                TriggerRunActivities.offer_trigger_changes,
+                args=[ref, ctx, self._changes],
+                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                schedule_to_close_timeout=SETTLE_FOR,
+                retry_policy=SETTLE_RETRY,
+            )
+        except ActivityError:
+            workflow.logger.warning("no change offered run_key=%s", ref.run_key)
+            return
+        if at.ctx is None:
+            return
+        for change in self._changes:
+            spec = proposed_spec(change, at.ctx, at.set_up_by, ref.run_key, str(workflow.uuid4()))
+            try:
+                await workflow.start_child_workflow(
+                    TaskWorkflow.run,
+                    spec,
+                    id=change.task_id,
+                    parent_close_policy=ParentClosePolicy.ABANDON,
+                    id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+                )
+            except WorkflowAlreadyStartedError:
+                pass  # it has its task
+            except FailureError:
+                workflow.logger.warning("change not started task_id=%s", change.task_id)
 
     async def _begin(self, ref: RunRef) -> Begun:
         return await workflow.execute_activity_method(
@@ -162,10 +226,11 @@ class TriggerRunWorkflow:
             )
 
     async def _work(
-        self, ref: RunRef, ctx: TurnContext, max_steps: int
+        self, ref: RunRef, ctx: TurnContext, max_steps: int, max_changes: int
     ) -> Ended | tuple[str, bool]:
         """The key of the step that holds the answer and whether it was cut short, or how the
-        run ends without one."""
+        run ends without one. A run that drafted a change and says nothing has failed: nobody
+        would learn what is proposed."""
         for step in range(max_steps):
             key = f"s{step}"
             outcome: StepResult = await workflow.execute_activity_method(
@@ -180,19 +245,26 @@ class TriggerRunWorkflow:
             if not outcome.tool_calls:
                 if outcome.has_text:
                     return key, cut_off
-                if outcome.stop_reason in _ENDED_NORMALLY:
+                if outcome.stop_reason in _ENDED_NORMALLY and not self._changes:
                     return Ended(SILENT)
                 return Ended(FAILED, NO_ANSWER)
+            drafted: dict[str, ToolResult] = {}
+            if not cut_off:
+                for position, call in enumerate(outcome.tool_calls):
+                    if call.kind in EDITABLE_FIELDS and not call.problem:
+                        drafted[call.id] = await self._draft(
+                            ref, ctx, call, step, position, max_changes
+                        )
             if not cut_off and any(
                 c.name == STAY_SILENT_TOOL and not c.problem for c in outcome.tool_calls
             ):
-                return Ended(SILENT)
+                return Ended(FAILED, NO_ANSWER) if self._changes else Ended(SILENT)
             if step == max_steps - 1:
                 break  # no step is left to use what the reads would return
             results = [
                 ToolResult(call.id, CUT_OFF, is_error=True)
                 if cut_off
-                else await self._read(ref, ctx, call)
+                else drafted.get(call.id) or await self._read(ref, ctx, call)
                 for call in outcome.tool_calls
             ]
             await workflow.execute_activity_method(
@@ -202,6 +274,43 @@ class TriggerRunWorkflow:
                 retry_policy=RETRY,
             )
         return Ended(FAILED, STEP_LIMIT)
+
+    async def _draft(
+        self,
+        ref: RunRef,
+        ctx: TurnContext,
+        call: ToolCallRef,
+        step: int,
+        position: int,
+        max_changes: int,
+    ) -> ToolResult:
+        """Freeze a change the model asked for. Nobody hears of it before the message is there."""
+        made = (call.name, call.input_sha256)
+        if made in self._proposed:
+            return ToolResult(call.id, DUPLICATE_WRITE, is_error=True)
+        if len(self._changes) >= max_changes:
+            return ToolResult(call.id, NO_MORE, is_error=True)
+        task_id = ids.proposed_task_id(ctx.tenant_id, ref.trigger_id, ref.run_key, step, position)
+        outcome: DraftOutcome = await workflow.execute_activity_method(
+            AgentActivities.draft_task,
+            args=[ctx, ref.run_key, call, task_id],
+            start_to_close_timeout=look_timeout(call.name),
+            retry_policy=RETRY,
+        )
+        if outcome.error:
+            return ToolResult(call.id, outcome.error, is_error=True)
+        self._proposed.add(made)
+        self._changes.append(
+            ProposedChange(
+                task_id=task_id,
+                tool_name=call.kind,
+                tool=call.name,
+                revision=outcome.revision,
+                database_id=outcome.database_id,
+                connector=outcome.connector,
+            )
+        )
+        return ToolResult(call.id, PROPOSED)
 
     async def _read(self, ref: RunRef, ctx: TurnContext, call: ToolCallRef) -> ToolResult:
         if call.problem:

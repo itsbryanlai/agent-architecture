@@ -1262,11 +1262,15 @@ async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
     seed_event(h, "tool_call", tool="search_items", conversation="run-1", requester="")
     seed_event(h, "answer", conversation="run-1", requester="")
     seed_event(h, "answer", conversation="deleted since", requester="")
+    seed_event(h, "work_pause", requester=OWNER)
+    seed_event(h, "work_resume", requester=OWNER)
     c = await h.signed_in(ADMIN2)
     async with using(c):
         page = html.unescape((await c.get(f"{UI}/activity")).text)
     told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
-    assert told[:3] == [
+    assert told[:5] == [
+        ("Olive Owner", "resumed work IT helper does by itself"),
+        ("Olive Owner", "paused work IT helper does by itself"),
         ("IT helper", "posted by itself"),
         ("IT helper", "posted by itself, set up by Olive Owner"),
         ("IT helper", "looked something up by itself, set up by Olive Owner: Search Notion items"),
@@ -1449,6 +1453,10 @@ FORM_ROUTES = [
     ("agents/it-helper/versions/1/drive/remove", {"grant_id": "drive-folder-0001"}),
     ("agents/it-helper/versions/1/calendar/add", {"calendar": "team@acme.test"}),
     ("agents/it-helper/versions/1/calendar/remove", {"grant_id": "team@acme.test"}),
+    ("agents/it-helper/versions/1/by-itself", {"ask": "hello"}),
+    ("agents/it-helper/versions/1/by-itself/remove", {"trigger_id": "tr-0000000a"}),
+    ("agents/it-helper/by-itself/tr-0000000a/pause", {}),
+    ("agents/it-helper/by-itself/tr-0000000a/resume", {}),
     ("agents/it-helper/test-cases", {"conversation_id": "c1", "question_seq": "1"}),
 ]
 
@@ -1692,6 +1700,7 @@ async def test_other_tenants_data_is_not_reachable_through_a_session(h):
         for path, fields in (
             (f"/ui/{GLOBEX}/members", {"user_id": "U_NEW", "role": "admin"}),
             (f"/ui/{GLOBEX}/settings/routing", {"default_agent": "it-helper"}),
+            (f"/ui/{GLOBEX}/agents/globex-secret/by-itself/tr-0000000a/pause", {}),
         ):
             posted = await post(c, path, token, **fields)
             assert posted.status_code == 403, path

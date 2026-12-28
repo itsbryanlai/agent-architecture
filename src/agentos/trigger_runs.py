@@ -27,7 +27,7 @@ from temporalio.exceptions import ApplicationError
 
 from agentos import ids
 from agentos import trigger_store as store
-from agentos.activities import SPEND_NOT_STORED, AgentActivities
+from agentos.activities import AgentActivities
 from agentos.audience import CHANNEL, DEACTIVATED, DM, EXTERNAL, GUEST
 from agentos.audience import PAUSED as AUDIENCE_PAUSED
 from agentos.config import AgentVersion, triggers_on
@@ -37,7 +37,22 @@ from agentos.slack_client import SlackHistoryUnavailable, SlackLookupError
 from agentos.slack_format import escape_slack, name_as_code
 from agentos.switches import AgentOff
 from agentos.tenants import TenantDisabled, UnknownTenant
-from agentos.trigger_store import TriggerLimits, TriggerRun
+from agentos.trigger_store import (
+    AGENT_OFF,
+    AGENT_UNAVAILABLE,
+    ENDED,
+    LATE,
+    NOT_LIVE,
+    NOT_SERVED,
+    OFF,
+    OWNER_GONE,
+    PLACE,
+    PLACE_PAUSED,
+    REPLACED,
+    SPEND_NOT_STORED,
+    TriggerLimits,
+    TriggerRun,
+)
 from agentos.triggers import Trigger
 from agentos.weekly_findings import LASTING_REFUSALS, admin_ids
 
@@ -45,18 +60,6 @@ log = logging.getLogger("agentos.trigger_runs")
 
 LATE_AFTER = timedelta(minutes=60)
 
-# Why a run was skipped, beside what the store's ``claim`` says.
-OFF = "off"  # AGENTOS_TRIGGERS
-NOT_SERVED = "not_served"
-NOT_LIVE = "not_live"  # the agent, or this work in it, is not in the published version
-AGENT_OFF = "agent_off"
-AGENT_UNAVAILABLE = "agent_unavailable"
-REPLACED = "replaced"
-LATE = "late"
-PLACE_PAUSED = "place_paused"
-ENDED = "ended"  # the run was given up before this attempt could send
-OWNER_GONE = "owner_gone"
-PLACE = "place"
 _PAUSES = (OWNER_GONE, PLACE)
 _LIMITS = (store.DAY_LIMIT, store.TRIGGER_LIMIT, store.TENANT_LIMIT)
 
@@ -474,4 +477,5 @@ class TriggerRunActivities:
         if not self._console_url:
             return ""
         tenant, agent = quote(ref.tenant_id, safe=""), quote(ref.agent_id, safe="")
-        return f" <{self._console_url}/ui/{tenant}/agents/{agent}|Open the agent's page>"
+        page = f"{self._console_url}/ui/{tenant}/agents/{agent}#{ref.trigger_id}"
+        return f" <{page}|Open the agent's page>"

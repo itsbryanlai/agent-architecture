@@ -656,6 +656,8 @@ FEEDBACK_AUDIT_KINDS = ("feedback",)
 TEST_AUDIT_KINDS = ("test_case", "test_run")
 # A person closing what the Feedback page says goes wrong in an agent's use.
 FINDING_AUDIT_KINDS = ("finding_close",)
+# A person pausing or resuming work an agent does by itself.
+WORK_AUDIT_KINDS = ("work_pause", "work_resume")
 AUDIT_KINDS = (
     ("answer", "notice", "tool_call", "hand_off", "approval", "approval_closed", "write")
     + AGENT_AUDIT_KINDS
@@ -676,6 +678,7 @@ AUDIT_KINDS = (
     + FEEDBACK_AUDIT_KINDS
     + TEST_AUDIT_KINDS
     + FINDING_AUDIT_KINDS
+    + WORK_AUDIT_KINDS
 )
 # 'policy' marks a write that ran under an admin's no-approval policy (D-43): it
 # succeeded, and no approval row precedes it.

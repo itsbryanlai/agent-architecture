@@ -1,5 +1,5 @@
 {# Pieces the page of an agent and the page of one of its versions share. #}
-{% from "macros.html" import channel %}
+{% from "macros.html" import channel, person %}
 {% macro where_it_answers(eff, names) %}
 <dl class="facts plainfacts">
   <dt>Channels</dt><dd>
@@ -26,3 +26,7 @@
 {% for s in some %}<dt>{{ s.service }}</dt><dd>{% for a in s.rows if a.on %}{{ a.label }}{% if not loop.last %}, {% endif %}{% else %}<span class="muted">Nothing</span>{% endfor %}</dd>{% endfor %}
 </dl>
 {% endmacro %}
+{# When, where and for whom work is done that nobody asks for. #}
+{% macro when_and_where(t, names) -%}
+{{ t.schedule.words(city=True) | capitalize_first }}, {% if t.post_to %}in {{ channel(t.post_to, names) }}{% else %}by direct message to {{ person(t.owner, names) }}{% endif %}. Set up by {{ person(t.owner, names) }}.
+{%- endmacro %}

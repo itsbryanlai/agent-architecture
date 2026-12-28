@@ -141,3 +141,51 @@ def test_the_day_a_run_is_for(time, zone, started, day):
     """Fails if a late start counts for the next day, or the hour that daylight saving repeats
     counts as two days."""
     assert TriggerSchedule(("mon",), time, zone).nominal_date(started) == day
+
+
+NIGHT = "America/New_York"  # its clocks skip 02:00 to 03:00 on 14 March 2027
+
+
+@pytest.mark.parametrize(
+    ("days", "time", "zone", "now", "due"),
+    [
+        # Today's time has passed: the week after, not the day after.
+        (("mon",), "09:00", "UTC", datetime(2026, 12, 28, 9, 0), datetime(2027, 1, 4, 9, 0)),
+        (("mon",), "09:00", "UTC", datetime(2026, 12, 28, 8, 59), datetime(2026, 12, 28, 9, 0)),
+        # Monday there while it is still Sunday in UTC.
+        (
+            ("mon",),
+            "07:00",
+            "Asia/Singapore",
+            datetime(2026, 12, 27, 22, 0),
+            datetime(2026, 12, 27, 23, 0),
+        ),
+        # The same time on the clock is an hour earlier in UTC once the clocks change.
+        (("sun",), "09:00", NIGHT, datetime(2027, 3, 13, 12, 0), datetime(2027, 3, 14, 13, 0)),
+        # The time is skipped that Sunday, so it is due a week later.
+        (("sun",), "02:30", NIGHT, datetime(2027, 3, 7, 8, 0), datetime(2027, 3, 21, 6, 30)),
+        (("mon",), "09:00", "Mars/Base", datetime(2026, 12, 28, 9, 0), None),
+    ],
+    ids=["passed", "today", "another day there", "clocks change", "skipped", "unknown zone"],
+)
+def test_when_it_is_next_due(days, time, zone, now, due):
+    """Fails if the next run is told for another day, another hour once the clocks change, or a
+    day on which it doesn't run."""
+    told = TriggerSchedule(days, time, zone).next_after(now.replace(tzinfo=UTC))
+    assert told == (None if due is None else due.replace(tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    ("days", "time", "zone", "skipped"),
+    [
+        (("sun",), "02:30", NIGHT, date(2027, 3, 14)),
+        (("mon",), "02:30", NIGHT, None),
+        (("sun",), "03:00", NIGHT, None),
+        (("sun",), "02:30", "Asia/Singapore", None),
+    ],
+    ids=["skipped", "another day", "another time", "no daylight saving"],
+)
+def test_the_day_daylight_saving_skips(days, time, zone, skipped):
+    """Fails if the page warns of a day that is not skipped, or misses the one that is."""
+    now = datetime(2026, 12, 28, tzinfo=UTC)
+    assert TriggerSchedule(days, time, zone).skipped_day(now) == skipped

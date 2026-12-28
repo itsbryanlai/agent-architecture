@@ -5,14 +5,16 @@ from dataclasses import replace
 import pytest
 
 from agentos.access_diff import AccessChanged, WideningNotAcknowledged, trigger_changes
-from agentos.agent_store import DraftChanged, Replaces
+from agentos.agent_store import AgentStoreError, DraftChanged, Replaces
 from agentos.audience import AudienceCheckUnavailable, TriggerOutsideAudience
 from agentos.config import ConfigError
+from agentos.control import Forbidden
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import DirectoryEntry
 from agentos.triggers import Trigger, TriggerSchedule
 from tests.conftest import TEAM, TENANT
 from tests.helpers.console_harness import (
+    OTHER,
     OWNER,
     ROOT,
     ConsoleHarness,
@@ -310,3 +312,84 @@ async def test_the_admin_reads_the_line_in_names_and_agrees_to_it():
         await publish(h, 1, reviewed_access=seen)
     with pytest.raises(WideningNotAcknowledged):
         await h.plane.publish_version(TENANT, ROOT, AGENT, 1, acknowledge_widening=False)
+
+
+async def working(h, actor=OWNER) -> str:
+    """The creator's agent, published with one thing it does by itself that ``actor`` added.
+    Returns the ID of that work."""
+    await h.plane.add_agent(TENANT, OWNER, AGENT, block())
+    draft = await save(h, actor, 1, block(entry()))
+    await publish(h, 1)
+    return draft.agent().triggers[0].trigger_id
+
+
+async def paused(h, work) -> str | None:
+    return (await h.triggers.state(TENANT, AGENT, work)).paused_reason
+
+
+@pytest.mark.parametrize(
+    ("added_by", "actor", "refusal"),
+    [
+        (OWNER, OWNER, None),
+        (OWNER, ROOT, None),
+        (ROOT, OWNER, Forbidden),
+        (OWNER, OTHER, Forbidden),
+    ],
+    ids=["who set it up", "an admin", "the agent's creator", "another creator"],
+)
+async def test_who_may_pause_and_resume(added_by, actor, refusal):
+    """Fails if work can be paused or resumed by anybody but whoever set it up and the admins,
+    or a change or a refusal is recorded wrongly."""
+    h = await console()
+    work = await working(h, added_by)
+    before = len(h.audit.events)
+    if refusal is not None:
+        for change in (h.plane.pause_work, h.plane.resume_work):
+            with pytest.raises(refusal):
+                await change(TENANT, actor, AGENT, work)
+        assert await paused(h, work) is None and len(h.audit.events) == before
+        return
+    await h.plane.pause_work(TENANT, actor, AGENT, work)
+    assert await paused(h, work) is not None
+    await h.plane.resume_work(TENANT, actor, AGENT, work)
+    assert await paused(h, work) is None
+    told = [
+        (e.kind, e.agent_id, e.agent_version, e.requester_user_id, e.target)
+        for e in h.audit.events[before:]
+    ]
+    assert told == [(k, AGENT, 1, actor, work) for k in ("work_pause", "work_resume")]
+
+
+async def test_a_pause_sent_again_later_changes_nothing():
+    """Fails if a pause that arrives twice stops work somebody has resumed since."""
+    h = await console()
+    work = await working(h)
+    await h.plane.pause_work(TENANT, OWNER, AGENT, work, request_id="r1")
+    await h.plane.resume_work(TENANT, OWNER, AGENT, work)
+    await h.plane.pause_work(TENANT, OWNER, AGENT, work, request_id="r1")
+    assert await paused(h, work) is None
+
+
+async def test_work_whose_owner_is_gone_is_not_resumed():
+    """Fails if an admin can resume work for somebody who left, which would only pause again, or
+    isn't told what to do instead."""
+    slack = FakeSlack(team_id=TEAM)
+    h = await console(slack)
+    work = await working(h)
+    slack.users[OWNER] = SlackUser(OWNER, TEAM, deleted=True)
+    await h.triggers.pause(TENANT, AGENT, work, "owner_gone", h.clock())
+    with pytest.raises(TriggerOutsideAudience, match="remove it from the agent and add it again"):
+        await h.plane.resume_work(TENANT, ROOT, AGENT, work)
+    assert await paused(h, work) == "owner_gone"
+
+
+async def test_work_taken_off_the_agent_can_not_be_paused():
+    """Fails if a page left open pauses work the published version does not do any more."""
+    h = await console()
+    work = await working(h)
+    draft, _ = await h.plane.open_draft(TENANT, OWNER, AGENT)
+    without = await save(h, OWNER, draft.version, block())
+    await publish(h, without.version)
+    with pytest.raises(AgentStoreError, match="any more"):
+        await h.plane.pause_work(TENANT, OWNER, AGENT, work)
+    assert await paused(h, work) is None

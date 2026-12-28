@@ -11,14 +11,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 from datetime import datetime, timedelta
+from typing import Any, TypeVar
 
 from agentos.config import is_user_group
 from agentos.slack_client import SlackPoster
 from agentos.slack_directory import InMemorySlackDirectoryStore, SlackDirectoryStore
 
 log = logging.getLogger("agentos.slack_names")
+
+T = TypeVar("T")
 
 # Anything else (an import, an operator, ``user:<id>``) is never sent to Slack.
 USER_ID = re.compile(r"[UW][A-Z0-9_]+")
@@ -63,7 +66,7 @@ class SlackNames:
 
 
 class PageNames:
-    """The names one page shows. ``users``, ``channels`` and ``groups`` (user groups) map an
+    """The names one page shows, and the reader's time zone. ``users``, ``channels`` and ``groups`` (user groups) map an
     ID to its name and hold only those that have one. All of a page's lookups share one time
     limit."""
 
@@ -108,12 +111,29 @@ class PageNames:
         groups = {g for g in groups if g and is_user_group(g)} - self.groups.keys()
         if not (users or channels or groups):
             return
+        await self._in_time(self._look_up(users, channels, groups))
+
+    async def time_zone(self, user_id: str) -> str:
+        """The time zone this person has in Slack, or "" when Slack can't say within the page's
+        time limit."""
+        if self._names.slack_for is None:
+            return ""
+
+        async def ask() -> str:
+            slack = await self._names.slack_for(self._tenant_id)
+            return (await slack.user_info(user_id)).time_zone
+
+        return await self._in_time(ask()) or ""
+
+    async def _in_time(self, lookup: Coroutine[Any, Any, T]) -> T | None:
+        """What the lookup finds, or None when it fails or the page's time is up."""
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
-            await asyncio.wait_for(self._look_up(users, channels, groups), self._seconds_left)
+            return await asyncio.wait_for(lookup, self._seconds_left)
         except Exception as err:  # noqa: BLE001 - a page shows IDs rather than fail
             self._failed(err)
+            return None
         finally:
             self._seconds_left = max(0.0, self._seconds_left - (loop.time() - started))
 

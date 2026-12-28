@@ -22,7 +22,7 @@ from temporalio.exceptions import ActivityError, ApplicationError, is_cancelled_
 
 with workflow.unsafe.imports_passed_through():
     from agentos import ids
-    from agentos.activities import FIXED_STOP_REASONS, SPEND_NOT_STORED, AgentActivities
+    from agentos.activities import FIXED_STOP_REASONS, AgentActivities
     from agentos.models import (
         READ_KIND,
         Citation,
@@ -32,8 +32,19 @@ with workflow.unsafe.imports_passed_through():
         TurnContext,
     )
     from agentos.tool_names import STAY_SILENT_TOOL
-    from agentos.trigger_runs import NOT_SERVED, Begun, Ended, RunRef, TriggerRunActivities
-    from agentos.trigger_store import FAILED, POSTED, SILENT, SKIPPED
+    from agentos.trigger_runs import Begun, Ended, RunRef, TriggerRunActivities
+    from agentos.trigger_store import (
+        ERROR,
+        FAILED,
+        NO_ANSWER,
+        NOT_SERVED,
+        POSTED,
+        SILENT,
+        SKIPPED,
+        SPEND_NOT_STORED,
+        STEP_LIMIT,
+        TOO_LONG,
+    )
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
         LLM_TIMEOUT,
@@ -85,7 +96,7 @@ class TriggerRunWorkflow:
                 ended = Ended(FAILED, SPEND_NOT_STORED)
             else:
                 # The step that ``RUN_LIMIT`` cut off fails as cancelled.
-                ended = Ended(FAILED, "too_long" if is_cancelled_exception(err) else "error")
+                ended = Ended(FAILED, TOO_LONG if is_cancelled_exception(err) else ERROR)
         # Tried for longer than the other steps: a run without its end says nothing of what
         # happened, or that its cost is unknown.
         what = await workflow.execute_activity_method(
@@ -111,7 +122,7 @@ class TriggerRunWorkflow:
                 self._work(ref, begun.ctx, begun.max_steps), RUN_LIMIT.total_seconds()
             )
         except TimeoutError:
-            return Ended(FAILED, "too_long")
+            return Ended(FAILED, TOO_LONG)
         if isinstance(done, Ended):
             return done
         step_key, cut_short = done
@@ -171,7 +182,7 @@ class TriggerRunWorkflow:
                     return key, cut_off
                 if outcome.stop_reason in _ENDED_NORMALLY:
                     return Ended(SILENT)
-                return Ended(FAILED, "no_answer")
+                return Ended(FAILED, NO_ANSWER)
             if not cut_off and any(
                 c.name == STAY_SILENT_TOOL and not c.problem for c in outcome.tool_calls
             ):
@@ -190,7 +201,7 @@ class TriggerRunWorkflow:
                 start_to_close_timeout=ACTIVITY_TIMEOUT,
                 retry_policy=RETRY,
             )
-        return Ended(FAILED, "step_limit")
+        return Ended(FAILED, STEP_LIMIT)
 
     async def _read(self, ref: RunRef, ctx: TurnContext, call: ToolCallRef) -> ToolResult:
         if call.problem:

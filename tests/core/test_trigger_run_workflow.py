@@ -127,7 +127,7 @@ async def test_a_run_waits_for_a_place(temporal_scope):
             return any(e.event_type == EventType.EVENT_TYPE_TIMER_STARTED for e in events)
 
         await eventually(is_waiting)
-        assert w.llm.calls == [] and await w.store.runs(TENANT, AGENT, TRIGGER) == []
+        assert w.llm.calls == [] and await w.store.runs(TENANT, AGENT, [TRIGGER]) == {}
         await w.store.finish(TENANT, "o0", ts.SILENT, None, w.now)
         assert await handle.result() == Ended(ts.POSTED)
 

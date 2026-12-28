@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import post_button, budget_alerts, error_box, kind_split, pager, paused_channels, person, state, why_all_stopped %}
-{% from "_agent.html" import may_do, where_it_answers, who_else %}
+{% from "macros.html" import post_button, budget_alerts, error_box, kind_split, notice_box, pager, paused_channels, person, state, why_all_stopped %}
+{% from "_agent.html" import may_do, when_and_where, where_it_answers, who_else %}
 {% block title %}{{ agent.name | reveal | striptags }}{% endblock %}
 {% block body %}
 {# While a change waits for approval it can't be edited, so nothing here offers to. #}
@@ -40,6 +40,23 @@
   <li><div class="line"><h3>What it may do</h3>{{ change_part("actions", "what it may do") }}</div>{{ may_do(action_sections) }}</li>
   <li><div class="line"><h3>Who else must approve</h3>{% if ctx.is_admin %}{{ change_part("approvers", "who else must approve") }}{% endif %}</div>{{ who_else(approver_rows, ctx.names) }}</li>
   <li><div class="line"><h3>Where it answers</h3>{{ change_part("definition", "where it answers") }}</div>{{ where_it_answers(audience.effective, ctx.names) }}</li>
+  {% if work or triggers_on %}
+  <li id="by-itself"><div class="line"><h3>What it does by itself</h3>{{ change_part("by-itself", "what it does by itself") }}</div>
+    {{ notice_box(work_notice) }}
+    <ul class="rows">
+    {% for w in work %}{% set t = w.trigger %}{% set about = t.ask | truncate(60, True) %}
+    <li id="{{ t.trigger_id }}"><div class="line"><div class="grow"><p>{{ t.ask | truncate(200, True) | reveal }}</p>
+      <p class="small muted">{{ when_and_where(t, ctx.names) }}</p></div>
+      {% if w.state %}<div class="end">{{ state(w.state, w.tone) }}{% if w.may_pause %}{{ post_button(agent_url ~ "/by-itself/" ~ t.trigger_id ~ ("/resume" if w.paused else "/pause"), ctx.csrf, "Resume" if w.paused else "Pause", {"request_id": new_token()}, "quiet", about) }}{% endif %}</div>{% endif %}</div>
+      {% if w.why %}<p class="small">{{ w.why }}</p>{% endif %}
+      {% if w.next %}<p class="small">Next: {{ w.next }}</p>{% endif %}
+      {% if w.runs %}<p class="small">Last: {{ w.runs[0].when }}. {{ w.runs[0].words }}</p>
+      {% if w.runs | length > 1 %}<details><summary class="link">{% if w.runs | length < 10 %}All {{ w.runs | length }} runs{% else %}Last 10 runs{% endif %}<span class="sr">: {{ about | reveal }}</span></summary>
+      <ul class="rows">{% for r in w.runs %}<li class="small"><span class="muted">{{ r.when }}</span> {{ r.words }}</li>{% endfor %}</ul></details>{% endif %}
+      {% elif w.state %}<p class="small muted">It hasn't run yet.</p>{% endif %}</li>
+    {% else %}<li class="muted">Nothing. It answers when somebody asks.</li>{% endfor %}
+    </ul></li>
+  {% endif %}
   <li><h3>Who looks after it</h3><p>{% if owner == "import:yaml" %}Set up outside the console; the admins look after it.{% else %}{{ person(owner, ctx.names) }} and the admins{% endif %}</p></li>
 </ul>
 

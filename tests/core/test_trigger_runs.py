@@ -32,7 +32,7 @@ from tests.helpers.trigger_runs import (
 )
 from tests.helpers.triggers import MONDAY
 
-PAGE = f"<{CONSOLE}/ui/{TENANT}/agents/{AGENT}|Open the agent's page>"
+PAGE = f"<{CONSOLE}/ui/{TENANT}/agents/{AGENT}#{TRIGGER}|Open the agent's page>"
 LAST_LINE = (
     "Posted by itself, every Monday at 09:00 (Singapore). Set up by Ana. "
     "To ask about it, reply in this thread and mention me."

@@ -202,7 +202,7 @@ class TriggerWorld:
         return what
 
     async def last(self) -> TriggerRun:
-        return (await self.store.runs(TENANT, AGENT, TRIGGER, 1))[0]
+        return (await self.store.runs(TENANT, AGENT, [TRIGGER], 1))[TRIGGER][0]
 
     async def paused(self) -> str | None:
         return (await self.store.state(TENANT, AGENT, TRIGGER)).paused_reason

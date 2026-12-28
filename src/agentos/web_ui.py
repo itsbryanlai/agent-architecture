@@ -84,7 +84,12 @@ from agentos.agent_store import (
     open_version,
 )
 from agentos.assistant import ASSISTANT_NAME
-from agentos.audience import AudienceError, AudienceNotConfirmed, counted
+from agentos.audience import (
+    AudienceError,
+    AudienceNotConfirmed,
+    TriggerOutsideAudience,
+    counted,
+)
 from agentos.audience_pauses import REASON_TEXT
 from agentos.budgets import PLATFORM as PLATFORM_CAP
 from agentos.budgets import STOP_REASON as BUDGET_REACHED
@@ -215,6 +220,15 @@ from agentos.test_sets import (
 )
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
 from agentos.tool_names import action_words
+from agentos.trigger_view import (
+    WorkForm,
+    WorkRow,
+    skipped_hour,
+    work_row,
+    zone_choices,
+    zone_problem,
+)
+from agentos.triggers import MAX_TRIGGERS, WEEK
 from agentos.usage import NO_TEAM
 
 log = logging.getLogger("agentos.web_ui")
@@ -326,6 +340,16 @@ TEST_NOTICES = {
     "they finish.",
 }
 
+# The same for work an agent does by itself, on the page of a version and on the agent's.
+WORK_NOTICES = {
+    "work-added": "Added. It starts once this change is on.",
+    "work-removed": "Removed. It stops once this change is on.",
+    "work-paused": "Paused. It doesn't run until someone resumes it.",
+    "work-resumed": "Resumed.",
+}
+# The part of the page a step's notice is said in.
+NOTICE_PARTS = dict.fromkeys(TEST_NOTICES, "#tests") | dict.fromkeys(WORK_NOTICES, "#by-itself")
+
 # What the version page shows after a refused publish. Like NOTICES, the redirect
 # carries a fixed key, never the error text.
 REFUSED = {
@@ -400,6 +424,7 @@ _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
 _env.globals["asset_version"] = ASSET_VERSION
 _env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
+_env.globals["week"] = WEEK
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
 _env.filters["day"] = lambda value: _day(value)
 _env.filters["initials"] = lambda name: "".join(word[0] for word in name.split()[:2]).upper()
@@ -632,7 +657,7 @@ STATE_WORDS = {
 }
 
 # The parts of a version's page a link may lead to.
-PARTS = ("access", "actions", "instructions", "audience", "tests", "definition")
+PARTS = ("access", "actions", "instructions", "audience", "by-itself", "tests", "definition")
 
 
 @dataclass(frozen=True)
@@ -881,11 +906,15 @@ class WebUI:
         self.route("GET", agent + "/feedback", self.feedback)
         self.route("POST", agent + "/findings/close", self.close_finding)
         self.route("POST", agent + "/channels/{channel}/resume", self.resume_channel)
+        self.route("POST", agent + "/by-itself/{trigger_id}/pause", self.pause_work)
+        self.route("POST", agent + "/by-itself/{trigger_id}/resume", self.resume_work)
         self.route("POST", agent + "/drafts", self.new_draft)
         self.route("GET", version, self.version)
         self.route("POST", version + "/edit", self.edit_draft)
         self.route("POST", version + "/actions", self.set_actions)
         self.route("POST", version + "/approvers", self.set_approver)
+        self.route("POST", version + "/by-itself", self.add_work)
+        self.route("POST", version + "/by-itself/remove", self.remove_work)
         self.route("POST", version + "/check-grants", self.check_grants)
         self.route("POST", version + "/pick/start", self.pick_start)
         self.route("GET", version + "/pick", self.pick_page)
@@ -1091,6 +1120,9 @@ class WebUI:
         if message is None and isinstance(err, DraftChanged):
             message = await self.changed_text(ctx, err)
         text = message if message is not None else _console_refusal(err) or str(err)
+        if isinstance(err, TriggerOutsideAudience):
+            await ctx.names.resolve(users=err.named, channels=err.named)
+            text = ctx.names.said(text, err.named)
         if (
             rerender is None
             and isinstance(err, (DraftChanged, WaitingForApproval, PageOutOfDate))
@@ -1449,7 +1481,7 @@ class WebUI:
         if done is None:
             return url
         query = urlencode({"done": done, **self.carried(ctx), **self.one_step(ctx)})
-        return f"{url}?{query}{'#tests' if done in TEST_NOTICES else ''}"
+        return f"{url}?{query}{NOTICE_PARTS.get(done, '')}"
 
     @staticmethod
     def one_step(ctx: Ctx, request: Request | None = None) -> dict[str, str]:
@@ -1522,6 +1554,12 @@ class WebUI:
         tools = await ctx.plane.catalog.tools(ctx.tenant_id, definition)
         row = health.get(agent_id)
         broken = live is not None and row is not None and row.status == UNAVAILABLE
+        state_now = live_state(
+            off=agent_id in switches.stopped_by,
+            broken=broken,
+            budget=budget_stops.of(agent_id),
+            paused=len(paused),
+        )
         return _page(
             "agent.html",
             status,
@@ -1535,15 +1573,11 @@ class WebUI:
             budget_stop=budget_stops.everyone,
             content_full=content_full,
             broken=broken,
-            state_now=live_state(
-                off=agent_id in switches.stopped_by,
-                broken=broken,
-                budget=budget_stops.of(agent_id),
-                paused=len(paused),
-            )
-            if live
-            else None,
+            state_now=state_now if live else None,
             held=_held(definition),
+            work=await self.work_rows(ctx, agent_id, definition, state_now if live else None),
+            triggers_on=ctx.plane.triggers_on,
+            work_notice=WORK_NOTICES.get(request.query_params.get("done", "")),
             live=live,
             change=change,
             shown=shown,
@@ -1564,6 +1598,76 @@ class WebUI:
             shown_url=self.version_url(ctx, agent_id, shown.version),
             change_url=self.version_url(ctx, agent_id, change.version) if change else "",
         )
+
+    @staticmethod
+    async def work_rows(
+        ctx: Ctx, agent_id: str, shown: AgentVersion, now: LiveState | None
+    ) -> list[WorkRow]:
+        """What the agent does by itself, or will do while it isn't on (``now`` is None)."""
+        if now is None:
+            await ctx.names.resolve(
+                users=[t.owner for t in shown.triggers],
+                channels=[t.post_to for t in shown.triggers],
+            )
+            return [WorkRow(t) for t in shown.triggers]
+        work = await ctx.plane.work_by_itself(ctx.tenant_id, ctx.principal, agent_id)
+        await ctx.names.resolve(
+            users=[u for w in work for u in (w.trigger.owner, w.state.paused_by)],
+            channels=[w.trigger.post_to for w in work],
+        )
+        stopped = ""
+        if not ctx.plane.triggers_on:
+            stopped = "Work agents do by themselves is turned off here."
+        elif not now.answering:
+            stopped = "The agent isn't answering now."
+        return [
+            work_row(
+                w.trigger,
+                w.state,
+                w.runs,
+                ctx.now,
+                ctx.person,
+                stopped=stopped,
+                may_pause=w.may_pause,
+            )
+            for w in work
+        ]
+
+    async def pause_work(self, request: Request, ctx: Ctx, agent_id: str, trigger_id: str):
+        return await self.change_work(
+            request, ctx, agent_id, trigger_id, ctx.plane.pause_work, "work-paused"
+        )
+
+    async def resume_work(self, request: Request, ctx: Ctx, agent_id: str, trigger_id: str):
+        return await self.change_work(
+            request, ctx, agent_id, trigger_id, ctx.plane.resume_work, "work-resumed"
+        )
+
+    async def change_work(
+        self,
+        request: Request,
+        ctx: Ctx,
+        agent_id: str,
+        trigger_id: str,
+        change: Callable[..., Awaitable[None]],
+        done: str,
+    ) -> Response:
+        try:
+            await change(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                trigger_id,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.agent_page(request, ctx, agent_id, status, message)
+
+            return await self.failure(request, ctx, err, rerender=again)
+        page = f"{self.base(ctx)}/agents/{quote(agent_id, safe='')}"
+        return _redirect(f"{page}?done={done}{NOTICE_PARTS[done]}")
 
     @staticmethod
     async def paused_of(ctx: Ctx, agent_id: str):
@@ -1727,12 +1831,14 @@ class WebUI:
         actions: list[str] | None = None,
         typed_base: str = "",
         stale: bool = False,
+        work_form: WorkForm | None = None,
     ) -> Response:
         """The version page. After a refused save it gives back what was typed: ``text`` (the
         definition) or ``actions`` (the ticks), with ``typed_base``, the hash they were made
         from, so saving them again is still compared with what the person saw. ``stale``
         offers the latest version. ``case_refusal`` is shown beside its form, or at the top when
-        the page no longer has that form."""
+        the page no longer has that form. ``work_form`` is likewise the refused form that adds
+        work the agent does by itself."""
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
@@ -1811,6 +1917,7 @@ class WebUI:
         await ctx.names.resolve(
             groups=approvers,
             users=[record.created_by, record.submitted_by, record.approved_by, *approvers]
+            + [t.owner for t in agent.triggers]
             + ([newer.created_by] if newer else [])
             + ([run.started_by] if run else [])
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
@@ -1818,7 +1925,8 @@ class WebUI:
             + [p.place for p in (audience.summary.places if audience.summary else [])]
             + [v.pause.channel for v in paused]
             + [c.channel for c in (review.diff.changes if review and review.diff else [])]
-            + approvers,
+            + approvers
+            + [t.post_to for t in agent.triggers],
         )
         if notice is None and request.query_params.get("done") == ALREADY_OPEN:
             who = ctx.names.users.get(record.created_by, record.created_by)
@@ -1841,6 +1949,11 @@ class WebUI:
             shown = {"", RUN_REFUSED, *(row.case.case_id for row in listing.rows if row.case)}
             if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
                 error, case_refusal = case_refusal.text, None
+        may_add_work = editor and record.status == DRAFT and ctx.plane.triggers_on
+        if work_form is not None and not may_add_work:
+            error = work_form.refusal
+        elif may_add_work and work_form is None:
+            work_form = WorkForm(timezone=await ctx.names.time_zone(ctx.user_id))
         sections = action_sections(agent, tools)
         ticked = None
         if actions is not None and record.status != DRAFT:
@@ -1869,6 +1982,14 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
+            work=agent.triggers,
+            may_add_work=may_add_work,
+            work_form=work_form,
+            work_full=len(agent.triggers) >= MAX_TRIGGERS,
+            zones=zone_choices(work_form.timezone) if may_add_work else {},
+            work_note=lambda trigger: zone_problem(trigger) or skipped_hour(trigger, ctx.now),
+            triggers_on=ctx.plane.triggers_on,
+            work_notice=WORK_NOTICES.get(request.query_params.get("done", "")),
             approver_rows=approver_rows(agent, tools),
             approver_choices=approver_choices(agent, tools),
             find_approver=find_approver,
@@ -2032,6 +2153,83 @@ class WebUI:
         except REFUSALS as err:
             return await self.failure(request, ctx, err)
         return _redirect(self.version_url(ctx, agent_id, version, "approver-saved"))
+
+    # --- work an agent does by itself ---------------------------------------------------
+
+    async def add_work(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        typed = WorkForm(
+            tuple(ctx.getlist("day")),
+            ctx.get("time").strip(),
+            ctx.get("timezone"),
+            ctx.get("place"),
+            ctx.get("ask").replace("\r\n", "\n"),
+        )
+
+        def added(entries: list[dict[str, Any]], base: str) -> list[dict[str, Any]]:
+            """With the new entry last. A form sent twice finds its own there, and puts the
+            same one back, so that the draft holds it once."""
+            last = len(entries) - 1
+            made = ids.trigger_id(ctx.tenant_id, agent_id, version, base, last)
+            if entries and entries[-1]["id"] == made:
+                entries = entries[:-1]
+            return [*entries, typed.entry()]
+
+        try:
+            await self.save_work(ctx, agent_id, version, added)
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.version_page(
+                    request,
+                    ctx,
+                    agent_id,
+                    version,
+                    status,
+                    work_form=replace(typed, refusal=message),
+                )
+
+            message = None
+            if isinstance(err, DraftChanged):
+                message = await self.changed_text(
+                    ctx, err, "This was not added. Look at the list, then add it again."
+                )
+            return await self.failure(request, ctx, err, rerender=again, message=message)
+        return _redirect(self.version_url(ctx, agent_id, version, "work-added"))
+
+    async def remove_work(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        gone = ctx.get("trigger_id")
+        try:
+            await self.save_work(
+                ctx, agent_id, version, lambda entries, _: [e for e in entries if e["id"] != gone]
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "work-removed"))
+
+    async def save_work(
+        self,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        change: Callable[[list[dict[str, Any]], str], list[dict[str, Any]]],
+    ) -> None:
+        """Save the draft with its list of work changed. The control plane compares the hash the
+        form was made from, and decides who owns each entry."""
+        base = await self.form_base(ctx, agent_id)
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        rest = {k: v for k, v in record.definition.items() if k != "triggers"}
+        entries = change(list(record.definition.get("triggers") or []), base)
+        await ctx.plane.edit_draft(
+            ctx.tenant_id,
+            ctx.user_id,
+            agent_id,
+            version,
+            {**rest, "triggers": entries} if entries else rest,
+            request_id=_form_request_id(ctx),
+            base_sha256=base,
+        )
 
     # --- test sets --------------------------------------------------------------------
 

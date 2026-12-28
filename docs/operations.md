@@ -1566,7 +1566,15 @@ is an ordinary conversation with that agent.
   pause, a changed or removed trigger, a limit. It is asked at the start and again before each send.
 - **What pauses a trigger:** three failed runs in a row, or a channel or direct message the agent may
   no longer post in (its owner is told); an owner who left, is a guest or is from another workspace
-  (the admins are told). Each is told once, with a link to the agent's page.
+  (the admins are told). Each is told once, with a link to that work on the agent's page. A person can
+  pause it there too.
+- **Setting one up:** on the page of a draft, under "Runs by itself". The time zone is the person's
+  from Slack (`users:read`). While the setting is off the form is away and what is there can only be
+  removed.
+- **Seeing and resuming it:** the agent's page shows each with its state, its next run and its last
+  ten runs with the reason a run was skipped or failed. Whoever set it up, while they may edit the
+  agent, and any admin can pause and resume it. A resume is refused while the owner or the place is
+  still not allowed: remove the work and add it again. Both are in Activity.
 - **Runs at once:** five per organisation. A sixth waits. What is not posted 60 minutes after its
   time is skipped, also after a wait.
 - **Posting twice:** never on purpose. When Slack may have the message and does not show the

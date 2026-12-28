@@ -399,7 +399,12 @@ class ChannelOutsideAudience(AudienceError):
 
 
 class TriggerOutsideAudience(AudienceError):
-    """The agent would post by itself where, or for somebody, its audience doesn't let in."""
+    """The agent would post by itself where, or for somebody, its audience doesn't let in.
+    ``named`` are the Slack IDs in the message, for a page that says names."""
+
+    def __init__(self, message: str, named: tuple[str, ...] = ()):
+        super().__init__(message)
+        self.named = named
 
 
 class AudienceNotConfirmed(AudienceError):

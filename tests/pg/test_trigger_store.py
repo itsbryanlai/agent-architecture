@@ -275,14 +275,33 @@ async def test_spend_that_could_not_be_recorded_stops_the_next_run(store, tenant
     assert claim.outcome == ts.TRIGGER_LIMIT
 
 
-async def test_the_newest_runs_of_a_trigger_come_first(store, tenant, other_tenant):
-    """Fails if the page's list is in another order, too long, or another trigger's or
-    tenant's."""
+async def test_the_newest_runs_of_each_trigger_come_first(store, tenant, other_tenant):
+    """Fails if a list on the page is in another order, too long, or another trigger's or
+    tenant's, or one trigger's runs take the place of another's."""
     for n in range(3):
         await ran(store, tenant, f"r{n}", NOW + timedelta(days=n))
     await ran(store, tenant, "hr", NOW + timedelta(days=9), trigger=HR)
     await ran(store, other_tenant, "theirs", NOW + timedelta(days=9))
-    assert [r.run_key for r in await store.runs(tenant, *IT, limit=2)] == ["r2", "r1"]
+    agent, it = IT
+    second = "tr-0000000c"
+    await ran(store, tenant, "second", NOW + timedelta(days=9), trigger=(agent, second))
+    found = await store.runs(tenant, agent, [it, second, "tr-0000000d"], limit=2)
+    keys = {trigger: [r.run_key for r in runs] for trigger, runs in found.items()}
+    assert keys == {it: ["r2", "r1"], second: ["second"]}
+
+
+async def test_the_states_of_one_agent_s_triggers(store, tenant, other_tenant):
+    """Fails if the page is given another agent's or tenant's pause, or misses one of its own."""
+    agent, it = IT
+    await store.pause(tenant, agent, it, ts.BY_PERSON, NOW, by="U_OWNER")
+    await store.pause(tenant, agent, "tr-0000000c", ts.KEPT_FAILING, NOW)
+    await store.pause(tenant, "another-agent", it, ts.KEPT_FAILING, NOW)
+    await store.pause(other_tenant, agent, "tr-0000000d", ts.KEPT_FAILING, NOW)
+    states = await store.states(tenant, agent)
+    assert {t: (s.paused_reason, s.paused_by) for t, s in states.items()} == {
+        it: (ts.BY_PERSON, "U_OWNER"),
+        "tr-0000000c": (ts.KEPT_FAILING, None),
+    }
 
 
 @pytest.mark.parametrize(

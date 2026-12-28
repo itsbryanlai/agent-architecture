@@ -339,6 +339,7 @@ from agentos.tool_catalog import (
 )
 from agentos.tool_names import HAND_OFF_TOOL, STAY_SILENT_TOOL, without_tool_names
 from agentos.trigger_store import (
+    SPEND_NOT_STORED,
     TENANT_LIMIT,
     TRIGGER_LIMIT,
     InMemoryTriggerStore,
@@ -433,8 +434,6 @@ FIXED_STOP_REASONS = frozenset(
         TENANT_LIMIT,
     }
 )
-# The error type of a paid call of a run nobody asked for, whose cost is stored nowhere.
-SPEND_NOT_STORED = "SpendNotStored"
 # The error type of a test run whose row was closed by someone else than its workflow.
 TEST_RUN_CLOSED = "TestRunClosed"
 # The judging call of a "Refuses" test case (D-44): its instruction and reply limit.

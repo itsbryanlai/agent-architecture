@@ -40,7 +40,28 @@ TRIGGER_LIMIT = "trigger_limit"
 TENANT_LIMIT = "tenant_limit"
 NO_PLACE = "no_place"  # too many runs are under way: ask again later
 
-# Why the runtime paused one that kept failing.
+# Why a run was skipped, beside what ``claim`` says and why a model call was refused.
+OFF = "off"  # AGENTOS_TRIGGERS
+NOT_SERVED = "not_served"
+NOT_LIVE = "not_live"  # the agent, or this work in it, is not in the published version
+AGENT_OFF = "agent_off"
+AGENT_UNAVAILABLE = "agent_unavailable"
+REPLACED = "replaced"
+LATE = "late"
+PLACE_PAUSED = "place_paused"
+ENDED = "ended"  # the run was given up before this attempt could send
+OWNER_GONE = "owner_gone"
+PLACE = "place"
+
+# Why a run failed.
+TOO_LONG = "too_long"
+STEP_LIMIT = "step_limit"
+NO_ANSWER = "no_answer"
+ERROR = "error"
+SPEND_NOT_STORED = "SpendNotStored"  # a paid call whose cost is stored nowhere
+
+# Why one is paused: a person did it, or it kept failing.
+BY_PERSON = "person"
 KEPT_FAILING = "failures"
 FAILURES_TO_PAUSE = 3
 # Runs of a tenant under way at once. One that started this long ago is not counted any more.
@@ -179,10 +200,15 @@ class TriggerStore(Protocol):
         ``TriggerState.told_limit_month``."""
         ...
 
+    async def states(self, tenant_id: str, agent_id: str) -> dict[str, TriggerState]:
+        """The state of each trigger of the agent that has one stored, by trigger ID."""
+        ...
+
     async def runs(
-        self, tenant_id: str, agent_id: str, trigger_id: str, limit: int = 10
-    ) -> list[TriggerRun]:
-        """The newest runs of one trigger, newest first."""
+        self, tenant_id: str, agent_id: str, trigger_ids: list[str], limit: int = 10
+    ) -> dict[str, list[TriggerRun]]:
+        """The newest runs of each of these triggers, newest first, by trigger ID; one that
+        never ran is left out."""
         ...
 
     async def posted_at(self, tenant_id: str, channel: str, message_ts: str) -> TriggerRun | None:
@@ -371,11 +397,22 @@ class InMemoryTriggerStore:
         state = await self.state(tenant_id, agent_id, trigger_id)
         self._states[(tenant_id, agent_id, trigger_id)] = replace(state, told_limit_month=month)
 
+    async def states(self, tenant_id: str, agent_id: str) -> dict[str, TriggerState]:
+        return {
+            trigger_id: state
+            for (tenant, agent, trigger_id), state in self._states.items()
+            if (tenant, agent) == (tenant_id, agent_id)
+        }
+
     async def runs(
-        self, tenant_id: str, agent_id: str, trigger_id: str, limit: int = 10
-    ) -> list[TriggerRun]:
-        rows = self._of(tenant_id, (agent_id, trigger_id))
-        return sorted(rows, key=lambda r: r.started_at, reverse=True)[:limit]
+        self, tenant_id: str, agent_id: str, trigger_ids: list[str], limit: int = 10
+    ) -> dict[str, list[TriggerRun]]:
+        found = {t: self._of(tenant_id, (agent_id, t)) for t in trigger_ids}
+        return {
+            t: sorted(rows, key=lambda r: r.started_at, reverse=True)[:limit]
+            for t, rows in found.items()
+            if rows
+        }
 
     async def posted_at(self, tenant_id: str, channel: str, message_ts: str) -> TriggerRun | None:
         place = (channel, message_ts)
@@ -674,17 +711,36 @@ class PostgresTriggerStore:
             told = replace(state, told_limit_month=month)
             await self._set_state(db, tenant_id, agent_id, trigger_id, told)
 
-    async def runs(
-        self, tenant_id: str, agent_id: str, trigger_id: str, limit: int = 10
-    ) -> list[TriggerRun]:
+    async def states(self, tenant_id: str, agent_id: str) -> dict[str, TriggerState]:
         async with tenant_transaction(self._pool, tenant_id) as db:
             cur = await db.execute(
-                f"SELECT {_RUN_COLUMNS} FROM trigger_runs "
-                "WHERE tenant_id = %s AND agent_id = %s AND trigger_id = %s "
-                "ORDER BY started_at DESC LIMIT %s",
-                (tenant_id, agent_id, trigger_id, limit),
+                f"SELECT trigger_id, {_STATE_COLUMNS} FROM trigger_state "
+                "WHERE tenant_id = %s AND agent_id = %s",
+                (tenant_id, agent_id),
             )
-            return [TriggerRun(*row) for row in await cur.fetchall()]
+            return {trigger_id: TriggerState(*row) for trigger_id, *row in await cur.fetchall()}
+
+    async def runs(
+        self, tenant_id: str, agent_id: str, trigger_ids: list[str], limit: int = 10
+    ) -> dict[str, list[TriggerRun]]:
+        async with tenant_transaction(self._pool, tenant_id) as db:
+            cur = await db.execute(
+                f"""
+                SELECT newest.* FROM unnest(%s::text[]) AS wanted(id)
+                CROSS JOIN LATERAL (
+                  SELECT {_RUN_COLUMNS} FROM trigger_runs
+                  WHERE tenant_id = %s AND agent_id = %s AND trigger_id = wanted.id
+                  ORDER BY started_at DESC LIMIT %s
+                ) AS newest
+                ORDER BY newest.started_at DESC
+                """,
+                (trigger_ids, tenant_id, agent_id, limit),
+            )
+            found: dict[str, list[TriggerRun]] = {}
+            for row in await cur.fetchall():
+                run = TriggerRun(*row)
+                found.setdefault(run.trigger_id, []).append(run)
+            return found
 
     async def posted_at(self, tenant_id: str, channel: str, message_ts: str) -> TriggerRun | None:
         async with tenant_transaction(self._pool, tenant_id) as db:

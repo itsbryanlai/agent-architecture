@@ -403,7 +403,13 @@ from agentos.test_sets import (
     run_definition_sha256,
 )
 from agentos.tool_catalog import ManifestCatalog, ToolCatalog
-from agentos.trigger_store import InMemoryTriggerStore, TriggerStore
+from agentos.trigger_store import (
+    BY_PERSON,
+    InMemoryTriggerStore,
+    TriggerRun,
+    TriggerState,
+    TriggerStore,
+)
 from agentos.triggers import BadTrigger, Trigger, settle, settle_copy, trigger_entry
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
@@ -498,6 +504,17 @@ class PausedChannel:
     pause: PauseRecord
     summary: AudienceSummary | None = None
     problem: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkByItself:
+    """One thing the published version does by itself, with its newest runs, newest first.
+    ``may_pause`` is whether the reader may pause and resume it."""
+
+    trigger: Trigger
+    state: TriggerState
+    runs: list[TriggerRun]
+    may_pause: bool
 
 
 @dataclass(frozen=True)
@@ -901,8 +918,8 @@ class ControlPlane:
             catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
         self.catalog = catalog
         # Whether a draft may be given new work an agent does by itself.
-        self._triggers_on = triggers_on
-        # The runs of that work, read-only here: the worker writes them.
+        self.triggers_on = triggers_on
+        # The runs of that work, which the worker writes, and its pauses.
         self._triggers = InMemoryTriggerStore() if triggers is None else triggers
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
@@ -986,6 +1003,7 @@ class ControlPlane:
                 self._test_sets,
                 self._assistants,
                 self._google_addresses,
+                self._triggers,
                 *([] if systems is None else [systems.store]),
                 *settings_stores,
             )
@@ -1096,14 +1114,15 @@ class ControlPlane:
 
     async def require_agent_editor_in(
         self, conn: Any, tenant_id: str, user_id: str, agent_id: str
-    ) -> None:
+    ) -> str:
         """``require_agent_editor`` inside a unit of work: read again on its connection, under
-        the lock a change of role takes too."""
+        the lock a change of role takes too. Returns the role."""
         config = await self._fresh_config(tenant_id, conn=conn)
         role = None if config is None else await self._role(tenant_id, user_id, config.admins, conn)
         if role not in (ADMIN, CREATOR):
             raise RoleForbidden(f"'{user_id}' may not do this in tenant '{tenant_id}'")
         await self._require_theirs(tenant_id, user_id, role, agent_id, conn)
+        return role
 
     async def _admin_count(
         self, tenant_id: str, config_admins: tuple[str, ...], conn: Any = None
@@ -1599,6 +1618,117 @@ class ControlPlane:
             )
         return closed
 
+    # --- work an agent does by itself ------------------------------------------
+
+    async def work_by_itself(
+        self, tenant_id: str, actor: Actor, agent_id: str
+    ) -> list[WorkByItself]:
+        """What the published version does by itself, for whoever may see the agent."""
+        who = await self._require_sees(tenant_id, actor, agent_id)
+        published = await self._agents.published(tenant_id, agent_id)
+        if published is None or not published.triggers:
+            return []
+        states = await self._triggers.states(tenant_id, agent_id)
+        runs = await self._triggers.runs(
+            tenant_id, agent_id, [t.trigger_id for t in published.triggers]
+        )
+        return [
+            WorkByItself(
+                t,
+                states.get(t.trigger_id, TriggerState()),
+                runs.get(t.trigger_id, []),
+                who.role == ADMIN or t.owner == who.user_id,
+            )
+            for t in published.triggers
+        ]
+
+    async def pause_work(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        trigger_id: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Stop work the agent does by itself until somebody resumes it: whoever set it up,
+        while they may edit the agent, or an admin. A run under way posts nothing any more.
+        One that is paused already keeps its reason, and records nothing."""
+
+        async def pause(conn: Any) -> bool:
+            return await self._triggers.pause(
+                tenant_id, agent_id, trigger_id, BY_PERSON, self._clock(), by=actor, conn=conn
+            )
+
+        await self._change_work(
+            "work_pause", tenant_id, actor, agent_id, trigger_id, request_id, pause
+        )
+
+    async def resume_work(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        trigger_id: str,
+        request_id: str | None = None,
+    ) -> None:
+        """End a pause, by whoever may pause. ``TriggerOutsideAudience`` while whoever set it
+        up may not use the agent there: the next run would only pause it again."""
+        live, trigger = await self._their_work(tenant_id, actor, agent_id, trigger_id)
+        await self._check_trigger_audience(
+            tenant_id, replace(live.agent(), triggers=(trigger,)), "Nothing was resumed"
+        )
+
+        async def resume(conn: Any) -> bool:
+            return await self._triggers.resume(tenant_id, agent_id, trigger_id, conn=conn)
+
+        await self._change_work(
+            "work_resume", tenant_id, actor, agent_id, trigger_id, request_id, resume
+        )
+
+    async def _change_work(
+        self,
+        kind: str,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        trigger_id: str,
+        request_id: str | None,
+        change: Callable[[Any], Awaitable[bool]],
+    ) -> None:
+        async with self._uow.begin(tenant_id) as conn:
+            live, _ = await self._their_work(tenant_id, actor, agent_id, trigger_id, conn)
+            if await self._already_done(tenant_id, kind, request_id, conn):
+                return
+            if await change(conn):
+                await self._record(
+                    kind,
+                    tenant_id,
+                    actor,
+                    version=live,
+                    target=trigger_id,
+                    request_id=request_id,
+                    conn=conn,
+                )
+
+    async def _their_work(
+        self, tenant_id: str, actor: str, agent_id: str, trigger_id: str, conn: Any = None
+    ) -> tuple[AgentVersionRecord, Trigger]:
+        """The published version and the work in it that the actor may pause and resume."""
+        role = await self.require_agent_editor_in(conn, tenant_id, actor, agent_id)
+        published = await self._agents.published(tenant_id, agent_id, conn=conn)
+        triggers = () if published is None else published.triggers
+        trigger = next((t for t in triggers if t.trigger_id == trigger_id), None)
+        live = (
+            None
+            if published is None or trigger is None
+            else await self._agents.get_version(tenant_id, agent_id, published.version, conn=conn)
+        )
+        if live is None or trigger is None:
+            raise AgentStoreError("The agent doesn't do this work any more. Nothing was changed.")
+        if role != ADMIN and trigger.owner != actor:
+            raise Forbidden("Only whoever set this up, or an admin, can pause or resume it.")
+        return live, trigger
+
     async def _confirmed_channel(
         self, tenant_id: str, pause: PauseRecord, confirm: dict[str, int] | None
     ) -> AudienceSummary:
@@ -1652,8 +1782,11 @@ class ControlPlane:
                 "the audience, or take it out of the tenant file's channels."
             )
 
-    async def _check_trigger_audience(self, tenant_id: str, agent: AgentVersion) -> None:
-        """Every trigger posts where the audience in force lets its owner in."""
+    async def _check_trigger_audience(
+        self, tenant_id: str, agent: AgentVersion, undone: str = "Nothing was published"
+    ) -> None:
+        """Every trigger posts where the audience in force lets its owner in. ``undone`` is what
+        a refusal says did not happen when Slack can't be asked."""
         if not agent.triggers:
             return
         audience = await self._effective(tenant_id, agent)
@@ -1661,13 +1794,14 @@ class ControlPlane:
             if place_refusal(audience, trigger.post_to or None):
                 raise TriggerOutsideAudience(
                     f"This agent posts by itself {_posting_place(trigger)}, where it answers "
-                    f"nobody ({trigger.schedule.words()})."
+                    f"nobody ({trigger.schedule.words()}). Let it answer there, or remove that "
+                    "work and add it again for another place.",
+                    (trigger.post_to,),
                 )
         config = await self._fresh_config(tenant_id)
         if config is None or self._slack_for is None:
             raise AudienceCheckUnavailable(
-                "could not ask Slack about the people this agent works for by itself. "
-                "Nothing was published."
+                f"could not ask Slack about the people this agent works for by itself. {undone}."
             )
         try:
             directory = SlackDirectory(await self._slack_for(tenant_id))
@@ -1680,12 +1814,14 @@ class ControlPlane:
                     raise TriggerOutsideAudience(
                         f"This agent posts by itself {_posting_place(trigger)} for "
                         f"{trigger.owner}, who may not use it there ({trigger.schedule.words()}). "
-                        "Somebody who may has to add that work again."
+                        "To keep that work, remove it from the agent and add it again: it is "
+                        "then set up by you.",
+                        (trigger.owner, trigger.post_to),
                     )
         except (SlackLookupError, ConfigError) as err:
             raise AudienceCheckUnavailable(
                 "could not check the people this agent works for by itself: "
-                f"{_slack_problem(err)}. Nothing was published; try again."
+                f"{_slack_problem(err)}. {undone}; try again."
             ) from err
 
     async def _confirmed_audience(
@@ -1757,7 +1893,7 @@ class ControlPlane:
     ) -> None:
         """The release before triggers can't read a definition that holds one, so none is added
         while they are off. What is there already may stay or go."""
-        if not self._triggers_on and set(triggers) - set(before):
+        if not self.triggers_on and set(triggers) - set(before):
             raise ConfigError(
                 "Work an agent does by itself isn't turned on here, so it can't be added or "
                 "changed."

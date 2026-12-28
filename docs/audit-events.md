@@ -143,6 +143,18 @@ what is not listed any more records nothing.
 The counts themselves are read from the rows above and the stored questions each time, and the
 weekly message writes no row here.
 
+## Work an agent does by itself
+
+Written by the control plane in the same transaction as the change. Whoever set the work up may do
+both while they may edit the agent, and so may an admin. Requester and identity: the person, as
+`user:<Slack ID>`. The row names the agent, its published version and that version's hash. Pausing
+what is paused, and resuming what is not, records nothing. A pause by the runtime (three failures, a
+place or an owner that is gone) writes no row: it is on the agent's page and its people are told.
+
+| Kind | tool | target | Event key |
+|---|---|---|---|
+| `work_pause`, `work_resume` | - | the ID of the work in the definition, `tr-...` | Control key: a retry with the same request ID records once and changes nothing |
+
 ## Members
 
 Written by the control plane in the same transaction. Admin only. Agent and version are empty (a

@@ -115,6 +115,7 @@ class SlackUser:
     deleted: bool = False
     is_bot: bool = False
     display_name: str = ""
+    time_zone: str = ""  # an IANA name
 
     @property
     def is_guest(self) -> bool:
@@ -498,6 +499,7 @@ def _user_from(raw: dict) -> SlackUser:
         deleted=bool(raw.get("deleted")),
         is_bot=bool(raw.get("is_bot")),
         display_name=_display_name(raw),
+        time_zone=raw.get("tz") or "",
     )
 
 

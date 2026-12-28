@@ -298,6 +298,10 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"changed approval of: {_tool(event)}", check
         case "feedback":
             return f"rated an answer from {agent}", "Helpful" if target == "up" else "Not helpful"
+        case "work_pause":
+            return f"paused work {agent} does by itself", ""
+        case "work_resume":
+            return f"resumed work {agent} does by itself", ""
         case "finding_close":
             closed = "Fixed" if tool == FIXED else "Not a problem"
             return f"closed something to fix in {agent}", closed

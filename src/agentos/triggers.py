@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cached_property
@@ -68,19 +68,51 @@ class TriggerSchedule:
         zone = self.timezone.rpartition("/")[2].replace("_", " ") if city else self.timezone
         return f"every {days} at {self.time} ({zone})"
 
+    def _moment(self, day: date, zone: ZoneInfo) -> datetime | None:
+        """When the clock there first shows ``time`` that day, in UTC. None on a day on which
+        daylight saving skips it."""
+        shown = datetime.combine(day, time.fromisoformat(self.time), tzinfo=zone)
+        moment = shown.astimezone(UTC)
+        exists = moment.astimezone(zone).replace(tzinfo=None) == shown.replace(tzinfo=None)
+        return moment if exists else None
+
     def nominal_date(self, started: datetime) -> date:
         """The local date of the last time the clock there showed ``time`` at or before
         ``started``. An hour that daylight saving repeats is one date; a day on which it skips
         the time is no date."""
         zone = ZoneInfo(self.timezone)
         day = started.astimezone(zone).date()
-        while True:
-            shown = datetime.combine(day, time.fromisoformat(self.time), tzinfo=zone)
-            moment = shown.astimezone(UTC)
-            exists = moment.astimezone(zone).replace(tzinfo=None) == shown.replace(tzinfo=None)
-            if exists and moment <= started:
-                return day
+        while (moment := self._moment(day, zone)) is None or moment > started:
             day -= timedelta(days=1)
+        return day
+
+    @property
+    def zone(self) -> ZoneInfo | None:
+        """None when this machine doesn't know the zone, which a stored one may be."""
+        try:
+            return ZoneInfo(self.timezone)
+        except (KeyError, ValueError, OSError):
+            return None
+
+    def _ahead(self, now: datetime, count: int) -> Iterator[tuple[date, datetime | None]]:
+        """Its days among the next ``count``, today first, each with its ``_moment``."""
+        if (zone := self.zone) is None:
+            return
+        today = now.astimezone(zone).date()
+        for day in (today + timedelta(days=n) for n in range(count)):
+            if tuple(WEEK)[day.weekday()] in self.days:
+                yield day, self._moment(day, zone)
+
+    def next_after(self, now: datetime) -> datetime | None:
+        """When it is next due, in its own zone; None when that zone is not known."""
+        # A weekly one whose day has passed and whose next one is skipped comes after 14 days.
+        moments = (moment for _, moment in self._ahead(now, 15))
+        due = next((m for m in moments if m is not None and m > now), None)
+        return None if due is None else due.astimezone(self.zone)
+
+    def skipped_day(self, now: datetime) -> date | None:
+        """The first of its days within a year on which daylight saving skips ``time``."""
+        return next((day for day, moment in self._ahead(now, 366) if moment is None), None)
 
 
 @dataclass(frozen=True)

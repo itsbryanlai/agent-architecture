@@ -760,13 +760,19 @@ def _posting_place(trigger: Trigger) -> str:
     return f"in {trigger.post_to}" if trigger.post_to else "by direct message"
 
 
+def answers_by_itself(agent: AgentVersion, post_to: str) -> bool:
+    """Whether the definition alone lets work post there; no ``post_to`` is a direct message.
+    Without an audience of its own direct messages are open and no channel is."""
+    return place_refusal(_no_config(agent), post_to or None) is None
+
+
 def _require_trigger_places(agent: AgentVersion) -> None:
     """What the definition alone says: a place its own audience leaves out. Without an audience
     of its own the publish finds out (``_check_trigger_audience``)."""
     if agent.audience is None:
         return
     for trigger in agent.triggers:
-        if place_refusal(_no_config(agent), trigger.post_to or None):
+        if not answers_by_itself(agent, trigger.post_to):
             raise ConfigError(
                 f"This agent posts by itself {_posting_place(trigger)}, but its audience leaves "
                 f"that out ({trigger.schedule.words()}). Add the place under who can use it, or "
@@ -1016,6 +1022,9 @@ class ControlPlane:
         plane = copy.copy(self)
         plane._way_in = way_in
         return plane
+
+    def now(self) -> datetime:
+        return self._clock()
 
     def page_names(self, tenant_id: str) -> PageNames:
         """Slack names for one page of the console. Display only: it grants nothing, and

@@ -45,6 +45,7 @@ from agentos.setup_assistant import (
     LAST_STEP,
     SETUP_TOOLS,
     SYSTEM,
+    WORK_SYSTEM,
     ToolCallContext,
     draft_summary,
     person_refusal,
@@ -261,7 +262,9 @@ class SetupActivities:
         record = await self._chat.current(turn.tenant_id, turn.member_id, turn.agent_id)
         tools = await self._access.plane.catalog.tools(turn.tenant_id, record.agent())
         summary = await draft_summary(self._tool_context(turn, None, ""), record)
-        system = f"{SYSTEM}\n\nThe draft now:\n{summary}"
+        on = self._access.plane.triggers_on
+        said_how = f"{SYSTEM}\n{WORK_SYSTEM}" if on else SYSTEM
+        system = f"{said_how}\n\nThe draft now:\n{summary}"
         last = step >= MAX_STEPS - 1
         if last:
             system = f"{system}\n\n{LAST_STEP}"
@@ -269,7 +272,7 @@ class SetupActivities:
             turn,
             system,
             said,
-            [tool.definition(tools) for tool in SETUP_TOOLS.values()],
+            [t.definition(tools) for t in SETUP_TOOLS.values() if on or not t.needs_triggers],
             last,
             tools,
         )

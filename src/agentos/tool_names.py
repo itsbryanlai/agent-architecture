@@ -39,6 +39,8 @@ _PHRASES = {
     "set_basics": "Set the name and what it helps with",
     "set_audience": "Set who may use the agent",
     "set_actions": "Set what the agent may do",
+    "set_scheduled_work": "Set up scheduled work",
+    "remove_scheduled_work": "Remove scheduled work",
     "use_request_list": "Use a request list",
     "offer_connect": "Show the connect buttons",
     "offer_picker": "Choose pages, lists or files",

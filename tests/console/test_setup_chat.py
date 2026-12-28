@@ -230,6 +230,14 @@ CALLS = {
     "offer_create_list": {"title": "Requests"},
     "suggest_questions": {"questions": ["When are laptops replaced?", "Who fixes Wi-Fi?"]},
     "offer_turn_on": {},
+    "set_scheduled_work": {
+        "what": "Sum up what is open",
+        "days": ["mon"],
+        "time": "09:00",
+        "place": "direct_message",
+        "time_zone": "Asia/Singapore",
+    },
+    "remove_scheduled_work": {},  # its ID is the one of the work added for it
 }
 
 
@@ -241,6 +249,23 @@ async def test_no_tool_turns_an_agent_on_or_changes_who_decides(h, monkeypatch, 
         monkeypatch.setenv(NOTION_ENV, "made-up")
     agent = await h.draft(member=ADMIN2)
     c = h.console
+    c.plane.triggers_on = True
+    if tool == "remove_scheduled_work":
+        seen = await c.plane.get_version(TENANT, ADMIN2, agent, 1)
+        schedule = {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"}
+        work = [{"schedule": schedule, "ask": "Sum up"}]
+        await c.plane.edit_draft(
+            TENANT,
+            ADMIN2,
+            agent,
+            1,
+            {**seen.definition, "triggers": work},
+            base_sha256=seen.base_sha256,
+        )
+        [added] = (await c.plane.get_version(TENANT, ADMIN2, agent, 1)).agent().triggers
+        given = {"id": added.trigger_id}
+    else:
+        given = CALLS[tool]
 
     async def decided():
         return (
@@ -252,7 +277,7 @@ async def test_no_tool_turns_an_agent_on_or_changes_who_decides(h, monkeypatch, 
         )
 
     before = await decided()
-    h.llm.queue(uses(tool, **CALLS[tool]), says("Done."))
+    h.llm.queue(uses(tool, **given), says("Done."))
 
     await h.say("do it", agent, ADMIN2)
 

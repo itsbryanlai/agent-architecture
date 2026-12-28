@@ -2,6 +2,7 @@
    from the same ones. Text that a person, the assistant or a document wrote goes through
    ``reveal``: it is shown, never read as markup. #}
 {% from "macros.html" import button, channel, confirm_step, hidden %}
+{% from "_agent.html" import when_and_where %}
 
 {% macro problem_box(text) %}{% if text %}<p class="error" role="alert">{{ text | reveal }}</p>{% endif %}{% endmacro %}
 
@@ -111,6 +112,8 @@
   {% if reading %}<details><summary class="muted">How far it has been read</summary><ul>{% for label, line in reading[:10] %}<li>{{ label | reveal }}: {{ line }}</li>{% endfor %}</ul></details>{% endif %}</div>
 <div class="part-of">{{ part("What it can do", "#actions") }}
   <ul><li>Answer questions</li>{% for s in action_sections %}{% for a in s.rows if a.on %}<li>{{ a.label }} <span class="muted">{{ s.service }}</span></li>{% endfor %}{% endfor %}</ul></div>
+{% if agent.triggers %}<div class="part-of">{{ part("What it does by itself", "#by-itself") }}
+  <ul>{% for t in agent.triggers %}<li>{{ t.ask | truncate(100, True) | reveal }} <span class="muted">{{ when_and_where(t, ctx.names) }}</span></li>{% endfor %}</ul></div>{% endif %}
 <div class="part-of">{{ part("Who can use it", "#audience") }}
   <ul>
   {% if audience.dm_everyone %}<li>Everyone, by direct message</li>

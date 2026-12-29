@@ -541,6 +541,8 @@ async def test_identical_writes_in_one_reply_start_one_task_and_a_bad_input_is_a
 
     await converse(h, await stored_message(h, "Ev1", "order two"))
     await eventually(lambda: h.slack.updates())
+    # The task posts its card by itself, so it can come after the reply.
+    await eventually(lambda: any(p["blocks"] for p in h.slack.posts()))
 
     results = {b["tool_use_id"]: b for b in h.llm.calls[1]["messages"][-1]["content"]}
     assert "approval card" in results["tu_1"]["content"]

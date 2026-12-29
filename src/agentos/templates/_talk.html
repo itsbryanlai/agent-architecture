@@ -112,6 +112,8 @@
   {% if reading %}<details><summary class="muted">How far it has been read</summary><ul>{% for label, line in reading[:10] %}<li>{{ label | reveal }}: {{ line }}</li>{% endfor %}</ul></details>{% endif %}</div>
 <div class="part-of">{{ part("What it can do", "#actions") }}
   <ul><li>Answer questions</li>{% for s in action_sections %}{% for a in s.rows if a.on %}<li>{{ a.label }} <span class="muted">{{ s.service }}</span></li>{% endfor %}{% endfor %}</ul></div>
+{% if asks %}<div class="part-of">{{ part("Agents it may ask", "#may-ask") }}
+  <ul>{% for a in asks %}<li>{{ a.called | reveal }}</li>{% endfor %}</ul></div>{% endif %}
 {% if agent.triggers %}<div class="part-of">{{ part("What it does by itself", "#by-itself") }}
   <ul>{% for t in agent.triggers %}<li>{{ t.ask | truncate(100, True) | reveal }} <span class="muted">{{ when_and_where(t, agent, ctx.names) }}</span></li>{% endfor %}</ul></div>{% endif %}
 <div class="part-of">{{ part("Who can use it", "#audience") }}

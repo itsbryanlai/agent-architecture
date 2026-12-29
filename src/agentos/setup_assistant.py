@@ -36,9 +36,17 @@ from agentos.connectors.manifest import (
     selectable_action_names,
     tool_label,
 )
-from agentos.control import ADMIN, ControlPlane, Forbidden, Within, answers_by_itself
+from agentos.control import (
+    ADMIN,
+    ControlPlane,
+    Forbidden,
+    OtherAgent,
+    Within,
+    answers_by_itself,
+)
 from agentos.control_errors import REFUSALS
 from agentos.grant_picks import GrantNotPicked
+from agentos.hidden_text import read_as
 from agentos.knowledge.search import escape_attribute, escape_untrusted
 from agentos.proposals import find_trigger
 from agentos.request_lists import ListPlan
@@ -107,6 +115,14 @@ EVENT_SYSTEM = (
     "new answer to a form. The draft shows what it can wait for. A new row in a Google Sheet "
     "can't be waited for: say so, and if the rows come from a Google Form, offer to start on the "
     "form's answers instead."
+)
+
+# Said only while an agent may be let ask other agents.
+ASK_SYSTEM = (
+    "- When people should get answers that need what another agent can read, use "
+    "set_agents_to_ask: this agent then asks that one, uses what it answers, and stays the one "
+    "people talk to. It is not for passing a conversation on to another agent; you cannot set "
+    "that up. Only name agents the person asked for in this conversation."
 )
 
 LAST_STEP = (
@@ -207,7 +223,7 @@ class SetupTool:
     # The names its ``actions`` field may hold, of the tools that exist for the agent. The
     # model is shown them; the tool itself refuses any other.
     choices: Callable[[Mapping[str, ToolSpec]], Iterable[str]] | None = None
-    # Offered and run only while this is so: some work an agent does by itself can be off here.
+    # Offered and run only while this is so: what it sets can be off here.
     turned_on: Callable[[ControlPlane], bool] = lambda plane: True
 
     @property
@@ -237,10 +253,19 @@ def events_on(plane: ControlPlane) -> bool:
     return plane.triggers_on and plane.event_triggers_on
 
 
+def asking_on(plane: ControlPlane) -> bool:
+    return plane.partners_on
+
+
 def told(plane: ControlPlane) -> str:
     """What the assistant is told, without the draft."""
-    work = [WORK_SYSTEM] if works_on(plane) else []
-    return "\n".join([SYSTEM, *work, *([EVENT_SYSTEM] if events_on(plane) else [])])
+    said = {
+        SYSTEM: True,
+        WORK_SYSTEM: works_on(plane),
+        EVENT_SYSTEM: events_on(plane),
+        ASK_SYSTEM: asking_on(plane),
+    }
+    return "\n".join(text for text, on in said.items() if on)
 
 
 def _error(code: str, sentence: str) -> ToolOutcome:
@@ -363,6 +388,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
             *([f"Actions of other systems connected here: {', '.join(more)}"] if more else []),
             f"Who may use it: {'; '.join(who)}",
             *_work_lines(ctx, agent, names),
+            *await _ask_lines(ctx, agent),
             f"Notion: {state['notion']}",
             f"Google Drive: {state['drive']}",
             await _calendar_line(ctx),
@@ -399,6 +425,18 @@ def _work_lines(ctx: ToolCallContext, agent: AgentVersion, names: PageNames) -> 
             f"Such work can wait for something in: {', '.join(sources.values()) or 'none'}"
         )
     return lines
+
+
+def _agents(agents: Iterable[OtherAgent]) -> str:
+    return ", ".join(item(a.called, id=a.agent_id) for a in agents)
+
+
+async def _ask_lines(ctx: ToolCallContext, agent: AgentVersion) -> list[str]:
+    if not agent.partners:
+        return ["Agents it may ask: none"] if asking_on(ctx.plane) else []
+    asks = await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.member_id, agent)
+    closed = [f"{item(a.called)} can't be asked now" for a in asks.chosen if a.why_not]
+    return [f"Agents it may ask: {'; '.join([_agents(asks.chosen), *closed])}"]
 
 
 async def _see_setup(ctx: ToolCallContext, args: dict) -> ToolOutcome:
@@ -536,6 +574,41 @@ async def _use_request_list(ctx: ToolCallContext, args: dict) -> ToolOutcome:
         return ToolOutcome(plan_text(plan))
     saved = await ctx.chat.current(ctx.tenant_id, ctx.member_id, ctx.agent_id)
     return ToolOutcome("Done. The agent uses the list.", base=saved.base_sha256)
+
+
+async def _set_agents_to_ask(ctx: ToolCallContext, args: dict) -> ToolOutcome:
+    record = await ctx.chat.current(ctx.tenant_id, ctx.member_id, ctx.agent_id)
+    agent = record.agent()
+    asks = await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.member_id, agent)
+    chosen: dict[str, OtherAgent] = {}
+    for given in _strings(args["agents"], "agents"):
+        # Agents of one name carry their ID; the bare name then fits each of them.
+        fits = [
+            a
+            for a in [*asks.chosen, *asks.others]
+            if read_as(given)
+            in (a.agent_id, read_as(a.name), read_as(a.name.removesuffix(f" ({a.agent_id})")))
+        ]
+        if not fits:
+            some = _agents(asks.choices[:MAX_FOUND])
+            return _error(
+                "no_such_agent",
+                f"The person can choose no agent called {item(given)}, so nothing was changed. "
+                + (f"Some that can be asked: {some}." if some else "No agent can be asked yet."),
+            )
+        if len(fits) > 1:
+            return _error("which_one", f"Several agents have that name: {_agents(fits)}. Ask.")
+        chosen[fits[0].agent_id] = fits[0]
+    base = None
+    if set(chosen) != set(agent.partners):
+        base = (await ctx.edit(lambda agent, definition: {"partners": list(chosen)})).base
+    if not chosen:
+        return ToolOutcome("Done. The agent asks no other agent.", base=base)
+    return ToolOutcome(
+        f"Done. The agent may ask: {_agents(chosen.values())}. What is new here counts once "
+        "this change is turned on, and the admin who does that sees it as more access.",
+        base=base,
+    )
 
 
 # --- work the agent does by itself -----------------------------------------------------
@@ -855,6 +928,20 @@ def _tools() -> list[SetupTool]:
             turned_on=events_on,
         ),
         SetupTool(
+            "set_agents_to_ask",
+            "Set which other agents this one may ask, to answer with what they can read. "
+            "Replaces the whole list; an empty one clears it.",
+            _set_agents_to_ask,
+            {
+                "agents": {
+                    **_LIST,
+                    "description": "Each agent's name as the person says it, or its id.",
+                }
+            },
+            ("agents",),
+            turned_on=asking_on,
+        ),
+        SetupTool(
             "remove_scheduled_work",
             "Remove work the agent does by itself.",
             _remove_scheduled_work,
@@ -957,7 +1044,7 @@ async def run_tool(ctx: ToolCallContext, name: str, args: Any) -> ToolOutcome:
     if tool is None:
         return _error("unknown_tool", "There is no such tool.")
     if not tool.turned_on(ctx.plane):
-        return _error("not_available", "Such work an agent does by itself isn't turned on here.")
+        return _error("not_available", "That isn't turned on here.")
     problem = check_input(tool.schema, args)
     if problem is not None:
         return _error("bad_input", problem)

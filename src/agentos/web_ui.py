@@ -98,6 +98,7 @@ from agentos.config import (
     AGENT_ID_PATTERN,
     ASSISTANT_ID,
     DRIVE_ID,
+    MAX_PARTNERS,
     SETUP_ID,
     AgentVersion,
     ConfigError,
@@ -329,6 +330,7 @@ NOTICES = {
     "create or move events, choose “Make changes to events” in Google Calendar.",
     "calendar-removed": "Calendar removed.",
     "actions-saved": "Actions saved.",
+    "may-ask-saved": "Saved. It applies once this change is on.",
     "approver-saved": "Saved. It applies once this change is on.",
     "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
@@ -430,6 +432,7 @@ _env.globals["asset_version"] = ASSET_VERSION
 _env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
 _env.globals["week"] = WEEK
+_env.globals["max_partners"] = MAX_PARTNERS
 _env.globals["looks"] = LOOKS
 _env.globals["as_is"] = str  # for words the page escapes itself
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
@@ -664,7 +667,16 @@ STATE_WORDS = {
 }
 
 # The parts of a version's page a link may lead to.
-PARTS = ("access", "actions", "instructions", "audience", "by-itself", "tests", "definition")
+PARTS = (
+    "access",
+    "actions",
+    "may-ask",
+    "instructions",
+    "audience",
+    "by-itself",
+    "tests",
+    "definition",
+)
 
 
 @dataclass(frozen=True)
@@ -919,6 +931,7 @@ class WebUI:
         self.route("GET", version, self.version)
         self.route("POST", version + "/edit", self.edit_draft)
         self.route("POST", version + "/actions", self.set_actions)
+        self.route("POST", version + "/may-ask", self.set_may_ask)
         self.route("POST", version + "/approvers", self.set_approver)
         self.route("POST", version + "/by-itself", self.add_work)
         self.route("POST", version + "/by-itself/remove", self.remove_work)
@@ -1585,6 +1598,8 @@ class WebUI:
             work=await self.work_rows(ctx, agent_id, definition, state_now if live else None),
             triggers_on=ctx.plane.triggers_on,
             work_notice=WORK_NOTICES.get(request.query_params.get("done", "")),
+            asks=await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.principal, definition),
+            asking_on=ctx.plane.partners_on,
             live=live,
             change=change,
             shown=shown,
@@ -1846,10 +1861,11 @@ class WebUI:
         typed_base: str = "",
         stale: bool = False,
         work_form: WorkForm | None = None,
+        may_ask: list[str] | None = None,
     ) -> Response:
         """The version page. After a refused save it gives back what was typed: ``text`` (the
-        definition) or ``actions`` (the ticks), with ``typed_base``, the hash they were made
-        from, so saving them again is still compared with what the person saw. ``stale``
+        definition), ``actions`` or ``may_ask`` (the ticks), with ``typed_base``, the hash they
+        were made from, so saving them again is still compared with what the person saw. ``stale``
         offers the latest version. ``case_refusal`` is shown beside its form, or at the top when
         the page no longer has that form. ``work_form`` is likewise the refused form that adds
         work the agent does by itself."""
@@ -1978,6 +1994,7 @@ class WebUI:
                 replace(s, rows=[replace(row, on=row.name in actions) for row in s.rows])
                 for s in sections
             ]
+        asks = await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.principal, agent)
         return _page(
             "version.html",
             status,
@@ -1996,6 +2013,11 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
+            asks=asks,
+            asking_on=ctx.plane.partners_on,
+            asks_ticked=agent.partners if may_ask is None else may_ask,
+            asks_refused=may_ask is not None,
+            asks_base=record.base_sha256 if may_ask is None else typed_base,
             work=agent.triggers,
             may_add_work=may_add_work,
             work_form=work_form,
@@ -2029,7 +2051,7 @@ class WebUI:
             can_go_live=can_go_live,
             # A refused step shows the stored version, which may be another person's work:
             # it is submitted from its own page, not from beside what was typed.
-            can_submit=text is None and actions is None and not stale,
+            can_submit=text is None and actions is None and may_ask is None and not stale,
             actions_base=record.base_sha256 if actions is None else typed_base,
             action_hints=action_hints(
                 agent, tools, own_user=None if calendar is None else calendar.kind == USER
@@ -2153,6 +2175,35 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "actions-saved"))
 
+    async def set_may_ask(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Save which agents the draft may ask: those ticked, or all but one with ``remove``."""
+        ticked, gone = ctx.getlist("agent"), ctx.get("remove")
+
+        def chosen(definition: dict[str, Any], base: str) -> dict[str, Any]:
+            kept = [p for p in definition.get("partners") or [] if p != gone]
+            return {**definition, "partners": kept if gone else ticked}
+
+        try:
+            await self.save_part(ctx, agent_id, version, chosen)
+        except REFUSALS as err:
+            refused = err
+
+            async def again(status: int, message: str) -> Response:
+                return await self.version_page(
+                    request,
+                    ctx,
+                    agent_id,
+                    version,
+                    status,
+                    message,
+                    may_ask=None if gone else ticked,
+                    typed_base=ctx.get("base_sha256"),
+                    stale=_offers_latest(refused),
+                )
+
+            return await self.failure(request, ctx, err, rerender=again)
+        return _redirect(self.version_url(ctx, agent_id, version, "may-ask-saved"))
+
     async def set_approver(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         """Name who else must approve one kind of change, or nobody with ``remove``."""
         try:
@@ -2241,20 +2292,33 @@ class WebUI:
         version: int,
         change: Callable[[list[dict[str, Any]], str], list[dict[str, Any]]],
     ) -> None:
-        """Save the draft with its list of work changed. The control plane compares the hash the
-        form was made from, and decides who owns each entry."""
+        """Save the draft with its list of work changed. The control plane decides who owns each
+        entry."""
+
+        def changed(definition: dict[str, Any], base: str) -> dict[str, Any]:
+            return {**definition, "triggers": change(list(definition.get("triggers") or []), base)}
+
+        await self.save_part(ctx, agent_id, version, changed)
+
+    async def save_part(
+        self,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        change: Callable[[dict[str, Any], str], dict[str, Any]],
+    ) -> None:
+        """Save the draft with one part of its definition changed. The control plane compares the
+        hash the form was made from."""
         base = await self.form_base(ctx, agent_id)
         record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
-        rest = {k: v for k, v in record.definition.items() if k != "triggers"}
-        entries = change(list(record.definition.get("triggers") or []), base)
         await ctx.plane.edit_draft(
             ctx.tenant_id,
             ctx.user_id,
             agent_id,
             version,
-            {**rest, "triggers": entries} if entries else rest,
+            change(record.definition, base),
             request_id=_form_request_id(ctx),
             base_sha256=base,
         )

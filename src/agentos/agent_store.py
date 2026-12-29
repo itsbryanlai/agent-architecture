@@ -460,8 +460,9 @@ def _validated(agent_id: str, definition: dict[str, Any]) -> dict[str, Any]:
     if "approvers" in approval and not approval["approvers"]:
         # Nobody named is the same as no field, for the hash and for an earlier release.
         stored = {**stored, "approval": {k: v for k, v in approval.items() if k != "approvers"}}
-    if not stored.get("triggers"):
-        stored.pop("triggers", None)
+    for key in ("triggers", "partners"):
+        if not stored.get(key):
+            stored.pop(key, None)
     return stored
 
 

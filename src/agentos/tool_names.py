@@ -41,6 +41,7 @@ _PHRASES = {
     "set_actions": "Set what the agent may do",
     "set_scheduled_work": "Set up scheduled work",
     "set_event_work": "Set up work that starts when something happens",
+    "set_agents_to_ask": "Choose the agents it may ask",
     "remove_scheduled_work": "Remove work it does by itself",
     "use_request_list": "Use a request list",
     "offer_connect": "Show the connect buttons",

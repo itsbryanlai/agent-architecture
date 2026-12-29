@@ -61,6 +61,7 @@ from agentos.config import (
     TenantsConfig,
     event_triggers_on,
     load_settings,
+    partners_on,
     triggers_on,
     validate_worker_capacity,
 )
@@ -581,7 +582,9 @@ async def main() -> None:
         # its ID and retried on the next pass; it never stops start-up or serving.
         ensured_schedules: dict[str, tuple[tuple[str, str], ...]] = {}
         trigger_schedules = TriggerSchedules(triggers_on(settings))
-        event_triggers_on(settings)  # a switch that is neither on nor off stops the start
+        # A switch that is neither on nor off stops the start.
+        event_triggers_on(settings)
+        partners_on(settings)
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(

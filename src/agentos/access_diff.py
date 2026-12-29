@@ -6,9 +6,9 @@ access: any new grant, a grant pointed at other properties, a new channel, direc
 messages opened wider, guests let in, or an agent it may hand over to
 answering in more places (``handover_reach``), or a second person who no longer has to
 approve a change (``approver_changes``), or work it does by itself that is new or changed
-(``trigger_changes``). A widening publish needs the approver's
-acknowledgement (``ControlPlane.publish_version``), which names the published version the
-diff was computed against. Every publish names what was shown of the access: the widening
+(``trigger_changes``), or another agent it may ask (``partner_changes``). A widening
+publish needs the approver's acknowledgement (``ControlPlane.publish_version``), which
+names the published version the diff was computed against. Every publish names what was shown of the access: the widening
 lines and where the version will answer (``AccessDiff.access_sha256``). With no published
 version to compare with, everything the version grants and every place it answers is new, so
 a first publish widens whenever it grants or reaches anything. An audience that closes direct messages to nobody says so plainly, with
@@ -110,6 +110,8 @@ class AccessDiff:
     # Whether the widening or the reach also follows from other agents or the tenant's channels,
     # which change without this version or the published one changing.
     depends_on_others: bool = False
+    # The published agents that may ask this one, by ID, with their names.
+    asked_by: dict[str, str] = field(default_factory=dict)
     # The grants of either version whose name another one of them shares (see ``same_name``).
     same_name: dict[GrantKey, str] = field(default_factory=dict)
 
@@ -125,10 +127,11 @@ class AccessDiff:
 
     @property
     def access_sha256(self) -> str:
-        """Names the widening lines and the reach an approver was shown, so a publish can tell
-        whether they still hold."""
+        """Names the widening lines, the reach and the agents that ask this one, as an approver
+        was shown them, so a publish can tell whether they still hold."""
         lines = sorted([c.kind, c.what] for c in self.changes if c.widens)
-        return canonical_sha256([lines, self.reach_shown()])
+        asked_by = [sorted(self.asked_by)] if self.asked_by else []
+        return canonical_sha256([lines, self.reach_shown(), *asked_by])
 
     def reach_shown(self) -> dict[str, Any] | None:
         """``reach`` as plain values. The mapped channels count only for an agent that answers
@@ -560,6 +563,43 @@ def handover_reach(
             changes.append(
                 AccessChange("added", f"{who} every channel the tenant file does not map", True)
             )
+    return changes
+
+
+READ_ALONG = "People who read along in its channels, guests too, see those answers."
+
+
+def partner_changes(
+    old: AgentVersion | None,
+    new: AgentVersion,
+    published: Mapping[str, AgentVersion],
+    reach: EffectiveAudience,
+    names: Mapping[str, str],
+) -> list[AccessChange]:
+    """The agents this one may ask that are new or gone. A new one is more access: people get
+    what that agent can read. ``what`` carries its published version, so an approval holds only
+    for the one that was shown. ``names`` are those the reader may see."""
+    before, after = () if old is None else old.partners, new.partners
+    read_along = f" {READ_ALONG}" if reach.channels or reach.any_unmapped_channel else ""
+    changes = []
+    for partner in after:
+        if partner not in before:
+            on = published.get(partner)
+            version = "not on" if on is None else f"version {on.version}"
+            who = f"{names[partner]} ({partner})" if partner in names else f"agent '{partner}'"
+            changes.append(
+                AccessChange(
+                    "added",
+                    f"may ask agent '{partner}' ({version}) and use what it can read.{read_along}",
+                    True,
+                    plain=f"May ask {who} and use what that agent can read.{read_along}",
+                )
+            )
+    for partner in before:
+        if partner not in after:
+            who = f"{names[partner]} ({partner})" if partner in names else f"agent '{partner}'"
+            what = f"may ask agent '{partner}'"
+            changes.append(AccessChange("removed", what, False, plain=f"May ask {who}"))
     return changes
 
 

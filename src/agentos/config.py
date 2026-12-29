@@ -244,6 +244,8 @@ class Settings:
     triggers: str | None = None
     # Whether such work may also start when something happens (``event_triggers_on``), as typed.
     event_triggers: str | None = None
+    # Whether an agent may be let ask other agents (``partners_on``), as typed.
+    partners: str | None = None
     trigger_runs_a_day: int = DEFAULT_TRIGGER_RUNS_A_DAY
     trigger_limit_usd: Decimal = DEFAULT_TRIGGER_LIMIT_USD
     trigger_org_limit_usd: Decimal = DEFAULT_TRIGGER_ORG_LIMIT_USD
@@ -423,6 +425,7 @@ def load_settings() -> Settings:
         custom_connectors=env.get("AGENTOS_CUSTOM_CONNECTORS") or None,
         triggers=env.get("AGENTOS_TRIGGERS") or None,
         event_triggers=env.get("AGENTOS_EVENT_TRIGGERS") or None,
+        partners=env.get("AGENTOS_PARTNERS") or None,
         trigger_runs_a_day=_parse_positive_int(
             env, "AGENTOS_TRIGGER_RUNS_A_DAY", DEFAULT_TRIGGER_RUNS_A_DAY
         ),
@@ -450,6 +453,12 @@ def event_triggers_on(settings: Settings) -> bool:
     can't read a definition with such work, so this has a switch of its own."""
     on = _switched_on("AGENTOS_EVENT_TRIGGERS", settings.event_triggers)
     return triggers_on(settings) and on
+
+
+def partners_on(settings: Settings) -> bool:
+    """Whether agents may ask other agents on this deployment. The release before can't read a
+    definition that names one."""
+    return _switched_on("AGENTOS_PARTNERS", settings.partners)
 
 
 def works_here(settings: Settings, trigger: Trigger) -> bool:
@@ -757,6 +766,10 @@ class AgentVersion:
     actions: frozenset[str] | None = None
     # What the agent does by itself. Left out of the stored definition when empty.
     triggers: tuple[Trigger, ...] = ()
+    # Agents this one may ask, using what they answer (``agentos.partners`` says when it may).
+    # Not ``specialists``, who are given the whole thread. Left out of the stored definition
+    # when empty.
+    partners: tuple[str, ...] = ()
 
     def starts_words(
         self, trigger: Trigger, escape: Callable[[str], str], city: bool = False
@@ -898,8 +911,11 @@ _AGENT_KEYS = frozenset(
         "team",
         "actions",
         "triggers",
+        "partners",
     }
 )
+# The most agents one agent may ask.
+MAX_PARTNERS = 5
 _GRANT_KEYS = frozenset({"notion", "drive", "calendar", "forms"})
 _NOTION_KEYS = frozenset({"databases", "pages"})
 _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
@@ -1389,6 +1405,7 @@ def parse_agent(
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
         actions=_parse_actions(where, raw.get("actions"), strict),
         triggers=_parse_triggers(where, raw.get("triggers"), strict, grants),
+        partners=_parse_partners(where, agent_id, raw.get("partners")),
     )
 
 
@@ -1445,6 +1462,8 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
         definition["actions"] = sorted(agent.actions)
     if agent.triggers:
         definition["triggers"] = [trigger_entry(t) for t in agent.triggers]
+    if agent.partners:
+        definition["partners"] = list(agent.partners)
     if agent.grants.drive:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
@@ -1647,6 +1666,21 @@ def _parse_specialists(where: str, raw: Any) -> list[str]:
     return list(raw)
 
 
+def _parse_partners(where: str, agent_id: str, raw: Any) -> tuple[str, ...]:
+    """The agents this one may ask. Whether each exists is not read from the definition, so an
+    agent that is gone never stops another one from loading."""
+    partners = _list_of(f"{where} partners", raw)
+    for partner in partners:
+        check_agent_id(partner)
+    if len(set(partners)) != len(partners):
+        raise ConfigError(f"{where}: 'partners' lists an agent more than once")
+    if agent_id in partners:
+        raise ConfigError("An agent can't ask itself.")
+    if len(partners) > MAX_PARTNERS:
+        raise ConfigError(f"An agent may ask at most {MAX_PARTNERS} others.")
+    return tuple(partners)
+
+
 def check_front_doors(agents: dict[str, AgentVersion]) -> None:
     """Check a set of agents: specialists exist, are not front doors, and are listed once.
 
@@ -1708,8 +1742,11 @@ def parse_agents_config(raw: dict[str, Any]) -> AgentsConfig:
         raise ConfigError("agents config: 'agents' must map each agent ID to its definition")
     for aid, a in agents_raw.items():
         if isinstance(a, dict) and a.get("triggers"):
-            # The file is published with no review, and a trigger needs an admin's.
+            # The file is published with no review, and a trigger needs an admin's; so does a
+            # partner.
             raise ConfigError(f"agent '{aid}': add 'triggers' in the console, not in this file")
+        if isinstance(a, dict) and a.get("partners"):
+            raise ConfigError(f"agent '{aid}': add 'partners' in the console, not in this file")
     agents = {aid: parse_agent(aid, a or {}) for aid, a in agents_raw.items()}
     default_agent = str(_require(raw, "default_agent", "agents config"))
     if default_agent not in agents:

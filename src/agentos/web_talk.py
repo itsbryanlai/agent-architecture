@@ -657,6 +657,11 @@ class TalkPages:
             "action_sections": action_sections(
                 agent, await ctx.plane.catalog.tools(ctx.tenant_id, agent)
             ),
+            "asks": (
+                (await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.principal, agent)).chosen
+                if agent.partners
+                else []
+            ),
             "audience": audience.effective,
             "reading": reading,
             "changed": changed,

@@ -9,6 +9,7 @@ from agentos.config import (
     Settings,
     event_triggers_on,
     load_settings,
+    partners_on,
     triggers_on,
 )
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
@@ -133,6 +134,17 @@ def test_work_by_event_has_a_switch_of_its_own(monkeypatch, works, events, expec
             event_triggers_on(load_settings())
     else:
         assert event_triggers_on(load_settings()) is expected
+
+
+@pytest.mark.parametrize(("typed", "expected"), [("1", True), ("", False), ("yes", "refused")])
+def test_asking_other_agents_has_a_switch(monkeypatch, typed, expected):
+    """Fails if the switch is not read, or one that is neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_PARTNERS", typed)
+    if expected == "refused":
+        with pytest.raises(ConfigError, match="AGENTOS_PARTNERS"):
+            partners_on(load_settings())
+    else:
+        assert partners_on(load_settings()) is expected
 
 
 @pytest.mark.parametrize(

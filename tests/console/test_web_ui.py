@@ -1471,6 +1471,7 @@ FORM_ROUTES = [
     ("agents/it-helper/versions/1/drive/remove", {"grant_id": "drive-folder-0001"}),
     ("agents/it-helper/versions/1/calendar/add", {"calendar": "team@acme.test"}),
     ("agents/it-helper/versions/1/calendar/remove", {"grant_id": "team@acme.test"}),
+    ("agents/it-helper/versions/1/may-ask", {"agent": "it-helper"}),
     ("agents/it-helper/versions/1/by-itself", {"ask": "hello"}),
     ("agents/it-helper/versions/1/by-itself/remove", {"trigger_id": "tr-0000000a"}),
     ("agents/it-helper/by-itself/tr-0000000a/pause", {}),

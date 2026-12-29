@@ -156,6 +156,7 @@ from agentos.access_diff import (
     diff_access,
     grants_beyond,
     handover_reach,
+    partner_changes,
 )
 from agentos.agent_feedback import (
     FEEDBACK_DAYS,
@@ -333,6 +334,7 @@ from agentos.grant_picks import (
     PickedObject,
     PickRecord,
 )
+from agentos.hidden_text import read_as
 from agentos.knowledge.reads import (
     InMemoryKnowledgeReadStore,
     KnowledgeReadStore,
@@ -357,6 +359,7 @@ from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
 from agentos.own_assistant_store import AssistantStore, InMemoryAssistantStore
+from agentos.partners import nobody_to_ask, open_to_everybody, why_not
 from agentos.proposals import WAITS_AT_MOST, free_changes, proposable
 from agentos.request_lists import (
     Answers,
@@ -702,7 +705,7 @@ def _check_access(diff: AccessDiff, acknowledged: bool, reviewed: str | None) ->
         )
     if reviewed == "" and diff.depends_on_others:
         raise WideningNotAcknowledged(
-            "where this version will answer depends on other agents or the workspace's "
+            "what this version reaches depends on other agents or the workspace's "
             "channels, which may have changed since it was reviewed. Read the review and "
             "send its access_sha256 as reviewed_access."
         )
@@ -729,14 +732,58 @@ class VersionReview:
 
     ``reports`` are the live grant reports, only for an admin and only while the version is a
     draft or pending; ``live_problem`` says why there are none when Notion could not be read.
-    ``diff`` compares with the published version. ``picks`` are the agent's picks by
+    ``diff`` compares with the published version. ``asked_by`` are the names of the agents that
+    ask this one, of those the reader may see. ``picks`` are the agent's picks by
     normalised Notion ID.
     """
 
     reports: list[GrantReport] | None = None
     live_problem: str | None = None
     diff: AccessDiff | None = None
+    asked_by: list[str] = field(default_factory=list)
     picks: dict[str, PickRecord] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class OtherAgent:
+    """An agent another one asks, or could ask. ``name`` and ``description`` are empty for a
+    reader who may not know of it. ``why_not`` is why it can't be asked, or ""."""
+
+    agent_id: str
+    name: str = ""
+    description: str = ""
+    why_not: str = ""
+
+    @property
+    def called(self) -> str:
+        return self.name or f"Agent '{self.agent_id}'"
+
+
+@dataclass(frozen=True)
+class AgentsToAsk:
+    """The agents a version may ask (``chosen``), the others the reader may know of, and the
+    names of those that may ask it, of the ones the reader may see."""
+
+    chosen: list[OtherAgent]
+    others: list[OtherAgent]
+    asked_by: list[str]
+
+    @property
+    def choices(self) -> list[OtherAgent]:
+        """The others that this version could be let ask."""
+        return [a for a in self.others if not a.why_not]
+
+
+def _told_apart(names: Mapping[str, str]) -> dict[str, str]:
+    """The names by agent ID. Those that read the same carry their ID too, so none looks like
+    another."""
+    alike = Counter(read_as(n) for n in names.values())
+    return {i: n if alike[read_as(n)] == 1 else f"{n} ({i})" for i, n in names.items()}
+
+
+def _asking(agent_id: str, published: Mapping[str, AgentVersion]) -> dict[str, str]:
+    """The name of each published agent that may ask ``agent_id``, by its ID."""
+    return {i: a.name for i, a in published.items() if agent_id in a.partners}
 
 
 @dataclass
@@ -875,12 +922,21 @@ MAX_TRY_INSTRUCTIONS = 40_000
 CREATORS_TRY_THEIR_PICKS = False
 # The console's page for a new agent is where the page of an agent with this ID would be.
 NEW_AGENT_PATH = "new"
+ASKING_OFF = "Asking other agents isn't turned on here, so none can be added."
 TRY_CHANGED = "The agent was changed meanwhile. Ask again."
 # The most admins a creator is told to ask.
 MAX_ADMINS_NAMED = 5
 
 # More work for one unit of work: it is given the unit's connection.
 Within = Callable[[Any], Awaitable[None]]
+
+
+def _known_names(who: Principal, published: Mapping[str, AgentVersion]) -> dict[str, str]:
+    """The names of the published agents this person may know of: those they may see, and those
+    open to everybody."""
+    return _told_apart(
+        {i: a.name for i, a in published.items() if who.sees(i) or open_to_everybody(a)}
+    )
 
 
 class ControlPlane:
@@ -928,6 +984,7 @@ class ControlPlane:
         systems: CustomSystems | None = None,
         triggers_on: bool = False,
         event_triggers_on: bool = False,
+        partners_on: bool = False,
         triggers: TriggerStore | None = None,
         watches: WatchStore | None = None,
         trigger_limits: TriggerLimits | None = None,
@@ -941,6 +998,8 @@ class ControlPlane:
         # Whether a draft may be given new work an agent does by itself.
         self.triggers_on = triggers_on
         self.event_triggers_on = event_triggers_on
+        # Whether an agent may be let ask another one.
+        self.partners_on = partners_on
         # The runs of that work, which the worker writes, and its pauses.
         in_memory = InMemoryTriggerStore()
         self._triggers = in_memory if triggers is None else triggers
@@ -1229,13 +1288,13 @@ class ControlPlane:
         look like the other.
         """
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
-        names = {
-            a.agent_id: a.name
-            for a in await self._agents.summaries(tenant_id)
-            if who.sees(a.agent_id)
-        }
-        shared = Counter(names.values())
-        return {i: n if shared[n] == 1 else f"{n} ({i})" for i, n in names.items()}
+        return _told_apart(
+            {
+                a.agent_id: a.name
+                for a in await self._agents.summaries(tenant_id)
+                if who.sees(a.agent_id)
+            }
+        )
 
     async def specialist_names(
         self, tenant_id: str, actor: Actor, agent: AgentVersion
@@ -1494,13 +1553,16 @@ class ControlPlane:
     ) -> VersionReview:
         """The access review of a version for an editor or admin (see ``VersionReview``)."""
         role = await self._require_editor(tenant_id, actor, agent_id)
+        who = await self._principal(tenant_id, actor)
         record = await self._agents.get_version(tenant_id, agent_id, version)
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         review = VersionReview(picks=await self._picks.for_agent(tenant_id, agent_id))
         if record.status not in ("draft", PENDING):
             return review
-        review.diff = await self._access_diff(tenant_id, agent_id, record.agent())
+        review.diff = await self._access_diff(tenant_id, agent_id, record.agent(), reader=who)
+        asking = _told_apart(review.diff.asked_by)
+        review.asked_by = sorted(name for i, name in asking.items() if who.sees(i))
         if role == ADMIN:
             try:
                 review.reports = await self._grant_checker.check(tenant_id, record.agent())
@@ -1509,10 +1571,16 @@ class ControlPlane:
         return review
 
     async def _access_diff(
-        self, tenant_id: str, agent_id: str, new: AgentVersion, conn: Any = None
+        self,
+        tenant_id: str,
+        agent_id: str,
+        new: AgentVersion,
+        conn: Any = None,
+        reader: Principal | None = None,
     ) -> AccessDiff:
         """Read from the stores, not the tenant cache: what the approver is shown and what a
-        publish compares it with (on the unit of work's ``conn``) must be the same facts."""
+        publish compares it with (on the unit of work's ``conn``) must be the same facts.
+        Other agents are named only as far as ``reader`` may know of them."""
         config = await self._fresh_config(tenant_id, conn=conn)
         agents = await self._agents.published_all(tenant_id, conn=conn)
 
@@ -1531,10 +1599,73 @@ class ControlPlane:
         diff.published = "none" if published is None else str(published.version)
         handed_over = handover_reach(new, config, agents) if config else []
         diff.changes += handed_over
-        diff.depends_on_others = bool(handed_over) or any(
+        names = {} if reader is None else _known_names(reader, agents)
+        diff.changes += partner_changes(published, new, agents, diff.reach, names)
+        diff.asked_by = _asking(agent_id, agents)
+        diff.depends_on_others = bool(handed_over or new.partners or diff.asked_by) or any(
             agent is not None and agent.audience is None for agent in (published, new)
         )
         return diff
+
+    async def agents_to_ask(self, tenant_id: str, actor: Actor, agent: AgentVersion) -> AgentsToAsk:
+        """The agents ``agent`` may ask, the others, and those that may ask it. Somebody who
+        makes agents knows of their own and of those open to everybody."""
+        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
+        config = await self._fresh_config(tenant_id)
+        assert config is not None  # nobody has a role in a tenant without one
+        published = await self._agents.published_all(tenant_id)
+        names = _known_names(who, published)
+
+        def shown(agent_id: str) -> OtherAgent:
+            if agent_id not in names:
+                return OtherAgent(agent_id, why_not=nobody_to_ask(agent_id))
+            return OtherAgent(
+                agent_id,
+                names[agent_id],
+                published[agent_id].description,
+                why_not(agent, agent_id, config, published),
+            )
+
+        known = [shown(i) for i in names if i not in (agent.agent_id, *agent.partners)]
+        asking = _told_apart(_asking(agent.agent_id, published))
+        return AgentsToAsk(
+            [shown(i) for i in agent.partners],
+            sorted(known, key=lambda a: a.name.casefold()),
+            sorted(name for i, name in asking.items() if who.sees(i)),
+        )
+
+    async def _require_may_ask(
+        self,
+        tenant_id: str,
+        actor: Actor,
+        new: AgentVersion,
+        before: AgentVersion | None,
+        conn: Any = None,
+    ) -> None:
+        """Refuse a version for each agent it can't ask because of this change: one it adds, or
+        one that ``before`` could still ask. An agent that went away or closed meanwhile stops
+        no change of another one; it is just not asked."""
+        had = () if before is None else before.partners
+        added = [p for p in new.partners if p not in had]
+        if added and not self.partners_on:
+            raise ConfigError(ASKING_OFF)
+        if not new.partners:
+            return
+        config = await self._fresh_config(tenant_id, conn=conn)
+        assert config is not None
+        published = await self._agents.published_all(tenant_id, conn=conn)
+        for partner in new.partners:
+            refused = why_not(new, partner, config, published)
+            if not refused:
+                continue
+            if (
+                before is not None
+                and partner in had
+                and why_not(before, partner, config, published)
+            ):
+                continue
+            known = _known_names(await self._principal(tenant_id, actor), published)
+            raise ConfigError(refused if partner in known else nobody_to_ask(partner))
 
     async def audience_view(
         self,
@@ -2006,6 +2137,7 @@ class ControlPlane:
             _require_known_actions(
                 record.agent(), await self.catalog.tools(tenant_id, record.agent())
             )
+            await self._require_may_ask(tenant_id, actor, record.agent(), None, conn)
             await self._record(
                 "agent_create", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -2107,6 +2239,9 @@ class ControlPlane:
             copied = record.agent().triggers
             live = () if published is None else published.triggers
             self._require_triggers_on(copied, live)
+            had = () if published is None else published.partners
+            if not self.partners_on and set(record.agent().partners) - set(had):
+                raise ConfigError(ASKING_OFF)
             if (triggers := settle_copy(copied, live, actor)) != copied:
                 definition = _with_triggers(definition, triggers)
             if definition != record.definition:
@@ -2285,6 +2420,7 @@ class ControlPlane:
             _require_known_actions(
                 agent, await self.catalog.tools(tenant_id, agent), before[0].agent()
             )
+            await self._require_may_ask(tenant_id, actor, agent, before[0].agent(), conn)
         if record not in before:
             if before and (gone := _databases(before[0]) - _databases(record)):
                 await self._picks.set_aside(tenant_id, agent_id, gone, conn=conn)
@@ -2321,6 +2457,8 @@ class ControlPlane:
             raise draft_changed(read)
         _require_no_gone_action(read.agent(), await self.catalog.tools(tenant_id, read.agent()))
         await self._require_picked(tenant_id, agent_id, version)
+        live = await self._agents.published(tenant_id, agent_id)
+        await self._require_may_ask(tenant_id, actor, read.agent(), live)
         # A sheet grant's header row and a template grant's blanks and destination drive are
         # read once here, as the definition is frozen for the admin's review, and stored as
         # its columns / blanks / drive_id (D-48, D-49): the creator names none of them, and
@@ -3053,6 +3191,8 @@ class ControlPlane:
             )
             if (now.submitted_at, now.submitted_by) != (pending.submitted_at, pending.submitted_by):
                 raise version_changed(agent_id, version)
+            live = await self._agents.published(tenant_id, agent_id, conn=conn)
+            await self._require_may_ask(tenant_id, actor, now.agent(), live, conn)
             diff = await self._access_diff(tenant_id, agent_id, now.agent(), conn=conn)
             if reviewed_published is not None and reviewed_published != diff.published:
                 raise version_changed(agent_id, version)

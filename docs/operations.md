@@ -1702,6 +1702,42 @@ is not enough: it stops new and changed triggers and leaves the ones that are th
 older version that held one stays as it is, and can't be opened or copied in that release. The two
 tables may stay.
 
+## Agents that ask other agents
+
+Off unless `AGENTOS_PARTNERS=1` is set for the console and the worker. Leave it off for now: in this
+release it only lets people choose which agents an agent may ask, and see that at approval. No agent
+asks another one yet.
+
+A definition then holds `partners`, at most five agent IDs. Not to be mixed up with `specialists`: a
+front door gives a specialist the whole thread; an agent that asks another one keeps it. The
+form "Agents it may ask" and the setup assistant set it, and an admin approves each new one as more
+access. The agents file can't hold it.
+
+- **Which agents can be asked:** one that is on, says what it is for, and has an audience of its own
+  with `dm: everyone`; with `guests: true` too when the agent that asks lets guests in. One limited
+  to some people can't be asked, nor one that never got an audience.
+- **Who is offered what:** a creator their own agents and those open to everybody, an admin all.
+- **When that changes later:** an asked agent that is closed to some people, or is no longer on,
+  can't be asked from then on. It stays in the definitions that name it, with the reason on their
+  pages, and stops none of them from loading or being published. A version is refused only for what it
+  breaks itself: an agent it adds that can't be asked, or guests it lets in that an asked agent doesn't
+  answer.
+- **Off again:** nothing can be added. What is there can be seen and removed.
+
+Order of the release: the new release everywhere, console, worker and gateway, and only then the
+setting. No migration.
+
+Going back: the release before can't read a definition with `partners`. One published version that
+has it stops all agents of its tenant there, since they are read together. Setting
+`AGENTOS_PARTNERS=0` is not enough. Find what holds it, as the owner role:
+
+    SELECT tenant_id, agent_id, version, status FROM agent_versions
+     WHERE definition ? 'partners' ORDER BY 1, 2, 3;
+
+Remove it from every draft and waiting version, publish the agents that have it without it, and run
+the query again: only `superseded` versions may be left. Then start the old release. A superseded
+version that holds it stays as it is, and can't be opened or copied there.
+
 ## A person's own assistant
 
 Off unless `AGENTOS_OWN_ASSISTANT=1` is set for the console; off, none of its routes exists and no
@@ -2124,6 +2160,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker ; gateway the first, for Notion's webhook, with `AGENTOS_EVENT_TRIGGERS` | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
 | `AGENTOS_EVENT_TRIGGERS` | console, worker; gateway for Notion's webhook, with `AGENTOS_TRIGGERS` | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
+| `AGENTOS_PARTNERS` | console, worker | optional, off unless `1`; the same value for both (see [Agents that ask other agents](#agents-that-ask-other-agents)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

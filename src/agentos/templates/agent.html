@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
 {% from "macros.html" import post_button, budget_alerts, error_box, kind_split, notice_box, pager, paused_channels, person, state, why_all_stopped %}
-{% from "_agent.html" import may_do, when_and_where, where_it_answers, who_else %}
+{% from "_agent.html" import may_do, other_agent, when_and_where, where_it_answers, who_else %}
 {% block title %}{{ agent.name | reveal | striptags }}{% endblock %}
 {% block body %}
 {# While a change waits for approval it can't be edited, so nothing here offers to. #}
@@ -38,6 +38,15 @@
     <ul class="short">{% for name, source, id in held[:5] %}<li>{{ name | reveal }} <span class="small muted">{{ source }}{% if id %}, ID <code>{{ id }}</code>{% endif %}</span></li>{% else %}<li class="muted">Nothing yet.</li>{% endfor %}</ul>
     {% if held | length > 5 %}<p class="small"><a href="{{ shown_url }}#access">See all {{ held | length }}</a></p>{% endif %}</li>
   <li><div class="line"><h3>What it may do</h3>{{ change_part("actions", "what it may do") }}</div>{{ may_do(action_sections) }}</li>
+  {% if asks.chosen or asking_on %}
+  <li id="may-ask"><div class="line"><h3>Agents it may ask</h3>{{ change_part("may-ask", "agents it may ask") }}</div>
+    {% if asks.chosen and not asking_on %}<p class="small">Asking other agents is turned off here, so it asks none of them.</p>{% endif %}
+    <ul class="short">{% for a in asks.chosen %}<li>{{ other_agent(a) }}</li>{% else %}<li class="muted">None.</li>{% endfor %}</ul></li>
+  {% endif %}
+  {% if asks.asked_by %}
+  <li id="asked-by"><h3>{{ "Agents" if ctx.is_admin else "Your agents" }} that may ask it</h3>
+    <p>{{ asks.asked_by | join(", ") | reveal }}</p><p class="small muted">People who use them get answers from what this agent can read.</p></li>
+  {% endif %}
   <li><div class="line"><h3>Who else must approve</h3>{% if ctx.is_admin %}{{ change_part("approvers", "who else must approve") }}{% endif %}</div>{{ who_else(approver_rows, ctx.names) }}</li>
   <li><div class="line"><h3>Where it answers</h3>{{ change_part("definition", "where it answers") }}</div>{{ where_it_answers(audience.effective, ctx.names) }}</li>
   {% if work or triggers_on %}

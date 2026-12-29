@@ -29,6 +29,7 @@ from agentos.config import (
     TEST_TASK_QUEUE,
     Settings,
     event_triggers_on,
+    partners_on,
     triggers_on,
 )
 from agentos.connector_health import ConnectorHealthChecker, PostgresConnectorHealthStore
@@ -233,6 +234,7 @@ def build_plane(
         ),
         triggers_on=triggers_on(settings),
         event_triggers_on=event_triggers_on(settings),
+        partners_on=partners_on(settings),
         triggers=PostgresTriggerStore(pool),
         watches=PostgresWatchStore(pool),
         trigger_limits=TriggerLimits.of(settings),

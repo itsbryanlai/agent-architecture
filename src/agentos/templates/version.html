@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import button, channel, error_box, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
-{% from "_agent.html" import may_do, when_and_where, where_it_answers, who_else %}
+{% from "macros.html" import button, channel, error_box, filter_field, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
+{% from "_agent.html" import may_do, other_agent, when_and_where, where_it_answers, who_else %}
 {% from "_tests.html" import did, outcome, run_parts with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
@@ -68,6 +68,7 @@
 {% if hidden_instructions %}<p class="error">What it is told to do contains hidden characters, shown in brackets: see <a href="#instructions">What it is told to do</a>. Ask why they are there before you approve.</p>{% endif %}
 {{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf, ctx.names) }}
 
+{% macro asked_by_line() %}{% if review.asked_by %}<p class="gap">{{ "Agents" if ctx.is_admin else "Your agents" }} that may ask it, and use what it can read: {{ review.asked_by | join(", ") | reveal }}.</p>{% endif %}{% endmacro %}
 {% if diff and diff.changes %}
 <section class="card part" id="changes"><h2>What changes</h2>
   <p class="muted">{% if diff.baseline %}Compared with the version that is on now.{% else %}Nothing is {{ "on" if along else "published" }} yet, so all of it is new.{% endif %}</p>
@@ -75,9 +76,9 @@
   {% for c in diff.changes | sort(attribute="widens", reverse=true) %}
     <li><span class="kind">{{ c.kind | capitalize }}</span><span class="grow">{{ change_what(c) }}</span>{% if c.widens %}{{ state("More access", "warn") }}{% endif %}</li>
   {% endfor %}
-  </ul></section>
+  </ul>{{ asked_by_line() }}</section>
 {% elif diff %}
-<section class="card part" id="changes"><h2>What changes</h2><p class="muted">Nothing: it is the same as the version that is on now.</p></section>
+<section class="card part" id="changes"><h2>What changes</h2><p class="muted">Nothing: it is the same as the version that is on now.</p>{{ asked_by_line() }}</section>
 {% endif %}
 
 <section class="card part" id="access"><h2>What it can read</h2>
@@ -217,6 +218,29 @@
   {% if ticked is not none %}<p class="warn gap">What you ticked, not saved: {{ ticked | join(", ") or "nothing" }}</p>{% endif %}
   {% for h in action_hints %}<p class="warn gap" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
 </section>
+
+{% if asks.chosen or asking_on %}
+<section class="card part" id="may-ask"><h2>Agents it may ask</h2>
+  {% if not asking_on %}<p class="muted">Asking other agents is turned off here, so it asks none of them{% if editing %}, and none can be added{% endif %}.</p>
+  {% elif editing and (asks.chosen or asks.choices) %}<p class="muted">It can ask one of these for something it can't read itself, and use the answer. The conversation stays with this agent. An admin approves this as more access.</p>{% endif %}
+  {% if editing and asking_on and (asks.chosen or asks.choices) %}
+  {% set rows = asks.chosen + asks.choices %}
+  <form method="post" action="{{ version_url }}/may-ask" class="gap">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": asks_base} | merge(along)) }}
+    {% if rows | length > 10 %}{{ filter_field("may-ask-choices", "Find an agent") }}{% endif %}
+    <ul class="rows picks" id="may-ask-choices">
+      {% for a in rows %}<li><label class="opt"><input type="checkbox" name="agent" value="{{ a.agent_id }}"{% if a.agent_id in asks_ticked %} checked{% endif %}><span>{{ other_agent(a) }}</span></label></li>{% endfor %}
+    </ul>
+    <p class="small muted">At most {{ max_partners }}.</p>
+    <div class="actions gap">{{ button("Save agents it may ask") }}</div>
+  </form>
+  {% elif asks.chosen %}
+  <ul class="rows gap">{% for a in asks.chosen %}<li class="line"><div class="grow">{{ other_agent(a) }}</div>{% if editing %}{{ post_button(version_url ~ "/may-ask", ctx.csrf, "Remove", {"remove": a.agent_id, "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", a.called) }}{% endif %}</li>{% endfor %}</ul>
+  {% elif editing %}<p class="muted">There is no agent it can ask yet. One can be asked once it is on, says what it is for, and answers everybody by direct message{% if audience.effective.guests %}, guests too{% endif %}.</p>
+  {% else %}<p class="muted">None.</p>{% endif %}
+  {% if asks_refused and not editing %}<p class="warn gap">What you ticked was not saved.</p>{% endif %}
+</section>
+{% endif %}
 
 <section class="card part" id="approvers"><h2>Who else must approve</h2>
   {% if editing and ctx.is_admin %}

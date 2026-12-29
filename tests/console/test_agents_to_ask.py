@@ -349,6 +349,17 @@ async def test_answering_more_people_shows_again_whom_it_asks(before, after, rea
     ) in changes_in(await seen(h, f"{PAGE}/versions/2", ROOT))
 
 
+async def test_answering_fewer_people_says_nothing_of_whom_it_asks():
+    """Fails if an admin who closes an agent to most people is told that it gets more access."""
+    h = await console(handbook=handbook())
+    await live(h, "handbook")
+    await h.agents.create_draft(TENANT, ASKING, OWNER)
+    await h.agents.replace_draft(TENANT, ASKING, 2, agent_block("Desk", "handbook", audience=FEW))
+
+    changes = changes_in(await seen(h, f"{PAGE}/versions/2", ROOT))
+    assert changes and not [what for _, what, _ in changes if "Handbook" in what]
+
+
 async def test_an_agent_taken_away_is_shown_and_is_not_more_access():
     """Fails if the comparison is silent about it, or asks an admin to accept it as access."""
     h = await console(handbook=handbook())

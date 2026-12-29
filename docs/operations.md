@@ -2122,7 +2122,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
-| `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
+| `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker ; gateway the first, for Notion's webhook, with `AGENTOS_EVENT_TRIGGERS` | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
 | `AGENTOS_EVENT_TRIGGERS` | console, worker; gateway for Notion's webhook, with `AGENTOS_TRIGGERS` | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |

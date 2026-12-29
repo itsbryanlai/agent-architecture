@@ -84,6 +84,7 @@ async def run_ask(
         asks.left -= workflow.now() - began
         return ToolResult(call.id, no_answer("The other agent"), is_error=True)
     if started.ctx is None:
+        asks.left -= workflow.now() - began
         return ToolResult(call.id, started.error, is_error=True)
     left = asks.left - (workflow.now() - began)
     looking = _in_time(started, left)

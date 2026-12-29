@@ -39,7 +39,7 @@ from tests.helpers.asks import (
     turn,
     use,
 )
-from tests.helpers.conversation import CHANNEL, THREAD
+from tests.helpers.conversation import CHANNEL, THREAD, start_stored_conversation
 from tests.helpers.partners import agent_block, handbook
 from tests.helpers.proposals import DANA, cards, start_run, works_by_itself
 from tests.helpers.tasks import seed_filing
@@ -248,6 +248,37 @@ async def test_the_turn_goes_on_without_an_answer(h, replies):
     said = await turn(h, use(ask()), *replies, DONE, skip=timedelta(minutes=6))
     assert said == "You may have one."
     assert told(h.llm) == [(NO_ANSWER, True)]
+
+
+async def test_an_ask_that_is_refused_late_uses_up_the_time_for_the_next(h):
+    """Fails if agents that can't be asked make a person wait longer than five minutes."""
+    await may_ask_payroll(h)
+
+    class SlowToRefusePayroll:
+        checks = 0
+
+        async def stopped_by(self, tenant_id, agent_id):
+            if agent_id != "payroll":
+                return None
+            self.checks += 1
+            if self.checks == 1:
+                raise ApplicationError("busy", next_retry_delay=timedelta(minutes=4))
+            return "agent"
+
+        async def stop_response(self, tenant_id, agent_id, name):
+            return None
+
+    h.acts.budgets = SlowToRefusePayroll()
+    late = ApplicationError("busy", next_retry_delay=timedelta(minutes=2))
+    h.llm.queue(use(ask("a1", "payroll"), ask("a2")), late, DONE, DONE)
+    await start_stored_conversation(h, "Ev1", "May I have a monitor?")
+    await eventually(lambda: h.acts.budgets.checks == 1)
+    await h.wf_env.sleep(timedelta(minutes=4, seconds=5))
+    await eventually(lambda: len(h.llm.calls) == 2)
+    await h.wf_env.sleep(timedelta(minutes=3))
+    await eventually(lambda: "You may have one." in shown(h)[-1], timeout=30)
+
+    assert told(h.llm) == [("You can't ask that agent.", True), (NO_ANSWER, True)]
 
 
 async def test_the_runtimes_own_words_are_no_answer(h):

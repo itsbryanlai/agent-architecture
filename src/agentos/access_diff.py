@@ -573,23 +573,30 @@ def partner_changes(
     old: AgentVersion | None,
     new: AgentVersion,
     published: Mapping[str, AgentVersion],
+    was: EffectiveAudience | None,
     reach: EffectiveAudience,
     names: Mapping[str, str],
 ) -> list[AccessChange]:
-    """The agents this one may ask that are new or gone. A new one is more access: people get
-    what that agent can read. ``what`` carries its published version, so an approval holds only
-    for the one that was shown. ``names`` are those the reader may see."""
+    """The agents this one may ask that are new or gone, and those it keeps when it answers in
+    more places than it did (``was``). A new one is more access: people get what that agent can
+    read. ``what`` carries its published version, so an approval holds only for the one that was
+    shown. ``names`` are those the reader may see."""
     before, after = () if old is None else old.partners, new.partners
     read_along = f" {READ_ALONG}" if reach.channels or reach.any_unmapped_channel else ""
+    more_places = was is not None and (
+        bool(set(reach.channels) - set(was.channels))
+        or (reach.any_unmapped_channel and not was.any_unmapped_channel)
+        or (reach.guests and not was.guests)
+    )
     changes = []
     for partner in after:
-        if partner not in before:
+        if partner not in before or more_places:
             on = published.get(partner)
             version = "not on" if on is None else f"version {on.version}"
             who = f"{names[partner]} ({partner})" if partner in names else f"agent '{partner}'"
             changes.append(
                 AccessChange(
-                    "added",
+                    "added" if partner not in before else "changed",
                     f"may ask agent '{partner}' ({version}) and use what it can read.{read_along}",
                     True,
                     plain=f"May ask {who} and use what that agent can read.{read_along}",

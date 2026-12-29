@@ -324,6 +324,28 @@ async def test_an_admin_is_shown_an_added_agent_as_more_access(audience, read_al
     ]
 
 
+@pytest.mark.parametrize(
+    ("audience", "read_along"),
+    [(OPEN | {"channels": ["C_IT"]}, READ_ALONG), (GUESTS, "")],
+    ids=["a channel", "guests"],
+)
+async def test_answering_in_more_places_shows_again_whom_it_asks(audience, read_along):
+    """Fails if an admin opens an agent to more people without being told that they get what the
+    agents it asks can read."""
+    h = await console(handbook=handbook(audience=GUESTS))
+    await live(h, "handbook")
+    await h.agents.create_draft(TENANT, ASKING, OWNER)
+    await h.agents.replace_draft(
+        TENANT, ASKING, 2, agent_block("Desk", "handbook", audience=audience)
+    )
+
+    assert (
+        "changed",
+        f"May ask Handbook (handbook) and use what that agent can read.{read_along}",
+        True,
+    ) in changes_in(await seen(h, f"{PAGE}/versions/2", ROOT))
+
+
 async def test_an_agent_taken_away_is_shown_and_is_not_more_access():
     """Fails if the comparison is silent about it, or asks an admin to accept it as access."""
     h = await console(handbook=handbook())
@@ -383,6 +405,18 @@ async def test_the_asked_agent_names_who_asks_it_as_far_as_the_reader_may_know(u
     assert review["asked_by"] == (["Desk", "Mine"] if user == ROOT else ["Mine"])
     assert ("Desk" in words_in(await seen(h, page, user))) is (user == ROOT)
     assert "Mine" in words_in(await seen(h, page, user))
+
+
+async def test_a_maker_is_not_told_that_another_agent_has_the_name_of_theirs():
+    """Fails if an ID beside the name of a maker's agent gives away somebody else's."""
+    h = await console(handbook=handbook(), mine=agent_block("Desk", "handbook"))
+    await live(h, "handbook")
+    await h.plane.open_draft(TENANT, OTHER, "handbook")
+
+    page = f"/ui/{TENANT}/agents/handbook/versions/2"
+    assert "what it can read: Desk." in words_in(await seen(h, page, OTHER))
+    admin = words_in(await seen(h, page, ROOT))
+    assert "what it can read: Desk (it-helper), Desk (mine)." in admin
 
 
 async def test_an_agent_that_was_closed_is_named_to_its_own_people_only():

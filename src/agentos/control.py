@@ -939,6 +939,12 @@ def _known_names(who: Principal, published: Mapping[str, AgentVersion]) -> dict[
     )
 
 
+def _named_asking(who: Principal, asking: Mapping[str, str]) -> list[str]:
+    """The names of the agents that ask one, of those this person may see. Told apart only among
+    these, or an ID beside a name would give away that another agent has it too."""
+    return sorted(_told_apart({i: n for i, n in asking.items() if who.sees(i)}).values())
+
+
 class ControlPlane:
     def __init__(
         self,
@@ -1561,8 +1567,7 @@ class ControlPlane:
         if record.status not in ("draft", PENDING):
             return review
         review.diff = await self._access_diff(tenant_id, agent_id, record.agent(), reader=who)
-        asking = _told_apart(review.diff.asked_by)
-        review.asked_by = sorted(name for i, name in asking.items() if who.sees(i))
+        review.asked_by = _named_asking(who, review.diff.asked_by)
         if role == ADMIN:
             try:
                 review.reports = await self._grant_checker.check(tenant_id, record.agent())
@@ -1600,7 +1605,8 @@ class ControlPlane:
         handed_over = handover_reach(new, config, agents) if config else []
         diff.changes += handed_over
         names = {} if reader is None else _known_names(reader, agents)
-        diff.changes += partner_changes(published, new, agents, diff.reach, names)
+        was = None if published is None else reach(published)
+        diff.changes += partner_changes(published, new, agents, was, diff.reach, names)
         diff.asked_by = _asking(agent_id, agents)
         diff.depends_on_others = bool(handed_over or new.partners or diff.asked_by) or any(
             agent is not None and agent.audience is None for agent in (published, new)
@@ -1627,11 +1633,10 @@ class ControlPlane:
             )
 
         known = [shown(i) for i in names if i not in (agent.agent_id, *agent.partners)]
-        asking = _told_apart(_asking(agent.agent_id, published))
         return AgentsToAsk(
             [shown(i) for i in agent.partners],
             sorted(known, key=lambda a: a.name.casefold()),
-            sorted(name for i, name in asking.items() if who.sees(i)),
+            _named_asking(who, _asking(agent.agent_id, published)),
         )
 
     async def _require_may_ask(

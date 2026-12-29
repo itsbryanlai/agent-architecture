@@ -1931,6 +1931,11 @@ CREATE POLICY tenant_isolation ON trigger_events
 -- Same as migration 062.
 ALTER TABLE trigger_watches ADD COLUMN IF NOT EXISTS look_again_at timestamptz;
 
+-- The conversation or run a call was made for, when another agent asked. Same as migration 063.
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS root_conversation_id text;
+CREATE INDEX IF NOT EXISTS usage_events_by_root
+  ON usage_events (tenant_id, root_conversation_id) WHERE root_conversation_id IS NOT NULL;
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1942,5 +1947,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063')
 ON CONFLICT DO NOTHING;

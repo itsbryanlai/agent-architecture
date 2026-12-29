@@ -30,6 +30,23 @@ def thread_key(tenant: str, channel: str, thread_ts: str) -> str:
     return f"{tenant}:thread:{channel}:{thread_ts}"
 
 
+def asked_prefix(tenant: str) -> str:
+    """What the key of every conversation begins with in which one agent asked another."""
+    return f"{tenant}:asked:"
+
+
+def partner_key(tenant: str, parent_key: str, step_key: str, position: int) -> str:
+    """The conversation of one ask: the call at this place of this step of the conversation or
+    run ``parent_key``. A step of a conversation names its event and one of a run only its
+    number, so both parts are needed."""
+    made_in = f"{parent_key}\n{step_key}\n{position}"
+    return f"{asked_prefix(tenant)}{hashlib.sha256(made_in.encode()).hexdigest()}"
+
+
+def is_asked(tenant: str, conversation_id: str) -> bool:
+    return conversation_id.startswith(asked_prefix(tenant))
+
+
 def task_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:task:{uuid}"
 

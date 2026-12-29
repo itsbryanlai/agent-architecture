@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 
 from agentos import audience, custom_writes, task_notices
@@ -61,6 +61,7 @@ class ProposedChange:
     revision: int
     database_id: str = ""
     connector: str = ""
+    has_asked: list[str] = field(default_factory=list)  # ``TurnContext.has_asked`` by then
 
 
 @dataclass
@@ -76,7 +77,7 @@ def proposed_spec(
     change: ProposedChange, ctx: TurnContext, set_up_by: str, run_key: str, nonce: str = ""
 ) -> TaskSpec:
     return TaskSpec(
-        ctx=ctx,
+        ctx=replace(ctx, has_asked=change.has_asked),
         tool_name=change.tool_name,
         payload={},
         approval_nonce=nonce,

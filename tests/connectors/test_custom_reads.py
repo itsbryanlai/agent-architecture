@@ -6,12 +6,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
+from agentos.asks import NO_DATA_OUT
 from agentos.custom_reads import CustomReads
 from agentos.custom_tools import CustomCatalog
 from agentos.models import LLMResponse, ToolCall, ToolCallRef, TurnContext
@@ -173,6 +174,28 @@ async def test_an_answer_is_shown_as_data(harness, result, body, is_error):
     fills the model's window."""
     async with reader(harness, McpServer(result=result)) as r:
         assert await r.read() == (shown(body), is_error)
+
+
+async def test_once_another_agent_answered_no_system_is_sent_anything(harness):
+    """Fails if what another agent answered can be sent out to a system the tenant connected
+    itself, by a read or by a change."""
+    async with reader(harness, McpServer(result=text("VPN is down"))) as r:
+        sure = await r.ask()
+        r.ctx = replace(r.ctx, has_asked=["handbook"])
+        late = await r.ask("tu_2")
+        ref = ToolCallRef("tu_1", r.add, "call_tool")
+        draft = await ActivityEnvironment().run(harness.acts.draft_task, r.ctx, CONV, ref, "t1")
+
+        said, is_error = await r.run(sure)
+
+        assert (said, is_error, late.problem, draft.error) == (
+            NO_DATA_OUT,
+            True,
+            *[NO_DATA_OUT] * 2,
+        )
+        assert [t["name"] for t in harness.llm.calls[0]["tools"] if t["name"] == r.search]
+        assert not [t["name"] for t in harness.llm.calls[1]["tools"] if t["name"] == r.search]
+        assert r.calls() == 0
 
 
 async def _paused(r: Reader) -> None:

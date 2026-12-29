@@ -39,7 +39,7 @@ from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
 from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
-from agentos.models import NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
+from agentos.models import ASK_KIND, NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
 from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.setup_assistant import (
     LAST_STEP,
@@ -87,6 +87,7 @@ TRY_NOT_WRITTEN = (
     "This is a try in the setup page: nothing is sent or filed. Tell the person what you would "
     "have prepared for them to approve."
 )
+TRY_NOT_ASKED = "This is a try in the setup page: the other agent is not asked here."
 TRY_NOT_HANDED = "This is a try in the setup page: the other agent does not answer here."
 
 
@@ -435,9 +436,11 @@ class SetupActivities:
             return {"content": TRY_NOT_HANDED, "is_error": False}
         mine = self._this_turn(await self._store.messages(turn.of))
         ctx, agent = await self._try_context(turn, mine)
-        kind, problem = await self._agents.judge(ctx.tenant_id, agent, name, given)
+        kind, problem = await self._agents.judge(ctx, agent, name, given)
         if problem or not kind:
             return {"content": problem or "There is no such tool.", "is_error": True}
+        if kind == ASK_KIND:
+            return {"content": TRY_NOT_ASKED, "is_error": False}
         if kind != READ_KIND:
             return {"content": TRY_NOT_WRITTEN, "is_error": False}
         text, is_error, citations = await self._agents.draft_read(

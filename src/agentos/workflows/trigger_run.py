@@ -5,10 +5,10 @@ brought (``agentos.trigger_events``): then it takes the items that wait and read
 for a place, lets the model work with the same steps and reads as a turn, posts the answer once
 and ends the run's row. Nobody asked, so there is no placeholder, requester's card or hand-off.
 
-* Only reads run here. A change is drafted, and after the message is posted a ``TaskWorkflow``
-  of its own asks whoever an admin named to approve it. A run without a posted message offers
-  nothing. ``judge`` has refused every other call, and one of another kind is answered as
-  unknown.
+* Only reads run here, and another agent may be asked (``asking``). A change is drafted, and
+  after the message is posted a ``TaskWorkflow`` of its own asks whoever an admin named to
+  approve it. A run without a posted message offers nothing. ``judge`` has refused every other
+  call, and one of another kind is answered as unknown.
 * Its work ends after ``RUN_LIMIT``. The post and what follows are outside that limit: an attempt
   to post that is cut off half-way could not be told from one that was never made.
 * What comes after the post changes no outcome: a thread that could not be prepared, or a person
@@ -18,6 +18,7 @@ and ends the run's row. Nobody asked, so there is no placeholder, requester's ca
 """
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 
 from temporalio import workflow
@@ -35,6 +36,7 @@ with workflow.unsafe.imports_passed_through():
     from agentos import ids
     from agentos.activities import FIXED_STOP_REASONS, AgentActivities
     from agentos.models import (
+        ASK_KIND,
         EDITABLE_FIELDS,
         READ_KIND,
         Citation,
@@ -61,14 +63,17 @@ with workflow.unsafe.imports_passed_through():
     )
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
+        CUT_OFF,
         LLM_TIMEOUT,
+        MAX_TOKENS_STOP,
         RETRY,
         SETTLE_FOR,
         SETTLE_RETRY,
         is_tenant_disabled,
         look_timeout,
     )
-    from agentos.workflows.conversation import CUT_OFF, DUPLICATE_WRITE, MAX_TOKENS_STOP
+    from agentos.workflows.asking import Asks, run_ask
+    from agentos.workflows.conversation import DUPLICATE_WRITE
     from agentos.workflows.task import TaskWorkflow
 
 RUN_LIMIT = timedelta(minutes=30)
@@ -251,6 +256,7 @@ class TriggerRunWorkflow:
             )
             if read.reason:
                 return Ended(SKIPPED, read.reason)
+        asks = Asks()
         for step in range(max_steps):
             key = f"s{step}"
             outcome: StepResult = await workflow.execute_activity_method(
@@ -281,18 +287,23 @@ class TriggerRunWorkflow:
                 return Ended(FAILED, NO_ANSWER) if self._changes else Ended(SILENT)
             if step == max_steps - 1:
                 break  # no step is left to use what the reads would return
-            results = [
-                ToolResult(call.id, CUT_OFF, is_error=True)
-                if cut_off
-                else drafted.get(call.id) or await self._read(ref, ctx, call)
-                for call in outcome.tool_calls
-            ]
+            results = []
+            for position, call in enumerate(outcome.tool_calls):
+                if cut_off:
+                    results.append(ToolResult(call.id, CUT_OFF, is_error=True))
+                elif call.id in drafted:
+                    results.append(drafted[call.id])
+                elif call.kind == ASK_KIND and not call.problem:
+                    results.append(await run_ask(ctx, ref.run_key, key, position, call, asks))
+                else:
+                    results.append(await self._read(ref, ctx, call))
             await workflow.execute_activity_method(
                 AgentActivities.append_tool_results,
                 args=[ctx.tenant_id, ref.run_key, f"{key}:results", results],
                 start_to_close_timeout=ACTIVITY_TIMEOUT,
                 retry_policy=RETRY,
             )
+            ctx = replace(ctx, has_asked=list(asks.answered))
         return Ended(FAILED, STEP_LIMIT)
 
     async def _draft(
@@ -328,6 +339,7 @@ class TriggerRunWorkflow:
                 revision=outcome.revision,
                 database_id=outcome.database_id,
                 connector=outcome.connector,
+                has_asked=ctx.has_asked,
             )
         )
         return ToolResult(call.id, PROPOSED)

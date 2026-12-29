@@ -205,7 +205,8 @@ class TriggerStore(Protocol):
     async def run(self, tenant_id: str, run_key: str) -> TriggerRun | None: ...
 
     async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
-        """Who set up what these runs did, by run key; one with no row is left out."""
+        """Who set up what was done under these keys: a run's own, or that of what its agent asked
+        another one. A key with no known run is left out."""
         ...
 
     async def record_posted(
@@ -506,7 +507,12 @@ class InMemoryTriggerStore:
         self._runs[(run.tenant_id, run.run_key)] = _skipped(run, reason)
 
     async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
-        found = ((key, self._runs.get((tenant_id, key))) for key in run_keys)
+        roots = {
+            e.conversation_id: e.root_conversation_id
+            for e in self._usage.events
+            if e.tenant_id == tenant_id and e.root_conversation_id
+        }
+        found = ((key, self._runs.get((tenant_id, roots.get(key, key)))) for key in run_keys)
         return {key: run.owner for key, run in found if run is not None}
 
     async def record_posted(
@@ -614,7 +620,7 @@ class InMemoryTriggerStore:
         for event in self._usage.events:
             if (
                 event.tenant_id != tenant_id
-                or event.conversation_id not in conversations
+                or conversations.isdisjoint((event.conversation_id, event.root_conversation_id))
                 or event.at is None
                 or not start <= event.at < end
             ):
@@ -695,12 +701,20 @@ class PostgresTriggerStore:
               SELECT conversation_id, started_at, spend_unknown FROM trigger_runs
               WHERE tenant_id = %(t)s AND started_at >= %(from)s AND started_at < %(end)s
                 AND (%(trigger)s::text IS NULL OR (agent_id = %(agent)s AND trigger_id = %(trigger)s))
+            ), made AS (
+              -- UNION, so that a call found both ways counts once.
+              SELECT usage_key FROM usage_events
+              WHERE tenant_id = %(t)s AND conversation_id IN (SELECT conversation_id FROM runs)
+              UNION
+              SELECT usage_key FROM usage_events
+              WHERE tenant_id = %(t)s AND root_conversation_id IS NOT NULL
+                AND root_conversation_id IN (SELECT conversation_id FROM runs)
             ), calls AS (
               SELECT COALESCE(a.cost_usd, e.cost_usd) AS cost FROM usage_events e
               LEFT JOIN usage_adjustments a
                 ON a.tenant_id = e.tenant_id AND a.usage_key = e.usage_key
               WHERE e.tenant_id = %(t)s AND e.at >= %(start)s AND e.at < %(end)s
-                AND e.conversation_id IN (SELECT conversation_id FROM runs)
+                AND e.usage_key IN (SELECT usage_key FROM made)
             )
             SELECT (SELECT COALESCE(sum(cost), 0) FROM calls),
                    (SELECT count(*) FROM calls WHERE cost IS NULL)
@@ -894,8 +908,16 @@ class PostgresTriggerStore:
     async def owners(self, tenant_id: str, run_keys: list[str]) -> dict[str, str]:
         async with tenant_transaction(self._pool, tenant_id) as db:
             cur = await db.execute(
-                "SELECT run_key, owner FROM trigger_runs WHERE tenant_id = %s AND run_key = ANY(%s)",
-                (tenant_id, run_keys),
+                """
+                SELECT run_key, owner FROM trigger_runs
+                WHERE tenant_id = %(t)s AND run_key = ANY(%(keys)s)
+                UNION
+                SELECT e.conversation_id, r.owner FROM usage_events e
+                JOIN trigger_runs r
+                  ON r.tenant_id = e.tenant_id AND r.run_key = e.root_conversation_id
+                WHERE e.tenant_id = %(t)s AND e.conversation_id = ANY(%(keys)s)
+                """,
+                {"t": tenant_id, "keys": run_keys},
             )
             return dict(await cur.fetchall())
 

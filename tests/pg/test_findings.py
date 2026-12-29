@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentos import ids
 from agentos.audit import canonical_sha256
 from agentos.feedback import AnswerFeedback
 from agentos.findings import FIXED, NOT_A_PROBLEM, WINDOW
@@ -115,6 +116,13 @@ async def the_second_search_found_it(t):
     await t.searches(NO_MATCH)
     await t.searches("a passage")
     await t.answers()
+
+
+async def another_agent_asked(t):
+    asked = ids.partner_key(t.rows.tenant, "c1", "s0", 0)
+    await t.asks("Another agent asks you", asked)
+    await t.searches(NO_MATCH, thread=asked, asker="")
+    await t.searches(NO_MATCH, thread=asked, asker="", outcome="error")
 
 
 async def the_next_agent_found_it(t):
@@ -281,6 +289,7 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (the_second_search_found_it, []),
         (the_next_agent_found_it, []),
         (tried_from_the_console, []),
+        (another_agent_asked, []),
         (a_request_was_corrected, [("card_edited", "create_item:title")]),
         (an_untouched_comment_was_approved, []),
         (one_cell_was_corrected, [("card_edited", "append_row:name")]),

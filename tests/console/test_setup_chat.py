@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import secrets
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -42,6 +43,7 @@ from tests.helpers.codec import all_payloads
 from tests.helpers.console_harness import ADMIN2, OTHER, OWNER, ROOT, ConsoleHarness
 from tests.helpers.drive import drive_account_email
 from tests.helpers.keys import RefreshableKeyStore
+from tests.helpers.partners import handbook
 from tests.helpers.setup_chat import read_wiki, reader_block, says, setup_harness, uses
 from tests.helpers.test_runs import PRICE_MODEL
 
@@ -865,6 +867,25 @@ async def test_a_try_files_and_posts_nothing(h):
     assert h.slack.posts() == []
     assert [n for n, _ in h.console.notion.calls if n in ("create_page", "create_comment")] == []
     assert await h.kept(agent, ADMIN2, thread=TALK) == []
+
+
+async def test_a_try_asks_no_other_agent(h):
+    """Fails if a try pays for another agent's steps, or its model isn't told that it was a try."""
+    agent = await h.draft(member=ADMIN2)
+    h.acts.settings = replace(h.acts.settings, partners="1")
+    await make_published(h.console.agents, "handbook", handbook())
+    record = await h.console.agents.get_version(TENANT, agent, 1)
+    await h.console.agents.replace_draft(
+        TENANT, agent, 1, record.definition | {"partners": ["handbook"]}
+    )
+    h.llm.queue(uses("ask_agent", "a1", agent="handbook", request="Cap?"), says("I would ask."))
+
+    await h.ask("May I have a monitor?", agent, ADMIN2)
+
+    view = await h.chat.read(TENANT, ADMIN2, agent, thread=TRY)
+    assert view.lines[-1].text == "I would ask."
+    assert "the other agent is not asked here" in json.dumps(h.llm.calls[1]["messages"])
+    assert len(h.llm.calls) == 2
 
 
 async def test_a_try_is_counted_as_setup_spend(h):

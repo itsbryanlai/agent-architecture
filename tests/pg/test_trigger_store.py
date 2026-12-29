@@ -68,10 +68,12 @@ async def ran(store, tenant, key, at=NOW, outcome=ts.POSTED, trigger=IT):
     return await store.finish(tenant, key, outcome, None, at + timedelta(minutes=1))
 
 
-async def spent(usage, tenant, key, cost, at=NOW):
+async def spent(usage, tenant, key, cost, at=NOW, asked_in=None):
     call = UsageEvent(tenant, f"{tenant}:{key}:{at}", "llm", "it-helper", 3, "m", at=at)
     cost = None if cost is None else Decimal(cost)
-    await usage.record(replace(call, cost=cost, conversation_id=f"{tenant}:{key}"))
+    root = asked_in and f"{tenant}:{asked_in}"
+    call = replace(call, cost=cost, conversation_id=f"{tenant}:{key}", root_conversation_id=root)
+    await usage.record(call)
     return call.usage_key
 
 
@@ -265,6 +267,42 @@ async def test_the_months_cost_is_read_from_the_runs_conversations(
     await repricing.adjust(tenant, [Adjustment(unpriced, Decimal("0.05"), "m", start.date())])
     assert await store.month_spend(tenant, NOW, IT) == ts.TriggerSpend(Decimal("0.30"), 0)
     assert await store.month_spend(tenant, NOW) == ts.TriggerSpend(Decimal("1.30"), 0)
+
+
+async def test_what_an_asked_agent_spends_counts_once_for_the_run(
+    store, usage, tenant, other_tenant
+):
+    """Fails if the agent a run asks can pass the run's limit, its cost counts twice or for
+    another run, or one whose cost is not known is taken for free."""
+    await ran(store, tenant, "it")
+    await ran(store, tenant, "hr", trigger=HR)
+    await spent(usage, tenant, "asked", "1.50", asked_in="it")
+    await spent(usage, tenant, "a-person-s", "7", asked_in="a-person-asked")
+    await spent(usage, other_tenant, "asked", "9", asked_in="it")
+    assert await store.month_spend(tenant, NOW, IT) == ts.TriggerSpend(Decimal("1.50"), 0)
+    assert await store.month_spend(tenant, NOW, HR) == ts.TriggerSpend(Decimal(0), 0)
+    assert await store.month_spend(tenant, NOW) == ts.TriggerSpend(Decimal("1.50"), 0)
+
+    await spent(usage, tenant, "asked", "0.50", NOW + timedelta(minutes=1), asked_in="it")
+    assert (await store.claim(a_run(tenant, "next"), LIMITS)).outcome == ts.TRIGGER_LIMIT
+    await spent(usage, tenant, "asked-too", None, asked_in="hr")
+    assert await store.month_spend(tenant, NOW, HR) == ts.TriggerSpend(Decimal(0), 1)
+
+
+async def test_who_set_up_the_work_an_agent_was_asked_in(store, usage, tenant, other_tenant):
+    """Fails if what an asked agent did can't be led back to who set it up, or leads to
+    somebody of another tenant or to a person's own question."""
+    claim = await store.claim(replace(a_run(tenant, "it"), conversation_id="it"), LIMITS)
+    assert claim.outcome == ts.STARTED
+    for number, where in enumerate(("it", "a-person-asked")):
+        call = UsageEvent(tenant, f"k{number}", "llm", "handbook", 1, "m", at=NOW)
+        asked = {"conversation_id": f"asked-{where}", "root_conversation_id": where}
+        await usage.record(replace(call, **asked))
+        await usage.record(replace(call, usage_key=f"more{number}", **asked))
+
+    keys = ["it", "asked-it", "asked-a-person-asked"]
+    assert await store.owners(tenant, keys) == {"it": "U_ANA", "asked-it": "U_ANA"}
+    assert await store.owners(other_tenant, keys) == {}
 
 
 async def test_spend_that_could_not_be_recorded_stops_the_next_run(store, tenant):

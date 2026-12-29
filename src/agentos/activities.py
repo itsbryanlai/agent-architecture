@@ -74,7 +74,7 @@ from slack_sdk.errors import SlackApiError
 from temporalio import activity
 from temporalio.exceptions import ApplicationError, ApplicationErrorCategory
 
-from agentos import custom_writes, ids, proposals, task_notices
+from agentos import asks, custom_writes, ids, proposals, task_notices
 from agentos.agent_health import (
     UNAVAILABLE as HEALTH_UNAVAILABLE,
 )
@@ -126,6 +126,7 @@ from agentos.config import (
     effective_actions,
     embed_max_distance,
     is_user_group,
+    partners_on,
     triggers_on,
     works_here,
 )
@@ -219,6 +220,7 @@ from agentos.models import (
     APPROVAL_CARD,
     APPROVAL_NO_CARD,
     APPROVAL_UNKNOWN,
+    ASK_KIND,
     CALL_TOOL,
     CREATE_EVENT,
     CUT_SHORT,
@@ -232,6 +234,8 @@ from agentos.models import (
     VIEW_ONLY_ERROR,
     ApproverCard,
     ApproverCheck,
+    AskedBy,
+    AskStarted,
     AuditEvent,
     Citation,
     DraftOutcome,
@@ -252,6 +256,7 @@ from agentos.models import (
     row_limits,
     with_doc_edit_fields,
 )
+from agentos.partners import why_not
 from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.slack_client import (
     PERMANENT_DM_ERRORS,
@@ -341,7 +346,12 @@ from agentos.tool_catalog import (
     may_use,
     not_allowed_text,
 )
-from agentos.tool_names import HAND_OFF_TOOL, STAY_SILENT_TOOL, without_tool_names
+from agentos.tool_names import (
+    ASK_AGENT_TOOL,
+    HAND_OFF_TOOL,
+    STAY_SILENT_TOOL,
+    without_tool_names,
+)
 from agentos.trigger_store import (
     SPEND_NOT_STORED,
     TENANT_LIMIT,
@@ -638,6 +648,15 @@ def _needs_a_person(spec: ToolSpec) -> bool:
 
 
 NOBODY_ASKED = "Nobody asked for this, so it can't be done here."
+# The error of a step for an agent that was asked, without who asked it.
+NOT_ASKED = "no agent asked for this step"
+
+
+def _by_itself(ctx: TurnContext, conversation_id: str) -> AskedBy | None:
+    """The run this step belongs to when no person asked for the work, whether the run is this
+    agent's own or that of the agent that asked it."""
+    work = ctx.asked_by or AskedBy(ctx.agent_id, conversation_id, ctx.trigger_id)
+    return work if work.trigger_id else None
 
 
 def _set_up_by(agent: AgentVersion, trigger_id: str) -> str:
@@ -806,6 +825,10 @@ class AgentActivities:
             self.finalize_searched_model_reply,
             self.post_final_searched_model_reply,
             self.run_stored_read_tool,
+            self.start_ask,
+            self.call_asked_model,
+            self.run_asked_read,
+            self.finish_ask,
             self.draft_task,
             self.prepare_stored_comment,
             self.prepare_stored_append,
@@ -1757,7 +1780,8 @@ class AgentActivities:
             stopped = await self.budgets.stop_response(ctx.tenant_id, ctx.agent_id, agent.name)
             if stopped is not None:
                 return stopped
-        if ctx.trigger_id and (limit := await self._trigger_limit(ctx)):
+        by_itself = _by_itself(ctx, conversation_id)
+        if by_itself is not None and (limit := await self._trigger_limit(ctx.tenant_id, by_itself)):
             return LLMResponse(text=limit, tool_calls=[], stop_reason=limit)
         choices = None
         if agent.agent_id == ASSISTANT_ID:
@@ -1802,9 +1826,7 @@ class AgentActivities:
         if choices is not None:
             _hide_unoffered(resp, {c.agent_id for c in choices})
         for call in resp.tool_calls:
-            call.kind, call.problem = await self.judge(
-                ctx.tenant_id, agent, call.name, call.input, ctx.trigger_id
-            )
+            call.kind, call.problem = await self.judge(ctx, agent, call.name, call.input)
         if self.usage is not None:
             recorded = await self.usage.llm_call(
                 tenant_id=ctx.tenant_id,
@@ -1814,18 +1836,19 @@ class AgentActivities:
                 key=ids.usage_call_key(ctx.tenant_id, *_activity_ref(conversation_id)),
                 usage=resp.usage,
                 fallback_model=self.settings.model,
+                root_conversation_id=None if ctx.asked_by is None else ctx.asked_by.root_key,
             )
-            if ctx.trigger_id and not recorded.stored:
-                await self._note_unknown_spend(ctx.tenant_id, conversation_id)
+            if by_itself is not None and not recorded.stored:
+                await self._note_unknown_spend(ctx.tenant_id, by_itself.root_key)
         return resp
 
-    async def _trigger_limit(self, ctx: TurnContext) -> str | None:
-        """The monthly limit that work the agent does by itself has reached, or None."""
+    async def _trigger_limit(self, tenant_id: str, work: AskedBy) -> str | None:
+        """The monthly limit that this work nobody asked for has reached, or None."""
         limits, now = TriggerLimits.of(self.settings), self.clock()
-        own = await self.triggers.month_spend(ctx.tenant_id, now, (ctx.agent_id, ctx.trigger_id))
+        own = await self.triggers.month_spend(tenant_id, now, (work.agent_id, work.trigger_id))
         if own.reached(limits.trigger_usd):
             return TRIGGER_LIMIT
-        whole = await self.triggers.month_spend(ctx.tenant_id, now)
+        whole = await self.triggers.month_spend(tenant_id, now)
         return TENANT_LIMIT if whole.reached(limits.tenant_usd) else None
 
     async def _note_unknown_spend(self, tenant_id: str, run_key: str) -> None:
@@ -1892,8 +1915,12 @@ class AgentActivities:
             for name, spec in catalog.items()
             if spec.connector not in CONNECTORS and name in effective_actions(agent)
         ]
+        if ctx.has_asked:
+            custom = []
         tools += custom
         tools = [t for t in tools if may_use(catalog, agent, t["name"])]
+        if ctx.asked_by is not None:
+            custom, tools = [], [t for t in tools if t["name"] in asks.ASKED_READS]
         if ctx.trigger_id:
             owner = _set_up_by(agent, ctx.trigger_id)
             tools = [
@@ -1933,6 +1960,10 @@ class AgentActivities:
             # The date is last, so the prompt before it stays the same from day to day.
             today = today_line(agent.grants.calendars, self.clock())
             system = f"{system}\n\n{EVENT_RULES}\n\n{today}"
+        if ctx.asked_by is not None:
+            return system, tools
+        if askable := await self._askable(ctx.tenant_id, agent, ctx.trigger_id):
+            tools = [*tools, asks.ask_agent_tool(askable.values())]
         if ctx.trigger_id:
             return system, [*tools, stay_silent_tool()]
         if agent.specialists:
@@ -1949,19 +1980,44 @@ class AgentActivities:
                 tools = tools + [hand_off_tool(specialists)]
         return system, tools
 
+    async def _askable(
+        self, tenant_id: str, agent: AgentVersion, trigger_id: str
+    ) -> dict[str, AgentVersion]:
+        """The agents ``agent`` may ask in this work, by ID, as they are published now.
+
+        Its own live version must list them too, unless ``agent`` is a newer draft being tried.
+        Work that an event starts asks nobody: what a stranger wrote would steer two agents."""
+        if not agent.partners or not partners_on(self.settings):
+            return {}
+        if trigger_id:
+            trigger = proposals.find_trigger(agent, trigger_id)
+            if trigger is None or trigger.schedule is None:
+                return {}
+        published = await self.agents.published_all(tenant_id)
+        live = published.get(agent.agent_id)
+        asking = live if live is not None and live.version >= agent.version else agent
+        config = self._runtime(tenant_id).config
+        return {
+            asked: published[asked]
+            for asked in agent.partners
+            if asked in asking.partners and not why_not(asking, asked, config, published)
+        }
+
     async def judge(
-        self,
-        tenant_id: str,
-        agent: AgentVersion,
-        name: str,
-        tool_input: object,
-        trigger_id: str = "",
+        self, ctx: TurnContext, agent: AgentVersion, name: str, tool_input: object
     ) -> tuple[str, str]:
         """The kind of a call the model made, and why it is refused ("" when it is not). A tool
         the agent may not use is refused like input that does not fit (D-52). With
         ``trigger_id`` nobody asked, so what needs a person is refused too, but for a change
-        somebody is named to approve."""
-        tools = await self.catalog.tools(tenant_id, agent)
+        somebody is named to approve. An agent that was asked only reads."""
+        trigger_id = ctx.trigger_id
+        tools = await self.catalog.tools(ctx.tenant_id, agent)
+        if name == ASK_AGENT_TOOL and ctx.asked_by is None and agent.partners:
+            asked = tool_input.get("agent") if isinstance(tool_input, dict) else None
+            askable = await self._askable(ctx.tenant_id, agent, trigger_id)
+            if not isinstance(asked, str) or asked not in askable:
+                return ASK_KIND, asks.MAY_NOT_ASK
+            return ASK_KIND, asks.request_problem(tool_input)
         kind, problem = screen(tools, name, tool_input)
         if (kind or is_custom_action(name)) and not may_use(tools, agent, name):
             problem = not_allowed_text(tools, name)
@@ -1974,15 +2030,19 @@ class AgentActivities:
             )
         ):
             problem = NOBODY_ASKED
-        if name == STAY_SILENT_TOOL and not trigger_id:
+        if (name == STAY_SILENT_TOOL and not trigger_id) or (
+            ctx.asked_by is not None and name not in asks.ASKED_READS
+        ):
             problem = f"Unknown tool '{name}'."
+        elif ctx.has_asked and is_custom_action(name):
+            problem = asks.NO_DATA_OUT
         return kind, problem
 
     async def _call_ref(self, ctx: TurnContext, agent: AgentVersion, block: dict) -> ToolCallRef:
         """What the workflow may know about a tool call: never its input, only values derived
         from it."""
         name, tool_input = block.get("name", ""), block.get("input")
-        kind, problem = await self.judge(ctx.tenant_id, agent, name, tool_input, ctx.trigger_id)
+        kind, problem = await self.judge(ctx, agent, name, tool_input)
         spec = (await self.catalog.tools(ctx.tenant_id, agent)).get(name)
         target = tool_input.get("agent") if isinstance(tool_input, dict) else None
         return ToolCallRef(
@@ -2068,6 +2128,15 @@ class AgentActivities:
         """
         self._log("call_model", ctx.tenant_id, ctx.agent_id)
         refusal = await self._gate_refusal(ctx.tenant_id, ctx.agent_id, Effect.MODEL)
+        return await self._model_step(ctx, conversation_id, step_key, refusal)
+
+    async def _model_step(
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        step_key: str,
+        refusal: Exception | None,
+    ) -> StepResult:
         agent = await self._pinned(ctx)
         step = await self.content.get_step(ctx.tenant_id, conversation_id, step_key)
         if step is None:
@@ -2581,17 +2650,24 @@ class AgentActivities:
     async def _left_out_footer(
         self, ctx: TurnContext, conversation_id: str, footer: str, searched: list[Citation]
     ) -> str:
-        """One line under an answer for each source this turn's searches could not check.
+        """The lines under an answer: which agents answered this turn's requests, and one for each
+        source its searches could not check.
 
         Read from the turn's stored results, so no activity or workflow command changes. A
         source that a search of this turn did return passages from is not named.
         """
-        messages = await self.history.load_window(ctx.tenant_id, conversation_id)
+        turn = last_turn(await self.history.load_window(ctx.tenant_id, conversation_id))
         used = {connector_of(c.scope) for c in searched}
-        lines = [left_out_line(c) for c in left_out_sources(last_turn(messages)) if c not in used]
+        lines = [left_out_line(c) for c in left_out_sources(turn) if c not in used]
+        if asked := asks.asked_agents(turn):
+            lines.insert(0, f"Asked {await self._called_agents(ctx.tenant_id, asked)}.")
         if not lines:
             return ""
         return ("\n" if footer else "\n\n") + "\n".join(lines)
+
+    async def _called_agents(self, tenant_id: str, agent_ids: list[str]) -> str:
+        """The agents by name, for a message in Slack."""
+        return escape_slack(asks.names_of(agent_ids, await self.agents.published_all(tenant_id)))
 
     async def _granted_scopes(self, tenant_id: str, agent_id: str) -> list[str]:
         agent = await self._agent(tenant_id, agent_id)
@@ -2629,6 +2705,16 @@ class AgentActivities:
         """``run_read_tool`` for a call whose input is stored by tool-use ID, not passed in."""
         self._log("run_stored_read_tool", ctx.tenant_id, ctx.agent_id, tool=call.name)
         gated = await self._gate_read(ctx, call.name)
+        return await self._run_stored_read(ctx, conversation_id, call, first_marker, gated)
+
+    async def _run_stored_read(
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        call: ToolCallRef,
+        first_marker: int,
+        gated: _GatedRead,
+    ) -> ToolResult:
         found, tool_input = await self.content.get_tool_input(
             ctx.tenant_id, conversation_id, call.id
         )
@@ -2665,6 +2751,7 @@ class AgentActivities:
                 outcome="error" if is_error else "ok",
                 conversation_id=conversation_id,
                 tool=call.name,
+                target=None if ctx.asked_by is None else ctx.asked_by.agent_id,
                 input_sha256=canonical_sha256(call.input),
                 output_sha256=canonical_sha256(text),
             )
@@ -2702,6 +2789,8 @@ class AgentActivities:
             text, is_error = not_allowed_text(tools, call.name), True
         elif not ctx.requester_user_id and _needs_a_person(tools[call.name]):
             text, is_error = NOBODY_ASKED, True
+        elif ctx.has_asked and is_custom_action(call.name):
+            text, is_error = asks.NO_DATA_OUT, True
         elif call.name == "search_knowledge":
             text, is_error, citations = await self._search_knowledge(ctx, call, first_marker, agent)
         elif call.name == MY_TASKS_TOOL:
@@ -2719,6 +2808,139 @@ class AgentActivities:
         else:
             text, is_error = await self._read_tool_output(ctx, call, agent)
         return text, is_error, citations
+
+    # --- one agent asks another ----------------------------------------------------------------
+
+    async def _gate_ask(
+        self, tenant_id: str, work: AskedBy, asked_id: str
+    ) -> tuple[AgentVersion, AgentVersion] | None:
+        """The agent that asks and the one it asks, as they are published now, or None when the
+        work may not go on: the live versions no longer allow it, or a switch, a failed check or
+        a budget stops either. Asked before every step, and before the answer is handed over."""
+        asking = await self.agents.published(tenant_id, work.agent_id)
+        asked = None
+        if asking is not None:
+            asked = (await self._askable(tenant_id, asking, work.trigger_id)).get(asked_id)
+        if asking is None or asked is None:
+            return None
+        for agent_id in (work.agent_id, asked_id):
+            if await self._gate_refusal(tenant_id, agent_id, Effect.MODEL):
+                return None
+            if self.budgets is not None and await self.budgets.stopped_by(tenant_id, agent_id):
+                return None
+        return asking, asked
+
+    @staticmethod
+    def _asked_by(ctx: TurnContext) -> AskedBy:
+        if ctx.asked_by is None:
+            raise ApplicationError(NOT_ASKED, type="ValueError", non_retryable=True)
+        return ctx.asked_by
+
+    @activity.defn(name="start_ask")
+    async def start_ask(
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        step_key: str,
+        position: int,
+        call: ToolCallRef,
+    ) -> AskStarted:
+        """Decide whether the agent may ask what the model wants to ask, by what is published now,
+        and store the request as the beginning of a conversation of its own."""
+        self._log("start_ask", ctx.tenant_id, ctx.agent_id)
+        work = AskedBy(ctx.agent_id, conversation_id, ctx.trigger_id)
+        agents = await self._gate_ask(ctx.tenant_id, work, call.target)
+        if agents is None or ctx.asked_by is not None:
+            return AskStarted(error=asks.MAY_NOT_ASK)
+        found, raw = await self.content.get_tool_input(ctx.tenant_id, conversation_id, call.id)
+        if not found:
+            raise ApplicationError(
+                "the tool call's input is missing", type="ValueError", non_retryable=True
+            )
+        if problem := asks.request_problem(raw):
+            return AskStarted(error=problem)
+        asking, asked = agents
+        key = ids.partner_key(ctx.tenant_id, conversation_id, step_key, position)
+        text = asks.request_message(asking.name, raw["request"])
+        await self.history.append(
+            ctx.tenant_id, key, f"{key}:ask", "user", [{"type": "text", "text": text}]
+        )
+        return AskStarted(
+            TurnContext(
+                tenant_id=ctx.tenant_id,
+                agent_id=asked.agent_id,
+                agent_version=asked.version,
+                requester_user_id="",
+                channel="",
+                thread_ts="",
+                channel_kind="im",
+                asked_by=work,
+            ),
+            key,
+            asked.name,
+            min(asks.MAX_ASKED_STEPS, asked.max_steps),
+        )
+
+    @activity.defn(name="call_asked_model")
+    async def call_asked_model(self, ctx: TurnContext, key: str, step_key: str) -> StepResult:
+        """``call_model`` for an agent that was asked. An activity of its own: a worker of a
+        release that doesn't know ``asked_by`` would offer it all its tools."""
+        self._log("call_asked_model", ctx.tenant_id, ctx.agent_id)
+        if await self._gate_ask(ctx.tenant_id, self._asked_by(ctx), ctx.agent_id) is None:
+            return StepResult(SWITCHED_OFF)
+        return await self._model_step(ctx, key, step_key, None)
+
+    @activity.defn(name="run_asked_read")
+    async def run_asked_read(
+        self, ctx: TurnContext, key: str, call: ToolCallRef, first_marker: int
+    ) -> ToolResult:
+        """``run_stored_read_tool`` for an agent that was asked."""
+        self._log("run_asked_read", ctx.tenant_id, ctx.agent_id, tool=call.name)
+        work = self._asked_by(ctx)
+        if call.name not in asks.ASKED_READS:
+            return ToolResult(call.id, f"Unknown tool '{call.name}'.", is_error=True)
+        if await self._gate_ask(ctx.tenant_id, work, ctx.agent_id) is None:
+            return ToolResult(call.id, "Not read: this work was stopped.", is_error=True)
+        gated = await self._gate_read(ctx, call.name)
+        return await self._run_stored_read(ctx, key, call, first_marker, gated)
+
+    @activity.defn(name="finish_ask")
+    async def finish_ask(
+        self,
+        ctx: TurnContext,
+        conversation_id: str,
+        call: ToolCallRef,
+        started: AskStarted,
+        answer_key: str,
+        cut_short: bool,
+    ) -> ToolResult:
+        """Hand the answer stored under ``answer_key`` (empty: there is none) to the agent that
+        asked, as data in the output of its call, and record that it asked."""
+        self._log("finish_ask", ctx.tenant_id, ctx.agent_id)
+        assert started.ctx is not None
+        work, asked_id = self._asked_by(started.ctx), started.ctx.agent_id
+        allowed = await self._gate_ask(ctx.tenant_id, work, asked_id)
+        step = None
+        if answer_key and allowed is not None:
+            step = await self.content.get_step(ctx.tenant_id, started.key, answer_key)
+        text = None
+        if step is not None and step.reply_text and step.stop_reason not in FIXED_STOP_REASONS:
+            text = asks.answer_as_data(started.name, step.reply_text, cut_short)
+            await self.tool_outputs.put(ctx.tenant_id, conversation_id, call.id, text, False)
+        await self._record(
+            ctx,
+            "tool_call",
+            ids.audit_tool_call_key(conversation_id, call.id),
+            outcome="error" if text is None else "ok",
+            conversation_id=conversation_id,
+            tool=ASK_AGENT_TOOL,
+            target=asked_id,
+            input_sha256=call.input_sha256,
+            output_sha256=None if text is None else canonical_sha256(text),
+        )
+        if text is None:
+            return ToolResult(call.id, asks.no_answer(started.name), is_error=True)
+        return ToolResult(call.id, stored=True)
 
     async def draft_offer(self, ctx: TurnContext, agent: AgentVersion) -> tuple[str, list[dict]]:
         """The prompt and the tools of ``agent``, the version a person tries from the console.
@@ -3510,7 +3732,13 @@ class AgentActivities:
         line = await self._card_requester_line(spec, task_id, agent)
         dm = await self._runtime(ctx.tenant_id).slack.open_dm(ctx.requester_user_id)
         blocks = approval_card_blocks(
-            spec, task_id, agent.name, grant_name, requester_line=line, payload=payload
+            spec,
+            task_id,
+            agent.name,
+            grant_name,
+            requester_line=line,
+            payload=payload,
+            asked=await self._card_asked(spec),
         )
         text = _card_text(spec, payload, grant_name)
         return await self._post_once(ctx.tenant_id, key, dm, text, None, blocks)
@@ -3605,6 +3833,7 @@ class AgentActivities:
             edited=True,
             requester_line=line,
             payload=payload,
+            asked=await self._card_asked(spec),
         )
         await slack.update_message(
             channel, card_ts, _card_text(spec, payload, grant_name), blocks=blocks
@@ -3810,7 +4039,10 @@ class AgentActivities:
         return await self._filed_by_requester(ctx, payload["page_id"])
 
     async def _approval_off(self, ctx: TurnContext, tool_name: str, action: str) -> bool:
-        """The tool is low-risk and the tenant's policy for ``action`` is 'none'."""
+        """The tool is low-risk, the tenant's policy for ``action`` is 'none', and no other agent
+        answered before: what that one read may have steered the change."""
+        if ctx.has_asked:
+            return False
         agent = await self._agent(ctx.tenant_id, ctx.agent_id)
         tool = (await self.catalog.tools(ctx.tenant_id, agent)).get(tool_name)
         if tool is None or not tool.low_risk:
@@ -3913,6 +4145,8 @@ class AgentActivities:
         if not may_use(tools, agent, call.name):
             # The version published since the call may no longer have the action.
             return DraftOutcome(error=not_allowed_text(tools, call.name))
+        if ctx.has_asked and is_custom_action(call.name):
+            return DraftOutcome(error=asks.NO_DATA_OUT)
         if run is not None and not proposals.may_propose(agent, tools, call.name, run.owner):
             return DraftOutcome(error=NOBODY_ASKED)
         # A broken connector refuses the draft too (D-55): the model gets the cause and the
@@ -5830,6 +6064,7 @@ class AgentActivities:
             requester_line=await self._card_requester_line(spec, task_id, agent),
             payload=payload,
             proposed_by=await self._card_proposer(spec),
+            asked=await self._card_asked(spec),
         )
         asked = await self.idem.get(
             ctx.tenant_id, ids.approvers_asked_key(task_id, spec.approver_nonce)
@@ -5878,6 +6113,13 @@ class AgentActivities:
         if cards and not spec.set_up_by:
             await self._say_who_must_approve(spec, task_id, payload)
         return cards
+
+    async def _card_asked(self, spec: TaskSpec) -> str:
+        """The agents whose answers were there when the change was drafted, or "". A nudge is
+        drafted later, by the platform."""
+        if not spec.ctx.has_asked or spec.tool_name == "nudge":
+            return ""
+        return await self._called_agents(spec.ctx.tenant_id, spec.ctx.has_asked)
 
     async def _card_proposer(self, spec: TaskSpec) -> str:
         """Who proposed the change and where to read why, for the approver's card; "" for one
@@ -6367,9 +6609,11 @@ def approver_card_blocks(
     requester_line: str | None = None,
     payload: dict | None = None,
     proposed_by: str = "",
+    asked: str = "",
 ) -> list:
     """The approver's card: what the requester approved, who asked and through which agent.
-    ``proposed_by`` says instead where a change came from that nobody asked for.
+    ``proposed_by`` says instead where a change came from that nobody asked for. ``asked`` are
+    the other agents the change was drafted after asking.
 
     Its buttons carry ``approver_nonce`` and their own action IDs, so a click here can never
     count as the requester's."""
@@ -6395,6 +6639,8 @@ def approver_card_blocks(
                 f"{proposed_by} {task_notices.MAY_BE_WRITTEN.capitalize()}. "
                 "Approving never writes it twice."
             )
+    if asked:
+        said += f" It was drafted after asking {asked}."
     return [
         *shown,
         {"type": "context", "elements": [{"type": "mrkdwn", "text": said}]},
@@ -6427,8 +6673,10 @@ def approval_card_blocks(
     edited: bool = False,
     requester_line: str | None = None,
     payload: dict | None = None,
+    asked: str = "",
 ) -> list:
-    """The approval card: the frozen payload, who it runs as, Submit / Edit / Cancel.
+    """The approval card: the frozen payload, who it runs as, Submit / Edit / Cancel. ``asked``
+    are the other agents it was drafted after asking.
 
     The button value carries the task workflow ID and the approval nonce. The
     task workflow accepts a click only if the nonce matches the current draft
@@ -6647,7 +6895,9 @@ def approval_card_blocks(
                 },
             }
         )
-    context = [{"type": "mrkdwn", "text": f"Will run as the {agent_name} agent. {note}"}]
+    drafted = f" It was drafted after asking {asked}." if asked else ""
+    text = f"Will run as the {agent_name} agent.{drafted} {note}"
+    context = [{"type": "mrkdwn", "text": text}]
     if spec.approver:
         who = f"<@{spec.approver}>"
         if is_user_group(spec.approver):

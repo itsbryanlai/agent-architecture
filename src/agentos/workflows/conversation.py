@@ -67,6 +67,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import Awaitable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TypeVar
 
@@ -98,6 +99,7 @@ with workflow.unsafe.imports_passed_through():
         APPROVAL_CARD,
         APPROVAL_NO_CARD,
         APPROVAL_UNKNOWN,
+        ASK_KIND,
         CALL_TOOL,
         CUT_SHORT,
         EDITABLE_FIELDS,
@@ -128,7 +130,9 @@ with workflow.unsafe.imports_passed_through():
     from agentos.tasks import REFRESH_WAIT, TaskRecord
     from agentos.workflows import (
         ACTIVITY_TIMEOUT,
+        CUT_OFF,
         LLM_TIMEOUT,
+        MAX_TOKENS_STOP,
         POKE_GAP,
         PROGRESS_RETRY,
         PROGRESS_TIMEOUT,
@@ -137,6 +141,7 @@ with workflow.unsafe.imports_passed_through():
         is_tenant_disabled,
         look_timeout,
     )
+    from agentos.workflows.asking import Asks, run_ask
     from agentos.workflows.task import TaskWorkflow
 
 IDLE_TIMEOUT = timedelta(days=7)
@@ -152,8 +157,6 @@ HAND_OFF_UNAVAILABLE = (
     "{agent} is not available to this user here, so the thread was not handed over."
 )
 HAND_OFF_PREFIX = "h1:"
-MAX_TOKENS_STOP = "max_tokens"
-CUT_OFF = "Your reply was cut off. Try again with less."
 DUPLICATE_WRITE = "Not run: identical to an earlier call in this reply."
 WRITE_LIMIT = (
     "Not started: at most {limit} writes per reply. Tell the user what is left and ask "
@@ -214,6 +217,7 @@ READING_ANY = "Reading…"
 DRAFTING_REQUEST = "Drafting the request…"
 HANDING_OVER = "Handing over to {agent}…"
 CHECKING_REQUESTS = "Checking your requests…"
+ASKING = "Asking {agent}…"
 
 
 def progress_label(
@@ -280,6 +284,8 @@ class _TurnState:
         self.task_refreshed = False
         # True once the turn asked the model again for a citation: at most once per turn.
         self.cite_retried = False
+        # What this turn asked other agents, a specialist's part of the turn included.
+        self.asks = Asks()
 
 
 @workflow.defn(name="ConversationWorkflow")
@@ -729,6 +735,8 @@ class ConversationWorkflow:
                     for call in calls
                 ]
                 agent, ctx, placeholder_ts = await self._hand_off(m, state, target)
+                # The specialist reads what the other agents answered.
+                ctx = state.ctx = replace(ctx, has_asked=list(state.asks.answered))
                 await workflow.execute_activity_method(
                     AgentActivities.append_tool_results,
                     args=[ctx.tenant_id, conv_id, f"{key}:results", results],
@@ -742,7 +750,7 @@ class ConversationWorkflow:
             refused = self._refused_calls(agent, calls)
             if workflow.patched(PATCH_CONTIGUOUS_MARKERS):
                 outcomes = await self._run_calls(
-                    ctx, state, agent, conv_id, calls, refused, unavailable
+                    ctx, state, agent, conv_id, key, calls, refused, unavailable
                 )
             else:
                 first_markers: list[int] = []
@@ -795,6 +803,7 @@ class ConversationWorkflow:
                 retry_policy=RETRY,
             )
             state.pending_tool_ids = []
+            ctx = state.ctx = replace(ctx, has_asked=list(state.asks.answered))
             step += 1
 
         if workflow.patched(PATCH_NOTICE_AUDIT):
@@ -825,10 +834,17 @@ class ConversationWorkflow:
         """Whether the stored final answer searched but cites no passage, and may be asked again.
 
         Not for a reply cut off at the token limit, a second retry, or a turn on its last
-        step (the step budget is spent, so it gets no extra call). The activity also says no
-        for a fixed stop text (agent off, budget reached).
+        step (the step budget is spent, so it gets no extra call), nor where another agent
+        answered: that has no number to cite. The activity also says no for a fixed stop text
+        (agent off, budget reached).
         """
-        if cut_off or state.cite_retried or not state.searched or step >= max_steps - 1:
+        if (
+            ctx.has_asked
+            or cut_off
+            or state.cite_retried
+            or not state.searched
+            or step >= max_steps - 1
+        ):
             return False
         if not workflow.patched(PATCH_CITATION_RETRY):
             return False
@@ -1189,6 +1205,7 @@ class ConversationWorkflow:
         state: "_TurnState",
         agent: AgentVersion,
         conv_id: str,
+        step_key: str,
         calls: list[ToolCall] | list[ToolCallRef],
         refused: dict[int, ToolResult],
         unavailable: ToolResult | None,
@@ -1197,11 +1214,13 @@ class ConversationWorkflow:
 
         Searches run one at a time in call order, each numbered from the thread's next
         free marker, which advances by the citations the search kept. The other calls
-        run in parallel. A failed call is an exception in its own position, as
-        ``asyncio.gather(return_exceptions=True)`` returns it.
+        run in parallel, and what other agents are asked comes last, one after the other (not
+        at all when another call failed: the turn ends). A failed call is an exception in its
+        own position, as ``asyncio.gather(return_exceptions=True)`` returns it.
         """
         outcomes: dict[int, ToolResult | BaseException] = {}
         parallel: list[int] = []
+        asking: list[int] = []
         for i, call in enumerate(calls):
             if i in refused:
                 outcomes[i] = refused[i]
@@ -1217,6 +1236,8 @@ class ConversationWorkflow:
                 outcomes[i] = outcome
                 if isinstance(outcome, ToolResult):
                     self.next_marker += len(outcome.citations)
+            elif isinstance(call, ToolCallRef) and call.kind == ASK_KIND:
+                asking.append(i)
             else:
                 parallel.append(i)
         rest = await asyncio.gather(
@@ -1227,6 +1248,25 @@ class ConversationWorkflow:
             return_exceptions=True,
         )
         outcomes.update(zip(parallel, rest))
+        failed = any(isinstance(outcome, BaseException) for outcome in outcomes.values())
+        for i in asking:
+            call = calls[i]
+            assert isinstance(call, ToolCallRef)
+            outcomes[i] = (
+                ToolResult(call.id, TOOL_NOT_COMPLETED, is_error=True)
+                if failed
+                else await run_ask(
+                    ctx,
+                    conv_id,
+                    step_key,
+                    i,
+                    call,
+                    state.asks,
+                    lambda name, looking: self._with_progress(
+                        ctx, state, ASKING.format(agent=escape_slack(name)), looking
+                    ),
+                )
+            )
         return [outcomes[i] for i in range(len(calls))]
 
     async def _dispatch(

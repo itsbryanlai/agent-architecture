@@ -1704,9 +1704,11 @@ tables may stay.
 
 ## Agents that ask other agents
 
-Off unless `AGENTOS_PARTNERS=1` is set for the console and the worker. Leave it off for now: in this
-release it only lets people choose which agents an agent may ask, and see that at approval. No agent
-asks another one yet.
+Off unless `AGENTOS_PARTNERS=1` is set for the console and the worker. On, people choose which other
+agents an agent may ask, an admin approves it, and the agent can ask them in the middle of its work:
+in a turn, and in work it does by itself on a schedule. Work that an event starts asks nobody, since
+what a stranger wrote would steer two agents. A test question and a question on the setup page don't
+ask either: the draft is told that it was only a test.
 
 A definition then holds `partners`, at most five agent IDs. Not to be mixed up with `specialists`: a
 front door gives a specialist the whole thread; an agent that asks another one keeps it. The
@@ -1722,12 +1724,39 @@ access. The agents file can't hold it.
   pages, and stops none of them from loading or being published. A version is refused only for what it
   breaks itself: an agent it adds that can't be asked, or guests it lets in that an asked agent doesn't
   answer.
-- **Off again:** nothing can be added. What is there can be seen and removed.
+- **Off again:** nothing can be added, and no agent asks another one. What is there can be seen and
+  removed.
 
-Order of the release: the new release everywhere, console, worker and gateway, and only then the
-setting. No migration.
+What the asked agent does:
 
-Going back: the release before can't read a definition with `partners`. One published version that
+- **Its own access:** it sees the request and nothing else of the thread. It only looks things up,
+  with its own grants: it changes nothing, asks nobody, and calls no system the tenant connected
+  itself. That it may be asked, that both agents are on, and both budgets are checked again before
+  each of its steps and before its answer is handed over.
+- **Limits:** three asks in a turn or run, one after the other; six steps for each; five minutes for
+  all of them together. After that, and when it finds nothing or is stopped, the agent that asked is
+  told that there is no answer, and goes on.
+- **What people see:** "Asking HR helper…" while they wait and "Asked HR helper." under the reply.
+  Activity shows it from both sides, without the request or the answer. The request is no question of
+  a person, so it is not in the feedback or the weekly message.
+- **After an answer:** for the rest of that turn or run every change waits for approval, also one
+  whose approval an admin turned off, its card says who was asked, and nothing is sent to a system the
+  tenant connected itself. A later turn of the thread is not held to this, though the answer is still
+  part of what its agent reads.
+- **Whose budget:** each call is paid by the agent that made it. For work an agent does by itself the
+  asked agent's calls also count for the limits of that work
+  (`usage_events.root_conversation_id`), and one whose cost is not known stops it.
+
+Order of the release: migration `063_asked_usage.sql` (as the owner role), then the new release
+everywhere, console, worker and gateway, and only then the setting. The release before works with the
+migration in place.
+
+Going back: set `AGENTOS_PARTNERS=0` first and let the running turns and runs end. The release before
+doesn't know the steps of an ask, so a thread whose open history holds one can't be continued by it:
+its next message gets no answer until this release runs again or the thread's workflow is ended and a new
+one starts. A thread closes by itself after seven quiet days. The column may stay.
+
+The release before also can't read a definition with `partners`. One published version that
 has it stops all agents of its tenant there, since they are read together. Setting
 `AGENTOS_PARTNERS=0` is not enough. Find what holds it, as the owner role:
 

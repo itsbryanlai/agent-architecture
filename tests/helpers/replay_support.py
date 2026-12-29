@@ -29,6 +29,7 @@ from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
 from temporalio.converter import DataConverter, WorkflowSerializationContext
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import (
     Interceptor,
@@ -2633,6 +2634,80 @@ async def trigger_run(r: Rig) -> list[Recorded]:
     return [posted, await current(r, "failed", workflow_id)]
 
 
+async def _hr_can_be_asked(r: Rig) -> None:
+    """The front door may ask HR, which can look things up for it."""
+    r.acts.settings = dataclasses.replace(r.acts.settings, partners="1")
+    about = {"description": "Leave and benefits.", "audience": {"dm": "everyone"}}
+    await republish(r.acts.agents, "hr-helper", lambda d: d.update(about))
+
+
+def _an_ask(call_id: str) -> ToolCall:
+    return ToolCall(call_id, "ask_agent", {"agent": "hr-helper", "request": "Is it covered?"})
+
+
+async def ask(r: Rig, stored: bool) -> list[Recorded]:
+    """Two asks in one reply: the first one looks something up while the thread says who is
+    asked, and answers; the model of the second fails. A message whose text is in the signal is
+    from a release that can't ask: its calls get an error."""
+    thread = thread_ts(402 if stored else 401)
+    await _hr_can_be_asked(r)
+    await republish(
+        r.acts.agents, "concierge", lambda d: d.update(partners=["hr-helper"], specialists=[])
+    )
+    r.llm.queue(tool_turn(_an_ask("tu_a"), _an_ask("tu_b")))
+    if stored:
+        r.llm.queue(
+            tool_turn(ToolCall("tu_r", "search_items", {"query": "cover"})),
+            ApplicationError("busy", next_retry_delay=timedelta(seconds=30)),
+            answer("Yes, after one month."),
+            ApplicationError("down", non_retryable=True),
+        )
+    r.llm.queue(answer("It is covered."))
+    await start_conversation(r, "concierge", thread, "is dental covered?", stored=stored)
+    if stored:
+        await eventually(lambda: len(r.llm.calls) == 3, timeout=30)
+        await r.env.sleep(timedelta(seconds=40))
+        said = ["Asking HR helper…", "It is covered.\n\nAsked HR helper."]
+    else:
+        said = ["It is covered."]
+    assert await replies(r, len(said)) == said
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+async def trigger_run_ask(r: Rig) -> list[Recorded]:
+    """Work an agent does by itself that asks another one before it posts."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Summarise open requests",
+    }
+    await _hr_can_be_asked(r)
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger], partners=["hr-helper"])
+    )
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    r.llm.queue(
+        tool_turn(_an_ask("tu_a")),
+        tool_turn(ToolCall("tu_r", "search_items", {"query": "cover"})),
+        answer("Yes, after one month."),
+        answer("Two are open."),
+    )
+    (parsed,) = parse_triggers([trigger])
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run,
+        args=[TENANT, "it-helper", "tr-0000000a", parsed.schedule.sha256],
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+    )
+    assert ended == Ended(POSTED)
+    assert "Asked HR helper." in said_text(r)
+    return [await current(r, "", workflow_id)]
+
+
 async def trigger_event_run(r: Rig) -> list[Recorded]:
     """Work an agent does when a new item comes into its list: a run that posts about the item,
     and one that finds nothing waiting."""
@@ -3028,6 +3103,7 @@ for _name, _fn in {
     "task_nudge": task_nudge,
     "task_nudge_comment_only": task_nudge_comment_only,
     "task_comment_policy": task_comment_policy,
+    "ask": ask,
 }.items():
     for _stored, _run in _both(_fn).items():
         SCENARIOS[f"{_name}{'_stored' if _stored else '_inline'}"] = _run
@@ -3048,6 +3124,7 @@ SCENARIOS["system_check"] = system_check
 # Work an agent does by itself carries IDs, codes and counts only: one shape.
 SCENARIOS["trigger_run"] = trigger_run
 SCENARIOS["trigger_event_run"] = trigger_event_run
+SCENARIOS["trigger_run_ask"] = trigger_run_ask
 SCENARIOS["proposed"] = proposed
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn

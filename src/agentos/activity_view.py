@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
+from agentos import ids
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
 from agentos.connectors.registry import connector_words
@@ -19,7 +20,7 @@ from agentos.connectors.registry import find as connector_find
 from agentos.findings import FIXED
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
-from agentos.tool_names import action_words
+from agentos.tool_names import ASK_AGENT_TOOL, action_words
 
 _TOOLS = {
     "search_knowledge": "Search its documents",
@@ -166,6 +167,9 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
 def nobody_asked(event: AuditEvent, names: Namer) -> str:
     """What stands where a requester would."""
     owner = names.owner(event.conversation_id or "")
+    if ids.is_asked(event.tenant_id, event.conversation_id or ""):
+        by = f"Asked by {names.agent(event.target or '')}"
+        return f"{by}, in work set up by {owner}" if owner else by
     return f"By itself, set up by {owner}" if owner else "By itself"
 
 
@@ -176,6 +180,12 @@ def _by_itself(event: AuditEvent, names: Namer) -> Line | None:
     match event.kind:
         case "answer":
             return Line(agent, f"posted {how}", "")
+        case "tool_call" if event.tool == ASK_AGENT_TOOL:
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"asked {names.agent(event.target or '')} {how}", ended)
+        case "tool_call" if ids.is_asked(event.tenant_id, event.conversation_id or ""):
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"looked something up, {how}: {_tool(event)}", ended)
         case "tool_call":
             ended = "Could not finish" if event.outcome == "error" else ""
             return Line(agent, f"looked something up {how}: {_tool(event)}", ended)
@@ -216,6 +226,10 @@ def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
         case "audience_refused":
             ended = _REFUSED.get(tool, "Refused: may not use it there")
             return Line(asker, f"asked {agent}", ended)
+        case "tool_call" if tool == ASK_AGENT_TOOL:
+            ended = "Could not finish" if failed else ""
+            asked = names.agent(event.target or "")
+            return Line(agent, f"asked {asked} while answering {asker}", ended)
         case "tool_call":
             ended = "Could not finish" if failed else ""
             return Line(agent, f"looked something up for {asker}: {_tool(event)}", ended)

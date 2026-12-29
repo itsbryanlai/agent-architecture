@@ -325,19 +325,22 @@ async def test_an_admin_is_shown_an_added_agent_as_more_access(audience, read_al
 
 
 @pytest.mark.parametrize(
-    ("audience", "read_along"),
-    [(OPEN | {"channels": ["C_IT"]}, READ_ALONG), (GUESTS, "")],
-    ids=["a channel", "guests"],
+    ("before", "after", "read_along"),
+    [
+        (OPEN, OPEN | {"channels": ["C_IT"]}, READ_ALONG),
+        (OPEN, GUESTS, ""),
+        (FEW, OPEN, ""),
+        (FEW, {"dm": {"user_groups": ["S0123ABCD", "S0456EFGH"]}}, ""),
+    ],
+    ids=["a channel", "guests", "everybody", "another group"],
 )
-async def test_answering_in_more_places_shows_again_whom_it_asks(audience, read_along):
+async def test_answering_more_people_shows_again_whom_it_asks(before, after, read_along):
     """Fails if an admin opens an agent to more people without being told that they get what the
     agents it asks can read."""
     h = await console(handbook=handbook(audience=GUESTS))
-    await live(h, "handbook")
+    await live(h, "handbook", audience=before)
     await h.agents.create_draft(TENANT, ASKING, OWNER)
-    await h.agents.replace_draft(
-        TENANT, ASKING, 2, agent_block("Desk", "handbook", audience=audience)
-    )
+    await h.agents.replace_draft(TENANT, ASKING, 2, agent_block("Desk", "handbook", audience=after))
 
     assert (
         "changed",

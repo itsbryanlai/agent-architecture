@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -129,20 +130,13 @@ class OpenAICompatibleEmbedder:
             vectors.append(vector)
 
 
-async def embed_page(
-    embedder: Embedder, usage: UsageRecorder | None, tenant_id: str, key: str, chunks: list[str]
+async def embed_billed(
+    embedder: Embedder, record: Callable[[int | None], Awaitable[object]], texts: list[str]
 ) -> list[list[float]]:
-    """The chunks' vectors, with one usage row under ``key`` for what they cost: all of them,
-    or, when the call fails, those answered before it did."""
-    if not chunks:
-        return []
-
-    async def record(billed: int | None) -> None:
-        if usage is not None:
-            await usage.embedding(tenant_id=tenant_id, key=key, model=embedder.model, billed=billed)
-
+    """The texts' vectors. ``record`` is told what was billed: for all of them, or, when the
+    call fails, for those answered before it did."""
     try:
-        vectors = await embedder.embed(chunks)
+        vectors = await embedder.embed(texts)
     except BaseException as err:
         paid = paid_before(err)
         if paid is not None:
@@ -150,6 +144,20 @@ async def embed_page(
         raise
     await record(getattr(vectors, "billed", None))
     return vectors
+
+
+async def embed_page(
+    embedder: Embedder, usage: UsageRecorder | None, tenant_id: str, key: str, chunks: list[str]
+) -> list[list[float]]:
+    """The chunks' vectors, with one usage row under ``key`` for what they cost."""
+    if not chunks:
+        return []
+
+    async def record(billed: int | None) -> None:
+        if usage is not None:
+            await usage.embedding(tenant_id=tenant_id, key=key, model=embedder.model, billed=billed)
+
+    return await embed_billed(embedder, record, chunks)
 
 
 class FakeEmbedder:

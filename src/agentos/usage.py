@@ -699,9 +699,16 @@ class UsageRecorder:
         )
 
     async def embedding(
-        self, *, tenant_id: str, key: str, model: str, billed: int | None
+        self,
+        *,
+        tenant_id: str,
+        key: str,
+        model: str,
+        billed: int | None,
+        conversation_id: str | None = None,
     ) -> Recorded:
         """Embedding input is billed against the tenant, not an agent: a scope can be shared.
+        ``conversation_id`` names the run whose own limit it counts towards, if any.
 
         A count the endpoint did not report costs 0 when the model's input price is 0, and is
         unpriced otherwise.
@@ -714,6 +721,7 @@ class UsageRecorder:
                 kind=EMBEDDING,
                 agent_id=None,
                 agent_version=None,
+                conversation_id=conversation_id,
                 model=model,
                 input_tokens=billed,
                 cost=self.prices.cost_of(model, at, billed),

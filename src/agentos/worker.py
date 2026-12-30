@@ -106,6 +106,8 @@ from agentos.llm import AnthropicLLMClient, LLMClient, QwenLLMClient
 from agentos.members import PostgresMemberStore
 from agentos.plane_factory import build_plane
 from agentos.retention import PostgresRetentionStore, RetentionActivities
+from agentos.rollout_activities import RolloutActivities
+from agentos.rollout_store import PostgresRolloutStore
 from agentos.schedules import refresh_schedules_once, run_schedule_refresh
 from agentos.schema_version import require_current_schema
 from agentos.setup_activities import SetupActivities
@@ -545,6 +547,7 @@ async def main() -> None:
             ).all()
             + SystemCheckActivities(registry, systems).all()
             + trigger_runs.all()
+            + RolloutActivities(activities, PostgresRolloutStore(pool), reads).all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.

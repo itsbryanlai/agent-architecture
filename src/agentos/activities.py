@@ -123,6 +123,7 @@ from agentos.config import (
     ASSISTANT_ID,
     AgentVersion,
     Settings,
+    decisions_on,
     effective_actions,
     embed_max_distance,
     is_user_group,
@@ -232,6 +233,7 @@ from agentos.models import (
     NO_ANSWER,
     NUDGE_NAME_MAX,
     REPLACE_SLIDE_TEXT,
+    ROLLOUT_KIND,
     VIEW_ONLY_ERROR,
     ApproverCard,
     ApproverCheck,
@@ -617,9 +619,14 @@ def _activity_ref(fallback_workflow_id: str) -> tuple[str, str, str, int]:
     return info.workflow_id, info.workflow_run_id, info.activity_id, info.attempt
 
 
-def hand_off_tool(specialists: list[AgentVersion]) -> dict:
+def hand_off_tool(specialists: list[AgentVersion], tools: Mapping[str, ToolSpec]) -> dict:
     """The tool a front door uses to give the thread to one of its specialists."""
-    listing = "\n".join(f"- {s.agent_id}: {s.name}. {s.description}" for s in specialists)
+    lists_effects = {name for name, spec in tools.items() if spec.kind == ROLLOUT_KIND}
+    listing = "\n".join(
+        f"- {s.agent_id}: {s.name}. {s.description}"
+        + (" Can list what a decision affects." if lists_effects & effective_actions(s) else "")
+        for s in specialists
+    )
     return {
         "name": HAND_OFF_TOOL,
         "description": (
@@ -647,8 +654,13 @@ def stay_silent_tool() -> dict:
 
 def _needs_a_person(spec: ToolSpec) -> bool:
     """Whether the tool does nothing without somebody who asked: a change, which they approve,
-    and a list of what is theirs."""
-    return spec.is_write or spec.requester_scoped is not None or spec.name == MY_TASKS_TOOL
+    a list of what is theirs, and what a decision affects, which may ask them back."""
+    return (
+        spec.is_write
+        or spec.requester_scoped is not None
+        or spec.name == MY_TASKS_TOOL
+        or spec.kind == ROLLOUT_KIND
+    )
 
 
 NOBODY_ASKED = "Nobody asked for this, so it can't be done here."
@@ -720,7 +732,12 @@ class AgentActivities:
         # Which tools exist for an agent: the one answer that offering, a call, a read, a
         # draft and the look before a write share.
         if catalog is None:
-            catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
+            decisions = decisions_on(settings)
+            catalog = (
+                ManifestCatalog(decisions)
+                if systems is None
+                else CustomCatalog(systems.store, decisions)
+            )
         self.catalog = catalog
         # None where no tenant can connect a system of its own: then no such tool exists.
         self.custom_reads = None if systems is None else CustomReads(systems, idem)
@@ -1831,7 +1848,8 @@ class AgentActivities:
             system, tools = await self._offer(ctx, agent)
         else:
             # The assistant has no grants: it is offered no tool but the hand-off.
-            system, tools = agent.system_prompt, [hand_off_tool(choices)]
+            known = await self.catalog.tools(ctx.tenant_id, agent)
+            system, tools = agent.system_prompt, [hand_off_tool(choices, known)]
         try:
             resp = await self.llm.complete(system, messages, tools)
         except Exception as err:
@@ -1939,11 +1957,15 @@ class AgentActivities:
         custom = [
             spec.llm_definition()
             for name, spec in catalog.items()
-            if spec.connector not in CONNECTORS and name in effective_actions(agent)
+            if spec.connector not in CONNECTORS
+            and spec.kind != ROLLOUT_KIND
+            and name in effective_actions(agent)
         ]
         if ctx.has_asked:
             custom = []
         tools += custom
+        if not ids.is_test_run(ctx.channel):
+            tools += [s.llm_definition() for s in catalog.values() if s.kind == ROLLOUT_KIND]
         tools = [t for t in tools if may_use(catalog, agent, t["name"])]
         if ctx.asked_by is not None:
             custom, tools = [], [t for t in tools if t["name"] in asks.ASKED_READS]
@@ -2003,7 +2025,7 @@ class AgentActivities:
                 ctx.channel_kind,
             )
             if specialists:
-                tools = tools + [hand_off_tool(specialists)]
+                tools = tools + [hand_off_tool(specialists, catalog)]
         return system, tools
 
     async def _askable(

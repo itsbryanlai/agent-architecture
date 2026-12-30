@@ -45,7 +45,7 @@ from agentos.connectors.input_check import check_input
 from agentos.connectors.manifest import TOOLS as ACTIONS
 from agentos.control import ADMIN, Forbidden
 from agentos.control_errors import REFUSALS
-from agentos.models import OWN_ASSISTANT, AuditEvent
+from agentos.models import OWN_ASSISTANT, ROLLOUT_KIND, AuditEvent
 from agentos.own_assistant_auth import AccessRequest, AuthError, client_sha256
 from agentos.own_assistant_store import (
     CODE,
@@ -517,12 +517,13 @@ def _setup_tool(
     name: str, title: str, description: str = "", *, writes: bool = False, agent: bool = True
 ) -> OutsideTool:
     inner = SETUP_TOOLS[name]
-    given = inner.shown(ACTIONS)
+    # What this deployment may have turned off is left out here: see_setup lists it where it is on.
+    given = inner.shown({n: spec for n, spec in ACTIONS.items() if spec.kind != ROLLOUT_KIND})
     if name == "set_actions":
         # The list of tools is the same for every tenant, so it can't name the actions of the
         # systems one connected itself. see_setup does, and the tool checks every name.
         ours = ", ".join(given["actions"]["items"]["enum"])
-        said = f"Each is one of: {ours}; or one that see_setup lists for a system connected here."
+        said = f"Each is one of: {ours}; or one that see_setup lists beside them."
         given = {"actions": {**inner.properties["actions"], "description": said}}
     if "list_id" in given:
         given = given | {"list_id": {**given["list_id"], "description": "From see_setup."}}

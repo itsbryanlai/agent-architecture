@@ -50,7 +50,9 @@ class FindOutcome:
     cut: list[str] = field(default_factory=list)
 
 
-class _Ended(Exception):
+class StepEnded(Exception):
+    """A step says that the run may not go on; ``code`` is one of ``ENDINGS``."""
+
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
@@ -63,9 +65,9 @@ async def find_places(ref: FindRef, limit: timedelta = FIND_LIMIT) -> FindOutcom
         outcome = await _find(ref, limit)
     except (asyncio.CancelledError, ActivityError):
         with suppress(ActivityError):
-            await _run(RolloutActivities.record_reading, ref, True)
+            await run_step(RolloutActivities.record_reading, ref, True)
         raise
-    await _run(RolloutActivities.record_reading, ref, bool(outcome.ended))
+    await run_step(RolloutActivities.record_reading, ref, bool(outcome.ended))
     return outcome
 
 
@@ -74,9 +76,9 @@ async def _find(ref: FindRef, limit: timedelta) -> FindOutcome:
     try:
         if not await _in_time(_search(ref, cut), limit):
             cut.append(TIME)
-        counts: FindCounts = await _run(RolloutActivities.finish_finding, ref, cut)
+        counts: FindCounts = await run_step(RolloutActivities.finish_finding, ref, cut)
         await _in_time(_repeat(RolloutActivities.find_people, cut, ref), PEOPLE_LIMIT)
-    except _Ended as end:
+    except StepEnded as end:
         return FindOutcome(ended=end.code, cut=cut)
     return FindOutcome(counts=counts, cut=cut)
 
@@ -117,7 +119,7 @@ async def _repeat(step: Callable, cut: list[str], *args: Any) -> str:
 async def _try(step: Callable, cut: list[str], *args: Any) -> FindStep | None:
     """One step, or None when it failed for good, which ``cut`` then names."""
     try:
-        done: FindStep = await _run(step, *args)
+        done: FindStep = await run_step(step, *args)
     except ActivityError as err:
         if is_cancelled_exception(err):
             raise
@@ -133,7 +135,7 @@ async def _try(step: Callable, cut: list[str], *args: Any) -> FindStep | None:
     return done
 
 
-async def _run(step: Callable, *args: Any) -> Any:
+async def run_step(step: Callable, *args: Any) -> Any:
     try:
         return await workflow.execute_activity_method(
             step,
@@ -144,7 +146,7 @@ async def _run(step: Callable, *args: Any) -> Any:
         )
     except ActivityError as err:
         if isinstance(err.cause, ApplicationError) and err.cause.type in ENDINGS:
-            raise _Ended(err.cause.type) from err
+            raise StepEnded(err.cause.type) from err
         raise
 
 

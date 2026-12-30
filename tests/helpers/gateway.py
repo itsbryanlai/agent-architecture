@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import time
+from urllib.parse import urlencode
 
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -55,6 +56,13 @@ def post_event(client, secret, payload: dict):
     return client.post(
         "/slack/events", content=body, headers=signed_headers(secret, body, "application/json")
     )
+
+
+def post_interaction(client, sec, payload: dict):
+    """A click or a form, as Slack sends it."""
+    body = urlencode({"payload": json.dumps(payload)}).encode()
+    headers = signed_headers(sec, body, "application/x-www-form-urlencoded")
+    return client.post("/slack/interactivity", content=body, headers=headers)
 
 
 def im_event(**overrides) -> dict:

@@ -53,6 +53,12 @@ class HistoryStore(Protocol):
         nothing stored, where the conversation has any."""
         ...
 
+    async def message(
+        self, tenant_id: str, conversation_id: str, step_key: str
+    ) -> list[dict] | None:
+        """The content stored under ``step_key``, or None."""
+        ...
+
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
         """Return the conversation as Anthropic-format messages, oldest first."""
         ...
@@ -192,6 +198,18 @@ class PostgresHistoryStore:
         except UniqueViolation:
             return False
         return True
+
+    async def message(
+        self, tenant_id: str, conversation_id: str, step_key: str
+    ) -> list[dict] | None:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                "SELECT content FROM conversation_messages"
+                " WHERE tenant_id = %s AND conversation_id = %s AND step_key = %s",
+                (tenant_id, conversation_id, step_key),
+            )
+            row = await cur.fetchone()
+        return None if row is None else row[0]
 
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -571,6 +589,13 @@ class InMemoryHistoryStore:
         for step_key, role, content in messages:
             await self.append(tenant_id, conversation_id, step_key, role, content)
         return True
+
+    async def message(
+        self, tenant_id: str, conversation_id: str, step_key: str
+    ) -> list[dict] | None:
+        key = (tenant_id, conversation_id)
+        seq = self.step_keys.get(key, {}).get(step_key)
+        return None if seq is None else copy.deepcopy(self.messages[key][seq - 1]["content"])
 
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
         return copy.deepcopy(self.messages.get((tenant_id, conversation_id), []))

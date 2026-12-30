@@ -3,8 +3,9 @@
 
 Rules kept here:
 
-* Every step starts with ``_begin``: the run is still open, the agent is live, and neither a switch
-  nor its health stops it. What it reads, it reads by the grants the agent has at that moment.
+* Every step starts with ``_begin``: the run is still open, the agent is live and still set up for
+  this, and neither a switch nor its health stops it. What it reads, it reads by the grants the
+  agent has at that moment.
 * Each match is checked at its source, under a grant, before its text is read, and nothing of a
   match is lost without a count: a document ends as judged, not opened with a reason, past the
   limit, or without the old value as it is now.
@@ -93,7 +94,7 @@ from agentos.knowledge.reads import KnowledgeReadStore
 from agentos.knowledge.search import PageChecker, readable_roots
 from agentos.knowledge.store import ChunkHit, ScannedPage
 from agentos.llm import UnreadableReply
-from agentos.models import AuditEvent
+from agentos.models import ROLLOUT_KIND, AuditEvent
 from agentos.rollout_store import (
     ListRead,
     Progress,
@@ -105,6 +106,7 @@ from agentos.rollout_store import (
 )
 from agentos.switches import DRIVE, NOTION, read_state
 from agentos.tenants import TenantDisabled
+from agentos.tool_catalog import may_use
 from agentos.workflows import MAX_TOKENS_STOP
 
 log = logging.getLogger("agentos.rollouts")
@@ -123,7 +125,21 @@ TRIES = 3
 # Why a run ends without a result, as the type of the error a step fails with.
 CLOSED = "RolloutClosed"
 NOT_LIVE = "AgentNotLive"
-ENDINGS = (CLOSED, NOT_LIVE, "AgentOff", "AgentUnavailable", "TenantDisabled")
+ACTION_OFF = "ActionOff"  # the deployment or the agent's creator took the action away
+NO_ACCESS = "NoAccess"  # the person who asked may not use the agent there any more
+PAUSED = "Paused"  # the agent, in that channel
+NO_BUDGET = "NoBudget"
+ENDINGS = (
+    CLOSED,
+    NOT_LIVE,
+    ACTION_OFF,
+    NO_ACCESS,
+    PAUSED,
+    NO_BUDGET,
+    "AgentOff",
+    "AgentUnavailable",
+    "TenantDisabled",
+)
 
 # Why a search stops asking the model.
 CAP = "cap"
@@ -472,6 +488,8 @@ class RolloutActivities:
         if agent is None:
             raise ApplicationError("the agent is not live", type=NOT_LIVE, non_retryable=True)
         await self._gate(run)
+        if run.channel and not await self._has_action(tenant_id, agent):
+            raise ApplicationError("the action is off", type=ACTION_OFF, non_retryable=True)
         if run.agent_version != agent.version:
             await self._store.note_version(run, agent.version)
         state = await read_state(turn.switches, tenant_id)
@@ -483,6 +501,13 @@ class RolloutActivities:
             readable_roots(agent, state),
             frozenset(normalize_id(grant.id) for grant in lists),
             self._monotonic() + STEP_SECONDS if until is None else until,
+        )
+
+    async def _has_action(self, tenant_id: str, agent: AgentVersion) -> bool:
+        tools = await self.turn.catalog.tools(tenant_id, agent)
+        return any(
+            spec.kind == ROLLOUT_KIND and may_use(tools, agent, name)
+            for name, spec in tools.items()
         )
 
     async def _gate(self, run: Rollout) -> None:
@@ -791,7 +816,9 @@ class RolloutActivities:
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
-        step = await self._call(now, page, f"judge:{page.connector}:{page.page_id}:{key}", data)
+        step = await self._call(
+            now, f"judge:{page.connector}:{page.page_id}:{key}", data, page=page
+        )
         missing: tuple[Pair, ...] = window.asked
         if step.stop_reason == MAX_TOKENS_STOP:
             halves = split(window)
@@ -815,9 +842,17 @@ class RolloutActivities:
         shown = tuple(p for p in window.shown if p in near)
         await self._ask(now, page, Window(shown, missing), key + "+", judged, last=True)
 
-    async def _call(self, now: _Now, page: RolloutPage, key: str, data: str) -> StoredStep:
-        """The model's answer about ``page`` under ``key``: the stored one, else a call that is
-        paid once."""
+    async def _call(
+        self,
+        now: _Now,
+        key: str,
+        data: str,
+        prompt: str = JUDGE_PROMPT,
+        states: tuple[str, ...] = (rows.FINDING,),
+        page: RolloutPage | None = None,
+    ) -> StoredStep:
+        """The model's answer under ``key``: the stored one, else a call that is paid once.
+        ``page`` is the document it is about, if it is about one."""
         turn, tenant_id, rollout_id = self.turn, now.tenant_id, now.ref.rollout_id
         step = await turn.content.get_step(tenant_id, rollout_id, key)
         if step is not None:
@@ -825,15 +860,15 @@ class RolloutActivities:
         if self._time_is_up(now):
             raise _Stop(_TIME)
         # The step's own look may be a minute old, and the right to read the document gone.
-        now = await self._begin(now.ref, until=now.until)
-        if not now.may_read(page):
+        now = await self._begin(now.ref, states, now.until)
+        if page is not None and not now.may_read(page):
             raise _NotOpened(NOT_GRANTED)
         stop = await self._may_not_pay(now)
         if stop:
             raise _Stop(stop)
         try:
             resp = await turn.llm.complete(
-                JUDGE_PROMPT, [{"role": "user", "content": [{"type": "text", "text": data}]}], []
+                prompt, [{"role": "user", "content": [{"type": "text", "text": data}]}], []
             )
         except UnreadableReply:
             # It was billed, and nobody can say what it cost.

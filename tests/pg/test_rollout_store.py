@@ -1,10 +1,12 @@
 """What a run that looks for the effects of a decision keeps, in memory and in Postgres."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from agentos import rollout_store as rows
+from agentos.decision_thread import Said, Thread
 from agentos.finding import (
     READ,
     Change,
@@ -58,6 +60,24 @@ def a_page(page_id: str, **more) -> RolloutPage:
 
 def a_place(page_id: str, position: int = 3, verdict: Verdict = Verdict.CHANGE) -> Place:
     return Place("notion", page_id, position, 1, verdict, "row", "Plan", "x", "7 March", "14 March")
+
+
+THREAD = Thread("1.2", "channel", (Said("1.1", "U1", "Ann", "It moves."),), left_out=("U9",))
+OVER = (rows.DONE, rows.REPLACED, rows.DIED, rows.ENDED)
+
+
+def a_tag(tenant: str, name: str = "r1", event: str = "Ev1", minutes: int = 0, **more) -> Rollout:
+    """A run as a tag begins it, ``minutes`` after the first."""
+    at = NOW + timedelta(minutes=minutes)
+    fields = {
+        "requester_user_id": "ann",
+        "channel": "C1",
+        "thread_ts": "1.1",
+        "event_key": event,
+        "asked_text": "What does this affect?",
+        "thread": THREAD,
+    }
+    return Rollout(tenant, name, "aa", at, at, **(fields | more))
 
 
 async def with_pages(store, tenant: str, *pages: RolloutPage) -> Rollout:
@@ -244,3 +264,99 @@ async def test_a_run_notes_that_it_is_alive_and_what_it_cannot_measure(store, te
 
     run = await store.get(tenant, "r1")
     assert (run.last_step_at, run.spend_unknown, run.agent_version) == (later, True, 4)
+
+
+# (the state of the run that is there, how the new one differs, what the new one may do, the state
+# of the first afterwards)
+TAGS = {
+    "no run": (None, {}, "started", None),
+    "a retried start": (rows.READING, {"name": "r1", "event": "Ev1"}, "started", rows.READING),
+    "the same message": (rows.READING, {"event": "Ev1"}, "again", rows.READING),
+    "a retried start, over": (rows.ENDED, {"name": "r1", "event": "Ev1"}, "again", rows.ENDED),
+    "the same message, over": (rows.ENDED, {"event": "Ev1"}, "again", rows.ENDED),
+    "the same person": (rows.READING, {}, "started", rows.REPLACED),
+    "somebody else": (rows.READING, {"by": "bob"}, "busy", rows.READING),
+    "almost dead": (rows.FINDING, {"by": "bob", "minutes": 34}, "busy", rows.FINDING),
+    "dead": (rows.FINDING, {"by": "bob", "minutes": 36}, "started", rows.DIED),
+    "waits": (rows.WAITING, {"by": "bob"}, "started", rows.REPLACED),
+    "waits for long": (rows.WAITING, {"by": "bob", "minutes": 36}, "started", rows.REPLACED),
+    "posts": (rows.POSTING, {"by": "bob"}, "started", rows.POSTING),
+    "another thread": (rows.READING, {"thread_ts": "2.1"}, "started", rows.READING),
+}
+
+
+@pytest.mark.parametrize(("there", "new", "outcome", "after"), TAGS.values(), ids=TAGS)
+async def test_what_a_new_tag_does_about_the_run_in_its_thread(
+    store, tenant, there, new, outcome, after
+):
+    """Fails if a thread gets two runs that work, a dead or waiting run blocks it, one message
+    starts two runs, or a new run ends one that works for somebody else."""
+    if there is not None:
+        await store.open(a_tag(tenant, state=rows.READING if there == rows.ENDED else there))
+    if there == rows.ENDED:
+        await store.end(tenant, "r1", rows.ENDED)
+    more = {"name": "r2", "event": "Ev2"} | new
+    more["requester_user_id"] = more.pop("by", "ann")
+
+    claimed = await store.claim(a_tag(tenant, **more))
+
+    first, second = await store.get(tenant, "r1"), await store.get(tenant, "r2")
+    assert claimed.outcome == outcome
+    assert (first and first.state) == after
+    assert (second is not None) == (outcome == "started" and more["name"] == "r2")
+    told_of_the_first = outcome == "busy" or after == rows.REPLACED
+    assert (claimed.other and claimed.other.rollout_id) == ("r1" if told_of_the_first else None)
+
+
+async def test_tags_at_the_same_moment_leave_one_run(store, tenant):
+    """Fails if people who tag at once get more than one run, or one of them an error."""
+    tags = [a_tag(tenant, f"r{n}", f"Ev{n}", requester_user_id=f"u{n}") for n in range(4)]
+
+    claimed = await asyncio.gather(*map(store.claim, tags))
+
+    assert sorted(one.outcome for one in claimed) == ["busy", "busy", "busy", "started"]
+
+
+@pytest.mark.parametrize(
+    ("state", "after"),
+    [
+        (rows.READING, {rows.WAITING, rows.FINDING, rows.REPLACED, rows.DIED, rows.ENDED}),
+        (rows.WAITING, {rows.FINDING, rows.REPLACED, rows.ENDED}),
+        (rows.FINDING, {rows.FOUND, rows.REPLACED, rows.DIED, rows.ENDED}),
+        (rows.FOUND, {rows.POSTING, rows.REPLACED, rows.DIED, rows.ENDED}),
+        (rows.POSTING, {rows.DONE, rows.ENDED}),
+        *((state, set()) for state in OVER),
+    ],
+)
+async def test_a_run_moves_only_where_its_state_leads(store, tenant, state, after):
+    """Fails if a run that is over goes on, a step is skipped, or closing a run that is closed
+    already raises or changes how it ended."""
+    for to in rows.MOVES:
+        await store.open(a_tag(tenant, to, to, thread_ts=to, state=state))
+        run = await store.get(tenant, to)
+        if to in OVER:
+            await store.end(tenant, to, to)
+        elif to in after:
+            await store.move(run, to, NOW, DECISION)
+        else:
+            with pytest.raises(RolloutClosed):
+                await store.move(run, to, NOW)
+        assert (await store.get(tenant, to)).state == (to if to in after else state)
+
+
+async def test_a_thread_is_read_on_from_where_it_was_and_its_words_go(store, tenant):
+    """Fails if a page counts twice, the place to go on from is lost, or the words of a thread
+    outlive the run."""
+    await store.claim(a_tag(tenant))
+    run = await store.get(tenant, "r1")
+    assert (run.thread, run.asked_text) == (THREAD, "What does this affect?")
+    more = Thread("1.2", "channel", (*THREAD.messages, Said("1.15", "U2", "Bo", "Yes.")))
+
+    assert await store.read_on(run, more, "page 2")
+    assert not await store.read_on(run, Thread("1.2"), "page 3")
+
+    run = await store.get(tenant, "r1")
+    assert (run.thread, run.thread_cursor) == (more, "page 2")
+    await store.end(tenant, "r1", rows.ENDED)
+    run = await store.get(tenant, "r1")
+    assert (run.thread, run.thread_cursor, run.asked_text) == (None, None, "")

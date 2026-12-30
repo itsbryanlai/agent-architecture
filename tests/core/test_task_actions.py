@@ -4,7 +4,6 @@ import dataclasses
 import json
 import secrets
 import uuid
-from urllib.parse import urlencode
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,7 +29,7 @@ from agentos.stores import InMemoryTaskLinkStore
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.task import MAX_EDITS, TaskWorkflow
 from tests.conftest import ALICE, BOB, DB_ID, OTHER_DB_ID, TEAM, TENANT, eventually, title_prop
-from tests.helpers.gateway import FakeHandle, FakeTemporalClient, signed_headers
+from tests.helpers.gateway import FakeHandle, FakeTemporalClient, post_interaction
 
 NONCE = "nonce-1"
 
@@ -240,12 +239,6 @@ def gateway(agents, draft: DraftView):
         slack_for=slack_for,
     )
     return TestClient(app), sec, temporal, slack
-
-
-def post_interaction(client, sec, payload: dict):
-    body = urlencode({"payload": json.dumps(payload)}).encode()
-    headers = signed_headers(sec, body, "application/x-www-form-urlencoded")
-    return client.post("/slack/interactivity", content=body, headers=headers)
 
 
 def an_edit_draft(editable: bool = True) -> DraftView:

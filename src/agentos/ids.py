@@ -51,6 +51,27 @@ def _rollout_prefix(tenant: str) -> str:
     return f"{tenant}:rollout:"
 
 
+def rollout_question_key(rollout: str) -> str:
+    """The one question a run asks. ``rollout`` starts with the tenant, as in every key here."""
+    return f"{rollout}:question"
+
+
+def rollout_list_key(rollout: str, part: int) -> str:
+    """One message of the list a run posts, counted from 1."""
+    return f"{rollout}:list:{part}"
+
+
+def rollout_notice_key(rollout: str) -> str:
+    """The one line a run posts when it ends without a list."""
+    return f"{rollout}:notice"
+
+
+def decision_event_id(form: str, values_sha256: str) -> str:
+    """The ``inbound_events`` row that holds what somebody typed in the form of a decision (not a
+    Slack event). The same values sent twice from one form are one row, other values another."""
+    return f"decision:{form}:{values_sha256}"
+
+
 def rollout_id(tenant: str, uuid: str) -> str:
     """One run that looks for what a decision affects. Its model calls and costs carry this ID
     where a turn's carry their conversation."""
@@ -222,6 +243,12 @@ def test_case_id(tenant: str, uuid: str) -> str:
 def test_run_id(tenant: str, uuid: str) -> str:
     """One test run of one agent version; also its workflow ID."""
     return f"{tenant}:test-run:{uuid}"
+
+
+def is_test_run(channel: str) -> bool:
+    """Whether a turn's ``channel`` is a run of the test questions: ``test_run_id`` stands there
+    then, and no Slack channel ID holds a colon."""
+    return ":test-run:" in channel
 
 
 def test_run_notice_key(run_id: str) -> str:

@@ -2055,6 +2055,67 @@ CREATE POLICY tenant_isolation ON rollout_places
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Checks of a draft on an example: a decision with the documents it is known to make wrong, and
+-- the runs that look for them. Same as migration 066, which says what each column holds.
+
+CREATE TABLE IF NOT EXISTS decision_cases (
+  tenant_id   text        NOT NULL,
+  agent_id    text        NOT NULL,
+  version     integer     NOT NULL CHECK (version >= 1),
+  case_id     text        NOT NULL,
+  decision    text        NOT NULL CHECK (char_length(decision) BETWEEN 1 AND 2000),
+  places      jsonb       NOT NULL,                  -- [{connector, id, url, list_id, found}]
+  seq         integer     NOT NULL CHECK (seq >= 1),
+  created_by  text        NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, agent_id, version, case_id),
+  FOREIGN KEY (tenant_id, agent_id, version)
+    REFERENCES agent_versions (tenant_id, agent_id, version) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS decision_runs (
+  tenant_id         text        NOT NULL,
+  run_id            text        NOT NULL,
+  agent_id          text        NOT NULL,
+  version           integer     NOT NULL CHECK (version >= 1),
+  status            text        NOT NULL CONSTRAINT decision_runs_status_check
+    CHECK (status IN ('running', 'done', 'failed', 'stopped')),
+  started_by        text        NOT NULL,
+  definition_sha256 text        NOT NULL CHECK (definition_sha256 ~ '^[0-9a-f]{64}$'),
+  case_ids          text[]      NOT NULL,
+  approved_reads    boolean     NOT NULL DEFAULT false,
+  started_at        timestamptz NOT NULL DEFAULT now(),
+  finished_at       timestamptz,
+  stop_asked_at     timestamptz,
+  results           jsonb       NOT NULL DEFAULT '{}',
+  PRIMARY KEY (tenant_id, run_id)
+);
+
+-- One running run per version.
+CREATE UNIQUE INDEX IF NOT EXISTS decision_runs_one_running
+  ON decision_runs (tenant_id, agent_id, version) WHERE status = 'running';
+-- The version page reads a version's newest run.
+CREATE INDEX IF NOT EXISTS decision_runs_by_version
+  ON decision_runs (tenant_id, agent_id, version, started_at DESC);
+
+REVOKE ALL ON decision_cases, decision_runs FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON decision_cases TO agentos_app;
+GRANT SELECT, INSERT, UPDATE ON decision_runs TO agentos_app;
+
+ALTER TABLE decision_cases ENABLE ROW LEVEL SECURITY;
+ALTER TABLE decision_cases FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON decision_cases;
+CREATE POLICY tenant_isolation ON decision_cases
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE decision_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE decision_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON decision_runs;
+CREATE POLICY tenant_isolation ON decision_runs
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -2066,5 +2127,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063'), ('064'), ('065')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063'), ('064'), ('065'), ('066')
 ON CONFLICT DO NOTHING;

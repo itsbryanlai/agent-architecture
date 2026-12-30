@@ -96,6 +96,19 @@ from agentos.knowledge.store import ChunkHit, ScannedPage
 from agentos.llm import UnreadableReply
 from agentos.models import ROLLOUT_KIND, AuditEvent
 from agentos.rollout_store import (
+    ACTION_OFF,
+    BUDGET,
+    CAP,
+    DRAFT_CHANGED,
+    KIND,
+    MOVED,
+    NO_ANSWER,
+    NO_BUDGET,
+    NOT_GRANTED,
+    NOT_LIVE,
+    REFUSED,
+    SOURCE_OFF,
+    UNREADABLE,
     ListRead,
     Progress,
     Rollout,
@@ -122,13 +135,11 @@ MEANING_PAGES = 30
 # A source or a model that does not answer is tried this often before its document is given up.
 TRIES = 3
 
-# Why a run ends without a result, as the type of the error a step fails with.
+# Why a run ends without a result, as the type of the error a step fails with, besides those
+# in ``rollout_store``.
 CLOSED = "RolloutClosed"
-NOT_LIVE = "AgentNotLive"
-ACTION_OFF = "ActionOff"  # the deployment or the agent's creator took the action away
 NO_ACCESS = "NoAccess"  # the person who asked may not use the agent there any more
 PAUSED = "Paused"  # the agent, in that channel
-NO_BUDGET = "NoBudget"
 ENDINGS = (
     CLOSED,
     NOT_LIVE,
@@ -136,24 +147,14 @@ ENDINGS = (
     NO_ACCESS,
     PAUSED,
     NO_BUDGET,
+    DRAFT_CHANGED,
     "AgentOff",
     "AgentUnavailable",
     "TenantDisabled",
 )
 
-# Why a search stops asking the model.
-CAP = "cap"
-BUDGET = "budget"
-_TIME = "time"  # of one step only
+_TIME = "time"  # why one step stops asking the model
 
-# Why a document could not be opened.
-MOVED = "moved"  # gone, or no longer where the agent's grants reach
-NOT_GRANTED = "not_granted"
-SOURCE_OFF = "source_off"
-REFUSED = "refused"  # the source refuses the connection
-UNREADABLE = "unreadable"  # the source refuses this one document
-NO_ANSWER = "no_answer"
-KIND = "kind"  # a file of a kind that is not read
 # Nothing was asked of the source for these, so they take no place among the pages opened.
 _NOT_TRIED = (NOT_GRANTED, SOURCE_OFF, REFUSED)
 
@@ -172,12 +173,13 @@ _READ_STATES = {
 
 @dataclass
 class FindRef:
-    """What a search is for. ``draft_version`` names the version that is tried, for a test;
-    without one the live version works."""
+    """What a search is for. ``draft_version`` names the version that is tried, for a test, and
+    ``test_run_id`` the test it belongs to; without a version the live one works."""
 
     tenant_id: str
     rollout_id: str
     draft_version: int | None = None
+    test_run_id: str = ""
 
 
 @dataclass
@@ -488,7 +490,8 @@ class RolloutActivities:
         if agent is None:
             raise ApplicationError("the agent is not live", type=NOT_LIVE, non_retryable=True)
         await self._gate(run)
-        if run.channel and not await self._has_action(tenant_id, agent):
+        tagged_or_tried = run.channel or ref.draft_version is not None
+        if tagged_or_tried and not await self._has_action(tenant_id, agent):
             raise ApplicationError("the action is off", type=ACTION_OFF, non_retryable=True)
         if run.agent_version != agent.version:
             await self._store.note_version(run, agent.version)

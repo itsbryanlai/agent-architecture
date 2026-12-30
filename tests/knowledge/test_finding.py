@@ -460,7 +460,8 @@ async def test_an_item_is_not_compared_after_the_right_to_read_it_went(finder):
 
 
 async def test_one_item_the_embedder_refuses_does_not_hide_the_others(finder):
-    """Fails if a text that can't be embedded ends the search by meaning for all documents."""
+    """Fails if a text that can't be embedded ends the search by meaning for all documents, or if
+    the list says that it was compared."""
     refused, said = "Unreadable", "The launch moves from spring to summer"
     finder.add_item(refused)
     item = finder.add_item(said)
@@ -476,6 +477,19 @@ async def test_one_item_the_embedder_refuses_does_not_hide_the_others(finder):
     outcome = await finder.find()
 
     assert (outcome.cut, await finder.places()) == ([], {(item, "unsure", said)})
+    checked = await finder.coverage()
+    assert (checked.items_read, checked.items_failed) == (1, 1)
+
+
+async def test_nothing_is_embedded_once_the_cap_is_reached(finder):
+    """Fails if the search by meaning goes on after its own question to the model cost the rest
+    of what the run may spend."""
+    finder.add_item("Order the flowers")
+    costs(Usage(input_tokens=100_000, model="m"))(finder)
+
+    outcome = await finder.find()
+
+    assert (outcome.cut, finder.acts.embedder.texts_embedded) == (["cap"], 0)
 
 
 async def test_the_model_sees_what_a_cell_stands_for(finder):

@@ -86,7 +86,7 @@ from agentos.finding_match import OldValue
 from agentos.heartbeats import heartbeats
 from agentos.knowledge import reads as knowledge_reads
 from agentos.knowledge.drive_search import DriveChecker, connector_of
-from agentos.knowledge.embedder import embed_billed
+from agentos.knowledge.embedder import BATCH_SIZE, embed_billed
 from agentos.knowledge.notion_text import (
     PageUnavailable,
     fetch_page,
@@ -713,26 +713,25 @@ class RolloutActivities:
                 return FindStep(left=True) if err.code == _TIME else FindStep(stop=err.code)
             except _NotOpened:
                 lines = []
-            # The call took its time and its money: what may be read and paid is asked again.
-            now = await self._begin(ref, until=now.until)
-            stop = await self._may_not_pay(now)
-            if stop:
-                return FindStep(stop=stop)
-            progress = now.run.progress
             changes, model = now.decision.changes, turn.embedder.model
             sentence = "\n".join([now.decision.sentence, *(change.old for change in changes)])
-            asked = await self._embed(now, "meaning", [sentence, *lines])
+            try:
+                now = await self._may_embed(now)
+                asked = await self._embed(now, "meaning", [sentence, *lines])
+                near = await self._near_items(now, asked)
+                now = await self._begin(ref, until=now.until)
+            except _Stop as err:
+                return FindStep(stop=err.code)
             hits: list[ChunkHit] = []
             for vector in asked:
                 hits += await turn.knowledge.search(
                     now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
                 )
-            near = [(hit.distance, _of_hit(hit)) for hit in hits]
-            near += await self._near_items(now, asked)
+            near += [(hit.distance, _of_hit(hit)) for hit in hits]
             furthest = embed_max_distance(model, turn.settings.embed_max_distance)
             if furthest is not None:
                 near = [(distance, page) for distance, page in near if distance <= furthest]
-            await self._advance(now, replace(progress, by_meaning=True), _near(near))
+            await self._advance(now, replace(now.run.progress, by_meaning=True), _near(near))
             return FindStep()
 
     async def _near_items(
@@ -740,29 +739,41 @@ class RolloutActivities:
     ) -> list[tuple[float, RolloutPage]]:
         """The items of lists that hold no old value and may still be read, each with how far
         its text is from what is looked for."""
-        waiting = await self._store.pages(
-            now.tenant_id, now.ref.rollout_id, rows.SEARCHED, ITEMS_READ
-        )
-        items = [page for page in waiting if page.pieces and now.may_read(page)]
-        if not items:
-            return []
-        try:
-            vectors = await self._embed(now, "items", [page.pieces[0] for page in items])
-        except Exception as err:
-            if not _is_lasting(err):
-                raise
-            kept, vectors = [], []
-            for number, page in enumerate(items):
-                try:
-                    vectors += await self._embed(now, f"item:{number}", [page.pieces[0]])
-                except Exception as one:
-                    if not _is_lasting(one):
-                        raise
+        store = self._store
+        waiting = await store.pages(now.tenant_id, now.ref.rollout_id, rows.SEARCHED, ITEMS_READ)
+        items = [page for page in waiting if page.pieces]
+        # One request each: a refused one costs nothing, and its items are asked for one by one.
+        groups = [items[n : n + BATCH_SIZE] for n in range(0, len(items), BATCH_SIZE)]
+        near: list[tuple[float, RolloutPage]] = []
+        while groups:
+            group = groups.pop(0)
+            now = await self._may_embed(now)
+            group = [page for page in group if now.may_read(page)]
+            if not group:
+                continue
+            part = f"item:{group[0].page_id}:{len(group)}"
+            try:
+                vectors = await self._embed(now, part, [page.pieces[0] for page in group])
+            except Exception as err:
+                if not _is_lasting(err):
+                    raise
+                if len(group) > 1:
+                    groups = [[page] for page in group] + groups
                     continue
-                kept.append(page)
-            items = kept
-        distances = await asyncio.to_thread(_distances, asked, vectors)
-        return list(zip(distances, map(_of_item, items)))
+                refused = replace(group[0], state=rows.NOT_SEARCHED, reason=FAILED, pieces=())
+                await store.settle(now.run, refused, rows.SEARCHED)
+                continue
+            near += zip(await asyncio.to_thread(_distances, asked, vectors), map(_of_item, group))
+        return near
+
+    async def _may_embed(self, now: _Now) -> _Now:
+        """The run as it is before something is embedded: what may be read and what may be paid
+        can have changed since the last time."""
+        now = await self._begin(now.ref, until=now.until)
+        stop = await self._may_not_pay(now)
+        if stop:
+            raise _Stop(stop)
+        return now
 
     async def _embed(self, now: _Now, part: str, texts: list[str]) -> list[list[float]]:
         turn = self.turn

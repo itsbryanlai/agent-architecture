@@ -190,6 +190,7 @@ class _Now:
     run: Rollout
     agent: AgentVersion
     roots: dict[str, str]  # scope to granted root, for every source that may be read
+    lists: frozenset[str]  # the Notion lists that may be read
     until: float
 
     @property
@@ -200,6 +201,9 @@ class _Now:
     def decision(self) -> Decision:
         assert self.run.decision is not None
         return self.run.decision
+
+    def may_read(self, page: RolloutPage) -> bool:
+        return page.list_id in self.lists or any(scope in self.roots for scope in page.scopes)
 
 
 class _Stop(Exception):
@@ -449,9 +453,14 @@ class RolloutActivities:
             self.find_people,
         ]
 
-    async def _begin(self, ref: FindRef, states: tuple[str, ...] = (rows.FINDING,)) -> _Now:
+    async def _begin(
+        self,
+        ref: FindRef,
+        states: tuple[str, ...] = (rows.FINDING,),
+        until: float | None = None,
+    ) -> _Now:
         """The run and its agent now. Fails for good, with one of ``ENDINGS``, when the run may
-        not go on."""
+        not go on. ``until`` is given by a step under way that looks again."""
         turn, tenant_id = self.turn, ref.tenant_id
         turn.registry.get(tenant_id)
         run = await self._store.step(tenant_id, ref.rollout_id, turn.clock(), states)
@@ -465,8 +474,16 @@ class RolloutActivities:
         await self._gate(run)
         if run.agent_version != agent.version:
             await self._store.note_version(run, agent.version)
-        roots = readable_roots(agent, await read_state(turn.switches, tenant_id))
-        return _Now(ref, run, agent, roots, self._monotonic() + STEP_SECONDS)
+        state = await read_state(turn.switches, tenant_id)
+        lists = [] if state.connector_off(NOTION) else agent.grants.notion_databases
+        return _Now(
+            ref,
+            run,
+            agent,
+            readable_roots(agent, state),
+            frozenset(normalize_id(grant.id) for grant in lists),
+            self._monotonic() + STEP_SECONDS if until is None else until,
+        )
 
     async def _gate(self, run: Rollout) -> None:
         refusal = await self.turn.agent_refusal(run.tenant_id, run.agent_id)
@@ -732,6 +749,8 @@ class RolloutActivities:
                 waiting = await self._store.pages(now.tenant_id, ref.rollout_id, rows.TO_JUDGE, 1)
                 if not waiting:
                     return FindStep()
+                # The right to read a document may have gone since it was opened.
+                now = await self._begin(ref, until=now.until)
                 stop = await self._judge(now, waiting[0])
                 if stop:
                     return FindStep(left=True) if stop == _TIME else FindStep(stop=stop)
@@ -745,6 +764,8 @@ class RolloutActivities:
         judged: dict[Pair, Judged] = {}
         stop = cut = ""
         try:
+            if not now.may_read(page):
+                raise _NotOpened(NOT_GRANTED)
             for number, window in enumerate(windows(page.passages, matched)):
                 await self._ask(now, page, window, str(number), judged)
         except _Stop as err:
@@ -894,13 +915,15 @@ class RolloutActivities:
     @activity.defn(name="record_reading")
     async def record_reading(self, ref: FindRef, stopped: bool) -> None:
         """One audit event for all that a run read, however it ended: counts and document IDs. A
-        run that was stopped finds and opens nothing after it. A test run writes none, as its
+        run that was stopped finds and opens nothing after it, and keeps no words of what it
+        read. A test run writes none, as its
         other reads do not."""
         async with _step(ref):
             store, tenant_id, rollout_id = self._store, ref.tenant_id, ref.rollout_id
             if stopped:
                 with suppress(RolloutClosed):
                     await store.end_search(tenant_id, rollout_id, self.turn.clock())
+                await store.forget(tenant_id, rollout_id)
             run = await store.get(tenant_id, rollout_id)
             if run is None or run.agent_version is None or ref.draft_version is not None:
                 return
@@ -941,17 +964,11 @@ class RolloutActivities:
 
     async def _count(self, now: _Now, cut: list[str]) -> Coverage:
         store, tenant_id, rollout_id = self._store, now.tenant_id, now.ref.rollout_id
-        lists = {normalize_id(grant.id) for grant in now.agent.grants.notion_databases}
-        state = await read_state(self.turn.switches, tenant_id)
-        if state.connector_off(NOTION):
-            lists = set()
-
-        def allowed(page: RolloutPage) -> bool:
-            return page.list_id in lists or any(scope in now.roots for scope in page.scopes)
 
         async def in_state(name: str) -> tuple[list[RolloutPage], list[RolloutPage]]:
             pages = await store.pages(tenant_id, rollout_id, name, PAGES_OPENED)
-            return [p for p in pages if allowed(p)], [p for p in pages if not allowed(p)]
+            readable = [p for p in pages if now.may_read(p)]
+            return readable, [p for p in pages if not now.may_read(p)]
 
         judged, judged_gone = await in_state(rows.JUDGED)
         opened, opened_gone = await in_state(rows.TO_JUDGE)
@@ -975,7 +992,7 @@ class RolloutActivities:
         coverage = replace(
             coverage,
             sources=await self._sources(now),
-            lists=_lists(now, not lists),
+            lists=_lists(now),
             judged=whole,
             not_judged=len(judged) - whole + len(opened),
             unopened=unopened,
@@ -1221,7 +1238,7 @@ def _coverage(counts: list[rows.PageCount], progress: Progress) -> Coverage:
         items_stored=sum(read.stored for read in lists),
         items_failed=total(rows.NOT_SEARCHED),
         items_not_read=total(rows.TO_SEARCH) + sum(read.beyond for read in lists),
-        items_too_deep=sum(c.count for c in counts if c.too_deep),
+        items_too_deep=sum(c.count for c in counts if c.item_too_deep),
         not_there=total(rows.NO_MATCH),
         unopened=dict(unopened),
         past_limit=total(rows.PAST_LIMIT, near=False),
@@ -1231,12 +1248,12 @@ def _coverage(counts: list[rows.PageCount], progress: Progress) -> Coverage:
     )
 
 
-def _lists(now: _Now, off: bool) -> tuple[ListChecked, ...]:
+def _lists(now: _Now) -> tuple[ListChecked, ...]:
     found = []
     for grant in now.agent.grants.notion_databases:
         list_id = normalize_id(grant.id)
         read = now.run.progress.lists.get(list_id)
-        if off:
+        if list_id not in now.lists:
             read = ListRead(OFF, SOURCE_OFF)
         elif read is None:
             read = ListRead(NOT_REACHED)

@@ -164,8 +164,8 @@ async def test_the_best_match_comes_first_and_the_rest_is_counted_as_past_the_li
 
 async def test_the_end_of_a_search_keeps_its_places_and_no_document_text(store, tenant):
     """Fails if a repeated end replaces what was checked, the text of a document stays, a place
-    of a document out of reach is shown, or a person is looked for twice or for a place that
-    stays as it is."""
+    of a document out of reach is shown, or a person is looked for twice, or looked for or kept
+    for a place that stays as it is."""
     run = await with_pages(store, tenant, *(a_page(name) for name in ("p", "gone", "fine")))
     for name, verdict in [("p", "change"), ("gone", "change"), ("fine", "leave")]:
         judged = a_page(name, state=rows.JUDGED, passages=(PASSAGE,), keeper={"users": []})
@@ -182,11 +182,45 @@ async def test_the_end_of_a_search_keeps_its_places_and_no_document_text(store, 
     fine = a_place("fine", verdict=Verdict.LEAVE)
     assert await store.places(tenant, "r1") == [fine, a_place("p"), left]
     judged = await store.pages(tenant, "r1", rows.JUDGED, 10)
-    assert [page.passages for page in judged] == [(), (), ()]
+    assert {page.page_id: (page.passages, page.keeper) for page in judged} == {
+        "p": ((), {"users": []}),
+        "gone": ((), None),
+        "fine": ((), None),
+    }
 
     assert [page.page_id for page in await store.to_name(tenant, "r1", 10)] == ["p"]
     await store.set_person(run, PageKey("notion", "p"), {})
     assert await store.to_name(tenant, "r1", 10) == []
+
+
+async def test_a_stopped_run_keeps_nothing_of_its_documents_but_which_they_were(
+    store, tenant, other_tenant
+):
+    """Fails if words, places or keepers of a stopped run stay, or another tenant's go."""
+    for owner in (tenant, other_tenant):
+        run = await with_pages(store, owner, a_page("p"), a_page("q"))
+        for name, state in [("p", rows.JUDGED), ("q", rows.TO_JUDGE)]:
+            read = a_page(name, state=state, passages=(PASSAGE,), keeper={"users": []})
+            await store.settle(run, read, rows.TO_OPEN, [a_place(name)] if name == "p" else [])
+
+    await store.forget(tenant, "r1")
+
+    async def kept(owner):
+        [page] = await store.pages(owner, "r1", rows.TO_JUDGE, 10)
+        return len(await store.places(owner, "r1")), page.page_id, page.passages, page.keeper
+
+    assert await kept(tenant) == (0, "q", (), None)
+    assert await kept(other_tenant) == (1, "q", (PASSAGE,), {"users": []})
+
+
+async def test_only_an_item_of_a_list_counts_as_an_item_with_deeper_text(store, tenant):
+    """Fails if a page outside a list is said to be an item whose text was not all read."""
+    item = a_page("item", too_deep=True, list_id="l")
+    await with_pages(store, tenant, item, a_page("page", too_deep=True))
+
+    counts = await store.counts(tenant, "r1")
+
+    assert sorted((c.item_too_deep, c.count) for c in counts) == [(False, 1), (True, 1)]
 
 
 async def test_a_run_notes_that_it_is_alive_and_what_it_cannot_measure(store, tenant):

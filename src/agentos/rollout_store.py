@@ -196,7 +196,7 @@ class PageCount:
     reason: str
     rank: int
     by_item: bool
-    too_deep: bool
+    item_too_deep: bool  # an item of a list, with text that lies deeper than is read
     count: int
 
 
@@ -283,7 +283,13 @@ class RolloutStore(Protocol):
         gone: Collection[PageKey],
     ) -> Coverage:
         """Store what was checked, once; the first one stands. ``places`` are added, those of
-        the documents in ``gone`` are deleted, and so is the text of every document."""
+        the documents in ``gone`` are deleted, and so are the text of every document and the
+        keeper of one without a place to show."""
+        ...
+
+    async def forget(self, tenant_id: str, rollout_id: str) -> None:
+        """Delete all that a run that was stopped keeps of documents: there is nothing to show.
+        Which documents it opened stays."""
         ...
 
     async def to_name(self, tenant_id: str, rollout_id: str, limit: int) -> list[RolloutPage]:
@@ -308,6 +314,12 @@ _PAGE = (
     " too_deep, pieces, passages, keeper, person"
 )
 _KEY = "tenant_id = %(t)s AND rollout_id = %(r)s"
+# Whether the document ``p`` has a place to show.
+_SHOWN = f"""EXISTS (
+  SELECT 1 FROM rollout_places x
+  WHERE x.tenant_id = p.tenant_id AND x.rollout_id = p.rollout_id
+    AND x.connector = p.connector AND x.page_id = p.page_id
+    AND x.verdict <> '{Verdict.LEAVE}')"""
 
 
 def _run(row: tuple) -> Rollout:
@@ -571,8 +583,10 @@ class PostgresRolloutStore:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
                 f"""
-                SELECT state, reason, rank, '{VIA_ITEM}' = ANY(via) AS by_item, too_deep, count(*)
-                FROM rollout_pages WHERE {_KEY} GROUP BY state, reason, rank, by_item, too_deep
+                SELECT state, reason, rank, '{VIA_ITEM}' = ANY(via) AS by_item,
+                       too_deep AND list_id <> '' AS item_too_deep, count(*)
+                FROM rollout_pages WHERE {_KEY}
+                GROUP BY state, reason, rank, by_item, item_too_deep
                 """,
                 {"t": tenant_id, "r": rollout_id},
             )
@@ -630,20 +644,31 @@ class PostgresRolloutStore:
                     key | vars(page),
                 )
             await conn.execute(
-                f"UPDATE rollout_pages SET passages = NULL, pieces = NULL WHERE {_KEY}", key
+                f"""
+                UPDATE rollout_pages p SET passages = NULL, pieces = NULL,
+                  keeper = CASE WHEN {_SHOWN} THEN keeper END
+                WHERE {_KEY}
+                """,
+                key,
             )
         return coverage
+
+    async def forget(self, tenant_id: str, rollout_id: str) -> None:
+        key = {"t": tenant_id, "r": rollout_id}
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(f"DELETE FROM rollout_places WHERE {_KEY}", key)
+            await conn.execute(
+                f"UPDATE rollout_pages SET passages = NULL, pieces = NULL, keeper = NULL"
+                f" WHERE {_KEY}",
+                key,
+            )
 
     async def to_name(self, tenant_id: str, rollout_id: str, limit: int) -> list[RolloutPage]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
                 f"""
                 SELECT {_PAGE} FROM rollout_pages p
-                WHERE {_KEY} AND person IS NULL AND EXISTS (
-                  SELECT 1 FROM rollout_places x
-                  WHERE x.tenant_id = p.tenant_id AND x.rollout_id = p.rollout_id
-                    AND x.connector = p.connector AND x.page_id = p.page_id
-                    AND x.verdict <> '{Verdict.LEAVE}')
+                WHERE {_KEY} AND person IS NULL AND {_SHOWN}
                 ORDER BY rank, edited COLLATE "C" DESC, connector COLLATE "C", page_id COLLATE "C"
                 LIMIT %(limit)s
                 """,
@@ -776,7 +801,7 @@ class InMemoryRolloutStore:
 
     async def counts(self, tenant_id: str, rollout_id: str) -> list[PageCount]:
         alike = Counter(
-            (p.state, p.reason, p.rank, VIA_ITEM in p.via, p.too_deep)
+            (p.state, p.reason, p.rank, VIA_ITEM in p.via, p.too_deep and p.list_id != "")
             for p in self._of(tenant_id, rollout_id).values()
         )
         return [PageCount(*key, count) for key, count in alike.items()]
@@ -810,14 +835,24 @@ class InMemoryRolloutStore:
         for key in [k for k in kept if PageKey(k[0], k[1]) in gone]:
             del kept[key]
         self._forget(run.tenant_id, run.rollout_id)
+        shown, known = (
+            self._shown(run.tenant_id, run.rollout_id),
+            self._of(run.tenant_id, run.rollout_id),
+        )
+        for key in known.keys() - shown:
+            known[key] = replace(known[key], keeper=None)
         return coverage
 
+    async def forget(self, tenant_id: str, rollout_id: str) -> None:
+        self._places.pop((tenant_id, rollout_id), None)
+        self._forget(tenant_id, rollout_id, keeper=None)
+
+    def _shown(self, tenant_id: str, rollout_id: str) -> set[PageKey]:
+        places = self._places.get((tenant_id, rollout_id), {}).values()
+        return {PageKey(p.connector, p.page_id) for p in places if p.verdict != Verdict.LEAVE}
+
     async def to_name(self, tenant_id: str, rollout_id: str, limit: int) -> list[RolloutPage]:
-        shown = {
-            PageKey(p.connector, p.page_id)
-            for p in await self.places(tenant_id, rollout_id)
-            if p.verdict != Verdict.LEAVE
-        }
+        shown = self._shown(tenant_id, rollout_id)
         pages = self._of(tenant_id, rollout_id).values()
         return _in_turn([p for p in pages if p.key in shown and p.person is None])[:limit]
 

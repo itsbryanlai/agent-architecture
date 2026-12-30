@@ -557,8 +557,8 @@ async def test_a_cancelled_run_says_what_it_had_read(finder):
     ids=["the run was replaced", "the agent was turned off"],
 )
 async def test_a_run_that_is_stopped_goes_no_further(finder, stop, ended):
-    """Fails if a stopped run asks the model again, ends as if it had finished, or leaves no
-    trace of what it had read."""
+    """Fails if a stopped run asks the model again, ends as if it had finished, keeps words of
+    what it read, or leaves no trace of having read it."""
     for number in range(3):
         finder.add_item(f"Task {number} for 7 March")
     finder.llm.run_after(1, lambda: stop(finder))
@@ -570,6 +570,9 @@ async def test_a_run_that_is_stopped_goes_no_further(finder, stop, ended):
     assert await finder.coverage() is None
     [(_, audited, read)] = finder.audited()
     assert (audited, read["opened"], len(read["opened_ids"])) == ("error", 3, 3)
+    assert await finder.places() == set()
+    kept = await finder.store.pages(TENANT, RUN, rows.TO_JUDGE, 10)
+    assert [(page.passages, page.keeper) for page in kept] == [((), None)] * len(kept)
 
 
 async def test_what_was_found_goes_when_the_right_to_read_it_goes(finder):
@@ -590,6 +593,23 @@ async def test_what_was_found_goes_when_the_right_to_read_it_goes(finder):
     checked = await finder.coverage()
     assert checked.unopened == {"not_granted": 1}
     assert sources(checked) == {SCOPE_A: "off", DRIVE_SCOPE: "read"}
+
+
+async def test_a_document_that_may_not_be_read_any_more_is_not_judged(finder):
+    """Fails if the model is shown a document after the right to read it went."""
+    for number in range(3):
+        finder.add_item(f"Task {number} for 7 March")
+
+    async def notion_off():
+        await finder.switches.switch_off(TENANT, CONNECTOR, NOTION, "U_ADMIN", datetime.now(UTC))
+
+    finder.llm.run_after(1, notion_off)
+
+    await finder.find()
+
+    assert len(finder.llm.calls) == 1
+    assert await finder.places() == set()
+    assert (await finder.coverage()).unopened == {"not_granted": 3}
 
 
 class LosesAnswers:

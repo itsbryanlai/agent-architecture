@@ -13,7 +13,7 @@ from agentos import ids
 from agentos.activities import AgentActivities
 from agentos.config import TASK_QUEUE
 from agentos.decision_thread import UNDERSTAND_PROMPT
-from agentos.finding import FOLLOW_PROMPT, JUDGE_PROMPT, RELIES_PROMPT
+from agentos.finding import CHECK_PROMPT, FOLLOW_PROMPT, JUDGE_PROMPT, RELIES_PROMPT
 from agentos.models import ConversationRef, InboundMessage, LLMResponse, ToolCall
 from agentos.rollout_activities import FindRef
 from agentos.rollout_store import Rollout
@@ -52,7 +52,7 @@ def message(text: str, n: int = 1, user: str = BOB, **more) -> ThreadMessage:
 
 def reply_to(call: dict, understood: dict) -> LLMResponse:
     """A model that starts the list for every tag, and reads ``understood`` in every thread."""
-    if call["system"] in (JUDGE_PROMPT, RELIES_PROMPT, FOLLOW_PROMPT):
+    if call["system"] in (JUDGE_PROMPT, RELIES_PROMPT, FOLLOW_PROMPT, CHECK_PROMPT):
         return a_careful_reader(call)
     if call["system"] == UNDERSTAND_PROMPT:
         return LLMResponse(json.dumps(understood), [], "end_turn", usage=A_CALL)

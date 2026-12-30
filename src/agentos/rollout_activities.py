@@ -47,6 +47,7 @@ from agentos.connectors.notion import NotionAPI, NotionConnector, bulk_priority,
 from agentos.connectors.registry import error_classes
 from agentos.content_store import StoredStep
 from agentos.finding import (
+    CHECK_PROMPT,
     FAILED,
     FOLLOW_PROMPT,
     JUDGE_PROMPT,
@@ -65,6 +66,7 @@ from agentos.finding import (
     SourceChecked,
     Verdict,
     Window,
+    check_data,
     cut_long,
     follow_data,
     is_exact,
@@ -76,6 +78,7 @@ from agentos.finding import (
     passages_of_sections,
     place,
     read_answers,
+    read_check,
     read_lines,
     split,
     storable,
@@ -136,7 +139,7 @@ LIST_ROWS = 2000
 ITEMS_READ = 200
 PAGES_OPENED = 60
 MEANING_PIECES = 60
-MEANING_PAGES = 30
+MEANING_PAGES = 60
 ITEM_CHARS = 2000  # of an item, what a search by meaning looks at
 # A source or a model that does not answer is tried this often before its document is given up.
 TRIES = 3
@@ -857,7 +860,8 @@ class RolloutActivities:
         stop = cut = ""
         try:
             for number, window in enumerate(windows(page.passages, matched)):
-                await self._ask(now, page, window, str(number), judged)
+                await self._ask_twice(now, page, window, str(number), judged)
+                await self._check(now, page, window, str(number), judged)
         except _Stop as err:
             if err.code == _TIME:
                 return _TIME
@@ -871,6 +875,45 @@ class RolloutActivities:
         places = _places(page, now.decision, judged, matched)
         await self._store.settle(now.run, after, rows.TO_JUDGE, places)
         return stop
+
+    async def _ask_twice(
+        self, now: _Now, page: RolloutPage, window: Window, key: str, judged: dict[Pair, Judged]
+    ) -> None:
+        """Ask about one window. Where no old value points to a passage the model overlooks some,
+        and not the same ones each time: it is asked twice, and what either names counts."""
+        keys = (key,) if window.asked else (key, f"{key}again")
+        answers: list[dict[Pair, Judged]] = [{} for _ in keys]
+        asks = (self._ask(now, page, window, k, said) for k, said in zip(keys, answers))
+        ended = await asyncio.gather(*asks, return_exceptions=True)
+        for said in answers:
+            for pair, answer in said.items():
+                judged.setdefault(pair, answer)
+        for err in ended:
+            if err is not None:
+                raise err
+
+    async def _check(
+        self, now: _Now, page: RolloutPage, window: Window, key: str, judged: dict[Pair, Judged]
+    ) -> None:
+        """Ask whether what is about to be listed is about the thing that was decided."""
+        claims = sorted(
+            (pair, said)
+            for pair, said in judged.items()
+            if pair[0] in window.shown and said.verdict in (Verdict.CHANGE, Verdict.UNSURE)
+        )
+        if not claims:
+            return
+        passages = {p.position: p for p in page.passages}
+        data = check_data(now.decision, page.title, passages, window.shown, claims)
+        part = f"check:{page.connector}:{page.page_id}:{key}"
+        try:
+            step = await self._call(now, part, data, CHECK_PROMPT, page=page)
+        except _Stop as err:
+            if err.code == _TIME:
+                raise
+            return  # nothing more may be paid: the document is judged, and what was said stays
+        for pair in read_check(step.reply_text or "", claims):
+            judged[pair] = Judged(Verdict.LEAVE)
 
     async def _ask(
         self,

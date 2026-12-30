@@ -704,15 +704,8 @@ class RolloutActivities:
             turn, progress = self.turn, now.run.progress
             if progress.by_meaning or turn.knowledge is None or turn.embedder is None:
                 return FindStep()
-            waiting = await self._store.pages(
-                now.tenant_id, ref.rollout_id, rows.SEARCHED, ITEMS_READ
-            )
-            items = [page for page in waiting if page.pieces]
-            if not now.roots and not items:
+            if not now.roots and not now.lists:
                 return FindStep()
-            stop = await self._may_not_pay(now)
-            if stop:
-                return FindStep(stop=stop)
             try:
                 step = await self._call(now, "follow", follow_data(now.decision), FOLLOW_PROMPT)
                 lines = read_lines(step.reply_text or "")
@@ -720,38 +713,73 @@ class RolloutActivities:
                 return FindStep(left=True) if err.code == _TIME else FindStep(stop=err.code)
             except _NotOpened:
                 lines = []
-            changes = now.decision.changes
-            queries = ["\n".join([now.decision.sentence, *(change.old for change in changes)])]
-            queries += lines
-            model = turn.embedder.model
-
-            async def record(billed: int | None) -> None:
-                if turn.usage is not None:
-                    recorded = await turn.usage.embedding(
-                        tenant_id=now.tenant_id,
-                        key=self._usage_key(now, "meaning"),
-                        model=model,
-                        billed=billed,
-                        conversation_id=ref.rollout_id,
-                    )
-                    if not recorded.stored:
-                        await self._store.mark_spend_unknown(now.run)
-
-            words = [*queries, *(page.pieces[0] for page in items)]
-            vectors = await embed_billed(turn.embedder, record, words)
-            asked, of_items = vectors[: len(queries)], vectors[len(queries) :]
+            # The call took its time and its money: what may be read and paid is asked again.
+            now = await self._begin(ref, until=now.until)
+            stop = await self._may_not_pay(now)
+            if stop:
+                return FindStep(stop=stop)
+            progress = now.run.progress
+            changes, model = now.decision.changes, turn.embedder.model
+            sentence = "\n".join([now.decision.sentence, *(change.old for change in changes)])
+            asked = await self._embed(now, "meaning", [sentence, *lines])
             hits: list[ChunkHit] = []
             for vector in asked:
                 hits += await turn.knowledge.search(
                     now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
                 )
-            furthest = embed_max_distance(model, turn.settings.embed_max_distance)
             near = [(hit.distance, _of_hit(hit)) for hit in hits]
-            near += zip(await asyncio.to_thread(_distances, asked, of_items), map(_of_item, items))
+            near += await self._near_items(now, asked)
+            furthest = embed_max_distance(model, turn.settings.embed_max_distance)
             if furthest is not None:
                 near = [(distance, page) for distance, page in near if distance <= furthest]
             await self._advance(now, replace(progress, by_meaning=True), _near(near))
             return FindStep()
+
+    async def _near_items(
+        self, now: _Now, asked: list[list[float]]
+    ) -> list[tuple[float, RolloutPage]]:
+        """The items of lists that hold no old value and may still be read, each with how far
+        its text is from what is looked for."""
+        waiting = await self._store.pages(
+            now.tenant_id, now.ref.rollout_id, rows.SEARCHED, ITEMS_READ
+        )
+        items = [page for page in waiting if page.pieces and now.may_read(page)]
+        if not items:
+            return []
+        try:
+            vectors = await self._embed(now, "items", [page.pieces[0] for page in items])
+        except Exception as err:
+            if not _is_lasting(err):
+                raise
+            kept, vectors = [], []
+            for number, page in enumerate(items):
+                try:
+                    vectors += await self._embed(now, f"item:{number}", [page.pieces[0]])
+                except Exception as one:
+                    if not _is_lasting(one):
+                        raise
+                    continue
+                kept.append(page)
+            items = kept
+        distances = await asyncio.to_thread(_distances, asked, vectors)
+        return list(zip(distances, map(_of_item, items)))
+
+    async def _embed(self, now: _Now, part: str, texts: list[str]) -> list[list[float]]:
+        turn = self.turn
+
+        async def record(billed: int | None) -> None:
+            if turn.usage is not None:
+                recorded = await turn.usage.embedding(
+                    tenant_id=now.tenant_id,
+                    key=self._usage_key(now, part),
+                    model=turn.embedder.model,
+                    billed=billed,
+                    conversation_id=now.ref.rollout_id,
+                )
+                if not recorded.stored:
+                    await self._store.mark_spend_unknown(now.run)
+
+        return await embed_billed(turn.embedder, record, texts)
 
     # --- opening and judging ---------------------------------------------------------------
 

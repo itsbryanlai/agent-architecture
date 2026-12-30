@@ -51,6 +51,7 @@ from tests.helpers.finding import (
     spend_the_budget,
 )
 from tests.helpers.knowledge import SCOPE_A, index, plain
+from tests.helpers.llm_errors import StatusError
 
 PLAN, MINUTES = plain(PAGE_A1), plain(PAGE_A2)
 IN_PLAN = (PLAN, "change", "7 March")
@@ -443,6 +444,38 @@ async def test_what_depends_on_the_decision_is_looked_for(finder):
     await finder.find()
 
     assert await finder.places() == {(item, "unsure", said)}
+
+
+async def test_an_item_is_not_compared_after_the_right_to_read_it_went(finder):
+    """Fails if the words of an item leave for the embedder once its source is off."""
+    finder.add_item("Order the flowers")
+
+    async def notion_off():
+        await finder.switches.switch_off(TENANT, CONNECTOR, NOTION, "U_ADMIN", datetime.now(UTC))
+
+    finder.llm.run_after(1, notion_off)
+    await finder.find()
+
+    assert finder.acts.embedder.texts_embedded == 1  # the decision itself
+
+
+async def test_one_item_the_embedder_refuses_does_not_hide_the_others(finder):
+    """Fails if a text that can't be embedded ends the search by meaning for all documents."""
+    refused, said = "Unreadable", "The launch moves from spring to summer"
+    finder.add_item(refused)
+    item = finder.add_item(said)
+    finder.acts.embedder.fail_embed_for(refused, StatusError(400))
+
+    def answer(call):
+        named = [n for n, _, text in shown(call) if text == said]
+        return reply(
+            *({"passage": n, "change": 1, "verdict": "unsure", "old": said} for n in named)
+        )
+
+    finder.llm.answers = answer
+    outcome = await finder.find()
+
+    assert (outcome.cut, await finder.places()) == ([], {(item, "unsure", said)})
 
 
 async def test_the_model_sees_what_a_cell_stands_for(finder):

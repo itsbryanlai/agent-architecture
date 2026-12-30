@@ -3,7 +3,6 @@ what was checked, over fake sources."""
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
 
 import anthropic
 import httpx
@@ -36,18 +35,19 @@ from tests.conftest import (
     TENANT,
     eventually,
 )
-from tests.helpers.budgets import usage_row
 from tests.helpers.drive import DRIVE_DOC, DRIVE_SCOPE, DRIVE_SHEET
 from tests.helpers.finding import (
     A_CALL,
     AGENT,
     RUN,
+    LosesAnswers,
     a_finder,
     add_launch_files,
     notion_error,
     paragraph,
     reply,
     shown,
+    spend_the_budget,
 )
 from tests.helpers.knowledge import SCOPE_A, index, plain
 
@@ -276,11 +276,6 @@ def costs(usage: Usage):
         finder.llm.answers = lambda call: replace(inner(call), usage=usage)
 
     return answer
-
-
-async def spend_the_budget(finder):
-    await finder.budgets.set_budget(TENANT, AGENT, Decimal(1), "U_ADMIN")
-    await finder.usage.record(usage_row("k", AGENT, "2", at=datetime.now(UTC)))
 
 
 def unreadable(finder):
@@ -619,27 +614,6 @@ async def test_what_may_not_be_read_any_more_is_not_judged(finder, items):
     assert len(finder.llm.calls) == 1
     assert await finder.places() == set()
     assert (await finder.coverage()).unopened == {"not_granted": len(items)}
-
-
-class LosesAnswers:
-    """The answer to the first call of each named method is lost after the method did its work."""
-
-    LOST: tuple[str, ...] = ()
-
-    def __getattribute__(self, name):
-        method = super().__getattribute__(name)
-        if name not in type(self).LOST:
-            return method
-
-        async def call(*args, **kwargs):
-            answer = await method(*args, **kwargs)
-            lost = self.__dict__.setdefault("lost", set())
-            if name not in lost:
-                lost.add(name)
-                raise ConnectionError("the connection was lost")
-            return answer
-
-        return call
 
 
 class LossyContent(LosesAnswers, InMemoryContentStore):

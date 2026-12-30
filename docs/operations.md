@@ -1427,9 +1427,9 @@ uv run python -m agentos.retention set --tenant acme --messages-days 180 --tool-
 
 | Setting | Default | What goes |
 |---|---|---|
-| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, why an approver declined a request, older than this, and a trigger's runs that started longer ago than this |
+| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, why an approver declined a request, older than this, a trigger's runs that started longer ago than this, and the runs that looked for what a decision affects, with what they found, whose last step is older than this |
 | `tool_outputs_days` | 90 | Tool output text, tool inputs and stored model replies older than this, in a conversation with no newer message; the drafts of a task whose newest revision is older than this; and answer feedback (votes and their reasons) older than this |
-| `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit and Decline forms) delivered longer ago than this |
+| `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit, Decline and decision forms) delivered longer ago than this |
 | `sessions_days` | 1 | Console sessions, this many days after they expired (they are also purged at sign-in) |
 
 The first three are never shorter than the longest a task can live: an agent definition may
@@ -1437,7 +1437,8 @@ ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
 follow-up still needs is deleted. A trigger's runs are kept for at least 35 days, because its monthly
-limits count them. The record of when an agent's owner was last mentioned in a
+limits count them. The words of a thread and of documents that a decision's run left behind when it
+died go a week after its last step. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
 days in which no complete listing returned it. A conversation about setting an agent up is purged
 30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
@@ -1766,6 +1767,64 @@ has it stops all agents of its tenant there, since they are read together. Setti
 Remove it from every draft and waiting version, publish the agents that have it without it, and run
 the query again: only `superseded` versions may be left. Then start the old release. A superseded
 version that holds it stays as it is, and can't be opened or copied there.
+
+## What a decision affects
+
+Off unless `AGENTOS_DECISIONS=1` is set for the console and the worker. On, a creator may tick "List
+what a decision affects" for an agent, and an admin approves it as more access. People who decide
+something in a Slack thread then tag that agent and ask what it affects. The agent reads the thread,
+looks through what it may read in Notion and Google Drive, and posts the list of places that seem
+wrong now in the thread. It changes nothing.
+
+- **Who can start it:** a person who tags the agent in Slack. Not an agent that works by itself, one
+  that another agent asked, a test question, or a person's own assistant. On the setup page "Try the
+  draft" says that there is no thread to read.
+- **What counts as decided:** what people wrote who may use the agent, up to the message with the
+  tag. The list says how many people were left out. A thread of more than 500 messages or 100,000
+  characters, one that Slack takes more than 15 minutes to give out, or one Slack doesn't show is not
+  used at all.
+- **Its question:** when it isn't clear what changes from what to what, the agent asks once, with a
+  button that opens a form. Only the person who tagged can answer, within 24 hours. The question loses
+  its button when it is answered, replaced or too late, and when the agent, the tick or the person's
+  access is gone; an hour may pass before it says so.
+- **Two tags in one thread:** a question that waits makes way for a new tag. A run that works makes
+  way for the same person only; anybody else reads that the list is on its way. A run that took no step
+  for 35 minutes counts as dead and blocks nobody.
+- **Limits:** a search takes 30 minutes at most and stops asking the model at 0.20 USD. The list
+  shows 50 places at most and says how many there are. What was not looked through is in the list.
+- **Slack's history scopes** are needed (see [Slack posts land once](#slack-posts-land-once)).
+  Without them the agent asks each time, and a message it can't look up is not posted again, so one may
+  be missing. The log says `post may be missing`.
+- **What stays:** the words of the thread and of the documents are deleted when a run ends, and a
+  week after the last step of one that died. The decision, the places and what was checked stay as
+  long as messages do ([Retention](#retention)).
+
+Order of the release: migrations `064_index_gaps.sql` and `065_rollouts.sql` (as the owner role),
+then the new release everywhere, console, worker and gateway, and only then the setting. The release
+before works with both migrations in place.
+
+Going back: set `AGENTOS_DECISIONS=0` on the console and the worker first. A run ends at its next step
+and says so in its thread, a question within the hour. Wait until this query, as the owner role, finds
+nothing (two hours at most):
+
+    SELECT tenant_id, rollout_id, state, last_step_at FROM rollouts
+     WHERE state IN ('reading', 'waiting', 'finding', 'found', 'posting')
+     ORDER BY last_step_at;
+
+A row whose last step is more than 35 minutes old and that is not `waiting` belongs to a run that
+died; it doesn't count.
+
+The release before doesn't know the action. It leaves it out of a version it reads, but refuses to
+save a draft that holds it. Find the agents that have it:
+
+    SELECT tenant_id, agent_id, version, status FROM agent_versions
+     WHERE definition->'actions' ? 'find_affected_places' ORDER BY 1, 2, 3;
+
+Take the tick from every draft and waiting version, publish the agents that have it without it, and
+run the query again: only `superseded` versions may be left. Then start the old release. A thread
+whose open history holds the start of such a run can't be continued by it: its next message gets no
+answer until the thread's workflow is ended and a new one starts. A thread closes by itself after seven
+quiet days. The tables may stay.
 
 ## A person's own assistant
 
@@ -2190,6 +2249,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker ; gateway the first, for Notion's webhook, with `AGENTOS_EVENT_TRIGGERS` | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
 | `AGENTOS_EVENT_TRIGGERS` | console, worker; gateway for Notion's webhook, with `AGENTOS_TRIGGERS` | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
 | `AGENTOS_PARTNERS` | console, worker | optional, off unless `1`; the same value for both (see [Agents that ask other agents](#agents-that-ask-other-agents)) |
+| `AGENTOS_DECISIONS` | console, worker | optional, off unless `1`; the same value for both (see [What a decision affects](#what-a-decision-affects)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
@@ -2662,7 +2722,7 @@ scopes.
 
 ## Slack posts land once
 
-Slack has no idempotency key, so a retried post could appear twice. Each post carries a marker in its message metadata, and a retry that may have posted already looks the message up by that marker before posting again. The lookup reads the thread's replies, or the channel's recent history.
+Slack has no idempotency key, so a retried post could appear twice. Each post carries a marker in its message metadata, and a retry that may have posted already looks the message up by that marker before posting again. The lookup reads the thread's replies, or the channel's history, from just before the first attempt on, so a long thread doesn't hide the post.
 
 **In the Slack app** (api.slack.com/apps), before relying on it:
 
@@ -2674,7 +2734,8 @@ Without a scope the worker still posts: a retry that cannot look the message up 
 and logs `possible duplicate Slack post` with the tenant ID and key, and the log names the
 missing scope once per tenant. A public channel the bot has not joined refuses the lookup the
 same way. `slack/app-manifest.yaml` lists the same scopes. The weekly message about what to fix is
-the exception: it is not posted again that week, and the log says `findings may have been sent`.
+an exception: it is not posted again that week, and the log says `findings may have been sent`. So
+are the messages of a run that lists [what a decision affects](#what-a-decision-affects).
 
 ## Where is my request? (my_tasks)
 

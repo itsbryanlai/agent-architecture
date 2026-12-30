@@ -71,7 +71,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from agentos import ids
 from agentos.access_log import hide_query_strings
 from agentos.agent_store import AgentStore, startup_agent_failure
-from agentos.audit import AuditStore
+from agentos.audit import AuditStore, canonical_sha256
 from agentos.config import (
     ASSISTANT_ID,
     TASK_QUEUE,
@@ -94,6 +94,9 @@ from agentos.content_store import ContentStore, InMemoryContentStore
 from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
 from agentos.custom_systems import CustomSystems, Ended
+from agentos.decision_thread import form_problems
+from agentos.decision_words import ANSWER_ACTION, ANSWER_CALLBACK
+from agentos.decision_words import form as decision_form
 from agentos.drive_connections import USER, DriveConnectionStore
 from agentos.feedback import (
     FEEDBACK_ACTIONS,
@@ -104,6 +107,7 @@ from agentos.feedback import (
     FeedbackStore,
     voted_blocks,
 )
+from agentos.finding import storable
 from agentos.gateway.notion_signature import verify_notion_signature
 from agentos.google_connections import (
     GoogleAddressStore,
@@ -133,6 +137,7 @@ from agentos.models import (
 )
 from agentos.notion_webhook import WebhookTokens
 from agentos.own_assistant_store import AssistantStore
+from agentos.rollout_store import WAITING, Rollout, RolloutStore
 from agentos.setup_store import SetupStore
 from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_format import from_slack_text
@@ -152,6 +157,8 @@ APPROVER_APPROVE = "approver_approve"
 APPROVER_DECLINE = "approver_decline"
 DECLINE_CALLBACK = "approver_decline"
 NOT_WAITING_FOR_APPROVER = "This request no longer waits for your answer, so nothing was sent. Your card says how it ended."
+QUESTION_CLOSED = "This question is closed, so nothing was sent. Tag the agent again in the thread."
+NOT_YOUR_QUESTION = "Only the person who asked can answer this."
 # The Slack events that end a tenant: the app was uninstalled, or its bot token was
 # revoked. Both disable the tenant and delete its Slack credential; Notion is kept.
 UNINSTALL_EVENTS = {"app_uninstalled", "tokens_revoked"}
@@ -244,6 +251,9 @@ class GatewayDeps:
     google: GoogleAccounts | None = None
     calendar: DriveConnectionStore | None = None
     google_addresses: GoogleAddressStore | None = None
+    # The runs that list what a decision affects: who may answer a run's question, and whether
+    # it still waits.
+    rollouts: RolloutStore | None = None
     # The workspace's names, deleted with the disable. None leaves them to the worker's run.
     slack_directory: SlackDirectoryStore | None = None
     setup: SetupStore | None = None
@@ -312,6 +322,7 @@ def create_app(
     google: GoogleAccounts | None = None,
     calendar: DriveConnectionStore | None = None,
     google_addresses: GoogleAddressStore | None = None,
+    rollouts: RolloutStore | None = None,
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
     assistants: AssistantStore | None = None,
@@ -349,6 +360,7 @@ def create_app(
             google=google,
             calendar=calendar,
             google_addresses=google_addresses,
+            rollouts=rollouts,
             slack_directory=slack_directory,
             setup=setup,
             assistants=assistants,
@@ -493,6 +505,8 @@ def create_app(
                         return await _feedback_reason_submitted(d, tenant, payload)
                     if (payload.get("view") or {}).get("callback_id") == DECLINE_CALLBACK:
                         return await _decline_submitted(d, tenant, payload)
+                    if (payload.get("view") or {}).get("callback_id") == ANSWER_CALLBACK:
+                        return await _decision_submitted(d, tenant, payload)
                     return await _edit_submitted(d, tenant, payload)
             except Exception as err:  # noqa: BLE001 - the form stays open with a message
                 log.warning(
@@ -538,6 +552,9 @@ async def _handle_actions(d: GatewayDeps, tenant: str, payload: dict, clicker: s
             continue
         if action.get("action_id") in (APPROVER_APPROVE, APPROVER_DECLINE):
             await _approver_clicked(d, tenant, payload, action, clicker)
+            continue
+        if action.get("action_id") == ANSWER_ACTION:
+            await _decision_clicked(d, tenant, payload, action, clicker)
             continue
         vote = FEEDBACK_ACTIONS.get(action.get("action_id"))
         if vote is not None:
@@ -1131,6 +1148,79 @@ async def _decline_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Resp
     return Response(status_code=200)
 
 
+async def _open_question(d: GatewayDeps, tenant: str, rollout_id: object) -> Rollout | None:
+    """The run whose question this is, while it waits for its answer."""
+    if not isinstance(rollout_id, str) or not rollout_id.startswith(f"{tenant}:"):
+        log.warning("tenant_id=%s ignored a decision form with a bad run", tenant)
+        return None
+    if d.rollouts is None:
+        raise RuntimeError("the gateway has no store to read a run from")
+    run = await d.rollouts.get(tenant, rollout_id)
+    return run if run is not None and run.state == WAITING else None
+
+
+async def _decision_clicked(
+    d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
+) -> None:
+    """Open the form that asks what a decision changes, for the person who asked only."""
+    try:
+        rollout_id = json.loads(action.get("value") or "{}")["rollout_id"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored decision click with a bad value", tenant)
+        return
+    run = await _open_question(d, tenant, rollout_id)
+    if d.slack_for is None:
+        raise RuntimeError("the gateway has no Slack client to open the form with")
+    slack = await d.slack_for(tenant)
+    if run is None or run.requester_user_id != clicker:
+        channel = (payload.get("channel") or {}).get("id")
+        if channel and clicker:
+            told = QUESTION_CLOSED if run is None else NOT_YOUR_QUESTION
+            thread_ts = (payload.get("message") or {}).get("thread_ts")
+            await slack.post_ephemeral(channel, clicker, told, thread_ts)
+        return
+    draft = None if run.thread is None else run.thread.draft
+    view = decision_form(run.rollout_id, uuid.uuid4().hex, draft)
+    await slack.open_view(payload.get("trigger_id", ""), view)
+
+
+async def _decision_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Response:
+    """Keep the values in Postgres and tell the run which row holds them, never the words.
+
+    The form stays open with what is wrong. A signal that fails leaves it open too, and sending
+    the same values again uses the same row."""
+    view = payload.get("view") or {}
+    try:
+        meta = json.loads(view.get("private_metadata") or "{}")
+        rollout_id, form_id = meta["rollout_id"], str(meta["form_id"])
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored decision form with bad metadata", tenant)
+        return _form_errors({_first_block(payload): QUESTION_CLOSED})
+    values = (view.get("state") or {}).get("values") or {}
+    fields = {}
+    for name in ("what", "old", "new"):
+        raw = ((values.get(name) or {}).get("value") or {}).get("value")
+        fields[name] = " ".join(storable(raw).split()) if isinstance(raw, str) else ""
+    if problems := form_problems(**fields):
+        return _form_errors(problems)
+    run = await _open_question(d, tenant, rollout_id)
+    if run is None:
+        # Closing the form would read as if the list were coming.
+        return _form_errors({"new": QUESTION_CLOSED})
+    clicker = (payload.get("user") or {}).get("id", "")
+    if clicker != run.requester_user_id:
+        return _form_errors({"new": NOT_YOUR_QUESTION})
+    if d.content is None:
+        raise RuntimeError("the gateway has no content store to keep an answer in")
+    # Stored as delivered: the relay delivers messages only.
+    answer_id = ids.decision_event_id(form_id, canonical_sha256(fields))
+    row = {"kind": "decision", "rollout_id": rollout_id, "user_id": clicker, "fields": fields}
+    await d.content.put_inbound(tenant, answer_id, row, delivered=True)
+    if not await _signal(d, tenant, rollout_id, "decision_given", answer_id):
+        return _form_errors({"new": QUESTION_CLOSED})
+    return Response(status_code=200)
+
+
 async def _open_edit_form(
     d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
 ) -> None:
@@ -1609,18 +1699,20 @@ async def _tell_not_set_up(d: GatewayDeps, tenant: str, channel: str, thread_ts:
         )
 
 
-async def _signal(d: GatewayDeps, tenant: str, workflow_id: str, name: str, arg: Any) -> None:
+async def _signal(d: GatewayDeps, tenant: str, workflow_id: str, name: str, arg: Any) -> bool:
+    """False when no such workflow runs any more."""
     handle = d.temporal_client.get_workflow_handle(workflow_id)
     try:
         await handle.signal(name, arg)
         log.info("tenant_id=%s workflow_id=%s signalled %s", tenant, workflow_id, name)
+        return True
     except RPCError as err:
         if err.status == RPCStatusCode.NOT_FOUND:
             # A stale card or an item whose task has finished.
             log.info(
                 "tenant_id=%s workflow_id=%s not running; %s dropped", tenant, workflow_id, name
             )
-            return
+            return False
         raise
 
 
@@ -1654,6 +1746,7 @@ async def _real_lifespan(app: FastAPI):
     )
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
     from agentos.own_assistant_store import PostgresAssistantStore
+    from agentos.rollout_store import PostgresRolloutStore
     from agentos.schema_version import wait_for_current_schema
     from agentos.setup_store import PostgresSetupStore
     from agentos.slack_client import RealSlackPoster
@@ -1746,6 +1839,7 @@ async def _real_lifespan(app: FastAPI):
             google=google,
             calendar=None if google is None else PostgresCalendarConnectionStore(pool),
             google_addresses=None if google is None else PostgresGoogleAddressStore(pool),
+            rollouts=PostgresRolloutStore(pool),
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),

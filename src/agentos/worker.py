@@ -59,6 +59,7 @@ from agentos.config import (
     ConfigError,
     Settings,
     TenantsConfig,
+    decisions_on,
     event_triggers_on,
     load_settings,
     partners_on,
@@ -87,6 +88,7 @@ from agentos.crypto_keys import (
 )
 from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
 from agentos.custom_systems import CustomSystems, custom_systems_on
+from agentos.decision_activities import DecisionActivities
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -106,7 +108,6 @@ from agentos.llm import AnthropicLLMClient, LLMClient, QwenLLMClient
 from agentos.members import PostgresMemberStore
 from agentos.plane_factory import build_plane
 from agentos.retention import PostgresRetentionStore, RetentionActivities
-from agentos.rollout_activities import RolloutActivities
 from agentos.rollout_store import PostgresRolloutStore
 from agentos.schedules import refresh_schedules_once, run_schedule_refresh
 from agentos.schema_version import require_current_schema
@@ -144,6 +145,7 @@ from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.retention import RetentionWorkflow
+from agentos.workflows.rollout import RolloutWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.system_check import SystemCheckWorkflow
@@ -521,6 +523,7 @@ async def main() -> None:
             FindingsWorkflow,
             SystemCheckWorkflow,
             TriggerRunWorkflow,
+            RolloutWorkflow,
         ]
         trigger_runs = TriggerRunActivities(activities, settings.console_url)
         all_activities = (
@@ -547,7 +550,7 @@ async def main() -> None:
             ).all()
             + SystemCheckActivities(registry, systems).all()
             + trigger_runs.all()
-            + RolloutActivities(activities, PostgresRolloutStore(pool), reads).all()
+            + DecisionActivities(activities, PostgresRolloutStore(pool), reads).all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.
@@ -588,6 +591,7 @@ async def main() -> None:
         # A switch that is neither on nor off stops the start.
         event_triggers_on(settings)
         partners_on(settings)
+        decisions_on(settings)
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(

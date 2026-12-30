@@ -94,6 +94,7 @@ with workflow.unsafe.imports_passed_through():
         decision_text,
     )
     from agentos.config import AgentVersion
+    from agentos.decision_activities import RolloutStart
     from agentos.knowledge.search import SEARCH_RESULTS
     from agentos.models import (
         APPROVAL_CARD,
@@ -110,6 +111,7 @@ with workflow.unsafe.imports_passed_through():
         OUT_OF_STEPS,
         READ_KIND,
         REPLACE_SLIDE_TEXT,
+        ROLLOUT_KIND,
         TURN_FAILED,
         Citation,
         ConversationRef,
@@ -142,6 +144,7 @@ with workflow.unsafe.imports_passed_through():
         look_timeout,
     )
     from agentos.workflows.asking import Asks, run_ask
+    from agentos.workflows.rollout import RolloutWorkflow
     from agentos.workflows.task import TaskWorkflow
 
 IDLE_TIMEOUT = timedelta(days=7)
@@ -152,6 +155,12 @@ STEP_LIMIT_REACHED = "step limit reached"
 HAND_OFF_ACCEPTED = "Handed to {agent}. They will answer now."
 HAND_OFF_REFUSED = "{agent} is not one of this agent's specialists."
 HAND_OFF_EXTRA = "Only one hand-off is allowed per turn."
+ROLLOUT_STARTED = (
+    "Started. What this decision affects is being looked for now, and the list will be posted in "
+    "this thread by itself; a long thread or many documents take minutes. Tell the person in one "
+    "sentence that you are looking and that the list comes here. Name no places yourself, don't "
+    "say what the decision is, and don't promise anything else."
+)
 HAND_OFF_NOT_RUN = "Not run: the conversation was handed to a specialist."
 HAND_OFF_UNAVAILABLE = (
     "{agent} is not available to this user here, so the thread was not handed over."
@@ -262,6 +271,8 @@ class _TurnState:
         self.placeholder_ts: str | None = None
         self.pending_tool_ids: list[str] = []
         self.event_id: str = ""
+        # True once this turn started a run that lists what a decision affects.
+        self.rollout_started = False
         # True once the final reply is in history; recovery then stores no
         # second assistant turn.
         self.reply_stored = False
@@ -1332,6 +1343,8 @@ class ConversationWorkflow:
             if isinstance(call, ToolCallRef):
                 return await self._start_stored_task(ctx, conv_id, call, kind)
             return await self._start_task(ctx, agent, call, kind)
+        if kind == ROLLOUT_KIND and state.event_id:
+            return await self._start_rollout(ctx, state, conv_id, call)
         # Never raise on a tool the LLM invented; tell it instead.
         return ToolResult(call.id, f"Unknown tool '{call.name}'.", is_error=True)
 
@@ -1498,6 +1511,25 @@ class ConversationWorkflow:
             parent_close_policy=ParentClosePolicy.ABANDON,
         )
         return ToolResult(call.id, drafted)
+
+    async def _start_rollout(
+        self,
+        ctx: TurnContext,
+        state: "_TurnState",
+        conv_id: str,
+        call: ToolCall | ToolCallRef,
+    ) -> ToolResult:
+        """Start the run that lists what a decision affects, once a turn. It outlives this
+        conversation and answers in the thread by itself."""
+        if not state.rollout_started:
+            state.rollout_started = True
+            await workflow.start_child_workflow(
+                RolloutWorkflow.run,
+                RolloutStart(ctx, conv_id, state.event_id),
+                id=ids.rollout_id(ctx.tenant_id, str(workflow.uuid4())),
+                parent_close_policy=ParentClosePolicy.ABANDON,
+            )
+        return ToolResult(call.id, ROLLOUT_STARTED)
 
     async def _start_stored_task(
         self, ctx: TurnContext, conv_id: str, call: ToolCallRef, kind: str

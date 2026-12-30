@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import httpx
 from notion_client.errors import APIResponseError
@@ -23,6 +24,7 @@ from agentos.connectors.drive import DriveReader
 from agentos.connectors.google_iam import DriveSection
 from agentos.connectors.notion import text_block
 from agentos.content_store import InMemoryContentStore
+from agentos.decision_activities import DecisionActivities
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.finding import Change, Coverage, Decision
 from agentos.knowledge.drive_indexing import DriveIndexActivities
@@ -32,7 +34,7 @@ from agentos.knowledge.reads import DONE, InMemoryKnowledgeReadStore, KnowledgeR
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.llm import ScriptedLLMClient
 from agentos.models import LLMResponse, Usage
-from agentos.rollout_activities import FindRef, RolloutActivities
+from agentos.rollout_activities import FindRef
 from agentos.rollout_store import InMemoryRolloutStore, Rollout
 from agentos.slack_client import FakeSlack
 from agentos.stores import (
@@ -44,8 +46,10 @@ from agentos.stores import (
 from agentos.switches import InMemorySwitchStore
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.usage import InMemoryUsageStore, Prices, UsageRecorder
+from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
+from agentos.workflows.rollout import RolloutWorkflow
 from tests.conftest import (
     ALICE,
     BOB,
@@ -59,6 +63,7 @@ from tests.conftest import (
     make_fake_notion,
     title_prop,
 )
+from tests.helpers.budgets import usage_row
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_SCOPE,
@@ -138,6 +143,7 @@ class Finder:
     budgets: InMemoryBudgetStore
     switches: InMemorySwitchStore
     reads: InMemoryKnowledgeReadStore
+    steps: DecisionActivities | None = None
     clock_step: float = 0.0  # how long each look at the clock takes
     now: float = field(default=0.0)
 
@@ -216,10 +222,15 @@ async def a_finder(
     content: InMemoryContentStore | None = None,
     store: InMemoryRolloutStore | None = None,
     audit: InMemoryAuditStore | None = None,
+    in_slack: bool = False,
 ) -> AsyncIterator[Finder]:
     """``it-helper`` with a wiki, the list and a Drive folder; ``grants`` replaces those of
-    Notion by name. Nothing is indexed before ``index``."""
+    Notion by name. Nothing is indexed before ``index``. ``in_slack``: people talk with it in
+    Slack, and it may list what a decision affects."""
     raw = drive_agents_dict()
+    if in_slack:
+        raw["agents"][AGENT]["actions"] = ["search_items", "find_affected_places"]
+        content = content or InMemoryContentStore()
     notion_grants = raw["agents"][AGENT]["grants"]["notion"]
     notion_grants["pages"] = [{"id": ROOT_A, "name": "IT wiki"}]
     notion_grants.update(grants or {})
@@ -242,7 +253,7 @@ async def a_finder(
     prices = Prices([price("m"), price(embedder.model, i="0")])
     guard = BudgetGuard(budgets, usage, ttl_seconds=0)
     acts = AgentActivities(
-        settings=Settings(),
+        settings=Settings(decisions="1" if in_slack else None),
         registry=registry,
         history=InMemoryHistoryStore(),
         idem=InMemoryIdempotencyStore(),
@@ -275,13 +286,17 @@ async def a_finder(
         switches,
         reads,
     )
-    steps = RolloutActivities(acts, finder.store, reads, finder.monotonic)
+    acts.visibility_interval = 0
+    steps = DecisionActivities(acts, finder.store, reads, finder.monotonic)
+    finder.steps = steps
+    talk = [ConversationWorkflow, RolloutWorkflow] if in_slack else []
     worker = Worker(
         temporal.client,
         task_queue=temporal.task_queue,
-        workflows=[FindInTest, IndexingWorkflow, DriveIndexingWorkflow],
+        workflows=[FindInTest, IndexingWorkflow, DriveIndexingWorkflow, *talk],
         activities=[
             *steps.all(),
+            *(acts.all() if in_slack else []),
             *IndexActivities(registry, knowledge, embedder, agents, **shared).all(),
             *DriveIndexActivities(
                 registry, knowledge, embedder, agents, google, connections, **shared
@@ -301,3 +316,29 @@ def add_launch_files(finder: Finder) -> None:
     finder.google.set_drive_content(
         DRIVE_SHEET, [DriveSection("Q1", "Task,Date\nLaunch,2027-03-07\nPress,2027-03-17\n")]
     )
+
+
+async def spend_the_budget(finder):
+    await finder.budgets.set_budget(TENANT, AGENT, Decimal(1), "U_ADMIN")
+    await finder.usage.record(usage_row("k", AGENT, "2", at=datetime.now(UTC)))
+
+
+class LosesAnswers:
+    """The answer to the first call of each named method is lost after the method did its work."""
+
+    LOST: tuple[str, ...] = ()
+
+    def __getattribute__(self, name):
+        method = super().__getattribute__(name)
+        if name not in type(self).LOST:
+            return method
+
+        async def call(*args, **kwargs):
+            answer = await method(*args, **kwargs)
+            lost = self.__dict__.setdefault("lost", set())
+            if name not in lost:
+                lost.add(name)
+                raise ConnectionError("the connection was lost")
+            return answer
+
+        return call

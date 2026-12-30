@@ -245,6 +245,28 @@ def test_run_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:test-run:{uuid}"
 
 
+def decision_case_id(tenant: str, uuid: str) -> str:
+    """One decision that a version of an agent is checked on."""
+    return f"{tenant}:decision-case:{uuid}"
+
+
+def decision_check_id(tenant: str, uuid: str) -> str:
+    """One check of a version on its decisions; also its workflow ID."""
+    return f"{tenant}:decision-check:{uuid}"
+
+
+def decision_check_notice_key(run_id: str) -> str:
+    """The idempotency key of the message that tells who started a check that it ended."""
+    return f"{run_id}:notice"
+
+
+def decision_check_rollout_id(tenant: str, run_id: str, case_id: str) -> str:
+    """The search of one decision in one check. It follows from both, so whoever closes a check
+    finds its searches without a list of them."""
+    run, case = run_id.rpartition(":")[2], case_id.rpartition(":")[2]
+    return f"{_rollout_prefix(tenant)}{run}:{case}"
+
+
 def is_test_run(channel: str) -> bool:
     """Whether a turn's ``channel`` is a run of the test questions: ``test_run_id`` stands there
     then, and no Slack channel ID holds a colon."""

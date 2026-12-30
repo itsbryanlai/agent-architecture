@@ -3707,25 +3707,43 @@ class AgentActivities:
         the run's row; no question, answer or reason is in it.
         """
         self._log("tell_test_run", tenant_id, "-")
-        runtime = self._runtime(tenant_id)
+        self._runtime(tenant_id)
         run = await self.test_sets.get_run(tenant_id, run_id)
         if run is None or run.status == RUNNING:
             log.warning(
                 "test run not closed, nobody told tenant_id=%s run_id=%s", tenant_id, run_id
             )
             return
-        starter = run.started_by
-        agent = await self.agents.get_agent(tenant_id, run.agent_id)
-        record = await self.agents.get_version(tenant_id, run.agent_id, run.version)
+        await self.tell_starter(
+            tenant_id,
+            run.started_by,
+            (run.agent_id, run.version),
+            ids.test_run_notice_key(run_id),
+            lambda name: _test_run_text(run, name, page_url),
+        )
+
+    async def tell_starter(
+        self,
+        tenant_id: str,
+        starter: str,
+        tested: tuple[str, int],
+        key: str,
+        text_for: Callable[[str], str],
+    ) -> None:
+        """One direct message to who started a test of an agent's version, if they may still open
+        its page. ``text_for`` gets the agent's name."""
+        runtime = self._runtime(tenant_id)
+        agent = await self.agents.get_agent(tenant_id, tested[0])
+        record = await self.agents.get_version(tenant_id, *tested)
         member = await self.members.get_member(tenant_id, starter)
         role = role_in(starter, runtime.config.admins, member)
         if agent is None or record is None or not may_edit_agent(role, starter, agent.created_by):
             return
         await self._post_once(
             tenant_id,
-            ids.test_run_notice_key(run_id),
+            key,
             await runtime.slack.open_dm(starter),
-            _test_run_text(run, record.agent().name, page_url),
+            text_for(record.agent().name),
             None,
         )
 

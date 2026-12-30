@@ -1936,6 +1936,16 @@ ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS root_conversation_id text;
 CREATE INDEX IF NOT EXISTS usage_events_by_root
   ON usage_events (tenant_id, root_conversation_id) WHERE root_conversation_id IS NOT NULL;
 
+-- What the index leaves out, per page and per source. Same as migration 064.
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS too_deep boolean;
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS bare_headings text[];
+ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS gaps_edited_time text;
+
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS failed integer;
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS deferred integer;
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS too_large_at timestamptz;
+ALTER TABLE knowledge_reads ADD COLUMN IF NOT EXISTS unread_files integer;
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1947,5 +1957,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063'), ('064')
 ON CONFLICT DO NOTHING;

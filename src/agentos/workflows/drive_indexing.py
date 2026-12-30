@@ -20,7 +20,8 @@ with Notion's ``IndexingWorkflow``. Rules it keeps:
   at once: the prune step records the scope unhealthy and deletes only after repeated
   runs or an admin's confirmation (Notion's guard).
 * The run's start time (``workflow.now()``) goes to the prune step, which never deletes a
-  file stored after it.
+  file stored after it. So does what the walk left out: failed and deferred files, files of
+  a kind that is not read, and whether the walk was capped.
 * Workflow code is deterministic: no I/O, no clocks, no randomness.
 """
 
@@ -75,6 +76,8 @@ class DriveIndexingWorkflow:
         root_code: str | None = None,
         confirm_gone: bool = False,
     ) -> DriveIndexSummary:
+        # Walks that began before this change replay the older command.
+        counted = workflow.patched("drive-index-run-outcome")
         if started is None:
             started = workflow.now().isoformat()
         # A fresh start begins at the granted root; a continue-as-new carries the walk.
@@ -161,18 +164,21 @@ class DriveIndexingWorkflow:
                     ]
                 )
 
+        prune_args = [
+            tenant_id,
+            scope,
+            kept_files,
+            started,
+            root_gone,
+            confirm_gone,
+            walk_complete,
+            root_code if root_gone else error_code,
+        ]
+        if counted:
+            prune_args += [failed, deferred, capped, skipped_type]
         pruned: int = await workflow.execute_activity_method(
             DriveIndexActivities.prune_drive_scope,
-            args=[
-                tenant_id,
-                scope,
-                kept_files,
-                started,
-                root_gone,
-                confirm_gone,
-                walk_complete,
-                root_code if root_gone else error_code,
-            ],
+            args=prune_args,
             start_to_close_timeout=ACTIVITY_TIMEOUT,
             retry_policy=RETRY,
         )

@@ -16,6 +16,7 @@ from agentos.knowledge.store import (
     InMemoryKnowledgeStore,
     PageSync,
     PostgresKnowledgeStore,
+    ScannedPage,
     StorageFull,
 )
 from agentos.stores import (
@@ -379,6 +380,12 @@ async def test_knowledge_page_state_round_trips_and_touch_updates_it(knowledge, 
     sync = PageSync(
         "m1", "2026-01-01T00:00:00.000Z", "par", ["root", "mid"], ["c1"], ["d1"], ["r1"]
     )
+    sync = dataclasses.replace(
+        sync,
+        too_deep=False,
+        bare_headings=["Travel"],
+        gaps_edited_time=sync.last_edited_time,
+    )
     assert await knowledge.page_state(tenant, "s", "p") is None
 
     await knowledge.replace_page(tenant, "s", "p", "T", "u", "h1", [("a", unit_vector(0))], sync)
@@ -386,11 +393,19 @@ async def test_knowledge_page_state_round_trips_and_touch_updates_it(knowledge, 
     assert (state.content_hash, state.sync) == ("h1", sync)
     assert state.indexed_at.tzinfo is not None
 
-    newer = dataclasses.replace(sync, embed_model="m2", ancestors=["root"], row_page_ids=[])
+    newer = dataclasses.replace(
+        sync, embed_model="m2", ancestors=["root"], row_page_ids=[], bare_headings=[]
+    )
     await knowledge.replace_page(tenant, "s", "p", "T", "u", "h2", [("a", unit_vector(0))], newer)
     assert (await knowledge.page_state(tenant, "s", "p")).sync == newer
 
-    latest = dataclasses.replace(newer, last_edited_time="2026-02-02T00:00:00.000Z")
+    latest = dataclasses.replace(
+        newer,
+        last_edited_time="2026-02-02T00:00:00.000Z",
+        too_deep=None,
+        bare_headings=None,
+        gaps_edited_time=None,
+    )
     await knowledge.touch_page(tenant, "s", "p", "h3", latest)
     await knowledge.touch_page(tenant, "s", "missing", "h", latest)
     state = await knowledge.page_state(tenant, "s", "p")
@@ -400,6 +415,89 @@ async def test_knowledge_page_state_round_trips_and_touch_updates_it(knowledge, 
 
     await knowledge.replace_page(tenant, "s", "legacy", "T", "u", "h", [])
     assert await knowledge.count_pages_without_model(tenant) == 1
+
+
+@pytest.mark.parametrize(
+    ("scopes", "after", "limit", "expected"),
+    [
+        (["s1", "s2"], None, 10, [("s1", "a"), ("s1", "titled"), ("s2", "a")]),
+        (["s2"], None, 10, [("s2", "a")]),
+        ([], None, 10, []),
+        (["s1", "s2"], None, 2, [("s1", "a"), ("s1", "titled")]),
+        (["s1", "s2"], ("s1", "titled"), 2, [("s2", "a")]),
+    ],
+    ids=["both scopes", "one scope", "no scopes", "first page", "after the cursor"],
+)
+async def test_a_scan_gives_the_pages_of_the_given_scopes_in_order(
+    knowledge, tenant: str, other_tenant: str, scopes, after, limit, expected
+):
+    """Fails if a scan shows another tenant's or another scope's page, leaves out one with no
+    text or of another embedding model, or skips or repeats a page at the cursor."""
+    body = [("T\nbody", unit_vector(0))]
+    for owner, scope, page_id, model, chunks in [
+        (tenant, "s2", "a", "m2", body),
+        (tenant, "s1", "titled", "m1", []),
+        (tenant, "s1", "a", "m1", body),
+        (tenant, "s3", "b", "m1", body),
+        (other_tenant, "s1", "theirs", "m1", body),
+    ]:
+        await knowledge.replace_page(
+            owner, scope, page_id, "T", "u", "h", chunks, PageSync(embed_model=model)
+        )
+
+    pages = await knowledge.scan_text(tenant, scopes, after, limit)
+
+    assert [(page.scope, page.page_id) for page in pages] == expected
+
+
+async def test_a_scanned_page_carries_all_its_text_and_what_is_missing_from_it(
+    knowledge, tenant: str
+):
+    """Fails if a page's pieces come out of order, or a scan loses where the page stands, what
+    the index left out of it or where a word may have been cut."""
+    full = "x" * CHUNK_CHARS
+    texts = [f"T › Trips\n{full}", "T › Trips\nend", *(f"T\nline {n}" for n in range(10))]
+    sync = PageSync("m", "t", "par", ["root", "par"], too_deep=True, bare_headings=["Visas"])
+    sync.gaps_edited_time = "t"
+    chunks = [(text, unit_vector(0)) for text in texts]
+    await knowledge.replace_page(tenant, "s", "p", "T", "https://n/p", "h", chunks, sync)
+
+    pages = await knowledge.scan_text(tenant, ["s"], None, 10)
+
+    lines = "\n".join(f"line {n}" for n in range(10))
+    assert pages == [
+        ScannedPage(
+            scope="s",
+            page_id="p",
+            title="T",
+            url="https://n/p",
+            parent_ref="par",
+            ancestors=["root", "par"],
+            text=f"Trips\n{full}end\n{lines}",
+            word_edges=[len("Trips\n") + CHUNK_CHARS],
+            bare_headings=["Visas"],
+            too_deep=True,
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read_at", "believed"),
+    [("edit 2", (True, ["Visas"])), ("edit 1", (None, None)), (None, (None, None))],
+    ids=["this edit", "an older edit", "no edit named"],
+)
+async def test_what_is_missing_from_a_page_is_believed_only_for_the_edit_it_was_read_from(
+    knowledge, tenant: str, read_at, believed
+):
+    """Fails if what the index left out of an older edit of a page is said of the stored one."""
+    sync = PageSync("m", "edit 2", too_deep=True, bare_headings=["Visas"], gaps_edited_time=read_at)
+    await knowledge.replace_page(tenant, "s", "p", "T", "u", "h", [], sync)
+
+    state = await knowledge.page_state(tenant, "s", "p")
+    [page] = await knowledge.scan_text(tenant, ["s"], None, 10)
+
+    assert (state.sync.too_deep, state.sync.bare_headings) == believed
+    assert (page.too_deep, page.bare_headings) == believed
 
 
 async def test_knowledge_insert_stores_every_chunk_of_a_page_in_order(knowledge, tenant: str):

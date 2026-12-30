@@ -6,6 +6,7 @@ from temporalio.client import WorkflowFailureError
 from agentos.connectors.google_iam import DRIVE_REFUSED_TEXT, DriveSection, GoogleError
 from agentos.knowledge.indexing import GONE_RUNS_BEFORE_PRUNE
 from agentos.knowledge.notion_text import TextBlock, chunk
+from agentos.knowledge.reads import DONE, KnowledgeRead
 from agentos.switches import CONNECTOR, DRIVE, connector_off_text
 from tests.conftest import TENANT
 from tests.helpers.agents import republish
@@ -203,6 +204,28 @@ async def test_an_unreadable_root_waits_for_repeated_runs_and_tells_the_owner_on
     assert "Team folder" in notices[0]["text"] and DRIVE_FOLDER in notices[0]["text"]
     row = await h.drive_connections.get(TENANT)
     assert (row.status, row.last_error) == ("error", code)
+
+
+@pytest.mark.parametrize("too_large", [False, True], ids=["whole folder", "too many files"])
+async def test_a_walk_says_on_the_source_what_it_left_out(dharness, too_large):
+    """Fails if a source does not say how many files are of a kind that is not read, or that it
+    holds more files than are read of one."""
+    h = dharness
+    await h.reads.put(KnowledgeRead(TENANT, DRIVE_SCOPE, "drive", DONE, NOV))
+    if too_large:
+        for i in range(3):
+            folder = f"drive-bulk-folder-{i}"
+            h.google.add_drive_folder(folder, f"Bulk {i}", parent=DRIVE_FOLDER)
+            add_bulk_children(h.google, folder, 700, f"drive-bulk-{i}")
+
+    with suggest_continue_as_new_after(200):
+        summary = await run_drive_index(h)
+
+    row = (await h.reads.all(TENANT))[DRIVE_SCOPE]
+    assert (row.failed, row.deferred) == (0, 0)
+    assert row.unread_files == summary.skipped_type > 0
+    assert (row.too_large_at is not None) == too_large
+    assert row.finished_at is not None
 
 
 @pytest.mark.parametrize("shape", ["wide folder", "three folders"])

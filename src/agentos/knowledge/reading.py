@@ -149,7 +149,7 @@ class ScopeReading:
             row = rows.get(scope)
             if row is None and scope in wanted.published and scope in stored:
                 now = self.clock()
-                await self.reads.put(KnowledgeRead(tenant_id, scope, connector, DONE, now, now))
+                await self.reads.put(KnowledgeRead(tenant_id, scope, connector, DONE, now))
             elif row is None or (row.state == FAILED and row.error == _REFUSED):
                 found.append((config, scope, connector, root))
         return found
@@ -264,7 +264,7 @@ class ScopeReading:
                 row.connector,
                 state,
                 row.started_at,
-                self.clock(),
+                self.clock() if state == DONE and not failed_items else None,
                 failed_items,
                 error,
             )

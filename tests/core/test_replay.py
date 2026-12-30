@@ -28,6 +28,7 @@ def test_there_are_fixtures_for_every_workflow_type_and_both_shapes():
         "CreatorAccessWorkflow",
         "TestRunWorkflow",
         "DriveIndexingWorkflow",
+        "IndexingWorkflow",
         "SlackDirectoryWorkflow",
         "FindingsWorkflow",
         "SystemCheckWorkflow",

@@ -1,5 +1,6 @@
-"""One row per scope the worker reads: how its first read went. IDs, states, counts, times
-and error type names only, never a title or page text."""
+"""One row per scope the worker reads: how its first read went, and what the last run that
+ended left out. IDs, states, counts, times and error type names only, never a title or page
+text."""
 
 from __future__ import annotations
 
@@ -29,12 +30,32 @@ class KnowledgeRead:
     connector: str  # "notion" or "drive"
     state: str
     started_at: datetime
+    # When a run last ended that read everything it met: no page failed and none was deferred.
     finished_at: datetime | None = None
     failed_items: int = 0
     error: str | None = None
     # When a page of the scope was last left out because the workspace's content limit is
     # reached; None once a run found room for all of it. Only ``mark_full`` sets it.
     full_at: datetime | None = None
+    # What the last run that ended left out (``RunOutcome``); None is not known. ``failed`` is
+    # not ``failed_items``: that one is the first read's, and what the console shows. Only
+    # ``run_ended`` sets these.
+    failed: int | None = None
+    deferred: int | None = None
+    # When a run last met more pages or files than are read of one source.
+    too_large_at: datetime | None = None
+    unread_files: int | None = None
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    """What one run over a scope left out, as counts."""
+
+    failed: int  # pages or files that could not be read
+    deferred: int  # left out for the monthly budget or the content limit
+    too_large: bool = False  # the source holds more than one run may read
+    root_gone: bool = False  # so nothing beneath it was seen
+    unread_files: int | None = None  # Drive files of a kind that is not read
 
 
 def read_line(read: KnowledgeRead | None, stored: int, noun: str = "page") -> str:
@@ -58,7 +79,8 @@ class KnowledgeReadStore(Protocol):
         ...
 
     async def put(self, read: KnowledgeRead) -> None:
-        """Insert or replace the scope's row, except its ``full_at``, which stays."""
+        """Insert or replace the scope's row, except its ``full_at`` and what ``run_ended``
+        keeps besides ``finished_at``, which stay."""
         ...
 
     async def mark_full(self, tenant_id: str, scope: str, connector: str, at: datetime) -> None:
@@ -70,12 +92,32 @@ class KnowledgeReadStore(Protocol):
         """A run ended: forget a mark from before it started."""
         ...
 
-    async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:
+    async def run_ended(
+        self, tenant_id: str, scope: str, at: datetime, outcome: RunOutcome
+    ) -> None:
+        """Keep what the run left out. ``finished_at`` moves only when nothing failed and
+        nothing was deferred; one from before outcomes were kept proves nothing, and goes. The
+        mark that the scope is too large goes only with a run that could have seen it is not.
+        Does nothing for a scope with no row."""
+        ...
+
+    async def recovered(self, tenant_id: str, scope: str, clean: bool = True) -> None:
         """A later complete run read the scope: a failed row becomes done and, when ``clean``,
         a done row loses its count of unread items. A row still reading is left alone."""
         ...
 
     async def delete(self, tenant_id: str, scope: str) -> None: ...
+
+
+# What ``put`` leaves as it is.
+_RUN_FIELDS = ("full_at", "failed", "deferred", "too_large_at", "unread_files")
+
+
+def _seen(outcome: RunOutcome) -> tuple[bool, bool]:
+    """Whether the run read everything it met, and whether it met everything there is, but for
+    the size limit: nothing is seen beneath what failed."""
+    saw_all = not outcome.failed and not outcome.root_gone
+    return saw_all and not outcome.deferred, saw_all
 
 
 class InMemoryKnowledgeReadStore:
@@ -87,8 +129,8 @@ class InMemoryKnowledgeReadStore:
 
     async def put(self, read: KnowledgeRead) -> None:
         held = self._rows.get((read.tenant_id, read.scope))
-        full_at = None if held is None else held.full_at
-        self._rows[(read.tenant_id, read.scope)] = replace(read, full_at=full_at)
+        kept = {name: getattr(held, name, None) for name in _RUN_FIELDS}
+        self._rows[(read.tenant_id, read.scope)] = replace(read, **kept)
 
     async def mark_full(self, tenant_id: str, scope: str, connector: str, at: datetime) -> None:
         held = self._rows.get((tenant_id, scope))
@@ -100,12 +142,28 @@ class InMemoryKnowledgeReadStore:
         if row is not None and row.full_at is not None and row.full_at < run_started:
             self._rows[(tenant_id, scope)] = replace(row, full_at=None)
 
-    async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:
+    async def recovered(self, tenant_id: str, scope: str, clean: bool = True) -> None:
         row = self._rows.get((tenant_id, scope))
         if row is not None and (row.state == FAILED or (row.state == DONE and clean)):
-            self._rows[(tenant_id, scope)] = replace(
-                row, state=DONE, finished_at=at, failed_items=0, error=None
-            )
+            self._rows[(tenant_id, scope)] = replace(row, state=DONE, failed_items=0, error=None)
+
+    async def run_ended(
+        self, tenant_id: str, scope: str, at: datetime, outcome: RunOutcome
+    ) -> None:
+        row = self._rows.get((tenant_id, scope))
+        if row is None:
+            return
+        whole, saw_all = _seen(outcome)
+        finished_at = None if row.failed is None else row.finished_at
+        too_large_at = None if saw_all else row.too_large_at
+        self._rows[(tenant_id, scope)] = replace(
+            row,
+            failed=outcome.failed,
+            deferred=outcome.deferred,
+            finished_at=at if whole else finished_at,
+            too_large_at=at if outcome.too_large else too_large_at,
+            unread_files=row.unread_files if outcome.root_gone else outcome.unread_files,
+        )
 
     async def delete(self, tenant_id: str, scope: str) -> None:
         self._rows.pop((tenant_id, scope), None)
@@ -121,7 +179,8 @@ class PostgresKnowledgeReadStore:
     async def all(self, tenant_id: str) -> dict[str, KnowledgeRead]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
-                f"SELECT {_COLUMNS}, full_at FROM knowledge_reads WHERE tenant_id = %s",
+                f"SELECT {_COLUMNS}, {', '.join(_RUN_FIELDS)} FROM knowledge_reads"
+                " WHERE tenant_id = %s",
                 (tenant_id,),
             )
             return {row[1]: KnowledgeRead(*row) for row in await cur.fetchall()}
@@ -169,16 +228,47 @@ class PostgresKnowledgeReadStore:
                 (tenant_id, scope, run_started),
             )
 
-    async def recovered(self, tenant_id: str, scope: str, at: datetime, clean: bool = True) -> None:
+    async def recovered(self, tenant_id: str, scope: str, clean: bool = True) -> None:
         async with tenant_transaction(self._pool, tenant_id) as conn:
             await conn.execute(
                 """
                 UPDATE knowledge_reads
-                SET state = 'done', finished_at = %s, failed_items = 0, error = NULL
+                SET state = 'done', failed_items = 0, error = NULL
                 WHERE tenant_id = %s AND scope = %s
                   AND (state = 'failed' OR (state = 'done' AND %s))
                 """,
-                (at, tenant_id, scope, clean),
+                (tenant_id, scope, clean),
+            )
+
+    async def run_ended(
+        self, tenant_id: str, scope: str, at: datetime, outcome: RunOutcome
+    ) -> None:
+        whole, saw_all = _seen(outcome)
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                """
+                UPDATE knowledge_reads
+                SET failed = %(failed)s, deferred = %(deferred)s,
+                    finished_at = CASE WHEN %(whole)s THEN %(at)s::timestamptz
+                                       WHEN failed IS NOT NULL THEN finished_at END,
+                    too_large_at = CASE WHEN %(too_large)s THEN %(at)s::timestamptz
+                                        WHEN NOT %(saw_all)s THEN too_large_at END,
+                    unread_files = CASE WHEN %(root_gone)s THEN unread_files
+                                        ELSE %(unread_files)s::integer END
+                WHERE tenant_id = %(tenant)s AND scope = %(scope)s
+                """,
+                {
+                    "failed": outcome.failed,
+                    "deferred": outcome.deferred,
+                    "whole": whole,
+                    "saw_all": saw_all,
+                    "too_large": outcome.too_large,
+                    "root_gone": outcome.root_gone,
+                    "unread_files": outcome.unread_files,
+                    "at": at,
+                    "tenant": tenant_id,
+                    "scope": scope,
+                },
             )
 
     async def delete(self, tenant_id: str, scope: str) -> None:

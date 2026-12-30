@@ -457,12 +457,24 @@ async def test_what_either_of_two_answers_names_is_found(finder):
     ("said", "checked", "stays"),
     [
         ({"verdict": "change", "new": "14 March"}, {"verdict": "leave it", "tie": "none"}, False),
+        (
+            {"verdict": "change", "new": "14 March"},
+            {"verdict": "leave it", "tie": "the same thing"},
+            False,
+        ),
         ({"verdict": "change", "new": "14 March"}, {"verdict": "correct it"}, True),
         ({"verdict": "change", "new": "14 March"}, {}, True),
         ({"verdict": "unsure"}, {"verdict": "leave it", "tie": "none"}, False),
         ({"verdict": "unsure"}, {"verdict": "leave it", "tie": "the same thing"}, True),
     ],
-    ids=["another thing", "the thing itself", "no answer", "unsure, another", "unsure, the same"],
+    ids=[
+        "another thing",
+        "a record of it",
+        "the thing itself",
+        "no answer",
+        "unsure, another",
+        "unsure, the same",
+    ],
 )
 async def test_what_is_about_another_thing_is_not_listed(finder, said, checked, stays):
     """Fails if a value that belongs to something else is listed, or if a place is dropped
@@ -776,7 +788,7 @@ async def test_an_answer_that_is_lost_is_neither_paid_nor_counted_twice(temporal
         assert outcome.counts.change == 4
         asked = Counter((call["system"], str(call["messages"])) for call in finder.llm.calls)
         # What holds no old value is asked about twice on purpose.
-        assert all(times <= 1 + (system == RELIES_PROMPT) for (system, _), times in asked.items())
+        assert all(times == 1 + (system == RELIES_PROMPT) for (system, _), times in asked.items())
         checked = await finder.coverage()
         assert [source.documents for source in checked.sources] == [3, 4]
         assert [one.rows for one in checked.lists] == [1]

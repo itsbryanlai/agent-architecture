@@ -17,6 +17,7 @@ from agentos.agent_store import seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import ASSISTANT_ID, TASK_QUEUE, Settings, TenantsConfig
 from agentos.connectors.google_iam import FakeGoogleAccounts, GoogleError
+from agentos.content_store import InMemoryContentStore, inbound_ts
 from agentos.credentials import (
     GOOGLE_CALENDAR_USER,
     GOOGLE_USER,
@@ -33,6 +34,7 @@ from agentos.google_connections import (
     InMemoryCalendarConnectionStore,
     InMemoryGoogleAddressStore,
 )
+from agentos.llm import ScriptedLLMClient
 from agentos.models import ApprovalDecision, ConversationRef, InboundMessage
 from agentos.own_assistant_store import CODE, CodeGrant, InMemoryAssistantStore, challenge_of
 from agentos.setup_store import InMemorySetupStore, SetupThread
@@ -53,6 +55,7 @@ from tests.helpers.gateway import (
     stored_text,
 )
 from tests.helpers.keys import RefreshableKeyStore
+from tests.helpers.llm_errors import make_activities
 from tests.helpers.mcp_server import URL, tool
 from tests.helpers.sign_in_site import OUR_DOCUMENT, SignInSite
 
@@ -91,6 +94,26 @@ def test_gateway_url_verification(client, secret):
     resp = post_event(client, secret, {"type": "url_verification", "challenge": "abc123"})
     assert resp.status_code == 200
     assert resp.json() == {"challenge": "abc123"}
+
+
+async def test_a_message_s_own_ts_is_kept_after_its_text_is_taken(client, secret, agents):
+    """Fails if the ts of the message that called an agent is not stored, or goes with its text."""
+    content = client.app.state.deps.content
+    acts = make_activities(agents, ScriptedLLMClient())
+    acts.content = content
+    post_event(client, secret, im_event(ts="1700000000.000900", thread_ts="1700000000.000100"))
+
+    await acts.discard_message(TENANT, "Ev42")
+
+    assert (await content.get_inbound(TENANT, "Ev42"))["consumed"]
+    assert await inbound_ts(content, TENANT, "Ev42") == "1700000000.000900"
+
+
+async def test_an_event_stored_before_the_ts_was_kept_has_none():
+    """Fails if a message stored by the release before breaks the one who asks for its ts."""
+    content = InMemoryContentStore()
+    await content.put_inbound(TENANT, "Ev1", {"text": "hi", "thread_ts": "1.1"})
+    assert await inbound_ts(content, TENANT, "Ev1") is None
 
 
 async def test_gateway_event_signal_with_start(client, secret, temporal):

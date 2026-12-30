@@ -8,6 +8,7 @@ calls for tests.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -37,6 +38,9 @@ BULK_RATE_LIMIT_RETRIES = 20
 MAX_RETRY_AFTER_SECONDS = 600.0
 # Pages of history or replies one post lookup reads before giving up: it is a short window.
 POST_LOOKUP_PAGES = 10
+# The wait before a page of a thread is asked for again when Slack named no time: an app outside
+# its Marketplace gets one page a minute.
+THREAD_PAGE_WAIT_SECONDS = 60.0
 # Slack's answers to a history read that mean this app cannot see the channel: a missing scope,
 # or a channel the bot is not a member of (it can post to a public one without joining).
 HISTORY_REFUSED = {"missing_scope", "not_in_channel"}
@@ -92,12 +96,13 @@ def post_metadata(marker: str) -> dict:
     return {"event_type": POST_EVENT_TYPE, "event_payload": {"key": marker}}
 
 
+def _is_own_post(message: dict) -> bool:
+    return (message.get("metadata") or {}).get("event_type") == POST_EVENT_TYPE
+
+
 def _carries_marker(message: dict, marker: str) -> bool:
-    meta = message.get("metadata") or {}
-    return (
-        meta.get("event_type") == POST_EVENT_TYPE
-        and (meta.get("event_payload") or {}).get("key") == marker
-    )
+    payload = (message.get("metadata") or {}).get("event_payload") or {}
+    return _is_own_post(message) and payload.get("key") == marker
 
 
 # Slack's own user: ``users.list`` does not mark it as a bot.
@@ -139,6 +144,28 @@ class SlackGroup:
     name: str
 
 
+@dataclass(frozen=True)
+class ThreadMessage:
+    """One message of a thread. ``text`` is as Slack sends it, mentions and links encoded."""
+
+    ts: str
+    user: str  # empty when Slack names nobody
+    text: str
+    subtype: str = ""  # empty for an ordinary message
+    is_bot: bool = False
+    is_own: bool = False  # a post of this system
+
+
+@dataclass(frozen=True)
+class ThreadPage:
+    """One page of a thread, or, with ``retry_after``, the seconds to wait before asking for
+    the same page again."""
+
+    messages: tuple[ThreadMessage, ...] = ()
+    next_cursor: str | None = None  # None on the last page
+    retry_after: float | None = None
+
+
 class SlackPoster(Protocol):
     async def post_message(
         self,
@@ -156,9 +183,22 @@ class SlackPoster(Protocol):
     ) -> str | None:
         """The ts of this app's post that carries ``marker`` (``post_metadata``), or None.
 
-        Reads the thread's replies when ``thread_ts`` is set, otherwise the channel's history
-        from ``since`` (epoch seconds). Needs the history scopes; raises
-        ``SlackHistoryUnavailable`` when Slack refuses them.
+        Reads the thread's replies when ``thread_ts`` is set, otherwise the channel's history,
+        from ``since`` (epoch seconds) on: a time just before the post was first tried. Needs
+        the history scopes; raises ``SlackHistoryUnavailable`` when Slack refuses them.
+        """
+        ...
+
+    async def thread_page(
+        self, channel: str, thread_ts: str, latest: str, cursor: str | None = None
+    ) -> ThreadPage:
+        """One page of a thread, its first message included, up to and with the message
+        ``latest``. ``cursor`` is the ``next_cursor`` of the page before.
+
+        One request and no wait: a rate limit comes back as ``retry_after``. Slack may repeat
+        the thread's first message on a later page. Needs the history scopes; raises
+        ``SlackHistoryUnavailable`` when Slack refuses them, ``SlackLookupError`` for any other
+        failure.
         """
         ...
 
@@ -287,6 +327,7 @@ class RealSlackPoster:
                     resp = await self._lookup_client.conversations_replies(
                         channel=channel,
                         ts=thread_ts,
+                        oldest=f"{since:.6f}",
                         include_all_metadata=True,
                         limit=PAGE_SIZE,
                         cursor=cursor,
@@ -306,11 +347,29 @@ class RealSlackPoster:
                 if not cursor:
                     return None
         except Exception as err:
-            error = _lookup_error(err)
-            if error.code in HISTORY_REFUSED:
-                raise SlackHistoryUnavailable(error.code, _needed_scope(err)) from err
-            raise error from err
+            raise _history_error(err) from err
         raise SlackLookupError("too_many_pages")
+
+    async def thread_page(self, channel, thread_ts, latest, cursor=None) -> ThreadPage:
+        try:
+            resp = await self._lookup_client.conversations_replies(
+                channel=channel,
+                ts=thread_ts,
+                latest=latest,
+                inclusive=True,
+                include_all_metadata=True,
+                limit=PAGE_SIZE,
+                cursor=cursor,
+            )
+        except Exception as err:
+            wait = _rate_limit_wait(err)
+            if wait is not None:
+                return ThreadPage(retry_after=wait)
+            raise _history_error(err) from err
+        return ThreadPage(
+            tuple(_thread_message(raw) for raw in _listed(resp, "messages")),
+            (resp.get("response_metadata") or {}).get("next_cursor") or None,
+        )
 
     async def update_message(self, channel, ts, text, blocks=None) -> None:
         # An empty blocks list removes the old blocks (e.g. the buttons).
@@ -464,6 +523,35 @@ class RealSlackPoster:
         ]
 
 
+def _history_error(err: Exception) -> SlackHistoryUnavailable | SlackLookupError:
+    """What a failed read of a channel's messages means."""
+    error = _lookup_error(err)
+    if error.code in HISTORY_REFUSED:
+        return SlackHistoryUnavailable(error.code, _needed_scope(err))
+    return error
+
+
+def _rate_limit_wait(err: Exception) -> float | None:
+    """The seconds to wait when ``err`` is Slack's rate limit, else None."""
+    error = _lookup_error(err)
+    limited = error.code in ("ratelimited", "rate_limited")
+    if not limited and getattr(getattr(err, "response", None), "status_code", None) != 429:
+        return None
+    return THREAD_PAGE_WAIT_SECONDS if error.retry_after is None else error.retry_after
+
+
+def _thread_message(raw: dict) -> ThreadMessage:
+    subtype = raw.get("subtype") or ""
+    return ThreadMessage(
+        ts=raw.get("ts", ""),
+        user=raw.get("user") or "",
+        text=raw.get("text") or "",
+        subtype=subtype,
+        is_bot=bool(raw.get("bot_id")) or subtype == "bot_message",
+        is_own=_is_own_post(raw),
+    )
+
+
 def _listed(resp, key: str) -> list[dict]:
     """The entries of a listing's page. An ok answer without its list says nothing about the
     workspace, so it is a failed read and not an empty one."""
@@ -601,7 +689,15 @@ class FakeSlack:
         channel_members: dict[str, list[str]] | None = None,
         team_id: str = "T0TEST",
         channels: dict[str, str] | None = None,
+        clock: Callable[[], float] = time.time,
     ):
+        # When a post was made, for ``find_post``: the made-up ``ts`` values say nothing.
+        self.clock = clock
+        # What people and other apps wrote in threads, by (channel, thread ts), and how many
+        # messages a page of a thread holds.
+        self.thread_messages: dict[tuple[str, str], list[ThreadMessage]] = {}
+        self.thread_page_size = PAGE_SIZE
+        self._thread_waits: list[float] = []
         self.calls: list[tuple[str, dict]] = []
         self.emails = dict(emails or {})
         self.users = dict(users or {})
@@ -690,8 +786,17 @@ class FakeSlack:
         return f"1700000000.{self._ts:06d}"
 
     def refuse_history(self, error: SlackHistoryUnavailable | None) -> None:
-        """Make ``find_post`` raise ``error``, as when the app lacks a history scope."""
+        """Make ``find_post`` and ``thread_page`` raise ``error``, as when the app lacks a
+        history scope."""
         self._history_refusal = error
+
+    def say_in_thread(self, channel: str, thread_ts: str, message: ThreadMessage) -> None:
+        """A message somebody else wrote in the thread, or its first one."""
+        self.thread_messages.setdefault((channel, thread_ts), []).append(message)
+
+    def limit_next_thread_page(self, seconds: float) -> None:
+        """Slack's rate limit answers the next ``thread_page`` not yet limited."""
+        self._thread_waits.append(seconds)
 
     async def post_message(self, channel, text, thread_ts=None, blocks=None, metadata=None) -> str:
         _check_named(channel)
@@ -711,6 +816,7 @@ class FakeSlack:
             "blocks": blocks,
             "metadata": metadata,
             "ts": ts,
+            "sent_at": self.clock(),
         }
         self.calls.append(("post_message", sent))
         self.messages.append(sent)
@@ -722,17 +828,47 @@ class FakeSlack:
         return ts
 
     async def find_post(self, channel, thread_ts, marker, since) -> str | None:
-        """The fake keeps every post, so ``since`` (a real-clock window) is not applied."""
         self.calls.append(
             ("find_post", {"channel": channel, "thread_ts": thread_ts, "marker": marker})
         )
         if self._history_refusal is not None:
             raise self._history_refusal
-        for sent in self.messages:
-            here = sent["channel"] == channel and (not thread_ts or sent["thread_ts"] == thread_ts)
-            if here and _carries_marker(sent, marker):
+        here = [
+            sent
+            for sent in self.messages
+            if sent["channel"] == channel
+            and (not thread_ts or sent["thread_ts"] == thread_ts)
+            and sent["sent_at"] >= since
+        ]
+        for sent in here[: POST_LOOKUP_PAGES * PAGE_SIZE]:
+            if _carries_marker(sent, marker):
                 return sent["ts"]
+        if len(here) > POST_LOOKUP_PAGES * PAGE_SIZE:
+            raise SlackLookupError("too_many_pages")
         return None
+
+    async def thread_page(self, channel, thread_ts, latest, cursor=None) -> ThreadPage:
+        """The cursor is the number of messages on the pages before."""
+        self.calls.append(
+            (
+                "thread_page",
+                {"channel": channel, "thread_ts": thread_ts, "latest": latest, "cursor": cursor},
+            )
+        )
+        if self._thread_waits:
+            return ThreadPage(retry_after=self._thread_waits.pop(0))
+        if self._history_refusal is not None:
+            raise self._history_refusal
+        own = [
+            _thread_message({**sent, "user": "U_BOT", "bot_id": "B_BOT"})
+            for sent in self.messages
+            if sent["channel"] == channel and thread_ts in (sent["thread_ts"], sent["ts"])
+        ]
+        said = [*self.thread_messages.get((channel, thread_ts), []), *own]
+        until = sorted((m for m in said if float(m.ts) <= float(latest)), key=lambda m: float(m.ts))
+        start = int(cursor or 0)
+        end = start + self.thread_page_size
+        return ThreadPage(tuple(until[start:end]), str(end) if end < len(until) else None)
 
     async def update_message(self, channel, ts, text, blocks=None) -> None:
         _check_named(channel, ts)

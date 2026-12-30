@@ -447,6 +447,7 @@ def create_app(
             "text": from_slack_text(LEADING_MENTION.sub("", event.get("text") or "", count=1)),
             "channel": channel,
             "thread_ts": thread_ts,
+            "ts": event["ts"],  # the message's own, which stays when the text is taken
             "channel_kind": channel_kind,
         }
         if agent_id is None:

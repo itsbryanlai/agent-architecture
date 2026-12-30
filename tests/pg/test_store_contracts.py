@@ -81,6 +81,7 @@ from agentos.knowledge.reads import (
     InMemoryKnowledgeReadStore,
     KnowledgeRead,
     PostgresKnowledgeReadStore,
+    RunOutcome,
 )
 from agentos.members import (
     InMemoryMemberStore,
@@ -1196,20 +1197,69 @@ async def test_a_read_row_is_replaced_recovered_once_ended_and_deleted_per_tenan
     partly = KnowledgeRead(tenant, "s3", "drive", "done", NOW, NOW, 1)
     await reads.put(partly)
 
-    later = NOW + timedelta(hours=1)
-    await reads.recovered(tenant, "s1", later)
-    await reads.recovered(tenant, "s2", later)
-    await reads.recovered(tenant, "s3", later, clean=False)
+    await reads.recovered(tenant, "s1")
+    await reads.recovered(tenant, "s2")
+    await reads.recovered(tenant, "s3", clean=False)
     assert (await reads.all(tenant))["s1"] == going
     assert (await reads.all(tenant))["s3"] == partly
-    await reads.recovered(tenant, "s3", later)
+    await reads.recovered(tenant, "s3")
     await reads.delete(tenant, "s1")
 
     assert await reads.all(tenant) == {
-        "s2": KnowledgeRead(tenant, "s2", "drive", "done", NOW, later),
-        "s3": KnowledgeRead(tenant, "s3", "drive", "done", NOW, later),
+        "s2": KnowledgeRead(tenant, "s2", "drive", "done", NOW, NOW),
+        "s3": KnowledgeRead(tenant, "s3", "drive", "done", NOW, NOW),
     }
     assert list(await reads.all(other_tenant)) == ["s1"]
+
+
+LATER = NOW + timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "finished_at", "too_large_at", "unread_files"),
+    [
+        (RunOutcome(0, 0, unread_files=2), LATER, None, 2),
+        (RunOutcome(1, 0, unread_files=2), NOW, NOW, 2),
+        (RunOutcome(0, 1, unread_files=2), NOW, None, 2),
+        (RunOutcome(0, 0, too_large=True, unread_files=2), LATER, LATER, 2),
+        (RunOutcome(1, 0, root_gone=True, unread_files=0), NOW, NOW, 7),
+    ],
+    ids=["read all", "failed", "deferred", "too large", "root gone"],
+)
+async def test_what_a_run_left_out_is_kept_and_outlives_a_later_put(
+    store_pool,
+    tenant: str,
+    other_tenant: str,
+    outcome,
+    finished_at,
+    too_large_at,
+    unread_files,
+):
+    """Fails if a run that left something out counts as one that read everything, the mark that
+    a source is too large goes with a run that could not tell, a put drops what was kept, or
+    another tenant's row changes."""
+    reads = twin(store_pool, InMemoryKnowledgeReadStore, PostgresKnowledgeReadStore)
+    read = KnowledgeRead(tenant, "s1", "drive", "done", NOW)
+    others = dataclasses.replace(read, tenant_id=other_tenant)
+    await reads.put(read)
+    await reads.put(others)
+    await reads.run_ended(tenant, "s1", NOW, RunOutcome(0, 0, too_large=True, unread_files=7))
+
+    await reads.run_ended(tenant, "s1", LATER, outcome)
+    await reads.run_ended(tenant, "no row", LATER, outcome)
+    kept = (await reads.all(tenant))["s1"]
+    await reads.put(kept)
+
+    expected = dataclasses.replace(
+        read,
+        finished_at=finished_at,
+        failed=outcome.failed,
+        deferred=outcome.deferred,
+        too_large_at=too_large_at,
+        unread_files=unread_files,
+    )
+    assert await reads.all(tenant) == {"s1": expected}
+    assert await reads.all(other_tenant) == {"s1": others}
 
 
 async def test_a_content_limit_mark_outlives_the_read_and_goes_with_a_later_run(

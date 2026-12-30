@@ -295,13 +295,15 @@ class WriteClaim:
     is true when an earlier attempt got as far as sending the write, so its result may
     exist in the target system even though none was stored. ``done``: the write finished
     and ``result_ref`` is its stored result. ``busy``: another attempt holds a live lease;
-    the caller must write nothing and try again later.
+    the caller must write nothing and try again later. ``first_at``, on ``claimed``, is when
+    the key was first claimed, by the store's clock: no attempt wrote before it.
     """
 
     status: Literal["claimed", "done", "busy"]
     issued: bool = False
     result_ref: str | None = None
     token: str = ""
+    first_at: datetime | None = None
 
 
 class ExternalWriteStore(Protocol):
@@ -375,13 +377,15 @@ class PostgresExternalWriteStore:
                   SET lease_until = EXCLUDED.lease_until, lease_token = EXCLUDED.lease_token,
                       updated_at = now()
                   WHERE external_writes.state <> 'done' AND external_writes.lease_until <= now()
-                RETURNING state
+                RETURNING state, created_at
                 """,
                 (tenant_id, idem_key, lease_seconds, token),
             )
             row = await cur.fetchone()
             if row is not None:
-                return WriteClaim("claimed", issued=row[0] == "issued", token=token)
+                return WriteClaim(
+                    "claimed", issued=row[0] == "issued", token=token, first_at=row[1]
+                )
             cur = await conn.execute(
                 "SELECT state, result_ref FROM external_writes WHERE tenant_id = %s AND idem_key = %s",
                 (tenant_id, idem_key),
@@ -627,15 +631,21 @@ class InMemoryExternalWriteStore:
                 "result_ref": None,
                 "lease_until": now + timedelta(seconds=lease_seconds),
                 "token": token,
+                "created_at": now,
             }
-            return WriteClaim("claimed", token=token)
+            return WriteClaim("claimed", token=token, first_at=now)
         if row["state"] == "done":
             return WriteClaim("done", result_ref=row["result_ref"])
         if row["lease_until"] > now:
             return WriteClaim("busy")
         row["lease_until"] = now + timedelta(seconds=lease_seconds)
         row["token"] = token
-        return WriteClaim("claimed", issued=row["state"] == "issued", token=token)
+        return WriteClaim(
+            "claimed",
+            issued=row["state"] == "issued",
+            token=token,
+            first_at=row["created_at"],
+        )
 
     def _holds(self, tenant_id: str, idem_key: str, token: str) -> dict | None:
         row = self.rows.get((tenant_id, idem_key))

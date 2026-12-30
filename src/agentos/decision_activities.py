@@ -168,13 +168,16 @@ class DecisionActivities(RolloutActivities):
             return Began(claimed.outcome, claimed.other.rollout_id if claimed.other else "")
 
     @activity.defn(name="say_busy")
-    async def say_busy(self, ref: FindRef, start: RolloutStart, other: str) -> None:
-        """Tell the thread that another run works there, and for whom."""
+    async def say_busy(self, ref: FindRef, start: RolloutStart, other: str) -> bool:
+        """Tell the thread that another run works there, and for whom. False when that run is
+        over by now, so that the thread is free."""
         async with _step(ref):
             run = await self._store.get(ref.tenant_id, other)
             ctx = start.ctx
-            if run is None or await self.turn.agent_refusal(ref.tenant_id, ctx.agent_id):
-                return
+            if run is None or run.state not in (*rows.OPEN_STATES, rows.POSTING):
+                return False
+            if await self.turn.agent_refusal(ref.tenant_id, ctx.agent_id):
+                return True
             name = await self._name(ref.tenant_id, run.requester_user_id)
             mine = replace(
                 run,
@@ -184,6 +187,7 @@ class DecisionActivities(RolloutActivities):
                 created_at=activity.info().scheduled_time,
             )
             await self._post(mine, ids.rollout_notice_key(ref.rollout_id), words.busy(name))
+            return True
 
     @activity.defn(name="read_thread")
     async def read_thread(self, ref: FindRef) -> ReadStep:

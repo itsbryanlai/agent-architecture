@@ -297,7 +297,7 @@ def the_list(
     texts += _joined(["*What I checked*", *checked_lines(coverage)])
     texts += _joined(["*What I didn't check*", *gap_lines(coverage, decision)])
     texts.append(UNCHANGED)
-    return _parts(texts, _summary(total))
+    return _parts(texts, _summary(total, _was_checked(coverage)))
 
 
 def _decision(name: str, decision: Decision, thread: Thread) -> list[str]:
@@ -337,7 +337,9 @@ def _result(change: int, unsure: int, not_judged: int, checked: bool) -> str:
     return f"I found {listed}."
 
 
-def _summary(total: int) -> str:
+def _summary(total: int, checked: bool) -> str:
+    if not total and not checked:
+        return f"I couldn't look for what this decision affects. {UNCHANGED}"
     if not total:
         return f"I looked for what this decision affects and found no place. {UNCHANGED}"
     return f"I looked for what this decision affects: {_count(total, 'place')}. {UNCHANGED}"

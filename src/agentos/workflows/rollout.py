@@ -56,9 +56,11 @@ class RolloutWorkflow:
         steps = DecisionActivities
         try:
             began: Began = await run_step(steps.begin_rollout, ref, start)
+            while began.outcome == BUSY:
+                if await run_step(steps.say_busy, ref, start, began.other):
+                    return BUSY
+                began = await run_step(steps.begin_rollout, ref, start)
             if began.outcome != STARTED:
-                if began.outcome == BUSY:
-                    await run_step(steps.say_busy, ref, start, began.other)
                 return began.outcome
             if began.other:
                 with suppress(ActivityError):  # its own run closes it too, within the hour

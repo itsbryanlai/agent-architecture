@@ -11,8 +11,9 @@ from temporalio.exceptions import ApplicationError
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.finding import JUDGE_PROMPT
 from agentos.llm import UnreadableReply
-from agentos.rollout_store import InMemoryRolloutStore
+from agentos.rollout_store import BUSY, ENDED, InMemoryRolloutStore
 from agentos.slack_client import SlackHistoryUnavailable
+from agentos.switches import CONNECTOR, DRIVE, NOTION
 from agentos.tool_catalog import ManifestCatalog
 from tests.conftest import ALICE, BOB, BOB_NOTION, PAGE_A1, TENANT, eventually
 from tests.helpers.agents import republish
@@ -362,6 +363,31 @@ async def test_a_second_person_hears_that_the_agent_is_at_it(talk):
     assert first == busy and FOUND in second
 
 
+class EndsWhenAsked(InMemoryRolloutStore):
+    """The run at work ends right after a second one was told of it."""
+
+    async def claim(self, rollout):
+        claimed = await super().claim(rollout)
+        if claimed.outcome == BUSY:
+            await self.end(rollout.tenant_id, claimed.other.rollout_id, ENDED)
+        return claimed
+
+
+async def test_a_second_person_is_not_told_of_a_run_that_is_over(temporal_scope):
+    """Fails if somebody is told that a list comes from a run that has just ended."""
+    async with a_talk(temporal_scope, store=EndsWhenAsked()) as talk:
+        talk.say(message(DECIDED))
+        talk.slack.limit_next_thread_page(300)
+        await talk.tag()
+        await talk.run_of()
+
+        await talk.tag("And what does it affect?", BOB, "Ev2", ts=LATER)
+        assert await talk.ended("Ev2") == "Listed"
+
+        [listed] = talk.said()
+        assert FOUND in listed
+
+
 async def test_a_run_that_was_replaced_posts_nothing(talk):
     """Fails if somebody who tags twice gets two lists, or hears of the older run."""
     talk.say(message(DECIDED))
@@ -487,6 +513,22 @@ async def test_nothing_found_says_where_it_looked(talk):
     assert "In what I checked, I found no place that this decision makes wrong." in text
     assert '• "IT wiki" in Notion: 3 pages.' in text
     assert text.endswith("I haven't changed anything.")
+
+
+async def test_a_notification_claims_no_search_that_did_not_happen(talk):
+    """Fails if Slack's notification says that nothing was found when nothing could be read."""
+    for connector in (NOTION, DRIVE):
+        await talk.world.switches.switch_off(
+            TENANT, CONNECTOR, connector, "U_ADMIN", datetime.now(UTC)
+        )
+    talk.say(message(DECIDED))
+    await talk.tag()
+    await talk.ended()
+
+    [post] = [p for p in talk.slack.posts() if "I couldn't look anywhere" in visible(p)]
+    assert post["text"] == (
+        "I couldn't look for what this decision affects. I haven't changed anything."
+    )
 
 
 def unsure(reply):

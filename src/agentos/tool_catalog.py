@@ -53,10 +53,10 @@ class ManifestCatalog:
     """The tools of our own connectors, the same for every tenant."""
 
     def __init__(self, decisions: bool = False):
-        self._tools = own_tools(decisions)
+        self._decisions = decisions
 
     async def tools(self, tenant_id: str, agent: AgentVersion) -> Mapping[str, ToolSpec]:
-        return self._tools
+        return own_tools(self._decisions)
 
     async def system_names(self, tenant_id: str) -> Mapping[str, str]:
         return {}

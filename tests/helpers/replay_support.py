@@ -65,6 +65,7 @@ from agentos.custom_reads import CustomReads
 from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
 from agentos.custom_writes import CustomWrites
+from agentos.decision_activities import DecisionActivities
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore, week_of
@@ -72,6 +73,7 @@ from agentos.grant_picks import InMemoryGrantPickStore, PickedObject
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.indexing import IndexActivities
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
@@ -88,6 +90,7 @@ from agentos.models import (
     ToolCall,
     TurnContext,
 )
+from agentos.rollout_store import WAITING, InMemoryRolloutStore
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import (
     DirectoryCounts,
@@ -115,6 +118,7 @@ from agentos.test_sets import (
     TestRun,
     case_set_sha256,
 )
+from agentos.tool_catalog import ManifestCatalog
 from agentos.trigger_runs import Ended, TriggerRunActivities
 from agentos.trigger_store import FAILED as RUN_FAILED
 from agentos.trigger_store import (
@@ -144,6 +148,7 @@ from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
+from agentos.workflows.rollout import RolloutWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.system_check import SystemCheckWorkflow
@@ -165,10 +170,12 @@ from tests.conftest import (
     eventually,
     knowledge_agents_dict,
     make_fake_notion,
+    title_prop,
 )
 from tests.helpers.agents import republish
 from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
 from tests.helpers.custom_systems import a_system, a_tool
+from tests.helpers.decisions import CLEAR, NOT_CLEAR, reply_to, result_after
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -186,6 +193,7 @@ from tests.helpers.drive import (
     sheet_grant_block,
     template_grant_block,
 )
+from tests.helpers.finding import A_CALL
 from tests.helpers.health import FlipsAfterReads
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
@@ -193,6 +201,7 @@ from tests.helpers.mcp_server import URL, McpServer, reply
 from tests.helpers.setup_chat import says, setup_harness, uses
 from tests.helpers.slack import slack_error
 from tests.helpers.test_runs import busy
+from tests.helpers.usage import price
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "replay"
 CONVERTER = "tenant payload codec (encrypting), fixed test key"
@@ -263,6 +272,7 @@ class Rig:
     health: InMemoryAgentHealthStore
     google: object
     drive_connections: InMemoryDriveConnectionStore
+    rollouts: InMemoryRolloutStore
 
     @property
     def client(self) -> Client:
@@ -321,6 +331,7 @@ async def rig(key_dir: Path, *, workflows=None):
         budgets=BudgetGuard(budgets, usage, ttl_seconds=0),
     )
     acts.visibility_interval = 0
+    rollouts = InMemoryRolloutStore()
     index = IndexActivities(
         registry,
         knowledge,
@@ -389,6 +400,7 @@ async def rig(key_dir: Path, *, workflows=None):
             FindingsWorkflow,
             SystemCheckWorkflow,
             TriggerRunWorkflow,
+            RolloutWorkflow,
         ],
         activities=acts.all()
         + index.all()
@@ -397,6 +409,7 @@ async def rig(key_dir: Path, *, workflows=None):
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
         + findings_acts.all()
         + TriggerRunActivities(acts).all()
+        + DecisionActivities(acts, rollouts, InMemoryKnowledgeReadStore()).all()
         + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
@@ -418,6 +431,7 @@ async def rig(key_dir: Path, *, workflows=None):
                 health,
                 google,
                 drive_connections,
+                rollouts,
             )
         finally:
             await env.shutdown()
@@ -462,6 +476,7 @@ async def start_conversation(
                 "text": text,
                 "channel": channel,
                 "thread_ts": thread,
+                "ts": thread,
                 "channel_kind": kind,
             },
         )
@@ -2634,6 +2649,80 @@ async def trigger_run(r: Rig) -> list[Recorded]:
     return [posted, await current(r, "failed", workflow_id)]
 
 
+async def rollout(r: Rig) -> list[Recorded]:
+    """What a decision affects, once for each way a run goes: the thread says it, the person
+    answers the question, nobody does, or somebody asks again. And the turn that starts one."""
+    r.acts.settings = dataclasses.replace(r.acts.settings, decisions="1")
+    r.acts.catalog = ManifestCatalog(True)
+    r.acts.usage = UsageRecorder(r.usage, Prices([price(A_CALL.model)]))
+    r.slack.users[ALICE] = SlackUser(ALICE, r.slack.team_id, display_name="Alice")
+    actions = ["search_items", "find_affected_places"]
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=actions))
+    r.notion.add_page(DB_ID, {"Name": title_prop("Launch on 7 March")})
+    understood = CLEAR
+    r.llm.answers = lambda call: reply_to(call, understood)
+
+    async def tag(thread: str, event: str):
+        """The run that a tag starts. The next page of its thread comes after a wait."""
+        r.slack.limit_next_thread_page(5)
+        text = "It moves from 7 March to 14 March."
+        await start_conversation(r, "it-helper", thread, text, stored=True, event_id=event)
+
+        def started():
+            return [run for run in r.rollouts.runs.values() if run.event_key == event]
+
+        [run] = await eventually(started)
+        handle = r.client.get_workflow_handle(run.rollout_id)
+
+        async def is_waiting():
+            events = (await handle.fetch_history()).events
+            return any(e.HasField("timer_started_event_attributes") for e in events)
+
+        await eventually(is_waiting)
+        await r.env.sleep(timedelta(seconds=6))
+        return run.rollout_id
+
+    async def state(rollout_id: str, wanted: str):
+        async def reached():
+            return (await r.rollouts.get(TENANT, rollout_id)).state == wanted
+
+        await eventually(reached, timeout=30)
+
+    async def ended(rollout_id: str, after: timedelta | None = None) -> str:
+        return await result_after(r.client.get_workflow_handle(rollout_id), r.env.sleep, after)
+
+    clear = thread_ts(501)
+    found = await tag(clear, "Ev-found")
+    assert await ended(found) == "Listed"
+    recorded = [
+        await current(r, "started", ids.conversation_id(TENANT, "C_GENERAL", clear)),
+        await current(r, "found", found),
+    ]
+
+    understood = NOT_CLEAR
+    answered = await tag(thread_ts(502), "Ev-answered")
+    await state(answered, WAITING)
+    fields = {"what": "launch", "old": "7 March", "new": "14 March"}
+    row = {"kind": "decision", "rollout_id": answered, "user_id": ALICE, "fields": fields}
+    answer_id = ids.decision_event_id("form", "0")
+    await r.acts.content.put_inbound(TENANT, answer_id, row, delivered=True)
+    await r.client.get_workflow_handle(answered).signal("decision_given", answer_id)
+    assert await ended(answered) == "Listed"
+    recorded.append(await current(r, "answered", answered))
+
+    expired = await tag(thread_ts(503), "Ev-expired")
+    await state(expired, WAITING)
+    assert await ended(expired, after=timedelta(hours=24)) == "Expired"
+    recorded.append(await current(r, "expired", expired))
+
+    replaced = await tag(thread_ts(504), "Ev-replaced")
+    await state(replaced, WAITING)
+    again = await tag(thread_ts(504), "Ev-again")
+    await state(again, WAITING)
+    assert await ended(replaced, after=timedelta(hours=1)) == "RolloutClosed"
+    return [*recorded, await current(r, "replaced", replaced), await current(r, "again", again)]
+
+
 async def _hr_can_be_asked(r: Rig) -> None:
     """The front door may ask HR, which can look things up for it."""
     r.acts.settings = dataclasses.replace(r.acts.settings, partners="1")
@@ -3143,6 +3232,8 @@ SCENARIOS["trigger_run"] = trigger_run
 SCENARIOS["trigger_event_run"] = trigger_event_run
 SCENARIOS["trigger_run_ask"] = trigger_run_ask
 SCENARIOS["proposed"] = proposed
+# A run that lists what a decision affects carries references only: one shape.
+SCENARIOS["rollout"] = rollout
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -3285,6 +3376,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             SystemCheckWorkflow,
             SetupTurnWorkflow,
             TriggerRunWorkflow,
+            RolloutWorkflow,
         ],
         interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.

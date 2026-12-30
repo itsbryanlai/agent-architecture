@@ -122,10 +122,13 @@ async def test_the_words_of_the_tag_are_enough(talk, channel, kind):
     assert (post["channel"], post["thread_ts"]) == (channel, TAG)
 
 
-async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_for(talk):
+@pytest.mark.parametrize(
+    "understood", [NOT_CLEAR, CLEAR | {"settled": False}], ids=["no old value", "not agreed"]
+)
+async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_for(talk, understood):
     """Fails if the agent guesses, takes an answer that is not from the person who asked, or
     leaves the button on a question that was answered."""
-    talk.understood = NOT_CLEAR
+    talk.understood = understood
     talk.say(message("The launch moves to 14 March."))
     await talk.tag()
     run = await talk.waiting()

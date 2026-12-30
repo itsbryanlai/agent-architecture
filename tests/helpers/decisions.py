@@ -26,7 +26,7 @@ from tests.helpers.temporal import TemporalScope
 CHANNEL, THREAD = "C_GENERAL", "1700000000.000100"
 TAG = "1700000300.000100"
 CLEAR = {
-    "clear": True,
+    "settled": True,
     "decision": "The launch moves from 7 March to 14 March.",
     "changes": [
         {
@@ -40,7 +40,7 @@ CLEAR = {
     ],
 }
 NOT_CLEAR = {
-    "clear": False,
+    "settled": True,
     "decision": "",
     "changes": [{"what": "the launch", "old": "", "new": "14 March"}],
 }

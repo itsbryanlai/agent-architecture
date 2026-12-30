@@ -9,6 +9,9 @@ Rules kept here:
   change of state names the state it starts from, so a repeated step does nothing twice.
 * ``advance`` moves the progress together with what the step found, and only from the progress
   the step has read. Two attempts of one step can't both count.
+* ``MOVES`` says which state follows which. Nothing else changes the state of a run.
+* A thread has one open run. ``claim`` decides in one transaction what a new one does about the
+  one that is there.
 * The words of documents and the addresses of their keepers go when the search ends, and those of
   the thread when the run does. ``rollout_places`` keeps what is shown.
 """
@@ -18,12 +21,13 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from agentos.decision_thread import Thread
 from agentos.finding import Coverage, Decision, Passage, Place, Verdict
 from agentos.stores import tenant_transaction
 
@@ -39,6 +43,33 @@ DIED = "died"
 ENDED = "ended"  # stopped by a rule, such as a switch
 # A thread has at most one run in one of these.
 OPEN_STATES = (READING, WAITING, FINDING, FOUND)
+# The states that may follow each. A run in a state without any is over.
+MOVES: dict[str, tuple[str, ...]] = {
+    READING: (WAITING, FINDING, REPLACED, DIED, ENDED),
+    WAITING: (FINDING, REPLACED, ENDED),
+    FINDING: (FOUND, REPLACED, DIED, ENDED),
+    FOUND: (POSTING, REPLACED, DIED, ENDED),
+    POSTING: (DONE, ENDED),
+    DONE: (),
+    REPLACED: (),
+    DIED: (),
+    ENDED: (),
+}
+# A run that works and took no step for this long is dead: nothing tries a step again as long.
+DEAD_AFTER = timedelta(minutes=35)
+# How often a new run looks again when others take and leave the thread at the same moment.
+CLAIM_TRIES = 5
+
+
+def _before(state: str) -> list[str]:
+    """The states that ``state`` may follow."""
+    return [before for before, after in MOVES.items() if state in after]
+
+
+# --- what a new run finds in its thread ---
+STARTED = "started"  # it is the thread's run now
+AGAIN = "again"  # the same message has a run already, or this run is over
+BUSY = "busy"  # another one works there, for somebody else
 
 # --- the states of a document ---
 TO_SEARCH = "to_search"  # an item whose text is not looked through yet
@@ -153,6 +184,26 @@ class Rollout:
     spend_unknown: bool = False  # a paid call whose cost could not be stored
     agent_version: int | None = None  # the version that last took a step
     coverage: Coverage | None = None
+    asked_text: str = ""  # the words of the person who asked, until the run ends
+    thread: Thread | None = None  # until the run ends
+    thread_cursor: str | None = None  # where the next page of the thread begins
+
+
+@dataclass(frozen=True)
+class Claimed:
+    """What a new run may do. ``other`` is the run it replaced, or the one that works there."""
+
+    outcome: str
+    other: Rollout | None = None
+
+
+def _yields(old: Rollout, new: Rollout) -> str:
+    """The state the thread's open run goes to for a new one, or "" when it goes on."""
+    if old.state == WAITING:
+        return REPLACED
+    if new.created_at - old.last_step_at > DEAD_AFTER:
+        return DIED
+    return REPLACED if old.requester_user_id == new.requester_user_id else ""
 
 
 @dataclass(frozen=True)
@@ -228,7 +279,28 @@ class RolloutStore(Protocol):
         when its thread has another open one."""
         ...
 
+    async def claim(self, rollout: Rollout) -> Claimed:
+        """Take the thread for a new run, in one transaction. A repeat goes on as the first."""
+        ...
+
     async def get(self, tenant_id: str, rollout_id: str) -> Rollout | None: ...
+
+    async def read_on(self, run: Rollout, thread: Thread, cursor: str | None) -> bool:
+        """Store what was read of the thread, with where the next page begins. False, and
+        nothing is stored, when another attempt has read on since ``run`` was."""
+        ...
+
+    async def move(
+        self,
+        run: Rollout,
+        state: str,
+        now: datetime,
+        decision: Decision | None = None,
+        thread: Thread | None = None,
+    ) -> Rollout:
+        """The run in the state that follows, with its decision and its thread where they are
+        given. Raises ``RolloutClosed`` where that state may not follow."""
+        ...
 
     async def step(
         self, tenant_id: str, rollout_id: str, now: datetime, states: Sequence[str] = (FINDING,)
@@ -301,13 +373,15 @@ class RolloutStore(Protocol):
         ...
 
     async def end(self, tenant_id: str, rollout_id: str, state: str) -> None:
-        """Close an open run. The words of its thread and of its documents go."""
+        """Close a run that is not over, where ``state`` may follow. The words of its thread and
+        of its documents go."""
         ...
 
 
 _RUN = (
     "tenant_id, rollout_id, agent_id, created_at, last_step_at, state, requester_user_id,"
-    " channel, thread_ts, event_key, decision, progress, progress_no, spend_unknown, agent_version, coverage"
+    " channel, thread_ts, event_key, decision, progress, progress_no, spend_unknown, agent_version,"
+    " coverage, asked_text, thread, thread_cursor"
 )
 _PAGE = (
     "connector, page_id, state, rank, via, scopes, list_id, reason, title, url, edited,"
@@ -323,7 +397,8 @@ _SHOWN = f"""EXISTS (
 
 
 def _run(row: tuple) -> Rollout:
-    *plain, decision, progress, progress_no, spend_unknown, agent_version, coverage = row
+    *plain, decision, progress, progress_no, spend_unknown, agent_version = row[:15]
+    coverage, asked_text, thread, thread_cursor = row[15:]
     return Rollout(
         *plain,
         decision=None if decision is None else Decision.from_json(decision),
@@ -332,6 +407,9 @@ def _run(row: tuple) -> Rollout:
         spend_unknown=spend_unknown,
         agent_version=agent_version,
         coverage=None if coverage is None else Coverage.from_json(coverage),
+        asked_text=asked_text or "",
+        thread=None if thread is None else Thread.from_json(thread),
+        thread_cursor=thread_cursor,
     )
 
 
@@ -363,29 +441,130 @@ class PostgresRolloutStore:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
+    @staticmethod
+    async def _insert(conn, rollout: Rollout) -> bool:
+        """Whether the row is new. A run that takes the same thread at once is waited for."""
+        cur = await conn.execute(
+            """
+            INSERT INTO rollouts (tenant_id, rollout_id, agent_id, created_at, last_step_at,
+              state, requester_user_id, channel, thread_ts, event_key, decision, asked_text,
+              thread)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (
+                rollout.tenant_id,
+                rollout.rollout_id,
+                rollout.agent_id,
+                rollout.created_at,
+                rollout.last_step_at,
+                rollout.state,
+                rollout.requester_user_id,
+                rollout.channel,
+                rollout.thread_ts,
+                rollout.event_key,
+                None if rollout.decision is None else Jsonb(rollout.decision.to_json()),
+                rollout.asked_text or None,
+                None if rollout.thread is None else Jsonb(rollout.thread.to_json()),
+            ),
+        )
+        return cur.rowcount > 0
+
+    async def claim(self, rollout: Rollout) -> Claimed:
+        thread = {"t": rollout.tenant_id, "c": rollout.channel, "ts": rollout.thread_ts}
+        here = "tenant_id = %(t)s AND channel = %(c)s AND thread_ts = %(ts)s"
+        async with tenant_transaction(self._pool, rollout.tenant_id) as conn:
+            cur = await conn.execute(
+                f"SELECT {_RUN} FROM rollouts WHERE {here} AND event_key = %(event)s",
+                thread | {"event": rollout.event_key},
+            )
+            same = [_run(row) for row in await cur.fetchall()]
+            if own := [run for run in same if run.rollout_id == rollout.rollout_id]:
+                if own[0].state not in OPEN_STATES:
+                    return Claimed(AGAIN)
+                # An earlier attempt may have replaced one and not said so.
+                cur = await conn.execute(
+                    f"SELECT {_RUN} FROM rollouts WHERE {here} AND state = '{REPLACED}'"
+                    " ORDER BY created_at DESC LIMIT 1",
+                    thread,
+                )
+                row = await cur.fetchone()
+                return Claimed(STARTED, None if row is None else _run(row))
+            if same:
+                return Claimed(AGAIN)
+            replaced = None
+            for _ in range(CLAIM_TRIES):
+                if await self._insert(conn, rollout):
+                    return Claimed(STARTED, replaced)
+                cur = await conn.execute(
+                    f"SELECT {_RUN} FROM rollouts WHERE {here} AND state = ANY(%(open)s)"
+                    " FOR UPDATE",
+                    thread | {"open": list(OPEN_STATES)},
+                )
+                row = await cur.fetchone()
+                if row is None:
+                    continue  # it ended meanwhile
+                old = _run(row)
+                if old.event_key == rollout.event_key:
+                    return Claimed(AGAIN)
+                state = _yields(old, rollout)
+                if not state:
+                    return Claimed(BUSY, old)
+                await self._close(conn, rollout.tenant_id, old.rollout_id, state)
+                replaced = old if state == REPLACED else None
+        raise RuntimeError("the thread could not be taken")  # tried again as a step
+
+    async def read_on(self, run: Rollout, thread: Thread, cursor: str | None) -> bool:
+        async with tenant_transaction(self._pool, run.tenant_id) as conn:
+            cur = await conn.execute(
+                "UPDATE rollouts SET thread = %(thread)s, thread_cursor = %(cursor)s"
+                f" WHERE {_KEY} AND state = '{READING}'"
+                " AND thread_cursor IS NOT DISTINCT FROM %(before)s",
+                {
+                    "t": run.tenant_id,
+                    "r": run.rollout_id,
+                    "thread": Jsonb(thread.to_json()),
+                    "cursor": cursor,
+                    "before": run.thread_cursor,
+                },
+            )
+            return cur.rowcount > 0
+
+    async def move(
+        self,
+        run: Rollout,
+        state: str,
+        now: datetime,
+        decision: Decision | None = None,
+        thread: Thread | None = None,
+    ) -> Rollout:
+        async with tenant_transaction(self._pool, run.tenant_id) as conn:
+            cur = await conn.execute(
+                f"""
+                UPDATE rollouts SET state = %(state)s,
+                  last_step_at = GREATEST(last_step_at, %(now)s),
+                  decision = COALESCE(%(decision)s, decision),
+                  thread = COALESCE(%(thread)s, thread)
+                WHERE {_KEY} AND state = ANY(%(before)s) RETURNING {_RUN}
+                """,
+                {
+                    "t": run.tenant_id,
+                    "r": run.rollout_id,
+                    "state": state,
+                    "now": now,
+                    "decision": None if decision is None else Jsonb(decision.to_json()),
+                    "thread": None if thread is None else Jsonb(thread.to_json()),
+                    "before": _before(state),
+                },
+            )
+            row = await cur.fetchone()
+        if row is None:
+            raise RolloutClosed(run.rollout_id)
+        return _run(row)
+
     async def open(self, rollout: Rollout) -> bool:
         async with tenant_transaction(self._pool, rollout.tenant_id) as conn:
-            await conn.execute(
-                """
-                INSERT INTO rollouts (tenant_id, rollout_id, agent_id, created_at, last_step_at,
-                  state, requester_user_id, channel, thread_ts, event_key, decision)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING
-                """,
-                (
-                    rollout.tenant_id,
-                    rollout.rollout_id,
-                    rollout.agent_id,
-                    rollout.created_at,
-                    rollout.last_step_at,
-                    rollout.state,
-                    rollout.requester_user_id,
-                    rollout.channel,
-                    rollout.thread_ts,
-                    rollout.event_key,
-                    None if rollout.decision is None else Jsonb(rollout.decision.to_json()),
-                ),
-            )
+            await self._insert(conn, rollout)
             cur = await conn.execute(
                 f"SELECT 1 FROM rollouts WHERE {_KEY}",
                 {"t": rollout.tenant_id, "r": rollout.rollout_id},
@@ -697,19 +876,29 @@ class PostgresRolloutStore:
             )
 
     async def end(self, tenant_id: str, rollout_id: str, state: str) -> None:
-        key = {"t": tenant_id, "r": rollout_id}
+        _require_end(state)
         async with tenant_transaction(self._pool, tenant_id) as conn:
-            cur = await conn.execute(
-                f"UPDATE rollouts SET state = %(state)s, asked_text = NULL, thread = NULL,"
-                f" thread_cursor = NULL WHERE {_KEY} AND state = ANY(%(open)s)",
-                key | {"state": state, "open": [*OPEN_STATES, POSTING]},
+            await self._close(conn, tenant_id, rollout_id, state)
+
+    @staticmethod
+    async def _close(conn, tenant_id: str, rollout_id: str, state: str) -> None:
+        key = {"t": tenant_id, "r": rollout_id}
+        cur = await conn.execute(
+            f"UPDATE rollouts SET state = %(state)s, asked_text = NULL, thread = NULL,"
+            f" thread_cursor = NULL WHERE {_KEY} AND state = ANY(%(before)s)",
+            key | {"state": state, "before": _before(state)},
+        )
+        if cur.rowcount:
+            await conn.execute(
+                f"UPDATE rollout_pages SET passages = NULL, pieces = NULL, keeper = NULL"
+                f" WHERE {_KEY}",
+                key,
             )
-            if cur.rowcount:
-                await conn.execute(
-                    f"UPDATE rollout_pages SET passages = NULL, pieces = NULL, keeper = NULL"
-                    f" WHERE {_KEY}",
-                    key,
-                )
+
+
+def _require_end(state: str) -> None:
+    if MOVES[state]:
+        raise ValueError(f"a run does not end as {state}")
 
 
 class InMemoryRolloutStore:
@@ -732,6 +921,51 @@ class InMemoryRolloutStore:
                     return False
         self.runs[key] = rollout
         return True
+
+    async def claim(self, rollout: Rollout) -> Claimed:
+        thread = (rollout.tenant_id, rollout.channel, rollout.thread_ts)
+        here = [r for r in self.runs.values() if (r.tenant_id, r.channel, r.thread_ts) == thread]
+        same = [run for run in here if run.event_key == rollout.event_key]
+        if own := [run for run in same if run.rollout_id == rollout.rollout_id]:
+            if own[0].state not in OPEN_STATES:
+                return Claimed(AGAIN)
+            gone = [run for run in here if run.state == REPLACED]
+            return Claimed(STARTED, max(gone, key=lambda r: r.created_at, default=None))
+        if same:
+            return Claimed(AGAIN)
+        replaced = None
+        for old in [run for run in here if run.state in OPEN_STATES]:
+            state = _yields(old, rollout)
+            if not state:
+                return Claimed(BUSY, old)
+            await self.end(old.tenant_id, old.rollout_id, state)
+            replaced = old if state == REPLACED else None
+        self.runs[rollout.tenant_id, rollout.rollout_id] = rollout
+        return Claimed(STARTED, replaced)
+
+    async def read_on(self, run: Rollout, thread: Thread, cursor: str | None) -> bool:
+        now = self.runs[run.tenant_id, run.rollout_id]
+        if now.state != READING or now.thread_cursor != run.thread_cursor:
+            return False
+        self._set(now, thread=thread, thread_cursor=cursor)
+        return True
+
+    async def move(
+        self,
+        run: Rollout,
+        state: str,
+        now: datetime,
+        decision: Decision | None = None,
+        thread: Thread | None = None,
+    ) -> Rollout:
+        held = self._held(run.tenant_id, run.rollout_id, _before(state))
+        return self._set(
+            held,
+            state=state,
+            last_step_at=max(held.last_step_at, now),
+            decision=decision or held.decision,
+            thread=thread or held.thread,
+        )
 
     async def get(self, tenant_id: str, rollout_id: str) -> Rollout | None:
         return self.runs.get((tenant_id, rollout_id))
@@ -852,7 +1086,7 @@ class InMemoryRolloutStore:
     async def stop(self, tenant_id: str, rollout_id: str) -> None:
         run = self.runs.get((tenant_id, rollout_id))
         if run is not None and run.state in OPEN_STATES:
-            self._set(run, state=ENDED)
+            self._set(run, state=ENDED, asked_text="", thread=None, thread_cursor=None)
         self._places.pop((tenant_id, rollout_id), None)
         self._forget(tenant_id, rollout_id, keeper=None)
 
@@ -872,7 +1106,8 @@ class InMemoryRolloutStore:
             known[key] = replace(known[key], person=person, keeper=None)
 
     async def end(self, tenant_id: str, rollout_id: str, state: str) -> None:
+        _require_end(state)
         run = self.runs.get((tenant_id, rollout_id))
-        if run is not None and run.state in (*OPEN_STATES, POSTING):
-            self._set(run, state=state)
+        if run is not None and run.state in _before(state):
+            self._set(run, state=state, asked_text="", thread=None, thread_cursor=None)
             self._forget(tenant_id, rollout_id, keeper=None)

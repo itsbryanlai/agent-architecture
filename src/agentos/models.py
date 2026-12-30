@@ -134,6 +134,8 @@ class TurnContext:
 READ_KIND = "read"
 # The kind of the call that asks another agent.
 ASK_KIND = "ask"
+# The kind of the call that starts a run of its own, which lists what a decision affects.
+ROLLOUT_KIND = "rollout"
 
 
 @dataclass

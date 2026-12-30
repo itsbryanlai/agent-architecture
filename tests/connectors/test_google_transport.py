@@ -39,6 +39,7 @@ from agentos.connectors.google_iam import (
     OAUTH_TOKEN_URL,
     DocEdit,
     DriveFile,
+    DrivePerson,
     DriveSection,
     FolderFile,
     GoogleError,
@@ -625,6 +626,31 @@ async def test_a_folder_s_files_are_listed_whole_with_when_each_was_made_and_our
         assert asked["fields"] == ["nextPageToken,files(id,mimeType,createdTime,appProperties)"]
         assert asked["includeItemsFromAllDrives"] == asked["supportsAllDrives"] == ["true"]
         assert request.headers["Authorization"] == "Bearer tenant-token"
+
+
+async def test_get_file_says_who_owns_and_last_edited_the_file(deployment_key):
+    """Fails if who owns or last changed a file is not asked for, our own account is not told
+    from a person, or an address Google does not show reads as one."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        people = {
+            "owners": [{"emailAddress": "ann@example.com", "me": False}, {"me": False}],
+            "lastModifyingUser": {"emailAddress": EMAIL, "me": True},
+        }
+        return reply(request, 200, {"id": "f1", "name": "Doc", "mimeType": MIME_DOC} | people)
+
+    client, sent = client_with(handler, deployment_key)
+
+    file = await client.get_file(EMAIL, "f1")
+
+    assert file.owners == (DrivePerson("ann@example.com"), DrivePerson(None))
+    assert file.last_editor == DrivePerson(EMAIL, is_us=True)
+    [asked] = [r for r in sent if r.path_url.startswith("/drive/v3/files/f1")]
+    fields = parse_qs(urlsplit(asked.path_url).query)["fields"][0]
+    assert "owners(emailAddress,me)" in fields and "lastModifyingUser(emailAddress,me)" in fields
 
 
 @pytest.mark.parametrize(("status", "gone"), [(200, False), (404, True), (403, True)])

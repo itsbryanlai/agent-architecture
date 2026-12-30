@@ -4,6 +4,7 @@ import pytest
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
+from agentos.decision_thread import DECISION_RULES
 from agentos.models import AskedBy, LLMResponse, TurnContext
 from agentos.tool_catalog import ManifestCatalog
 from tests.conftest import ALICE, TENANT
@@ -27,7 +28,8 @@ CHANNEL, THREAD = "C_GENERAL", "1700000000.000100"
 )
 async def test_only_a_person_in_slack_can_have_it_started(harness, change, offered):
     """Fails if the model is offered the list where nobody can be asked back or read it, or
-    where the deployment or the creator did not turn it on."""
+    where the deployment or the creator did not turn it on; or if it has the list without being
+    told that the question is about the thread, which it does not see."""
     change = dict(change)
     harness.acts.catalog = ManifestCatalog(change.pop("on", True))
     actions = change.pop("actions", ["search_items", TOOL])
@@ -42,3 +44,4 @@ async def test_only_a_person_in_slack_can_have_it_started(harness, change, offer
     await ActivityEnvironment().run(harness.acts.call_model, ctx, conv, "Ev1:s0")
 
     assert (TOOL in {t["name"] for t in harness.llm.calls[0]["tools"]}) is offered
+    assert (DECISION_RULES in harness.llm.calls[0]["system"]) is offered

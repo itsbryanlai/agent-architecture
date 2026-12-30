@@ -186,6 +186,7 @@ from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.custom_reads import SYSTEM_RULES, CustomReads
 from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
+from agentos.decision_thread import DECISION_RULES
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
 from agentos.heartbeats import heartbeats
@@ -2002,6 +2003,8 @@ class AgentActivities:
             system = f"{system}\n\n{KNOWLEDGE_RULES}"
         if agent.grants.forms:
             system = f"{system}\n\n{FORM_RULES}"
+        if any(catalog[t["name"]].kind == ROLLOUT_KIND for t in tools):
+            system = f"{system}\n\n{DECISION_RULES}"
         if custom:
             system = f"{system}\n\n{SYSTEM_RULES}"
         if agent.grants.calendars:

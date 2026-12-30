@@ -122,6 +122,18 @@ def too_long(thread: Thread) -> bool:
 
 # --- the call ------------------------------------------------------------------------------
 
+# For an agent that may list what a decision affects. Its turn holds what people wrote to it, not
+# the thread they wrote it in, so without this it asks which decision is meant.
+DECISION_RULES = (
+    "You see only the messages written to you, not the rest of the Slack thread. Somebody who "
+    "asks what a decision or a change affects, what has to be updated or corrected now, or where "
+    "something is wrong now, means what was decided in this thread, also when they only say "
+    "\"this\" or name nothing. Don't ask them what was decided and don't say that you can't see "
+    "it: call find_affected_places at once. It reads the whole thread, and asks them itself when "
+    "the decision isn't clear. A question about what a document says, or what was decided some "
+    "time ago, is not one of these: search for it."
+)
+
 UNDERSTAND_PROMPT = """\
 People talked in a Slack thread, and one of them asked what a decision affects. You say what was \
 decided, as values that change from something to something else.

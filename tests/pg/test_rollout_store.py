@@ -196,21 +196,30 @@ async def test_the_end_of_a_search_keeps_its_places_and_no_document_text(store, 
 async def test_a_stopped_run_keeps_nothing_of_its_documents_but_which_they_were(
     store, tenant, other_tenant
 ):
-    """Fails if words, places or keepers of a stopped run stay, or another tenant's go."""
+    """Fails if words, places or keepers of a stopped run stay or come back with a late step, or
+    another tenant's go."""
     for owner in (tenant, other_tenant):
         run = await with_pages(store, owner, a_page("p"), a_page("q"))
         for name, state in [("p", rows.JUDGED), ("q", rows.TO_JUDGE)]:
             read = a_page(name, state=state, passages=(PASSAGE,), keeper={"users": []})
             await store.settle(run, read, rows.TO_OPEN, [a_place(name)] if name == "p" else [])
 
-    await store.forget(tenant, "r1")
+    run = await store.end_search(tenant, "r1", NOW)
+
+    await store.stop(tenant, "r1")
+
+    with pytest.raises(RolloutClosed):
+        await store.keep(run, COVERAGE, [a_place("q")], [])
 
     async def kept(owner):
-        [page] = await store.pages(owner, "r1", rows.TO_JUDGE, 10)
-        return len(await store.places(owner, "r1")), page.page_id, page.passages, page.keeper
+        judged = await store.pages(owner, "r1", rows.JUDGED, 10)
+        opened = await store.pages(owner, "r1", rows.TO_JUDGE, 10)
+        read = [(page.page_id, page.passages, page.keeper) for page in judged + opened]
+        return len(await store.places(owner, "r1")), read
 
-    assert await kept(tenant) == (0, "q", (), None)
-    assert await kept(other_tenant) == (1, "q", (PASSAGE,), {"users": []})
+    assert await kept(tenant) == (0, [("p", (), None), ("q", (), None)])
+    held = ((PASSAGE,), {"users": []})
+    assert await kept(other_tenant) == (1, [("p", *held), ("q", *held)])
 
 
 async def test_only_an_item_of_a_list_counts_as_an_item_with_deeper_text(store, tenant):

@@ -595,10 +595,19 @@ async def test_what_was_found_goes_when_the_right_to_read_it_goes(finder):
     assert sources(checked) == {SCOPE_A: "off", DRIVE_SCOPE: "read"}
 
 
-async def test_a_document_that_may_not_be_read_any_more_is_not_judged(finder):
-    """Fails if the model is shown a document after the right to read it went."""
-    for number in range(3):
-        finder.add_item(f"Task {number} for 7 March")
+FILLER = "Nothing of interest stands in this paragraph. " * 20
+LONG = [text for n in range(12) for text in (FILLER, f"Point {n} is due on 7 March.")]
+
+
+@pytest.mark.parametrize(
+    "items",
+    [[("Task 1 for 7 March",), ("Task 2 for 7 March",)], [("Plan for 7 March", *LONG)]],
+    ids=["the next document", "the rest of a long one"],
+)
+async def test_what_may_not_be_read_any_more_is_not_judged(finder, items):
+    """Fails if the model is shown any of a document after the right to read it went."""
+    for title, *text in items:
+        finder.add_item(title, *text)
 
     async def notion_off():
         await finder.switches.switch_off(TENANT, CONNECTOR, NOTION, "U_ADMIN", datetime.now(UTC))
@@ -609,7 +618,7 @@ async def test_a_document_that_may_not_be_read_any_more_is_not_judged(finder):
 
     assert len(finder.llm.calls) == 1
     assert await finder.places() == set()
-    assert (await finder.coverage()).unopened == {"not_granted": 3}
+    assert (await finder.coverage()).unopened == {"not_granted": len(items)}
 
 
 class LosesAnswers:
@@ -762,9 +771,7 @@ async def test_a_change_that_cannot_be_looked_for_is_said(finder):
 
 async def test_a_long_document_is_judged_in_parts_and_whole(finder):
     """Fails if a match far down a long document is not asked about."""
-    filler = "Nothing of interest stands in this paragraph. " * 20
-    lines = [text for n in range(12) for text in (filler, f"Point {n} is due on 7 March.")]
-    finder.google.set_drive_content(DRIVE_DOC, [DriveSection("", "\n".join(lines))])
+    finder.google.set_drive_content(DRIVE_DOC, [DriveSection("", "\n".join(LONG))])
     await finder.index()
 
     outcome = await finder.find()

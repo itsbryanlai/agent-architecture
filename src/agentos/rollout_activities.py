@@ -25,7 +25,7 @@ import logging
 import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
@@ -749,8 +749,6 @@ class RolloutActivities:
                 waiting = await self._store.pages(now.tenant_id, ref.rollout_id, rows.TO_JUDGE, 1)
                 if not waiting:
                     return FindStep()
-                # The right to read a document may have gone since it was opened.
-                now = await self._begin(ref, until=now.until)
                 stop = await self._judge(now, waiting[0])
                 if stop:
                     return FindStep(left=True) if stop == _TIME else FindStep(stop=stop)
@@ -764,8 +762,6 @@ class RolloutActivities:
         judged: dict[Pair, Judged] = {}
         stop = cut = ""
         try:
-            if not now.may_read(page):
-                raise _NotOpened(NOT_GRANTED)
             for number, window in enumerate(windows(page.passages, matched)):
                 await self._ask(now, page, window, str(number), judged)
         except _Stop as err:
@@ -795,7 +791,7 @@ class RolloutActivities:
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
-        step = await self._call(now, f"judge:{page.connector}:{page.page_id}:{key}", data)
+        step = await self._call(now, page, f"judge:{page.connector}:{page.page_id}:{key}", data)
         missing: tuple[Pair, ...] = window.asked
         if step.stop_reason == MAX_TOKENS_STOP:
             halves = split(window)
@@ -819,17 +815,19 @@ class RolloutActivities:
         shown = tuple(p for p in window.shown if p in near)
         await self._ask(now, page, Window(shown, missing), key + "+", judged, last=True)
 
-    async def _call(self, now: _Now, key: str, data: str) -> StoredStep:
-        """The model's answer under ``key``: the stored one, else a call that is paid once."""
+    async def _call(self, now: _Now, page: RolloutPage, key: str, data: str) -> StoredStep:
+        """The model's answer about ``page`` under ``key``: the stored one, else a call that is
+        paid once."""
         turn, tenant_id, rollout_id = self.turn, now.tenant_id, now.ref.rollout_id
         step = await turn.content.get_step(tenant_id, rollout_id, key)
         if step is not None:
             return step
         if self._time_is_up(now):
             raise _Stop(_TIME)
-        # The step's own look at the run may be a minute old.
-        await self._store.step(tenant_id, rollout_id, turn.clock())
-        await self._gate(now.run)
+        # The step's own look may be a minute old, and the right to read the document gone.
+        now = await self._begin(now.ref, until=now.until)
+        if not now.may_read(page):
+            raise _NotOpened(NOT_GRANTED)
         stop = await self._may_not_pay(now)
         if stop:
             raise _Stop(stop)
@@ -915,15 +913,13 @@ class RolloutActivities:
     @activity.defn(name="record_reading")
     async def record_reading(self, ref: FindRef, stopped: bool) -> None:
         """One audit event for all that a run read, however it ended: counts and document IDs. A
-        run that was stopped finds and opens nothing after it, and keeps no words of what it
-        read. A test run writes none, as its
+        run that was stopped is closed: a late step adds nothing, and no words of what it read
+        stay. A test run writes none, as its
         other reads do not."""
         async with _step(ref):
             store, tenant_id, rollout_id = self._store, ref.tenant_id, ref.rollout_id
             if stopped:
-                with suppress(RolloutClosed):
-                    await store.end_search(tenant_id, rollout_id, self.turn.clock())
-                await store.forget(tenant_id, rollout_id)
+                await store.stop(tenant_id, rollout_id)
             run = await store.get(tenant_id, rollout_id)
             if run is None or run.agent_version is None or ref.draft_version is not None:
                 return

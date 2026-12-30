@@ -287,9 +287,9 @@ class RolloutStore(Protocol):
         keeper of one without a place to show."""
         ...
 
-    async def forget(self, tenant_id: str, rollout_id: str) -> None:
-        """Delete all that a run that was stopped keeps of documents: there is nothing to show.
-        Which documents it opened stays."""
+    async def stop(self, tenant_id: str, rollout_id: str) -> None:
+        """Close a run whose search was stopped, unless something else has closed it, and delete
+        all it keeps of documents: there is nothing to show. Which ones it opened stays."""
         ...
 
     async def to_name(self, tenant_id: str, rollout_id: str, limit: int) -> list[RolloutPage]:
@@ -653,9 +653,15 @@ class PostgresRolloutStore:
             )
         return coverage
 
-    async def forget(self, tenant_id: str, rollout_id: str) -> None:
+    async def stop(self, tenant_id: str, rollout_id: str) -> None:
         key = {"t": tenant_id, "r": rollout_id}
         async with tenant_transaction(self._pool, tenant_id) as conn:
+            await conn.execute(
+                f"UPDATE rollouts SET asked_text = NULL, thread = NULL, thread_cursor = NULL,"
+                f" state = CASE WHEN state = ANY(%(open)s) THEN '{ENDED}' ELSE state END"
+                f" WHERE {_KEY}",
+                key | {"open": list(OPEN_STATES)},
+            )
             await conn.execute(f"DELETE FROM rollout_places WHERE {_KEY}", key)
             await conn.execute(
                 f"UPDATE rollout_pages SET passages = NULL, pieces = NULL, keeper = NULL"
@@ -843,7 +849,10 @@ class InMemoryRolloutStore:
             known[key] = replace(known[key], keeper=None)
         return coverage
 
-    async def forget(self, tenant_id: str, rollout_id: str) -> None:
+    async def stop(self, tenant_id: str, rollout_id: str) -> None:
+        run = self.runs.get((tenant_id, rollout_id))
+        if run is not None and run.state in OPEN_STATES:
+            self._set(run, state=ENDED)
         self._places.pop((tenant_id, rollout_id), None)
         self._forget(tenant_id, rollout_id, keeper=None)
 

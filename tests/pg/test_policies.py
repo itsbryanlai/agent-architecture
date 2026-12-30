@@ -162,6 +162,15 @@ SEEDS = {
     "trigger_events": "INSERT INTO trigger_events "
     "(tenant_id, agent_id, trigger_id, what_sha256, item, seen_at) "
     "VALUES (%(t)s, 'aa', 'tr-00000001', 'w', 'i', now())",
+    "rollouts": "INSERT INTO rollouts "
+    "(tenant_id, rollout_id, agent_id, state, created_at, last_step_at) "
+    "VALUES (%(t)s, 'r', 'aa', 'finding', now(), now())",
+    "rollout_pages": "INSERT INTO rollout_pages "
+    "(tenant_id, rollout_id, connector, page_id, rank, state) "
+    "VALUES (%(t)s, 'r', 'notion', 'p', 0, 'found')",
+    "rollout_places": "INSERT INTO rollout_places "
+    "(tenant_id, rollout_id, connector, page_id, position, change_no, verdict) "
+    "VALUES (%(t)s, 'r', 'notion', 'p', 0, 1, 'change')",
     "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
     "VALUES (%(t)s || '@acme.test', %(t)s)",
 }
@@ -235,6 +244,9 @@ PRIVILEGES = {
     "trigger_runs": "SELECT INSERT UPDATE DELETE",
     "trigger_watches": "SELECT INSERT UPDATE DELETE",
     "trigger_events": "SELECT INSERT UPDATE DELETE",
+    "rollouts": "SELECT INSERT UPDATE DELETE",
+    "rollout_pages": "SELECT INSERT UPDATE DELETE",
+    "rollout_places": "SELECT INSERT UPDATE DELETE",
     "audit_kinds": "",
     "schema_migrations": "SELECT",
 }

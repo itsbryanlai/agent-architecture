@@ -171,6 +171,14 @@ async def test_audit_log_records_once_and_pages_newest_first(audit, tenant: str)
     assert [e.event_key for e in recent] == ["e4", "e3"]
 
 
+async def test_an_audit_event_says_what_was_read(audit, tenant: str):
+    """Fails if the counts and document IDs of an event are lost or changed in the log."""
+    read = {"opened": 1, "opened_ids": ["notion:p"]}
+    await audit.record(audit_event(tenant, "e", kind="tool_call", read=read))
+
+    assert [e.read for e in await audit.list(tenant)] == [read]
+
+
 async def test_the_same_event_key_in_two_tenants_is_two_events(
     audit, tenant: str, other_tenant: str
 ):

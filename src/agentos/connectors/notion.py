@@ -162,7 +162,11 @@ def is_unreachable(err: Exception) -> bool:
 class NotionAPI(Protocol):
     """The only Notion calls the connector is allowed to make."""
 
-    async def query_database(self, database_id: str, filter: dict | None) -> list[dict]: ...
+    async def query_database(
+        self, database_id: str, filter: dict | None, limit: int | None = None
+    ) -> list[dict]:
+        """The list's rows, all of them or the first ``limit``: no more is asked for then."""
+        ...
 
     async def create_page(
         self, database_id: str, properties: dict, children: list[dict]
@@ -283,7 +287,9 @@ class RealNotionAPI:
             self._data_sources[key] = [ds["id"] for ds in db.get("data_sources", [])]
         return self._data_sources[key]
 
-    async def query_database(self, database_id: str, filter: dict | None) -> list[dict]:
+    async def query_database(
+        self, database_id: str, filter: dict | None, limit: int | None = None
+    ) -> list[dict]:
         results: list[dict] = []
         for ds_id in await self._data_source_ids(database_id):
             cursor = None
@@ -295,6 +301,8 @@ class RealNotionAPI:
                     kwargs["start_cursor"] = cursor
                 resp = await self._client.data_sources.query(**kwargs)
                 results.extend(r for r in resp.get("results", []) if r.get("object") == "page")
+                if limit is not None and len(results) >= limit:
+                    return results[:limit]
                 if not resp.get("has_more"):
                     break
                 cursor = resp.get("next_cursor")
@@ -619,7 +627,12 @@ class FakeNotionAPI:
                     page["properties"] |= self._to_response_properties(key, {"Name": name})
 
     def add_free_page(
-        self, page_id: str, title: str = "Page", parent: dict | None = None, in_trash: bool = False
+        self,
+        page_id: str,
+        title: str = "Page",
+        parent: dict | None = None,
+        in_trash: bool = False,
+        made_by: str = "a-person",
     ) -> None:
         """Store a page that is not in a database, such as a granted root page."""
         self.free_pages[normalize_id(page_id)] = {
@@ -628,6 +641,8 @@ class FakeNotionAPI:
             "url": f"https://www.notion.so/{normalize_id(page_id)}",
             "in_trash": in_trash,
             "last_edited_time": "2026-01-01T00:00:00.000Z",
+            "created_by": {"object": "user", "id": made_by},
+            "last_edited_by": {"object": "user", "id": made_by},
             "parent": parent or {"type": "workspace", "workspace": True},
             "properties": {
                 "title": {
@@ -741,7 +756,9 @@ class FakeNotionAPI:
 
     # NotionAPI.
 
-    async def query_database(self, database_id: str, filter: dict | None) -> list[dict]:
+    async def query_database(
+        self, database_id: str, filter: dict | None, limit: int | None = None
+    ) -> list[dict]:
         self.calls.append(("query_database", {"database_id": database_id, "filter": filter}))
         hang = self._take_read_hang("query_database")
         if hang is not None:
@@ -759,7 +776,7 @@ class FakeNotionAPI:
             if p["id"] not in self._hidden and _matches(p, name, filter)
         ]
         self._tick(self._hidden)
-        return found
+        return found if limit is None else found[:limit]
 
     async def create_page(self, database_id: str, properties: dict, children: list[dict]) -> dict:
         self.calls.append(("create_page", {"database_id": database_id, "properties": properties}))
@@ -1067,15 +1084,19 @@ def text_block(
     block_id: str | None = None,
     children: list[dict] | None = None,
     cells: list[str] | None = None,
+    has_header: bool = False,
 ) -> dict:
     """A Notion block in response shape, for the fake. ``kind`` is the block type.
 
-    A ``table_row`` takes ``cells`` instead of ``text``. Nested ``children`` are
+    A ``table_row`` takes ``cells`` instead of ``text``, and a ``table`` its rows as children and
+    ``has_header`` when the first of them names the columns. Nested ``children`` are
     attached by ``FakeNotionAPI.set_blocks`` when the block is a child of a page.
     """
     block_id = block_id or str(uuid.uuid4())
     if kind == "table_row":
         body: dict = {"cells": [[_rich({"text": {"content": c}})] for c in (cells or [])]}
+    elif kind == "table":
+        body = {"has_column_header": has_header}
     else:
         body = {"rich_text": [_rich({"text": {"content": text}})]}
     return {

@@ -28,6 +28,7 @@ import sys
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from agentos.models import AuditEvent
@@ -38,7 +39,7 @@ MAX_LIMIT = 1000
 _COLUMNS = (
     "tenant_id, event_key, at, kind, agent_id, agent_version, requester_user_id, identity, "
     "conversation_id, task_id, tool, target, input_sha256, output_sha256, approver_user_id, "
-    "outcome"
+    "outcome, read"
 )
 _COLUMN_NAMES = [c.strip() for c in _COLUMNS.split(",")]
 _READ_COLUMNS = _COLUMNS + ", seq"
@@ -108,9 +109,9 @@ async def insert_event(conn, event: AuditEvent) -> None:
         INSERT INTO audit_events (
           tenant_id, event_key, kind, agent_id, agent_version, requester_user_id,
           identity, conversation_id, task_id, tool, target, input_sha256,
-          output_sha256, approver_user_id, outcome
+          output_sha256, approver_user_id, outcome, read
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (tenant_id, event_key) DO NOTHING
         """,
         (
@@ -129,6 +130,7 @@ async def insert_event(conn, event: AuditEvent) -> None:
             event.output_sha256,
             event.approver_user_id,
             event.outcome,
+            None if event.read is None else Jsonb(event.read),
         ),
     )
 

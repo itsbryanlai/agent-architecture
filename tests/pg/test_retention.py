@@ -218,6 +218,27 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
             "AS e (what, item, run)",
             (tenant, ago(400), FOLDER_WATCH, FOLDER_WATCH, FOLDER_WATCH, OTHER_WATCH),
         )
+        for run, state, at in [
+            ("expired", "done", 366),
+            ("dead", "finding", 8),
+            ("works", "finding", 6),
+        ]:
+            c.execute(
+                "INSERT INTO rollouts (tenant_id, rollout_id, agent_id, state, created_at, "
+                "last_step_at, asked_text, thread) VALUES (%s, %s, 'aa', %s, %s, %s, 'said', '[]')",
+                (tenant, run, state, ago(at), ago(at)),
+            )
+            c.execute(
+                "INSERT INTO rollout_pages (tenant_id, rollout_id, connector, page_id, rank, "
+                "state, passages, pieces, keeper) "
+                "VALUES (%s, %s, 'notion', 'p', 0, 'read', '[]', '{text}', '{}')",
+                (tenant, run),
+            )
+            c.execute(
+                "INSERT INTO rollout_places (tenant_id, rollout_id, connector, page_id, position, "
+                "change_no, verdict) VALUES (%s, %s, 'notion', 'p', 0, 1, 'change')",
+                (tenant, run),
+            )
         c.execute(
             "INSERT INTO usage_events (tenant_id, usage_key, kind, model, at) "
             "VALUES (%s, 'k', 'embedding', 'm', %s)",
@@ -247,6 +268,11 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "sessions": "SELECT session_hash FROM sessions",
         "trigger_runs": "SELECT run_key FROM trigger_runs",
         "trigger_events": "SELECT item FROM trigger_events",
+        "rollouts": "SELECT rollout_id FROM rollouts",
+        "rollout_places": "SELECT rollout_id FROM rollout_places",
+        "words said": "SELECT rollout_id || num_nonnulls(asked_text, thread) FROM rollouts",
+        "words read": "SELECT rollout_id || num_nonnulls(passages, pieces, keeper) "
+        "FROM rollout_pages",
         "external_writes": "SELECT idem_key FROM external_writes",
         "task_links": "SELECT page_id FROM task_links",
         "audit": "SELECT event_key FROM audit_events",
@@ -290,6 +316,10 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     # that is everything seen in it.
     folder = {"there before", "taken", "left out"}
     assert after["trigger_events"] == {"last look", "waits", "young"} | folder
+    # What a run found is kept as long as messages, the words it read only while it may be alive.
+    assert after["rollouts"] == after["rollout_places"] == {"dead", "works"}
+    assert after["words said"] == {"dead0", "works2"} and after["words read"] == {"dead0", "works3"}
+    assert (total.rollouts, total.rollout_words) == (1, 1)
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
     assert after["audit"] == {"e"} and after["usage"] == {"k"}
     assert (total.messages, total.tool_outputs, total.idempotency, total.sessions) == (2, 1, 1, 1)
@@ -440,7 +470,7 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
         "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
         "assistant_connections=1 finding_messages=1 approval_reasons=1 trigger_runs=1 "
-        "trigger_events=3"
+        "trigger_events=3 rollouts=1 rollout_words=1"
     )
 
 

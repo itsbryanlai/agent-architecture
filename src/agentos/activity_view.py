@@ -24,6 +24,7 @@ from agentos.tool_names import ASK_AGENT_TOOL, action_words
 
 _TOOLS = {
     "search_knowledge": "Search its documents",
+    "find_places": "Look for what a decision changes",
     "my_tasks": "List the asker's tasks",
     "nudge": "Nudge the assignee",
     "nudge_comment": "Comment to the assignee",

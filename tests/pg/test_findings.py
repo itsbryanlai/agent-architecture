@@ -125,6 +125,13 @@ async def another_agent_asked(t):
     await t.searches(NO_MATCH, thread=asked, asker="", outcome="error")
 
 
+async def a_run_looked_for_effects(t):
+    run = ids.rollout_id(t.rows.tenant, "1")
+    await t.asks("What does this change?", run)
+    await t.searches(NO_MATCH, thread=run, asker="")
+    await t.event("notice", tool="failure", thread=run, asker="")
+
+
 async def the_next_agent_found_it(t):
     await t.asks()
     await t.searches(NO_MATCH)
@@ -290,6 +297,7 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (the_next_agent_found_it, []),
         (tried_from_the_console, []),
         (another_agent_asked, []),
+        (a_run_looked_for_effects, []),
         (a_request_was_corrected, [("card_edited", "create_item:title")]),
         (an_untouched_comment_was_approved, []),
         (one_cell_was_corrected, [("card_edited", "append_row:name")]),

@@ -450,6 +450,24 @@ async def test_a_scan_gives_the_pages_of_the_given_scopes_in_order(
     assert [(page.scope, page.page_id) for page in pages] == expected
 
 
+async def test_a_document_of_two_sources_is_counted_once(knowledge, tenant: str, other_tenant: str):
+    """Fails if a page under two granted roots counts twice, or another scope's or tenant's
+    counts at all."""
+    body = [("T\nbody", unit_vector(0))]
+    for owner, scope, page_id in [
+        (tenant, "s1", "a"),
+        (tenant, "s2", "a"),
+        (tenant, "s2", "b"),
+        (tenant, "s3", "c"),
+        (other_tenant, "s1", "d"),
+    ]:
+        await knowledge.replace_page(
+            owner, scope, page_id, "T", "u", "h", body, PageSync(embed_model="m")
+        )
+
+    assert await knowledge.count_documents(tenant, ["s1", "s2"]) == 2
+
+
 async def test_a_scanned_page_carries_all_its_text_and_what_is_missing_from_it(
     knowledge, tenant: str
 ):

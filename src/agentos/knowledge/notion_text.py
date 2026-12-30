@@ -33,6 +33,26 @@ TEXT_BLOCKS = (
 )
 HEADING_BLOCKS = ("heading_1", "heading_2", "heading_3")
 
+FIELD = "field"
+ROW = "row"
+CELLS = " | "  # between the cells of a row
+
+# The kinds of a list's fields that ``row_properties`` can put into words.
+READ_FIELDS = (
+    "title",
+    "rich_text",
+    "select",
+    "status",
+    "multi_select",
+    "number",
+    "checkbox",
+    "date",
+    "url",
+    "email",
+    "phone_number",
+    "people",
+)
+
 
 class PageUnavailable(Exception):
     """The page is in the trash or archived, so it is not knowledge any more."""
@@ -42,6 +62,10 @@ class PageUnavailable(Exception):
 class TextBlock:
     kind: str  # "heading" or "text"
     text: str
+    # What the text is in its page, when it is no running text: ``FIELD`` or ``ROW``.
+    shape: str = ""
+    # The names of the columns of a table's row, as its header has them; empty without one.
+    columns: str = ""
 
 
 @dataclass
@@ -82,8 +106,8 @@ def _block_text(block: dict) -> TextBlock | None:
         return TextBlock("text", text) if text else None
     if kind == "table_row":
         cells = [_plain(cell).strip() for cell in body.get("cells", [])]
-        text = " | ".join(cells)
-        return TextBlock("text", text) if text.strip(" |") else None
+        text = CELLS.join(cells)
+        return TextBlock("text", text, ROW) if text.strip(" |") else None
     return None
 
 
@@ -129,8 +153,17 @@ def row_properties(page: dict) -> list[TextBlock]:
             continue
         text = _property_text(prop)
         if text:
-            lines.append(TextBlock("text", f"{name}: {text}"))
+            lines.append(TextBlock("text", f"{name}: {text}", FIELD))
     return lines
+
+
+def unread_fields(page: dict) -> list[str]:
+    """The names of a database row's fields of a kind that is not read, such as a formula."""
+    return [
+        name
+        for name, prop in (page.get("properties") or {}).items()
+        if isinstance(prop, dict) and prop.get("type") not in READ_FIELDS
+    ]
 
 
 async def fetch_page(api: NotionAPI, page_id: str) -> dict:
@@ -175,9 +208,16 @@ async def page_text(api: NotionAPI, page_id: str) -> PageContent:
 
 
 async def _read_children(
-    api: NotionAPI, block_id: str, depth: int, out: PageContent, enough: int | None
+    api: NotionAPI,
+    block_id: str,
+    depth: int,
+    out: PageContent,
+    enough: int | None,
+    has_header: bool = False,
 ) -> None:
-    for block in await api.list_child_blocks(block_id):
+    """``has_header``: the block is a table whose first row names its columns."""
+    header = ""
+    for number, block in enumerate(await api.list_child_blocks(block_id)):
         if block.get("type") == "child_page":
             out.child_page_ids.append(normalize_id(block["id"]))
             continue
@@ -186,13 +226,18 @@ async def _read_children(
             continue
         text = _block_text(block)
         if text is not None:
+            if has_header and number == 0:
+                header = text.text
+            text.columns = header if number else ""
             out.blocks.append(text)
         if enough is not None and sum(len(b.text) for b in out.blocks) >= enough:
             return
         if not block.get("has_children"):
             continue
         if depth < MAX_BLOCK_DEPTH:
-            await _read_children(api, block["id"], depth + 1, out, enough)
+            table = block.get("table") or {}
+            named = bool(table.get("has_column_header"))
+            await _read_children(api, block["id"], depth + 1, out, enough, named)
         else:
             out.too_deep = True
 

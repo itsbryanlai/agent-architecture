@@ -407,9 +407,12 @@ def _openai_usage(resp) -> Usage:
 class ScriptedLLMClient:
     """Test fake: returns queued responses in order and records every call.
 
-    A queued exception instance is raised instead of returned. ``run_after`` runs a hook
+    A queued exception instance is raised instead of returned. Once the queue is empty,
+    ``answers``, if set, gives the response to each recorded call. ``run_after`` runs a hook
     once the nth call has returned, to change the world between two calls of one turn.
     """
+
+    answers: Callable[[dict], LLMResponse] | None = None
 
     def __init__(self, responses: list[LLMResponse | Exception] | None = None):
         self.responses: list[LLMResponse | Exception] = list(responses or [])
@@ -437,9 +440,12 @@ class ScriptedLLMClient:
                 "max_tokens": max_tokens,
             }
         )
-        if not self.responses:
+        if self.responses:
+            item = self.responses.pop(0)
+        elif self.answers is not None:
+            item = self.answers(self.calls[-1])
+        else:
             raise RuntimeError("ScriptedLLMClient has no more responses queued")
-        item = self.responses.pop(0)
         hook = self._after.pop(len(self.calls), None)
         if hook is not None:
             await hook()

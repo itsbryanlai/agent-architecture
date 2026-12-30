@@ -266,6 +266,7 @@ from agentos.slack_client import (
     SlackHistoryUnavailable,
     SlackLookupError,
     SlackPoster,
+    SlackUser,
     post_metadata,
 )
 from agentos.slack_format import (
@@ -2703,12 +2704,14 @@ class AgentActivities:
     async def _drive_checker(self, tenant_id: str) -> DriveChecker:
         """The Drive re-check for a search, with the tenant's own account. No connection or
         no Google client means Drive hits cannot be confirmed, so they are dropped."""
+        return DriveChecker(await self.drive_reader(tenant_id))
+
+    async def drive_reader(self, tenant_id: str) -> DriveReader | None:
+        """Drive read with the tenant's own account; None when it is not connected."""
         if self.google is None or self.drive_connections is None:
-            return DriveChecker(None)
+            return None
         row = await self.drive_connections.get(tenant_id)
-        if row is None:
-            return DriveChecker(None)
-        return DriveChecker(DriveReader(self.google, row.service_account_email))
+        return None if row is None else DriveReader(self.google, row.service_account_email)
 
     @activity.defn(name="run_read_tool")
     async def run_read_tool(
@@ -6040,6 +6043,14 @@ class AgentActivities:
             raise
         refused = person_refusal(user, runtime.config.slack_team_id, guests=False)
         return refused is None and not user.is_bot and user_id != SLACKBOT
+
+    async def member_by_email(self, tenant_id: str, email: str) -> SlackUser | None:
+        """The active, full member of the workspace with this address: no guest, no bot."""
+        slack = self._runtime(tenant_id).slack
+        user_id = await self._slack_user_by_email(tenant_id, slack, email)
+        if user_id is None or not await self._is_full_member(tenant_id, user_id):
+            return None
+        return await slack.user_info(user_id)
 
     async def _can_approve(self, spec: TaskSpec, approver: str, user_id: str) -> bool:
         return user_id in await self._approver_candidates(

@@ -21,6 +21,9 @@ object means the defaults below. What is purged:
 * runs of work agents do by themselves (``trigger_runs``) and the items that started them
   (``trigger_events``), older than the messages limit; what was seen in a folder that is still
   watched stays;
+* runs that looked for what a decision affects (``rollouts``) with what they found, older than
+  the messages limit; the words of the thread and of documents that a run which died left behind,
+  after a week;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
@@ -117,6 +120,9 @@ SETUP_SPEND_DAYS = 32
 # A trigger's monthly limits read its runs of the current calendar month, so a run is never
 # deleted before this.
 TRIGGER_RUN_DAYS = 35
+# What a run that looks for the effects of a decision reads is deleted when it ends. One that has
+# not taken a step for this long died, and its words go all the same.
+ROLLOUT_WORDS_DAYS = 7
 # Kinds a live task may still need are held to the tenant's longest task life.
 TASK_BOUND = ("messages_days", "tool_outputs_days", "idempotency_days")
 # The longest a task can live: three of the largest approval window a definition may hold (the
@@ -228,6 +234,8 @@ class PurgeCounts:
     approval_reasons: int = 0
     trigger_runs: int = 0
     trigger_events: int = 0
+    rollouts: int = 0
+    rollout_words: int = 0  # runs whose words were deleted; the runs stay
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -250,6 +258,8 @@ class PurgeCounts:
         self.approval_reasons += other.approval_reasons
         self.trigger_runs += other.trigger_runs
         self.trigger_events += other.trigger_events
+        self.rollouts += other.rollouts
+        self.rollout_words += other.rollout_words
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -516,6 +526,48 @@ class PostgresRetentionStore:
                 },
             )
             counts.trigger_events = cur.rowcount
+            cur = await conn.execute(
+                """
+                SELECT rollout_id FROM rollouts
+                WHERE tenant_id = %(t)s AND last_step_at < %(cutoff)s LIMIT %(limit)s FOR UPDATE
+                """,
+                {"t": tenant_id, "cutoff": cutoff("messages_days"), "limit": limit},
+            )
+            old = [rollout_id for (rollout_id,) in await cur.fetchall()]
+            for table in ("rollout_places", "rollout_pages", "rollouts"):
+                await conn.execute(
+                    f"DELETE FROM {table} WHERE tenant_id = %s AND rollout_id = ANY(%s)",
+                    (tenant_id, old),
+                )
+            counts.rollouts = len(old)
+            cur = await conn.execute(
+                """
+                SELECT r.rollout_id FROM rollouts r
+                WHERE r.tenant_id = %(t)s AND r.last_step_at < %(cutoff)s
+                  AND (num_nonnulls(r.asked_text, r.thread, r.thread_cursor) > 0 OR EXISTS (
+                    SELECT 1 FROM rollout_pages p
+                    WHERE p.tenant_id = r.tenant_id AND p.rollout_id = r.rollout_id
+                      AND num_nonnulls(p.passages, p.pieces, p.keeper) > 0))
+                LIMIT %(limit)s FOR UPDATE OF r
+                """,
+                {
+                    "t": tenant_id,
+                    "cutoff": now - timedelta(days=ROLLOUT_WORDS_DAYS),
+                    "limit": limit,
+                },
+            )
+            dead = [rollout_id for (rollout_id,) in await cur.fetchall()]
+            await conn.execute(
+                "UPDATE rollouts SET asked_text = NULL, thread = NULL, thread_cursor = NULL"
+                " WHERE tenant_id = %s AND rollout_id = ANY(%s)",
+                (tenant_id, dead),
+            )
+            await conn.execute(
+                "UPDATE rollout_pages SET passages = NULL, pieces = NULL, keeper = NULL"
+                " WHERE tenant_id = %s AND rollout_id = ANY(%s)",
+                (tenant_id, dead),
+            )
+            counts.rollout_words = len(dead)
             cur = await conn.execute(
                 """
                 DELETE FROM sessions

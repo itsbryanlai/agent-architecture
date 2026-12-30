@@ -96,7 +96,7 @@ from agentos.models import (
     ToolCall,
     TurnContext,
 )
-from agentos.rollout_store import WAITING, InMemoryRolloutStore
+from agentos.rollout_store import BUSY, ENDED, WAITING, InMemoryRolloutStore
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import (
     DirectoryCounts,
@@ -473,6 +473,7 @@ async def start_conversation(
     kind: str = "channel",
     stored: bool = False,
     event_id: str | None = None,
+    user: str = ALICE,
 ):
     """Start (or signal) a conversation; ``stored`` leaves the text in the content store."""
     event_id = event_id or f"Ev-{thread}"
@@ -483,7 +484,7 @@ async def start_conversation(
             {
                 "kind": "message",
                 "agent_id": agent,
-                "user_id": ALICE,
+                "user_id": user,
                 "text": text,
                 "channel": channel,
                 "thread_ts": thread,
@@ -492,7 +493,7 @@ async def start_conversation(
             },
         )
     msg = InboundMessage(
-        event_id, ALICE, "" if stored else text, channel, thread, kind, text_stored=stored
+        event_id, user, "" if stored else text, channel, thread, kind, text_stored=stored
     )
     return await r.client.start_workflow(
         ConversationWorkflow.run,
@@ -2720,14 +2721,55 @@ async def decision_check_stopped(r: Rig) -> list[Recorded]:
     return [await current(r, "", run.run_id)]
 
 
-async def rollout(r: Rig) -> list[Recorded]:
-    """What a decision affects, once for each way a run goes: the thread says it, the person
-    answers the question, nobody does, or somebody asks again. And the turn that starts one."""
+async def _may_be_tagged(r: Rig) -> None:
+    """The IT helper may list what a decision affects, and one item holds the old date."""
     _lists_effects(r)
     r.slack.users[ALICE] = SlackUser(ALICE, r.slack.team_id, display_name="Alice")
     actions = ["search_items", "find_affected_places"]
     await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=actions))
     r.notion.add_page(DB_ID, {"Name": title_prop("Launch on 7 March")})
+
+
+async def rollout_busy(r: Rig) -> list[Recorded]:
+    """A second person tags while a run works for the first: they are told so, or get a run of
+    their own when the first ends just then."""
+    await _may_be_tagged(r)
+    r.llm.answers = lambda call: reply_to(call, CLEAR)
+    claim = r.rollouts.claim
+    runs: dict[str, str] = {}
+    first_ends = False
+
+    async def noted(run):
+        runs[run.event_key] = run.rollout_id
+        claimed = await claim(run)
+        if claimed.outcome == BUSY and first_ends:
+            await r.rollouts.end(TENANT, claimed.other.rollout_id, ENDED)
+        return claimed
+
+    r.rollouts.claim = noted
+
+    async def second(name: str, thread: str, outcome: str) -> Recorded:
+        """The run of the second person, while the first one waits for the thread's next page."""
+        r.slack.limit_next_thread_page(300)
+        for user in (ALICE, BOB):
+            event = f"Ev-{name}-{user}"
+            text = "It moves from 7 March to 14 March."
+            await start_conversation(
+                r, "it-helper", thread, text, stored=True, event_id=event, user=user
+            )
+            run = await eventually(lambda event=event: runs.get(event), timeout=30)
+        assert await r.client.get_workflow_handle(run).result() == outcome
+        return await current(r, name, run)
+
+    told = await second("told", thread_ts(505), BUSY)
+    first_ends = True
+    return [told, await second("freed", thread_ts(506), "Listed")]
+
+
+async def rollout(r: Rig) -> list[Recorded]:
+    """What a decision affects, once for each way a run goes: the thread says it, the person
+    answers the question, nobody does, or somebody asks again. And the turn that starts one."""
+    await _may_be_tagged(r)
     understood = CLEAR
     r.llm.answers = lambda call: reply_to(call, understood)
 
@@ -3303,6 +3345,7 @@ SCENARIOS["trigger_run_ask"] = trigger_run_ask
 SCENARIOS["proposed"] = proposed
 # A run that lists what a decision affects carries references only: one shape.
 SCENARIOS["rollout"] = rollout
+SCENARIOS["rollout_busy"] = rollout_busy
 # A check of a draft on decisions, too.
 SCENARIOS["decision_check"] = decision_check
 SCENARIOS["decision_check_stopped"] = decision_check_stopped

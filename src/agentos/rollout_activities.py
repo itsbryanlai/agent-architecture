@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -47,10 +48,12 @@ from agentos.connectors.registry import error_classes
 from agentos.content_store import StoredStep
 from agentos.finding import (
     FAILED,
+    FOLLOW_PROMPT,
     JUDGE_PROMPT,
     NOT_REACHED,
     OFF,
     READ,
+    RELIES_PROMPT,
     UNKNOWN,
     Coverage,
     Decision,
@@ -63,6 +66,7 @@ from agentos.finding import (
     Verdict,
     Window,
     cut_long,
+    follow_data,
     is_exact,
     judge_data,
     mark_near,
@@ -72,6 +76,7 @@ from agentos.finding import (
     passages_of_sections,
     place,
     read_answers,
+    read_lines,
     split,
     storable,
     windows,
@@ -132,6 +137,7 @@ ITEMS_READ = 200
 PAGES_OPENED = 60
 MEANING_PIECES = 60
 MEANING_PAGES = 30
+ITEM_CHARS = 2000  # of an item, what a search by meaning looks at
 # A source or a model that does not answer is tried this often before its document is given up.
 TRIES = 3
 
@@ -682,7 +688,10 @@ class RolloutActivities:
         via = await asyncio.to_thread(_best, values, texts)
         page = replace(page, too_deep=opened.too_deep, edited=opened.edited)
         if not via:
-            return replace(page, state=rows.SEARCHED)
+            # Its words are kept until the run ends, for the search by meaning.
+            words = "\n".join(text for text in texts if text)[:ITEM_CHARS]
+            pieces = (words,) if words else ()
+            return replace(page, state=rows.SEARCHED, rank=rows.RANK_MEANING, pieces=pieces)
         rank = rows.RANK_EXACT if via == rows.VIA_EXACT else rows.RANK_WEAK
         return replace(page, state=rows.TO_OPEN, rank=rank, via=(via, rows.VIA_ITEM))
 
@@ -693,15 +702,27 @@ class RolloutActivities:
         async with _step(ref):
             now = await self._begin(ref)
             turn, progress = self.turn, now.run.progress
-            if progress.by_meaning or not now.roots:
+            if progress.by_meaning or turn.knowledge is None or turn.embedder is None:
                 return FindStep()
-            if turn.knowledge is None or turn.embedder is None:
+            waiting = await self._store.pages(
+                now.tenant_id, ref.rollout_id, rows.SEARCHED, ITEMS_READ
+            )
+            items = [page for page in waiting if page.pieces]
+            if not now.roots and not items:
                 return FindStep()
             stop = await self._may_not_pay(now)
             if stop:
                 return FindStep(stop=stop)
+            try:
+                step = await self._call(now, "follow", follow_data(now.decision), FOLLOW_PROMPT)
+                lines = read_lines(step.reply_text or "")
+            except _Stop as err:
+                return FindStep(left=True) if err.code == _TIME else FindStep(stop=err.code)
+            except _NotOpened:
+                lines = []
             changes = now.decision.changes
-            query = "\n".join([now.decision.sentence, *(change.old for change in changes)])
+            queries = ["\n".join([now.decision.sentence, *(change.old for change in changes)])]
+            queries += lines
             model = turn.embedder.model
 
             async def record(billed: int | None) -> None:
@@ -716,14 +737,20 @@ class RolloutActivities:
                     if not recorded.stored:
                         await self._store.mark_spend_unknown(now.run)
 
-            [vector] = await embed_billed(turn.embedder, record, [query])
-            hits = await turn.knowledge.search(
-                now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
-            )
+            words = [*queries, *(page.pieces[0] for page in items)]
+            vectors = await embed_billed(turn.embedder, record, words)
+            asked, of_items = vectors[: len(queries)], vectors[len(queries) :]
+            hits: list[ChunkHit] = []
+            for vector in asked:
+                hits += await turn.knowledge.search(
+                    now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
+                )
             furthest = embed_max_distance(model, turn.settings.embed_max_distance)
+            near = [(hit.distance, _of_hit(hit)) for hit in hits]
+            near += zip(await asyncio.to_thread(_distances, asked, of_items), map(_of_item, items))
             if furthest is not None:
-                hits = [hit for hit in hits if hit.distance <= furthest]
-            await self._advance(now, replace(progress, by_meaning=True), _near(hits))
+                near = [(distance, page) for distance, page in near if distance <= furthest]
+            await self._advance(now, replace(progress, by_meaning=True), _near(near))
             return FindStep()
 
     # --- opening and judging ---------------------------------------------------------------
@@ -819,8 +846,9 @@ class RolloutActivities:
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
+        prompt = JUDGE_PROMPT if window.asked else RELIES_PROMPT
         step = await self._call(
-            now, f"judge:{page.connector}:{page.page_id}:{key}", data, page=page
+            now, f"judge:{page.connector}:{page.page_id}:{key}", data, prompt, page=page
         )
         missing: tuple[Pair, ...] = window.asked
         if step.stop_reason == MAX_TOKENS_STOP:
@@ -1205,27 +1233,45 @@ def _tally(batch: list[ScannedPage]) -> dict[str, SourceScanned]:
     return met
 
 
-def _near(hits: list[ChunkHit]) -> list[RolloutPage]:
-    """The documents of the hits, nearest first, each with what was found of it."""
+def _distances(asked: Sequence[Sequence[float]], texts: Sequence[Sequence[float]]) -> list[float]:
+    """How far each text is from the nearest of what is looked for, as the index measures it."""
+
+    def distance(a: Sequence[float], b: Sequence[float]) -> float:
+        size = math.hypot(*a) * math.hypot(*b)
+        return 1 - math.sumprod(a, b) / size if size else 1.0
+
+    return [min(distance(one, text) for one in asked) for text in texts]
+
+
+def _of_hit(hit: ChunkHit) -> RolloutPage:
+    return RolloutPage(
+        connector_of(hit.scope),
+        hit.page_id,
+        rank=rows.RANK_MEANING,
+        via=(rows.VIA_MEANING,),
+        scopes=(hit.scope,),
+        title=hit.title,
+        url=hit.url,
+        pieces=(hit.text,),
+    )
+
+
+def _of_item(item: RolloutPage) -> RolloutPage:
+    return replace(item, state=rows.TO_OPEN, via=(rows.VIA_ITEM, rows.VIA_MEANING))
+
+
+def _near(hits: Iterable[tuple[float, RolloutPage]]) -> list[RolloutPage]:
+    """The documents of the hits, nearest first, each with all that was found of it."""
     found: dict[rows.PageKey, RolloutPage] = {}
-    for hit in hits:
-        connector = connector_of(hit.scope)
-        key = rows.PageKey(connector, hit.page_id)
-        page = found.get(key)
+    for _, hit in sorted(hits, key=lambda pair: pair[0]):
+        page = found.get(hit.key)
         if page is None:
-            page = RolloutPage(
-                connector,
-                hit.page_id,
-                state=rows.TO_OPEN if len(found) < MEANING_PAGES else rows.PAST_LIMIT,
-                rank=rows.RANK_MEANING,
-                via=(rows.VIA_MEANING,),
-                title=hit.title,
-                url=hit.url,
-            )
-        found[key] = replace(
+            full = len(found) >= MEANING_PAGES
+            page = replace(hit, state=rows.PAST_LIMIT) if full else hit
+        found[hit.key] = replace(
             page,
-            scopes=tuple(sorted({*page.scopes, hit.scope})),
-            pieces=tuple(dict.fromkeys([*page.pieces, hit.text])),
+            scopes=tuple(sorted({*page.scopes, *hit.scopes})),
+            pieces=tuple(dict.fromkeys([*page.pieces, *hit.pieces])),
         )
     return list(found.values())
 

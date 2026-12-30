@@ -1,6 +1,7 @@
 """A search for the places a decision makes wrong, from the stored decision to what was found and
 what was checked, over fake sources."""
 
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -15,7 +16,7 @@ from agentos.audit import InMemoryAuditStore
 from agentos.connectors.google_iam import DrivePerson, DriveSection, GoogleError
 from agentos.connectors.notion import text_block
 from agentos.content_store import InMemoryContentStore
-from agentos.finding import Change, Decision
+from agentos.finding import FOLLOW_PROMPT, RELIES_PROMPT, Change, Decision
 from agentos.knowledge.reads import READING
 from agentos.llm import UnreadableReply
 from agentos.models import LLMResponse, Usage
@@ -338,7 +339,8 @@ async def test_a_model_that_is_away_for_a_moment_is_asked_again(finder):
 
     outcome = await finder.find()
 
-    assert (outcome.cut, outcome.counts.change, len(finder.llm.calls)) == ([], 1, 2)
+    judging = [call for call in finder.llm.calls if shown(call)]
+    assert (outcome.cut, outcome.counts.change, len(judging)) == ([], 1, 2)
 
 
 async def test_a_reply_that_is_cut_off_is_asked_for_in_two_halves(finder):
@@ -398,23 +400,49 @@ async def test_only_a_real_leave_drops_a_match(finder, first, second, found):
     assert await finder.places() == found
 
 
-async def test_a_page_that_says_it_in_other_words_is_found_by_its_meaning(finder):
-    """Fails if a document without the old words is never read, or what the model names in it is
-    not shown."""
-    finder.notion.set_blocks(PAGE_A1, [paragraph("The launch is in the first week of March.")])
-    await finder.index()
+@pytest.mark.parametrize("in_a_list", [False, True], ids=["a page", "an item of a list"])
+async def test_what_says_it_in_other_words_is_found_by_its_meaning(finder, in_a_list):
+    """Fails if a document without the old words is never read, if the model is not asked what in
+    it relies on them, or what it names is not shown."""
+    said, page_id = "The launch is in the first week of March.", PLAN
+    if in_a_list:
+        page_id = finder.add_item("Order the flowers", said)
+    else:
+        finder.notion.set_blocks(PAGE_A1, [paragraph(said)])
+        await finder.index()
 
     def answer(call):
-        named = [n for n, _, text in shown(call) if "first week" in text]
+        asked = shown(call) if call["system"] == RELIES_PROMPT else []
+        named = [n for n, _, text in asked if "first week" in text]
         words = {"old": "first week", "new": "second week", "verdict": "change", "change": 1}
         return reply(*({"passage": n} | words for n in named))
 
     finder.llm.answers = answer
     await finder.find()
 
-    assert (PLAN, "change", "first week") in await finder.places()
+    assert (page_id, "change", "first week") in await finder.places()
     billed_to_the_run = {row.kind for row in finder.usage.events if row.conversation_id == RUN}
     assert billed_to_the_run == {"llm", "embedding"}
+
+
+async def test_what_depends_on_the_decision_is_looked_for(finder):
+    """Fails if a document that is only near a consequence of the decision is never judged."""
+    said = "Mail journalists their invitation cards"
+    finder.acts.settings = replace(finder.acts.settings, embed_max_distance=0.5)
+    item = finder.add_item(said)
+
+    def answer(call):
+        if call["system"] == FOLLOW_PROMPT:
+            return LLMResponse(json.dumps({"lines": [said]}), [], "end_turn", usage=A_CALL)
+        named = [n for n, _, text in shown(call) if text == said]
+        return reply(
+            *({"passage": n, "change": 1, "verdict": "unsure", "old": said} for n in named)
+        )
+
+    finder.llm.answers = answer
+    await finder.find()
+
+    assert await finder.places() == {(item, "unsure", said)}
 
 
 async def test_the_model_sees_what_a_cell_stands_for(finder):
@@ -611,7 +639,7 @@ async def test_what_may_not_be_read_any_more_is_not_judged(finder, items):
 
     await finder.find()
 
-    assert len(finder.llm.calls) == 1
+    assert len([call for call in finder.llm.calls if shown(call)]) == 1
     assert await finder.places() == set()
     assert (await finder.coverage()).unopened == {"not_granted": len(items)}
 

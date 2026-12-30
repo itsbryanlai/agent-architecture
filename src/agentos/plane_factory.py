@@ -8,6 +8,7 @@ place keeps their checks the same. Each process gives it its own pool, keys and 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 
@@ -42,6 +43,8 @@ from agentos.credentials import TenantCredentials
 from agentos.crypto_keys import KeyStore
 from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
 from agentos.custom_systems import CustomSystems, custom_systems_on
+from agentos.decision_checks import RUN_LIMIT as CHECK_LIMIT
+from agentos.decision_checks import PostgresDecisionCheckStore
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -56,6 +59,7 @@ from agentos.members import PostgresMemberStore
 from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
 from agentos.own_assistant_store import AssistantStore, PostgresAssistantStore
 from agentos.request_lists import RequestLists
+from agentos.rollout_store import PostgresRolloutStore
 from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits
 from agentos.setup_store import PostgresSetupStore, SetupStore, SetupTurnRef
 from agentos.slack_client import RealSlackPoster, SlackPoster
@@ -178,6 +182,19 @@ def build_plane(
         except WorkflowAlreadyStartedError:
             pass  # a retried start finds the run already going
 
+    async def start_decision_check(tenant_id: str, run_id: str, page_url: str) -> None:
+        from agentos.workflows.decision_check import DecisionCheckWorkflow
+
+        client = await temporal_client()
+        with suppress(WorkflowAlreadyStartedError):
+            await client.start_workflow(
+                DecisionCheckWorkflow.run,
+                args=[tenant_id, run_id, page_url],
+                id=run_id,
+                task_queue=TEST_TASK_QUEUE,
+                execution_timeout=CHECK_LIMIT,
+            )
+
     async def start_turn(turn: SetupTurnRef) -> None:
         await start_setup_turn(await temporal_client(), turn)
 
@@ -210,6 +227,9 @@ def build_plane(
         policies=PostgresApprovalPolicyStore(pool),
         test_sets=PostgresTestSetStore(pool),
         start_test_run=start_test_run,
+        decision_checks=PostgresDecisionCheckStore(pool),
+        start_decision_check=start_decision_check,
+        rollouts=PostgresRolloutStore(pool),
         drive=None if google is None else PostgresDriveConnectionStore(pool),
         google=google,
         calendar=None if google is None else PostgresCalendarConnectionStore(pool),

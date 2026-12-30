@@ -303,6 +303,26 @@ from agentos.custom_systems import (
     SystemRefused,
 )
 from agentos.custom_tools import CustomCatalog, label_of, turned_off, why_unusable
+from agentos.decision_checks import (
+    CASES_MAX,
+    PLACES_MAX,
+    DecisionCase,
+    DecisionCheckStore,
+    DecisionRefused,
+    DecisionReview,
+    DecisionRun,
+    ExpectedPlace,
+    InMemoryDecisionCheckStore,
+    Search,
+    is_old,
+    place_key,
+    place_url,
+    typed_decision,
+    typed_places,
+)
+from agentos.decision_checks import FAILED as CHECK_FAILED
+from agentos.decision_checks import RUN_LIMIT as CHECK_LIMIT
+from agentos.decision_checks import RUNNING as CHECK_RUNNING
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
@@ -355,7 +375,7 @@ from agentos.members import (
     may_edit_agent,
     role_in,
 )
-from agentos.models import AuditEvent
+from agentos.models import ROLLOUT_KIND, AuditEvent
 from agentos.notion_picker import WorkspaceGrant
 from agentos.notion_webhook import PENDING as WEBHOOK_PENDING
 from agentos.notion_webhook import WebhookTokenError, WebhookTokens
@@ -370,6 +390,7 @@ from agentos.request_lists import (
     clean_title,
 )
 from agentos.review_notices import ReviewNotices
+from agentos.rollout_store import InMemoryRolloutStore, RolloutStore
 from agentos.setup_errors import SetupRefused
 from agentos.slack_client import SlackChannel, SlackLookupError, SlackPoster
 from agentos.slack_directory import (
@@ -410,7 +431,7 @@ from agentos.test_sets import (
     case_targets,
     run_definition_sha256,
 )
-from agentos.tool_catalog import ManifestCatalog, ToolCatalog
+from agentos.tool_catalog import ManifestCatalog, ToolCatalog, may_use
 from agentos.trigger_store import (
     BY_PERSON,
     NO_CHANGES,
@@ -925,6 +946,7 @@ MAX_TRY_INSTRUCTIONS = 40_000
 CREATORS_TRY_THEIR_PICKS = False
 # The console's page for a new agent is where the page of an agent with this ID would be.
 NEW_AGENT_PATH = "new"
+DECISIONS_OFF = "Listing what a decision affects isn't turned on here."
 ASKING_OFF = "Asking other agents isn't turned on here, so none can be added."
 TRY_CHANGED = "The agent was changed meanwhile. Ask again."
 # The most admins a creator is told to ask.
@@ -946,6 +968,22 @@ def _named_asking(who: Principal, asking: Mapping[str, str]) -> list[str]:
     """The names of the agents that ask one, of those this person may see. Told apart only among
     these, or an ID beside a name would give away that another agent has it too."""
     return sorted(_told_apart({i: n for i, n in asking.items() if who.sees(i)}).values())
+
+
+def _no_decision(record: AgentVersionRecord) -> AgentNotFound:
+    return AgentNotFound(f"agent '{record.agent_id}' version {record.version} has no such decision")
+
+
+def _with_found(
+    typed: tuple[ExpectedPlace, ...], old: tuple[ExpectedPlace, ...], sees: bool
+) -> tuple[ExpectedPlace, ...]:
+    """The typed places of a changed decision. Those an admin took over from a result stay
+    marked, and stay at all when the person who types was not shown them."""
+    found = {p.key: p for p in old if p.found}
+    if sees:
+        return tuple(found.get(p.key, p) for p in typed)
+    mine = {p.key for p in typed}
+    return (*typed, *(p for key, p in found.items() if key not in mine))
 
 
 class ControlPlane:
@@ -999,6 +1037,9 @@ class ControlPlane:
         watches: WatchStore | None = None,
         trigger_limits: TriggerLimits | None = None,
         tasks: TaskStore | None = None,
+        decision_checks: DecisionCheckStore | None = None,
+        start_decision_check: Callable[[str, str, str], Awaitable[None]] | None = None,
+        rollouts: RolloutStore | None = None,
     ):
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
@@ -1014,6 +1055,15 @@ class ControlPlane:
         self.event_triggers_on = event_triggers_on
         # Whether an agent may be let ask another one.
         self.partners_on = partners_on
+        # Whether an agent may be let list what a decision affects, and a draft be checked on it.
+        self.decisions_on = decisions_on
+        self._decision_checks = (
+            InMemoryDecisionCheckStore() if decision_checks is None else decision_checks
+        )
+        # As ``start_test_run``.
+        self._start_decision_check = start_decision_check
+        # The searches of those checks, which the worker writes.
+        self._rollouts = InMemoryRolloutStore() if rollouts is None else rollouts
         # The runs of that work, which the worker writes, and its pauses.
         in_memory = InMemoryTriggerStore()
         self._triggers = in_memory if triggers is None else triggers
@@ -1101,6 +1151,7 @@ class ControlPlane:
                 self._picks,
                 self._policies,
                 self._test_sets,
+                self._decision_checks,
                 self._assistants,
                 self._google_addresses,
                 self._triggers,
@@ -2235,9 +2286,8 @@ class ControlPlane:
                 if live is not None and live.base_sha256 != live_sha256:
                     raise draft_changed(live)
             if source is not None:
-                await self._test_sets.copy_cases(
-                    tenant_id, agent_id, source, record.version, conn=conn
-                )
+                for cases in (self._test_sets, self._decision_checks):
+                    await cases.copy_cases(tenant_id, agent_id, source, record.version, conn=conn)
             definition = dict(record.definition)
             if record.agent().actions is None:
                 # A copy of a version that predates actions: it gets the explicit list of what
@@ -3547,17 +3597,7 @@ class ControlPlane:
         if record is None:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         agent = record.agent()
-        published = await self._agents.published(tenant_id, agent_id)
-        picks = await self._picks.for_agent(tenant_id, agent_id)
-        tools = await self.catalog.tools(tenant_id, agent)
-        for_admins, not_chosen = [], []
-        for (kind, object_id), label in grants_beyond(published, agent, tools).items():
-            in_notion = kind in ("database", "page")
-            pick = picks.get(object_id)
-            if role != ADMIN and not (in_notion and CREATORS_TRY_THEIR_PICKS):
-                for_admins.append(f"'{label}'")
-            elif in_notion and (pick is None or pick.kind != kind or not pick.chosen_by(actor)):
-                not_chosen.append(f"'{label}'")
+        for_admins, not_chosen = await self._unapproved_reads(role, actor, record)
         if for_admins:
             raise GrantNotPicked(
                 "You can't try this agent yet, because it reads something that no admin has "
@@ -3576,6 +3616,25 @@ class ControlPlane:
                 f"{self._to_shorten(record)}"
             )
         return record
+
+    async def _unapproved_reads(
+        self, role: str, actor: str, record: AgentVersionRecord
+    ) -> tuple[list[str], list[str]]:
+        """What keeps this person from working with what the version reads: the grants no admin
+        has approved, which only an admin may, and those they have not chosen themselves."""
+        tenant_id, agent_id, agent = record.tenant_id, record.agent_id, record.agent()
+        published = await self._agents.published(tenant_id, agent_id)
+        picks = await self._picks.for_agent(tenant_id, agent_id)
+        tools = await self.catalog.tools(tenant_id, agent)
+        for_admins, not_chosen = [], []
+        for (kind, object_id), label in grants_beyond(published, agent, tools).items():
+            in_notion = kind in ("database", "page")
+            pick = picks.get(object_id)
+            if role != ADMIN and not (in_notion and CREATORS_TRY_THEIR_PICKS):
+                for_admins.append(f"'{label}'")
+            elif in_notion and (pick is None or pick.kind != kind or not pick.chosen_by(actor)):
+                not_chosen.append(f"'{label}'")
+        return for_admins, not_chosen
 
     # What a person can do about a version they may not try. The buttons are on the version's
     # own page: a draft can be edited and sent, a waiting one withdrawn or published.
@@ -3652,6 +3711,348 @@ class ControlPlane:
                 "This draft no longer has what you chose. Choose again what the agent should do."
             )
         return expect, target
+
+    # --- decisions to check ----------------------------------------------------
+
+    async def _ticks_decisions(self, record: AgentVersionRecord) -> bool:
+        """Whether the version may list what a decision affects."""
+        agent = record.agent()
+        tools = await self.catalog.tools(record.tenant_id, agent)
+        return any(s.kind == ROLLOUT_KIND and may_use(tools, agent, n) for n, s in tools.items())
+
+    async def _to_check(
+        self, tenant_id: str, actor: str, agent_id: str, version: int
+    ) -> tuple[str, AgentVersionRecord]:
+        """The person's role and the draft, for a change to its decisions or a run of them."""
+        role = await self._require_editor(tenant_id, actor, agent_id)
+        if not self.decisions_on:
+            raise TestSetError(DECISIONS_OFF)
+        return role, await self._draft_for_cases(tenant_id, agent_id, version)
+
+    async def _why_not_check(self, role: str, actor: str, record: AgentVersionRecord) -> str:
+        """Why this person may not start a check of the version, or "". It reads with the
+        version's grants and names what it finds, as trying the version does."""
+        if not await self._ticks_decisions(record):
+            return "Tick 'List what a decision affects' to run these."
+        for_admins, not_chosen = await self._unapproved_reads(role, actor, record)
+        if for_admins:
+            return (
+                "Only an admin can run this now, because this version reads something that no "
+                f"admin has approved: {', '.join(for_admins)}."
+            )
+        if not_chosen:
+            return (
+                "You can't run this yet, because this version reads something in Notion that you "
+                f"have not chosen from your own Notion: {', '.join(not_chosen)}."
+            )
+        return ""
+
+    async def _sees_results(
+        self, role: str, actor: str, record: AgentVersionRecord, run: DecisionRun | None
+    ) -> bool:
+        """Whether this person is shown what a run found. For who is not an admin, nothing the
+        version reads may be unapproved, now and in the version the run was made with: else
+        taking an unapproved source out again would show what was in it."""
+        if role == ADMIN:
+            return True
+        if any(await self._unapproved_reads(role, actor, record)):
+            return False
+        same = run is not None and run.definition_sha256 == run_definition_sha256(record.agent())
+        return run is None or run.approved_reads or same
+
+    async def decision_review(
+        self, tenant_id: str, actor: Actor, agent_id: str, version: int
+    ) -> DecisionReview | None:
+        """The version's decisions and their latest run, or None while this is turned off."""
+        who = await self._require(tenant_id, actor, ADMIN, CREATOR)
+        role = await self._require_editor(tenant_id, who, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        if record is None:
+            raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+        if not self.decisions_on:
+            return None
+        cases = await self._decision_checks.cases(tenant_id, agent_id, version)
+        run = await self._decision_checks.latest_run(tenant_id, agent_id, version)
+        if run is not None and self._check_is_dead(run):
+            run = replace(run, status=CHECK_FAILED)  # the next start closes the row
+        sees = await self._sees_results(role, who.user_id, record, run)
+        hidden = {}
+        if not sees:
+            hidden = {c.case_id: sum(p.found for p in c.places) for c in cases}
+            cases = [replace(c, places=tuple(p for p in c.places if not p.found)) for c in cases]
+        now = run_definition_sha256(record.agent())
+        shown = run if sees else None
+        return DecisionReview(
+            cases,
+            await self._ticks_decisions(record),
+            sees,
+            await self._why_not_check(role, who.user_id, record),
+            run if run is None or sees else replace(run, results={}),
+            frozenset(c.case_id for c in cases if shown and is_old(c, shown, now)),
+            {} if shown is None else await self._searches(shown),
+            hidden,
+        )
+
+    async def _searches(self, run: DecisionRun) -> dict[str, Search]:
+        searches = {}
+        for case_id, result in run.results.items():
+            rollout_id = ids.decision_check_rollout_id(run.tenant_id, run.run_id, case_id)
+            search = await self._rollouts.get(run.tenant_id, rollout_id)
+            listed = [key.partition(":") for key in result.listed]
+            found = await self._rollouts.documents(
+                run.tenant_id, rollout_id, [page_id for _, _, page_id in listed]
+            )
+            kept = {place_key(p.connector, p.page_id): p for p in found}
+            pages = {}
+            for connector, _, page_id in listed:
+                key = place_key(connector, page_id)
+                page = kept.get(key)
+                title, url = ("", "") if page is None else (page.title, page.url)
+                pages[key] = (title, place_url(connector, page_id, url))
+            searches[case_id] = Search(None if search is None else search.decision, pages)
+        return searches
+
+    async def save_decision(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        decision: str,
+        links: str,
+        case_id: str = "",
+        request_id: str | None = None,
+    ) -> None:
+        """Add a decision to a draft, or change the one with ``case_id``. Whether its documents
+        can be read is not said here: a run says it."""
+        role, record = await self._to_check(tenant_id, actor, agent_id, version)
+        case = DecisionCase(
+            tenant_id,
+            agent_id,
+            version,
+            case_id or ids.decision_case_id(tenant_id, uuid.uuid4().hex),
+            typed_decision(decision),
+            typed_places(links),
+            created_by=actor,
+        )
+        store = self._decision_checks
+        async with self._uow.begin(tenant_id) as conn:
+            cases = await store.cases(tenant_id, agent_id, version)
+            old = next((c for c in cases if c.case_id == case_id), None)
+            if case_id and old is None:
+                raise _no_decision(record)
+            if old is not None:
+                run = await store.latest_run(tenant_id, agent_id, version)
+                sees = await self._sees_results(role, actor, record, run)
+                case = replace(case, places=_with_found(case.places, old.places, sees))
+                if len(case.places) > PLACES_MAX:
+                    raise DecisionRefused(
+                        f"A decision can have at most {PLACES_MAX} places, those an admin added "
+                        "included."
+                    )
+                await store.change_case(tenant_id, case, conn=conn)
+            elif not await self._ticks_decisions(record):
+                raise TestSetError("Tick 'List what a decision affects' first.")
+            elif len(cases) >= CASES_MAX:
+                raise TestSetError(
+                    f"A version can have at most {CASES_MAX} decisions. Remove one first."
+                )
+            else:
+                await store.add_case(tenant_id, case, conn=conn)
+            tool = "decision_add" if old is None else "decision_change"
+            await self._record_decision(actor, record, case, tool, request_id, conn)
+
+    async def _record_decision(
+        self,
+        actor: str,
+        record: AgentVersionRecord,
+        case: DecisionCase,
+        tool: str,
+        request_id: str | None,
+        conn: Any,
+    ) -> None:
+        await self._record(
+            "test_case",
+            record.tenant_id,
+            actor,
+            version=record,
+            tool=tool,
+            target=case.case_id,
+            request_id=request_id,
+            conn=conn,
+            input_sha256=canonical_sha256(
+                {"decision": case.decision, "places": [p.key for p in case.places]}
+            ),
+        )
+
+    async def remove_decision(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        case_id: str,
+        request_id: str | None = None,
+    ) -> None:
+        _, record = await self._to_check(tenant_id, actor, agent_id, version)
+        async with self._uow.begin(tenant_id) as conn:
+            cases = await self._decision_checks.cases(tenant_id, agent_id, version)
+            case = next((c for c in cases if c.case_id == case_id), None)
+            if case is None:
+                raise _no_decision(record)
+            await self._decision_checks.remove_case(
+                tenant_id, agent_id, version, case_id, conn=conn
+            )
+            await self._record_decision(actor, record, case, "decision_remove", request_id, conn)
+
+    async def place_belongs(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        case_id: str,
+        key: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Take a document the last run listed into the places a decision should find."""
+        role, record = await self._to_check(tenant_id, actor, agent_id, version)
+        store = self._decision_checks
+        async with self._uow.begin(tenant_id) as conn:
+            cases = await store.cases(tenant_id, agent_id, version)
+            case = next((c for c in cases if c.case_id == case_id), None)
+            run = await store.latest_run(tenant_id, agent_id, version)
+            if case is None:
+                raise _no_decision(record)
+            result = None if run is None else run.results.get(case_id)
+            if (
+                run is None
+                or result is None
+                or key not in result.listed
+                or not await self._sees_results(role, actor, record, run)
+            ):
+                raise TestSetError("That document is not among those the last run listed.")
+            if any(p.key == key for p in case.places):
+                return
+            if len(case.places) >= PLACES_MAX:
+                raise TestSetError(f"A decision can have at most {PLACES_MAX} places.")
+            _, url = (await self._searches(run))[case_id].pages[key]
+            connector, _, page_id = key.partition(":")
+            place = ExpectedPlace(connector, page_id, url, found=True)
+            case = replace(case, places=(*case.places, place))
+            await store.change_case(tenant_id, case, conn=conn)
+            await self._record_decision(actor, record, case, "decision_change", request_id, conn)
+
+    async def check_decisions(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        request_id: str | None = None,
+    ) -> DecisionRun:
+        """Check a draft on its decisions, as ``run_tests`` runs its questions: one run at a
+        time, a retry returns the first, and a run past its time is closed first."""
+        role, record = await self._to_check(tenant_id, actor, agent_id, version)
+        store = self._decision_checks
+        async with self._uow.begin(tenant_id) as conn:
+            if request_id is not None:
+                key = self._event_key(tenant_id, "test_run", request_id)
+                seen = await self._audit.get(tenant_id, key, conn=conn)
+                if seen is not None:
+                    first = await store.get_run(tenant_id, seen.target or "")
+                    if first is None or (first.agent_id, first.version) != (agent_id, version):
+                        raise TestSetError("this request ID was used for another change")
+                    return first
+            why_not = await self._why_not_check(role, actor, record)
+            if why_not:
+                raise GrantNotPicked(why_not)
+            cases = await store.cases(tenant_id, agent_id, version)
+            if not cases:
+                raise TestSetError("Add a decision first.")
+            if self._start_decision_check is None:
+                raise TestSetError("Checks are not available in this console.")
+            latest = await store.latest_run(tenant_id, agent_id, version)
+            if latest is not None and self._check_is_dead(latest):
+                await self._close_check(latest, conn)
+            published = await self._agents.published(tenant_id, agent_id, conn=conn)
+            tools = await self.catalog.tools(tenant_id, record.agent())
+            run = DecisionRun(
+                tenant_id,
+                ids.decision_check_id(tenant_id, uuid.uuid4().hex),
+                agent_id,
+                version,
+                actor,
+                run_definition_sha256(record.agent()),
+                tuple(c.case_id for c in cases),
+                approved_reads=not grants_beyond(published, record.agent(), tools),
+            )
+            if not await store.start_run(tenant_id, run, conn=conn):
+                raise TestSetError("These decisions are being checked already.")
+            await self._record(
+                "test_run",
+                tenant_id,
+                actor,
+                version=record,
+                tool="decision_check",
+                target=run.run_id,
+                request_id=request_id,
+                conn=conn,
+            )
+        try:
+            page = self.review_notices.page_url(record)
+            await self._start_decision_check(tenant_id, run.run_id, page and f"{page}#decisions")
+        except Exception as err:  # any start failure closes the row and is shown
+            await self._close_check(run)
+            log.warning(
+                "tenant_id=%s decision check did not start error_type=%s",
+                tenant_id,
+                type(err).__name__,
+            )
+            raise TestSetError("The check could not start. Try again.") from err
+        return run
+
+    async def stop_decision_check(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        request_id: str | None = None,
+    ) -> None:
+        """Ask the running check of a version to stop. Its workflow closes it."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        record = await self._agents.get_version(tenant_id, agent_id, version)
+        run = await self._decision_checks.latest_run(tenant_id, agent_id, version)
+        if record is None or run is None or run.status != CHECK_RUNNING:
+            raise TestSetError("No check is running.")
+        async with self._uow.begin(tenant_id) as conn:
+            if await self._decision_checks.ask_stop(tenant_id, run.run_id, conn=conn):
+                await self._record(
+                    "test_run",
+                    tenant_id,
+                    actor,
+                    version=record,
+                    tool="decision_stop",
+                    target=run.run_id,
+                    request_id=request_id,
+                    conn=conn,
+                )
+
+    def _check_is_dead(self, run: DecisionRun) -> bool:
+        """Whether a running check is past the time in which Temporal ends it."""
+        return (
+            run.status == CHECK_RUNNING
+            and run.started_at is not None
+            and self._clock() - run.started_at > CHECK_LIMIT + timedelta(minutes=10)
+        )
+
+    async def _close_check(self, run: DecisionRun, conn: Any = None) -> None:
+        """Close a check that no workflow will close, and delete the words of its searches."""
+        for case_id in run.case_ids:
+            rollout_id = ids.decision_check_rollout_id(run.tenant_id, run.run_id, case_id)
+            await self._rollouts.stop(run.tenant_id, rollout_id)
+        await self._decision_checks.close_run(run.tenant_id, run.run_id, CHECK_FAILED, conn=conn)
 
     # --- budgets -------------------------------------------------------------
 

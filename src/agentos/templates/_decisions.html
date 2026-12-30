@@ -1,0 +1,42 @@
+{# What a check of a version on its decisions says on the page of that version. The page shows
+   these parts and the script puts them there again as the check goes on
+   (``_decision_check.html``), so both read the same. Its forms carry no one-time token: pressing
+   twice changes nothing more, and a part that is the same is left alone. #}
+{% from "macros.html" import hidden, person, post_button, state %}
+{% macro check_parts(review, names) %}
+{% set run = review.run %}
+<p><span data-part="run-counts" aria-live="polite">
+  {%- if review.sees %}{% if run.status == "running" %}Checking {{ [run.results | length + 1, run.case_ids | length] | min }} of {{ run.case_ids | length }}{% else %}Checked {{ run.results | length }} of {{ run.case_ids | length }}{% endif %}{% elif run.status == "running" %}Being checked{% else %}Checked{% endif -%}
+  </span>
+  <span class="small muted" data-part="run-by">Run by {{ person(run.started_by, names) }}, {{ run.started_at | stamp }}</span></p>
+<div data-part="run-doubts">
+  {%- if run.status == "failed" %}<p class="error gap">This run did not finish.</p>{% endif %}
+  {%- if run.status == "stopped" %}<p class="warn gap">This run was stopped.</p>{% endif %}
+  {%- if not review.sees %}<p class="muted gap">Only an admin sees the results now, because this version reads something that no admin has approved.</p>{% endif -%}
+</div>
+{% endmacro %}
+{% macro stop_part(run, url, csrf) %}<div class="gap" data-part="run-stop">
+  {%- if run and run.status == "running" %}{% if run.stop_asked_at %}<p class="small muted">Stopping. What is being read now ends first.</p>{% else %}{{ post_button(url ~ "/stop", csrf, "Stop") }}{% endif %}{% endif -%}
+</div>{% endmacro %}
+{% macro check_state(row) %}<div data-part="outcome">
+  {%- if row.state[0] %}{{ state(*row.state) }}{% endif -%}
+</div>{% endmacro %}
+{% macro link(url, words) %}{% set to = url | web_address %}{% if to %}<a href="{{ to }}" rel="noreferrer">{{ words | reveal }}</a>{% else %}{{ words | reveal }}{% endif %}{% endmacro %}
+{% macro check_result(row, url, csrf, editing) %}<div data-part="did">
+  {%- if row.counts %}<p>{{ row.counts }}</p>{% endif %}
+  {%- if row.why %}<p class="{{ "error" if row.error else "small" }}">{{ row.why }}</p>{% endif %}
+  {%- for line in row.cut %}<p class="small">{{ line }}</p>{% endfor %}
+  {%- if row.old %}<p class="warn gap">The draft, this decision or its places changed after this run, so this result is older than what runs now.</p>{% endif %}
+  {%- if row.changes %}<p class="small muted">Understood: {% for old, new in row.changes %}{{ old | reveal }} to {{ new | reveal }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
+  {%- if row.missed %}<p class="small gap"><b>Missed</b></p><ul class="rows">{% for place, reason in row.missed %}<li class="small">{{ link(place.url, place.url) }}{% if reason %}<br><span class="muted">{{ reason }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+  {%- if row.also %}<p class="small gap"><b>Also listed</b></p><ul class="rows">{% for key, title, address in row.also %}<li class="small line"><span class="grow">{{ link(address, title or address) }}</span>{% if editing %}{{ post_button(url ~ "/" ~ row.case.case_id ~ "/belongs", csrf, "It belongs here", {"key": key}, about=title or address) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
+  {%- if row.not_judged %}<p class="small muted gap">{{ row.not_judged }} more {{ "document has" if row.not_judged == 1 else "documents have" }} the old value, but nobody judged {{ "it" if row.not_judged == 1 else "them" }}.</p>{% endif -%}
+</div>{% endmacro %}
+{% macro decision_fields(id, decision, links, refused) %}
+{% set bad = {"links": refused.of_links, "decision": not refused.of_links} if refused else {"links": false, "decision": false} %}
+{% macro mark(name) %}{% if bad[name] %} autofocus aria-invalid="true"{% endif %}{% endmacro %}
+<div class="field"><label for="{{ id }}-decision">What was decided</label><textarea class="prose" id="{{ id }}-decision" name="decision" rows="2" aria-describedby="{{ id }}-example{{ " " ~ id ~ "-refused" if bad.decision }}"{{ mark("decision") }}>
+{{ decision }}</textarea><p class="small muted" id="{{ id }}-example">For example: The launch moves from 7 March to 14 March</p></div>
+<div class="field"><label for="{{ id }}-links">Places it should find, one link per line</label><textarea class="prose" id="{{ id }}-links" name="links" rows="4"{% if bad.links %} aria-describedby="{{ id }}-refused"{% endif %}{{ mark("links") }}>
+{{ links }}</textarea></div>
+{% endmacro %}

@@ -23,6 +23,7 @@ from agentos.config import TenantsConfig, parse_agents_config
 from agentos.content_store import InMemoryContentStore
 from agentos.control import ControlPlane
 from agentos.control_api import create_app
+from agentos.decision_checks import InMemoryDecisionCheckStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore
 from agentos.google_connections import InMemoryGoogleAddressStore
@@ -32,6 +33,7 @@ from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.members import InMemoryMemberStore
 from agentos.own_assistant_store import InMemoryAssistantStore
 from agentos.request_lists import RequestLists
+from agentos.rollout_store import InMemoryRolloutStore
 from agentos.sessions import InMemorySessionStore
 from agentos.slack_directory import InMemorySlackDirectoryStore
 from agentos.slack_signin import (
@@ -147,6 +149,7 @@ class ConsoleHarness:
         google_signin=None,
         connector_health=None,
         start_test_run=None,
+        start_decision_check=None,
         name_lookup_seconds: float = 2.0,
         own_assistant=None,
         systems=None,
@@ -174,6 +177,8 @@ class ConsoleHarness:
         self.notion = make_fake_notion()
         self.clock = Clock()
         self.test_sets = InMemoryTestSetStore(self.clock)
+        self.decision_checks = InMemoryDecisionCheckStore(self.clock)
+        self.rollouts = InMemoryRolloutStore()
         self.slack = FakeSlack(self.clock)
         acme, globex = two_tenant_dicts()
         acme["admins"] = globex["admins"] = [ROOT]
@@ -226,6 +231,9 @@ class ConsoleHarness:
             google_addresses=self.google_addresses,
             connector_health=connector_health,
             start_test_run=start_test_run,
+            decision_checks=self.decision_checks,
+            start_decision_check=start_decision_check,
+            rollouts=self.rollouts,
             name_lookup_seconds=name_lookup_seconds,
             knowledge=self.knowledge,
             knowledge_reads=self.knowledge_reads,

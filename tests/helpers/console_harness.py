@@ -154,6 +154,7 @@ class ConsoleHarness:
         triggers_on=False,
         event_triggers_on=False,
         partners_on=False,
+        decisions_on=False,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
@@ -241,6 +242,7 @@ class ConsoleHarness:
             triggers_on=triggers_on,
             event_triggers_on=event_triggers_on,
             partners_on=partners_on,
+            decisions_on=decisions_on,
             triggers=self.triggers,
             watches=self.watches,
             tasks=self.tasks,

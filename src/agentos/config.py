@@ -246,6 +246,8 @@ class Settings:
     event_triggers: str | None = None
     # Whether an agent may be let ask other agents (``partners_on``), as typed.
     partners: str | None = None
+    # Whether an agent may be let list what a decision affects (``decisions_on``), as typed.
+    decisions: str | None = None
     trigger_runs_a_day: int = DEFAULT_TRIGGER_RUNS_A_DAY
     trigger_limit_usd: Decimal = DEFAULT_TRIGGER_LIMIT_USD
     trigger_org_limit_usd: Decimal = DEFAULT_TRIGGER_ORG_LIMIT_USD
@@ -426,6 +428,7 @@ def load_settings() -> Settings:
         triggers=env.get("AGENTOS_TRIGGERS") or None,
         event_triggers=env.get("AGENTOS_EVENT_TRIGGERS") or None,
         partners=env.get("AGENTOS_PARTNERS") or None,
+        decisions=env.get("AGENTOS_DECISIONS") or None,
         trigger_runs_a_day=_parse_positive_int(
             env, "AGENTOS_TRIGGER_RUNS_A_DAY", DEFAULT_TRIGGER_RUNS_A_DAY
         ),
@@ -459,6 +462,12 @@ def partners_on(settings: Settings) -> bool:
     """Whether agents may ask other agents on this deployment. The release before can't read a
     definition that names one."""
     return _switched_on("AGENTOS_PARTNERS", settings.partners)
+
+
+def decisions_on(settings: Settings) -> bool:
+    """Whether agents may list what a decision affects on this deployment. The release before
+    can't read a definition with that action."""
+    return _switched_on("AGENTOS_DECISIONS", settings.decisions)
 
 
 def works_here(settings: Settings, trigger: Trigger) -> bool:

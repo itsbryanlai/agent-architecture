@@ -276,6 +276,7 @@ from agentos.connectors.manifest import (
     ToolSpec,
     low_risk_actions,
     request_list_actions,
+    stopped_tools,
     tool_label,
 )
 from agentos.connectors.mcp_client import OutsideTool
@@ -858,6 +859,8 @@ def _require_known_actions(
     gone: it is kept, so the rest of the draft can still be changed."""
     had = frozenset() if before is None else _named_actions(before)
     for name in sorted(_named_actions(agent) - had - tools.keys()):
+        if stopped := stopped_tools(tools).get(name):
+            raise ConfigError(f"'{stopped.label}' {stopped.why}, so it can't be added.")
         raise ConfigError(f"There is no action {name}.")
     asked = agent.approval.approvers.keys() - {EVERY_CHANGE}
     asked -= frozenset() if before is None else before.approval.approvers.keys()
@@ -991,6 +994,7 @@ class ControlPlane:
         triggers_on: bool = False,
         event_triggers_on: bool = False,
         partners_on: bool = False,
+        decisions_on: bool = False,
         triggers: TriggerStore | None = None,
         watches: WatchStore | None = None,
         trigger_limits: TriggerLimits | None = None,
@@ -999,7 +1003,11 @@ class ControlPlane:
         # Which tools exist for an agent. A definition is checked against it when it is
         # saved, submitted and published; the pages list its actions.
         if catalog is None:
-            catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
+            catalog = (
+                ManifestCatalog(decisions_on)
+                if systems is None
+                else CustomCatalog(systems.store, decisions_on)
+            )
         self.catalog = catalog
         # Whether a draft may be given new work an agent does by itself.
         self.triggers_on = triggers_on

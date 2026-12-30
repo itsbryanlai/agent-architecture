@@ -39,7 +39,16 @@ from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
 from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
-from agentos.models import ASK_KIND, NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
+from agentos.models import (
+    ASK_KIND,
+    NO_ANSWER,
+    READ_KIND,
+    ROLLOUT_KIND,
+    Citation,
+    ToolCall,
+    TurnContext,
+    Usage,
+)
 from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.setup_assistant import (
     LAST_STEP,
@@ -88,6 +97,10 @@ TRY_NOT_WRITTEN = (
     "have prepared for them to approve."
 )
 TRY_NOT_ASKED = "This is a try in the setup page: the other agent is not asked here."
+TRY_NOT_LISTED = (
+    "This is a try in the setup page: there is no Slack thread to read a decision from. In Slack, "
+    "the agent lists in the thread what a decision affects."
+)
 TRY_NOT_HANDED = "This is a try in the setup page: the other agent does not answer here."
 
 
@@ -441,6 +454,8 @@ class SetupActivities:
             return {"content": problem or "There is no such tool.", "is_error": True}
         if kind == ASK_KIND:
             return {"content": TRY_NOT_ASKED, "is_error": False}
+        if kind == ROLLOUT_KIND:
+            return {"content": TRY_NOT_LISTED, "is_error": False}
         if kind != READ_KIND:
             return {"content": TRY_NOT_WRITTEN, "is_error": False}
         text, is_error, citations = await self._agents.draft_read(

@@ -34,6 +34,7 @@ from agentos.connectors.manifest import (
     is_custom_action,
     request_list_actions,
     selectable_action_names,
+    stopped_tools,
     tool_label,
 )
 from agentos.control import (
@@ -48,6 +49,7 @@ from agentos.control_errors import REFUSALS
 from agentos.grant_picks import GrantNotPicked
 from agentos.hidden_text import read_as
 from agentos.knowledge.search import escape_attribute, escape_untrusted
+from agentos.models import ROLLOUT_KIND
 from agentos.proposals import find_trigger
 from agentos.request_lists import ListPlan
 from agentos.setup_chat import SetupChat, instructions
@@ -368,6 +370,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
         for spec in tools.values()
         if is_custom_action(spec.name)
     ]
+    decisions = [f"{s.name} ({s.label})" for s in tools.values() if s.kind == ROLLOUT_KIND]
     is_admin = await _may_connect(ctx)
     if "not connected" not in state.values():
         connecting = []
@@ -386,6 +389,7 @@ async def draft_summary(ctx: ToolCallContext, record: AgentVersionRecord) -> str
             f"Google Forms whose answers it reads: {', '.join(forms) or 'none'}. {FORM_TEXT}",
             f"May do: {', '.join(actions) or 'nothing besides answering from its documents'}",
             *([f"Actions of other systems connected here: {', '.join(more)}"] if more else []),
+            *([f"Action for decisions made in Slack: {', '.join(decisions)}"] if decisions else []),
             f"Who may use it: {'; '.join(who)}",
             *_work_lines(ctx, agent, names),
             *await _ask_lines(ctx, agent),
@@ -528,6 +532,7 @@ async def _set_actions(ctx: ToolCallContext, args: dict) -> ToolOutcome:
     tools = await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
     # One the draft has may be gone meanwhile: it can stay until the person drops it.
     known = selectable_action_names(tools) | effective_actions(record.agent())
+    known |= stopped_tools(tools).keys()  # saving says why one of these can't be added
     unknown = sorted(set(actions) - known)
     if unknown:
         raise ValueError(f"unknown action {unknown[0]!r}")

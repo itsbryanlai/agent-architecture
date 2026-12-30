@@ -26,7 +26,7 @@ from pathlib import Path
 import yaml
 
 from agentos.connectors.input_check import check_input
-from agentos.models import CALL_TOOL, READ_KIND
+from agentos.models import CALL_TOOL, READ_KIND, ROLLOUT_KIND
 
 MANIFEST_DIR = Path(__file__).parent / "manifests"
 
@@ -98,6 +98,8 @@ class ToolSpec:
     own_user: bool = False
     # Where a call goes, for a tool of a system the tenant connected itself.
     host: str = ""
+    # Set on a tool that reads, but in a run of its own instead of the turn: ``ROLLOUT_KIND``.
+    kind: str = ""
 
     @property
     def is_write(self) -> bool:
@@ -163,6 +165,9 @@ def load_manifest(path: str | Path) -> Manifest:
                 f"tool '{name}': low_risk may only mark a comment or a suggested edit, "
                 "never a create, append or replace"
             )
+        kind = str(spec.get("kind", ""))
+        if kind and (kind != ROLLOUT_KIND or risk is not RiskClass.READ):
+            raise ValueError(f"tool '{name}': kind may only be '{ROLLOUT_KIND}', on a read")
         tools[name] = ToolSpec(
             name=name,
             risk=risk,
@@ -178,7 +183,8 @@ def load_manifest(path: str | Path) -> Manifest:
             needs_text=str(spec.get("needs_text", "")).strip(),
             replaced_by=str(spec.get("replaced_by", "")).strip(),
             own_user=bool(spec.get("own_user", False)),
-            service=str(raw.get("service", "")).strip(),
+            service=str(spec.get("service") or raw.get("service") or "").strip(),
+            kind=kind,
         )
     return Manifest(connector=connector, tools=tools)
 
@@ -199,15 +205,15 @@ TOOLS: dict[str, ToolSpec] = _load_all()
 def screen(tools: Mapping[str, ToolSpec], name: str, tool_input: object) -> tuple[str, str]:
     """What ``tools`` say about a call the model made, as ``(kind, problem)``.
 
-    ``kind`` is ``READ_KIND``, or the kind of task a write becomes (see ``WRITE_KINDS``), or ""
-    for a name none of them offers to the model. ``problem`` is why the input does not fit
+    ``kind`` is ``READ_KIND``, or the kind of task a write becomes (see ``WRITE_KINDS``), or the
+    ``kind`` the tool declares itself, or "" for a name none of them offers to the model. ``problem`` is why the input does not fit
     the tool's schema ("" when it does), worded for the model. A write whose idempotency
     method no task implements is not run: its kind is "".
     """
     spec = tools.get(name)
     if spec is None or not spec.offer_to_llm:
         return "", ""
-    kind = READ_KIND
+    kind = spec.kind or READ_KIND
     if spec.is_write:
         kind = WRITE_KINDS.get(spec.idempotency or "", "")
         if not kind:

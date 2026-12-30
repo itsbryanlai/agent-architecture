@@ -19,10 +19,8 @@ from agentos import ids
 from agentos.audit import canonical_sha256
 from agentos.config import AgentVersion, effective_actions
 from agentos.connectors.manifest import (
-    TOOLS,
     RiskClass,
     Stopped,
-    ToolSet,
     ToolSpec,
     is_custom_action,
 )
@@ -43,6 +41,7 @@ from agentos.custom_connectors import (
     Why,
 )
 from agentos.hidden_text import holds_hidden, without_hidden
+from agentos.tool_catalog import own_tools
 
 # The longest name the protocol asks servers to use. A longer one is left out.
 MAX_TOOL_NAME = 128
@@ -197,11 +196,12 @@ def pause_notice(system: CustomConnector, tools: list[CustomTool]) -> str:
 class CustomCatalog:
     """Our own tools, and what an admin turned on of the systems the tenant connected itself."""
 
-    def __init__(self, store: CustomConnectorStore):
+    def __init__(self, store: CustomConnectorStore, decisions: bool = False):
         self._store = store
+        self._decisions = decisions
 
     async def tools(self, tenant_id: str, agent: AgentVersion) -> Mapping[str, ToolSpec]:
-        found = ToolSet(TOOLS)
+        found = own_tools(self._decisions)
         rows = await self._store.tools_on(tenant_id)
         labels = Counter((tool.connector, label_of(tool.reviewed)) for _, tool in rows)
         for system, tool in rows:

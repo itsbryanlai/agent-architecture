@@ -28,6 +28,7 @@ from agentos.slack_client import SlackLookupError, SlackUser
 from agentos.stores import (
     InMemoryTaskLinkStore,
 )
+from agentos.tool_catalog import ManifestCatalog
 from agentos.usage import InMemoryUsageStore
 from agentos.workflows.conversation import (
     OUT_OF_STEPS,
@@ -40,6 +41,7 @@ from tests.conftest import (
     TENANT,
     eventually,
 )
+from tests.helpers.agents import republish
 from tests.helpers.budgets import NOV, usage_row
 from tests.helpers.conversation import stored_history
 from tests.helpers.front_door import (
@@ -163,6 +165,23 @@ async def test_hand_off_tool_offered_only_to_front_door(fd):
     assert "- it-helper: IT helper. Laptops, accounts, VPN" in definition["description"]
     # No hand-off happened, so the second message still goes to the front door.
     assert tool_names(second_call) == tool_names(front_call)
+
+
+async def test_the_front_door_knows_which_specialist_lists_what_a_decision_affects(fd):
+    """Fails if a front door can't tell that a specialist lists what a decision affects, so it
+    answers such a tag itself."""
+    h = fd
+    h.acts.catalog = ManifestCatalog(True)
+    lists = ["search_items", "find_affected_places"]
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=lists))
+    h.llm.queue(answer("front"))
+
+    await converse(h, "concierge", message("Ev1"))
+    await eventually(lambda: h.slack.updates())
+
+    [call] = h.llm.calls
+    definition = next(t for t in call["tools"] if t["name"] == "hand_off")
+    assert "IT requests. Can list what a decision affects." in definition["description"]
 
 
 async def test_a_specialist_that_is_off_is_not_offered_by_the_front_door(fd):

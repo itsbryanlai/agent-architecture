@@ -5,6 +5,10 @@
 # runtime (TurnContext), never from the model, so the tool takes no input fields. It is
 # offered only to an agent that has a write grant (a Notion database), because only such
 # an agent starts tasks; the grant is checked again when the call runs.
+#
+# find_affected_places starts a run of its own (kind: rollout) that reads the thread it was
+# asked in, so it takes no input fields either. An agent has it when its creator ticked it, and
+# only while the deployment turned it on (AGENTOS_DECISIONS).
 connector: platform
 tools:
   my_tasks:
@@ -17,6 +21,22 @@ tools:
       then untracked ones (no longer followed, so their status may be out of date),
       newest first, at most 10. Use this for questions like "where is my request?" or "my open
       requests" before searching Notion.
+    input_schema:
+      type: object
+      properties: {}
+  find_affected_places:
+    risk: read
+    kind: rollout
+    service: Decisions
+    label: List what a decision affects
+    description: >-
+      Find every place in the documents and lists you can read that a decision makes wrong.
+      Call this when somebody says that something was decided or has changed (a date, a price, a
+      name, a rule) and wants to know what else has to change, what is out of date now, or what
+      it affects. It reads the decision from this Slack thread by itself, so it takes no input,
+      and it posts the list in this thread later. It changes nothing. Do not call it for a
+      question that a search answers, or when nothing was decided. Call it at most once for a
+      message, and don't search for the places yourself.
     input_schema:
       type: object
       properties: {}

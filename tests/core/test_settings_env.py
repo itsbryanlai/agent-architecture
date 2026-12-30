@@ -7,6 +7,7 @@ from agentos.config import (
     AlertChannel,
     ConfigError,
     Settings,
+    decisions_on,
     event_triggers_on,
     load_settings,
     partners_on,
@@ -136,15 +137,18 @@ def test_work_by_event_has_a_switch_of_its_own(monkeypatch, works, events, expec
         assert event_triggers_on(load_settings()) is expected
 
 
+@pytest.mark.parametrize(
+    ("name", "is_on"), [("AGENTOS_PARTNERS", partners_on), ("AGENTOS_DECISIONS", decisions_on)]
+)
 @pytest.mark.parametrize(("typed", "expected"), [("1", True), ("", False), ("yes", "refused")])
-def test_asking_other_agents_has_a_switch(monkeypatch, typed, expected):
-    """Fails if the switch is not read, or one that is neither on nor off starts a process."""
-    monkeypatch.setenv("AGENTOS_PARTNERS", typed)
+def test_what_an_agent_may_be_let_do_has_a_switch(monkeypatch, name, is_on, typed, expected):
+    """Fails if a switch is not read, or one that is neither on nor off starts a process."""
+    monkeypatch.setenv(name, typed)
     if expected == "refused":
-        with pytest.raises(ConfigError, match="AGENTOS_PARTNERS"):
-            partners_on(load_settings())
+        with pytest.raises(ConfigError, match=name):
+            is_on(load_settings())
     else:
-        assert partners_on(load_settings()) is expected
+        assert is_on(load_settings()) is expected
 
 
 @pytest.mark.parametrize(

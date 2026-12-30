@@ -122,7 +122,9 @@ class DecisionCheckActivities(DecisionActivities):
                     thread=Thread(tag_ts=f"{now.timestamp():.6f}", complete=True),
                 )
             )
-            return case.decision_sha256
+            # The words of the first attempt count: the decision may have been changed since.
+            search = await self._store.get(ref.tenant_id, ref.rollout_id)
+            return checks.text_sha256(case.decision if search is None else search.asked_text)
 
     @activity.defn(name="finish_decision_case")
     async def finish_case(

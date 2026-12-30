@@ -12,7 +12,7 @@
 <div data-part="run-doubts">
   {%- if run.status == "failed" %}<p class="error gap">This run did not finish.</p>{% endif %}
   {%- if run.status == "stopped" %}<p class="warn gap">This run was stopped.</p>{% endif %}
-  {%- if not review.sees %}<p class="muted gap">Only an admin sees the results now, because this version reads something that no admin has approved.</p>{% endif -%}
+  {%- if not review.sees %}<p class="muted gap">Only an admin sees the results, because this version reads something that no admin has approved, or did when it was checked.</p>{% endif -%}
 </div>
 {% endmacro %}
 {% macro stop_part(run, url, csrf) %}<div class="gap" data-part="run-stop">

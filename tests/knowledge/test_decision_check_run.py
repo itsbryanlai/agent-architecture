@@ -12,6 +12,7 @@ from agentos.decision_checks import InMemoryDecisionCheckStore
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.models import Usage
 from agentos.rollout_activities import SOURCE_OFF
+from agentos.rollout_store import InMemoryRolloutStore
 from agentos.switches import CONNECTOR, DRIVE
 from agentos.tool_catalog import ManifestCatalog
 from tests.conftest import PAGE_A1, PAGE_A2, PAGE_B1, TENANT
@@ -234,6 +235,40 @@ async def test_a_result_whose_answer_was_lost_stands_and_no_words_stay(temporal_
         [first, _] = await check.shown(run)
         assert first == (checks.PASSED, 2, 0, ())
         assert await texts_kept(check) == []
+
+
+class ChangedMeanwhile(InMemoryRolloutStore):
+    """The answer to opening the first search is lost, and somebody changes the decision then."""
+
+    change = None
+
+    async def open(self, rollout):
+        opened = await super().open(rollout)
+        if self.change is not None:
+            change, self.change = self.change, None
+            await change()
+            raise ConnectionError("the connection was lost")
+        return opened
+
+
+async def test_a_result_belongs_to_the_words_that_were_searched(temporal_scope):
+    """Fails if a decision changed while its check opened shows the result of its old words as
+    that of the new ones."""
+    store = ChangedMeanwhile()
+    async with a_check(temporal_scope, store=store) as check:
+        await check.add(MOVED, PLAN, NEW)
+        [case] = await check.world.checks.cases(TENANT, AGENT, check.version)
+
+        async def change():
+            changed = replace(case, decision="The launch moves from 7 March to 21 March.")
+            await check.world.checks.change_case(TENANT, changed)
+
+        store.change = change
+        run = await check.run()
+
+        [case] = await check.world.checks.cases(TENANT, AGENT, check.version)
+        assert run.results[case.case_id].code == checks.CHECKED
+        assert checks.is_old(case, run, run.definition_sha256)
 
 
 async def test_only_its_starter_hears_of_it_and_history_holds_no_words(check):

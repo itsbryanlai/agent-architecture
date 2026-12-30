@@ -47,6 +47,26 @@ def is_asked(tenant: str, conversation_id: str) -> bool:
     return conversation_id.startswith(asked_prefix(tenant))
 
 
+def _rollout_prefix(tenant: str) -> str:
+    return f"{tenant}:rollout:"
+
+
+def rollout_id(tenant: str, uuid: str) -> str:
+    """One run that looks for what a decision affects. Its model calls and costs carry this ID
+    where a turn's carry their conversation."""
+    return f"{_rollout_prefix(tenant)}{uuid}"
+
+
+def no_question_prefixes(tenant: str) -> list[str]:
+    """What the keys begin with under which no person asked the agent a question: one agent asked
+    another, or a run looked for what a decision affects."""
+    return [asked_prefix(tenant), _rollout_prefix(tenant)]
+
+
+def holds_no_question(tenant: str, conversation_id: str) -> bool:
+    return conversation_id.startswith(tuple(no_question_prefixes(tenant)))
+
+
 def task_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:task:{uuid}"
 
@@ -308,6 +328,11 @@ def usage_call_key(
 ) -> str:
     """The model call made by one attempt of one activity of one workflow run."""
     return f"{tenant}:usage:{workflow_id}:{run_id}:{activity_id}:{attempt}"
+
+
+def usage_part_key(call_key: str, part: str) -> str:
+    """One of several paid calls that one attempt of an activity makes (``usage_call_key``)."""
+    return f"{call_key}:{part}"
 
 
 def usage_embedding_key(

@@ -673,13 +673,17 @@ class FindingsStore(Protocol):
         ...
 
 
+# Leaves out the runs and asks in which no person asked anything (``ids.no_question_prefixes``).
+_A_PERSON_ASKED = """NOT EXISTS (SELECT 1 FROM unnest(%(no_question)s::text[]) p
+                  WHERE starts_with(e.conversation_id, p))"""
+
 _UNANSWERED_SQL = f"""
 SELECT e.at, e.agent_version, e.kind, e.tool, e.event_key, e.conversation_id, q.seq, q.question
 FROM audit_events e
 {QUESTION_JOIN}
 WHERE e.tenant_id = %(t)s AND e.agent_id = %(a)s AND e.at >= %(since)s
   AND e.conversation_id IS NOT NULL
-  AND NOT starts_with(e.conversation_id, %(asked)s)
+  AND {_A_PERSON_ASKED}
   AND ((e.kind = 'tool_call' AND e.tool = 'search_knowledge' AND e.output_sha256 = %(no_match)s)
        OR (e.kind = 'answer' AND e.output_sha256 = %(no_answer)s))
 """
@@ -700,7 +704,7 @@ SELECT e.at, e.agent_version, e.kind, e.tool, e.event_key, coalesce(e.conversati
 FROM audit_events e
 {QUESTION_JOIN}
 WHERE e.tenant_id = %(t)s AND e.agent_id = %(a)s AND e.at >= %(since)s
-  AND e.kind = 'notice' AND e.tool IN ('failure', 'step_limit')
+  AND e.kind = 'notice' AND e.tool IN ('failure', 'step_limit') AND {_A_PERSON_ASKED}
 """
 
 _DOWN_SQL = """
@@ -774,7 +778,7 @@ class PostgresFindingsStore:
             "since": since,
             "no_match": NO_MATCH_SHA256,
             "no_answer": NO_ANSWER_SHA256,
-            "asked": ids.asked_prefix(tenant_id),
+            "no_question": ids.no_question_prefixes(tenant_id),
             "limit": QUESTIONS_READ + 1,
             "closed": list(CARD_CLOSED),
         }
@@ -1022,7 +1026,7 @@ class InMemoryFindingsStore:
             for e in self._audit.events
             if e.tenant_id == tenant_id
             and e.at >= since
-            and not ids.is_asked(tenant_id, e.conversation_id or "")
+            and not ids.holds_no_question(tenant_id, e.conversation_id or "")
         ]
         events = sorted((e for e in every if e.agent_id == agent_id), key=lambda e: (e.at, e.seq))
         searches = [

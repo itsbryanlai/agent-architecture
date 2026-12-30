@@ -198,8 +198,10 @@ _AUDIT_SECTION_SQL = (
     + QUESTION_JOIN
     + " WHERE e.tenant_id = %(t)s AND e.agent_id = %(a)s AND e.at >= %(since)s"
     " AND ({predicate})"
-    # What another agent asked is no question of a person, and not the reader's to see.
-    " AND NOT starts_with(COALESCE(e.conversation_id, ''), %(asked)s)"
+    # What another agent asked is no question of a person, and not the reader's to see. Nor is a
+    # run that looks for what a decision affects.
+    " AND NOT EXISTS (SELECT 1 FROM unnest(%(no_question)s::text[]) p"
+    " WHERE starts_with(COALESCE(e.conversation_id, ''), p))"
     " ORDER BY e.at DESC, e.seq DESC LIMIT %(limit)s"
 )
 
@@ -238,7 +240,7 @@ class PostgresAgentFeedbackStore:
             "limit": limit,
             "no_match": NO_MATCH_SHA256,
             "no_answer": NO_ANSWER_SHA256,
-            "asked": ids.asked_prefix(tenant_id),
+            "no_question": ids.no_question_prefixes(tenant_id),
         }
         sections = []
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -282,7 +284,7 @@ class PostgresAgentFeedbackStore:
     async def question_text(
         self, tenant_id: str, agent_id: str, conversation_id: str, seq: int
     ) -> str | None:
-        if ids.is_asked(tenant_id, conversation_id):
+        if ids.holds_no_question(tenant_id, conversation_id):
             return None
         async with tenant_transaction(self._pool, tenant_id) as conn:
             cur = await conn.execute(
@@ -336,7 +338,7 @@ class InMemoryAgentFeedbackStore:
             and e.agent_id == agent_id
             and e.at is not None
             and e.at >= since
-            and not ids.is_asked(tenant_id, e.conversation_id or "")
+            and not ids.holds_no_question(tenant_id, e.conversation_id or "")
         ]
         sections = []
         for key, matches in _SECTION_MATCHERS.items():
@@ -367,7 +369,7 @@ class InMemoryAgentFeedbackStore:
     async def question_text(
         self, tenant_id: str, agent_id: str, conversation_id: str, seq: int
     ) -> str | None:
-        if ids.is_asked(tenant_id, conversation_id):
+        if ids.holds_no_question(tenant_id, conversation_id):
             return None
         tied = any(
             e.tenant_id == tenant_id

@@ -29,6 +29,7 @@ columns hold for each kind:
   and an `audience_resume` for an agent that no longer has a published version.
 - **tool / target / approver / in / out**: `tool`, `target`, `approver_user_id`,
   `input_sha256`, `output_sha256`. A dash means the column is empty.
+- **read**: `read`, counts and document IDs as JSON. Only `find_places` fills it.
 
 An event key is built in `src/agentos/ids.py`. A key built from the thing that happened means a
 retried activity records once. A key ending in a random value is recorded again if the caller
@@ -54,6 +55,7 @@ is the Slack user who asked, agent and version are the ones the turn is pinned t
 | `notice` | A final text that is not a model answer was shown: the hand-off announcement, the step-limit notice, the failure notice or the empty-message prompt. A failure notice posted before an agent could be loaded records version 0. | why: `step_limit`, `hand_off`, `failure`, `empty_message` | - | - | out: hash of the text shown; in: - | Not written if the text was not shown; the activity retries | `<conversation>:audit:notice:<reason>:<placeholder ts or reply idempotency key>` |
 | `tool_call` | A read tool ran (`search_knowledge`, a Notion read, a tool of a system the tenant connected itself) and its output was stored. | tool name | - | - | in: hash of the tool input; out: hash of the output text | Written with `error` when the tool failed, when the agent may not use it, or when the agent or the connector was switched off (the model got the off message); nothing is read then | `<conversation>:audit:tool:<tool use id>`. A read made for a question put to the agent from the console (Try, D-61) names the person who asked, the version tried and no conversation, and its key starts with the setup turn's workflow ID |
 | `tool_call`, tool `ask_agent` | An agent asked another one, and its answer was stored or there was none. | `ask_agent` | asked agent's ID | - | in: hash of the tool input; out: hash of what the agent that asked was given | Written with `error` when there was no answer | `<conversation>:audit:tool:<tool use id>` |
+| `tool_call`, tool `find_places` | A search for the places a decision makes wrong has ended, or was stopped: one row for all it read. `read` holds the counts (`stored_documents`, `list_rows`, `opened`) and the IDs of at most 60 documents it opened. The requester is who asked for the search. | `find_places` | - | - | in: hash of the decision; out: - | Written with `error` when the search was stopped or cancelled. Not written for a test run, or when no step had begun | `<tenant>:rollout:<uuid>:audit:tool:find_places`; `conversation_id` is the part before `:audit` |
 | `hand_off` | A front door hands the thread to a specialist, before the announcement is shown. Agent and version are the front door's. | - | specialist's agent ID | - | - | A hand-off the specialist's audience refuses is `audience_refused`, not this | `<tenant>:audit:hand-off:<event id>` |
 
 ## Feedback

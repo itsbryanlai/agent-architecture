@@ -102,16 +102,26 @@ async def test_the_feedback_queries_are_tenant_and_agent_scoped(pool, tenant, ot
             assert row.question in (None, mine)
 
 
-@pytest.mark.parametrize("asked", [True, False], ids=["an agent asked", "a person asked"])
-async def test_what_another_agent_asked_is_nobodys_question(store_kind, store_pool, tenant, asked):
-    """Fails if the request of one agent to another is counted or shown among people's questions,
-    or a person's own is hidden with it."""
+@pytest.mark.parametrize(
+    "conversation_of",
+    [
+        lambda tenant: ids.partner_key(tenant, "c1", "s0", 0),
+        lambda tenant: ids.rollout_id(tenant, "1"),
+        None,
+    ],
+    ids=["an agent asked", "a run looked for effects", "a person asked"],
+)
+async def test_what_no_person_asked_is_nobodys_question(
+    store_kind, store_pool, tenant, conversation_of
+):
+    """Fails if the request of one agent to another, or a run that looks for what a decision
+    affects, is counted or shown among people's questions, or a person's own is hidden with it."""
     if store_kind == "fake":
         rows = InMemoryRows(tenant)
         store = InMemoryAgentFeedbackStore(rows.audit, rows.votes, rows.history)
     else:
         rows, store = PostgresRows(tenant, store_pool), PostgresAgentFeedbackStore(store_pool)
-    conversation = ids.partner_key(tenant, "c1", "s0", 0) if asked else "c1"
+    conversation = conversation_of(tenant) if conversation_of else "c1"
     now = datetime.now(UTC)
     await rows.said(conversation, "what was asked", now)
     for number, outcome in enumerate(("ok", "error")):
@@ -135,9 +145,9 @@ async def test_what_another_agent_asked_is_nobodys_question(store_kind, store_po
     view = await store.read(tenant, "aa", now - timedelta(days=1))
 
     counted = {s.key: s.total for s in view.sections if s.total}
-    assert counted == ({} if asked else {"unanswered": 2, "refused": 1})
+    assert counted == ({} if conversation_of else {"unanswered": 2, "refused": 1})
     said = await store.question_text(tenant, "aa", conversation, 1)
-    assert said == (None if asked else "what was asked")
+    assert said == (None if conversation_of else "what was asked")
 
 
 async def test_a_purged_question_leaves_the_count_and_date_not_the_text(pool, tenant):

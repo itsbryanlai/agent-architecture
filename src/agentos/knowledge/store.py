@@ -219,6 +219,10 @@ class KnowledgeStore(Protocol):
         """
         ...
 
+    async def count_documents(self, tenant_id: str, scopes: list[str]) -> int:
+        """How many pages the tenant's given scopes hold; one under two of them counts once."""
+        ...
+
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]
     ) -> dict[str, tuple[str, str]]:
@@ -560,6 +564,15 @@ class PostgresKnowledgeStore:
             rows = await cur.fetchall()
         return [_scanned(*row[:5], PageSync(*row[5:])) for row in rows]
 
+    async def count_documents(self, tenant_id: str, scopes: list[str]) -> int:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                "SELECT count(DISTINCT page_id) FROM knowledge_pages"
+                " WHERE tenant_id = %s AND scope = ANY(%s)",
+                (tenant_id, list(scopes)),
+            )
+            return (await cur.fetchone())[0]
+
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]
     ) -> dict[str, tuple[str, str]]:
@@ -785,6 +798,11 @@ class InMemoryKnowledgeStore:
             chunks = [text for text, _ in self.chunks[key]]
             scanned.append(_scanned(scope, page_id, title, url, chunks, sync))
         return scanned
+
+    async def count_documents(self, tenant_id: str, scopes: list[str]) -> int:
+        return len(
+            {p for tenant, scope, p in self.pages if tenant == tenant_id and scope in scopes}
+        )
 
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]

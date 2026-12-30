@@ -417,3 +417,20 @@ async def test_an_item_is_read_only_from_a_granted_list(agents, answer, error):
         return
     with pytest.raises(error):
         await lists.granted_page("page-1")
+
+
+async def test_a_query_with_a_limit_stops_asking():
+    """Fails if a long list is read to its end when only its first rows are wanted."""
+
+    def rows(request: httpx.Request) -> httpx.Response:
+        size = json.loads(request.content or b"{}").get("page_size", 100)
+        results = [PAGE | {"id": f"page-{n}"} for n in range(size)]
+        body = {"object": "list", "results": results, "has_more": True, "next_cursor": "more"}
+        return httpx.Response(200, json=body)
+
+    api, requests = api_with(rows)
+
+    found = await api.query_database(DB, None, 150)
+
+    assert len(found) == 150
+    assert len([r for r in requests if r.url.path.endswith("/query")]) == 2

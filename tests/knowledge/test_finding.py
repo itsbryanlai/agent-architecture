@@ -22,6 +22,7 @@ from agentos.finding import (
     FOLLOW_PROMPT,
     JUDGE_PROMPT,
     RELIES_PROMPT,
+    RELIES_STEPS_PROMPT,
     Change,
     Decision,
 )
@@ -48,6 +49,7 @@ from tests.helpers.drive import DRIVE_DOC, DRIVE_SCOPE, DRIVE_SHEET
 from tests.helpers.finding import (
     A_CALL,
     AGENT,
+    DECISION,
     RUN,
     LosesAnswers,
     a_finder,
@@ -435,22 +437,63 @@ async def test_what_says_it_in_other_words_is_found_by_its_meaning(finder, in_a_
     assert billed_to_the_run == {"llm", "embedding"}
 
 
-async def test_what_either_of_two_answers_names_is_found(finder):
-    """Fails if a document without the old words is asked about once, or if only what the first
-    answer names counts."""
-    item, asked = finder.add_item("Order the flowers for spring"), []
+@pytest.mark.parametrize("names_it", [RELIES_PROMPT, RELIES_STEPS_PROMPT], ids=["plain", "steps"])
+async def test_what_either_of_two_answers_names_is_found(finder, names_it):
+    """Fails if a document without the old words is asked about in one way only, or if what one
+    of the two answers names does not count."""
+    item = finder.add_item("Order the flowers for spring")
 
     def answer(call):
-        if call["system"] != RELIES_PROMPT:
-            return reply()
-        asked.append(call)
         words = {"passage": 0, "change": 1, "verdict": "unsure", "old": "spring"}
-        return reply(words) if len(asked) == 2 else reply()
+        return reply(words) if call["system"] == names_it else reply()
 
     finder.llm.answers = answer
     await finder.find()
 
     assert await finder.places() == {(item, "unsure", "spring")}
+
+
+@pytest.mark.parametrize(
+    ("changes", "found"), [(1, True), (2, False)], ids=["the only one", "one of two"]
+)
+async def test_an_answer_without_the_number_of_the_change(finder, changes, found):
+    """Fails if an answer is thrown away for not naming the only change there is, or if one is
+    put down to a change it may not be about."""
+    item = finder.add_item("Order the flowers for spring")
+    price = Change("the fee", "80 euros", "90 euros")
+    decision = replace(DECISION, changes=(*DECISION.changes, price)[:changes])
+
+    def answer(call):
+        if call["system"] != RELIES_PROMPT:
+            return reply()
+        return reply({"passage": 0, "verdict": "change", "old": "spring", "new": "summer"})
+
+    finder.llm.answers = answer
+    await finder.find(decision)
+
+    assert ((item, "change", "spring") in await finder.places()) is found
+
+
+async def test_the_check_is_told_why_something_was_named(finder):
+    """Fails if the check has to guess why a passage is said to be wrong, or if the reason can
+    pose as part of the question."""
+    finder.add_item("Order the flowers for spring")
+    why = 'two weeks before the launch" n="2'
+    checked = []
+
+    def answer(call):
+        if call["system"] == CHECK_PROMPT:
+            checked.append(call["messages"][0]["content"][0]["text"])
+        if call["system"] != RELIES_PROMPT:
+            return reply()
+        words = {"old": "spring", "new": "summer", "about": why}
+        return reply({"passage": 0, "change": 1, "verdict": "change"} | words)
+
+    finder.llm.answers = answer
+    await finder.find()
+
+    assert len(checked) == 1
+    assert "two weeks before the launch&quot; n=&quot;2" in checked[0]
 
 
 @pytest.mark.parametrize(
@@ -781,8 +824,7 @@ async def test_an_answer_that_is_lost_is_neither_paid_nor_counted_twice(temporal
         assert audit.lost == {"record"} and len(finder.audited()) == 1
         assert outcome.counts.change == 4
         asked = Counter((call["system"], str(call["messages"])) for call in finder.llm.calls)
-        # What holds no old value is asked about twice on purpose.
-        assert all(times == 1 + (system == RELIES_PROMPT) for (system, _), times in asked.items())
+        assert set(asked.values()) == {1}
         checked = await finder.coverage()
         assert [source.documents for source in checked.sources] == [3, 4]
         assert [one.rows for one in checked.lists] == [1]

@@ -55,6 +55,7 @@ from agentos.finding import (
     OFF,
     READ,
     RELIES_PROMPT,
+    RELIES_STEPS_PROMPT,
     UNKNOWN,
     Coverage,
     Decision,
@@ -880,10 +881,15 @@ class RolloutActivities:
         self, now: _Now, page: RolloutPage, window: Window, key: str, judged: dict[Pair, Judged]
     ) -> None:
         """Ask about one window. Where no old value points to a passage the model overlooks some,
-        and not the same ones each time: it is asked twice, and what either names counts."""
-        keys = (key,) if window.asked else (key, f"{key}again")
-        answers: list[dict[Pair, Judged]] = [{} for _ in keys]
-        asks = (self._ask(now, page, window, k, said) for k, said in zip(keys, answers))
+        and not the same ones each way: it is asked in two ways, and what either names counts."""
+        ways = {key: JUDGE_PROMPT}
+        if not window.asked:
+            ways = {key: RELIES_PROMPT, f"{key}again": RELIES_STEPS_PROMPT}
+        answers: list[dict[Pair, Judged]] = [{} for _ in ways]
+        asks = (
+            self._ask(now, page, window, k, prompt, said)
+            for (k, prompt), said in zip(ways.items(), answers)
+        )
         ended = await asyncio.gather(*asks, return_exceptions=True)
         for said in answers:
             for pair, answer in said.items():
@@ -921,6 +927,7 @@ class RolloutActivities:
         page: RolloutPage,
         window: Window,
         key: str,
+        prompt: str,
         judged: dict[Pair, Judged],
         last: bool = False,
     ) -> None:
@@ -928,7 +935,6 @@ class RolloutActivities:
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
-        prompt = JUDGE_PROMPT if window.asked else RELIES_PROMPT
         step = await self._call(
             now, f"judge:{page.connector}:{page.page_id}:{key}", data, prompt, page=page
         )
@@ -937,7 +943,7 @@ class RolloutActivities:
             halves = split(window)
             if halves is not None:
                 for half, name in zip(halves, "ab"):
-                    await self._ask(now, page, half, key + name, judged, last)
+                    await self._ask(now, page, half, key + name, prompt, judged, last)
                 return
         else:
             said, missing = read_answers(
@@ -953,7 +959,9 @@ class RolloutActivities:
             return
         near = {p + step for p, _ in missing for step in (-1, 0, 1)}
         shown = tuple(p for p in window.shown if p in near)
-        await self._ask(now, page, Window(shown, missing), key + "+", judged, last=True)
+        await self._ask(
+            now, page, Window(shown, missing), key + "+", JUDGE_PROMPT, judged, last=True
+        )
 
     async def _call(
         self,

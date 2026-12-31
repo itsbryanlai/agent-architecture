@@ -125,15 +125,26 @@ def too_long(thread: Thread) -> bool:
 
 # For an agent that may list what a decision affects. Its turn holds what people wrote to it, not
 # the thread they wrote it in, so without this it asks which decision is meant.
-DECISION_RULES = (
-    "In a channel you see only the messages written to you, not the rest of the Slack thread. "
-    "Somebody who asks what a decision or a change affects, or what has to be updated or "
-    "corrected now because of it, means what was decided in this thread, also when they only say "
-    "\"this\" or name nothing. Don't ask them what was decided and don't say that you can't see "
-    "it: call find_affected_places at once. It reads the whole thread, and asks them itself when "
-    "the decision isn't clear. A question about what a document says, whether one is right, how "
-    "to fix a problem, or what was decided some time ago is not one of these."
-)
+DECISION_RULES = """\
+People decide something in a Slack thread and then write to you there. You are shown only what \
+they write to you, not the talk before it. find_affected_places reads the whole thread for you.
+
+So call find_affected_places at once, without a word before it, when somebody wants to know what \
+a decision or change affects, what has to be updated, corrected or told to others because of it, \
+or where the old state is still written. "This", "that", "it", "now" and "the old one" stand for \
+what was decided in the thread. These all mean the same request:
+- "what does this affect?"
+- "anything we need to fix now?"
+- "that concerns which pages?"
+- "who else should hear about it?"
+- "is the old price still written somewhere?"
+- "The fair is on 9 June now. Where do we have the old day?"
+You don't need to know what was decided: when the thread doesn't make it clear, the tool asks the \
+person itself. Don't search for the places yourself.
+
+It is not this request when somebody asks what a document says or whether it is right, how to fix \
+a problem, what was decided some time ago or what something means for themselves, or tells you \
+to change one document they name."""
 
 UNDERSTAND_PROMPT = """\
 People talked in a Slack thread, and one of them asked what a decision affects. You say what was \

@@ -153,7 +153,8 @@ async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_fo
 
 async def test_a_detail_that_replaces_nothing_raises_no_question(talk):
     """Fails if the agent asks back although it knows what changes from what to what, because
-    something else in the decision is only new."""
+    something else in the decision is only new, or if the list hides that it did not look for
+    that."""
     start = {"what": "who hears it first", "old": "", "new": "the press", "messages": [1]}
     talk.understood = CLEAR | {"changes": [*CLEAR["changes"], start]}
     talk.say(message("The launch moves from 7 March to 14 March. The press hears it first."))
@@ -161,7 +162,8 @@ async def test_a_detail_that_replaces_nothing_raises_no_question(talk):
 
     assert await talk.ended() == "Listed"
     [listed] = talk.said()
-    assert FOUND in listed
+    not_looked_for = "because the thread doesn't say what it was before: who hears it first"
+    assert FOUND in listed and not_looked_for in listed
 
 
 async def test_only_people_who_may_use_the_agent_decide(talk):

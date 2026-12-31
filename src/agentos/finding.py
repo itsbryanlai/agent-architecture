@@ -57,6 +57,9 @@ class Decision:
 
     sentence: str
     changes: tuple[Change, ...]
+    # What else is decided, by name, where nobody says what it was before: it is not looked for,
+    # and the list says so.
+    unknown_before: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -67,7 +70,7 @@ class Decision:
             Change(**{**change, "spellings": tuple(change.get("spellings") or ())})
             for change in raw["changes"]
         )
-        return cls(raw["sentence"], changes)
+        return cls(raw["sentence"], changes, tuple(raw.get("unknown_before") or ()))
 
     def old_values(self) -> dict[int, OldValue]:
         """What to look for, by the number of the change, from 1. A change whose old value
@@ -479,7 +482,7 @@ def check_data(
 def read_check(reply: str, claims: Sequence[tuple[Pair, Judged]]) -> set[Pair]:
     """The claims to leave out. One that was not clearly answered stays."""
     given = [c for c in _listed(_read(reply).get("claims")) if isinstance(c, dict)]
-    numbers = {c.get("n") for c in given if c.get("verdict") == "leave it"}
+    numbers = [c.get("n") for c in given if c.get("verdict") == "leave it"]
     return {claims[n - 1][0] for n in numbers if type(n) is int and 1 <= n <= len(claims)}
 
 

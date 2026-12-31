@@ -311,6 +311,11 @@ def _decision(name: str, decision: Decision, thread: Thread) -> list[str]:
         f'• {said(c.what, 400) or "Value"}: from "{said(c.old, 400)}" to "{said(c.new, 400)}"'
         for c in decision.changes
     ]
+    if decision.unknown_before:
+        names = ", ".join(said(name, 400) for name in decision.unknown_before)
+        lines.append(
+            f"• Not looked for, because the thread doesn't say what it was before: {names}"
+        )
     left_out = left_out_line(thread)
     return _joined([head, *lines, *([left_out] if left_out else [])])
 

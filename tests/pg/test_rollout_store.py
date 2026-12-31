@@ -31,7 +31,8 @@ from agentos.rollout_store import (
 )
 
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
-DECISION = Decision("The launch moves.", (Change("launch", "7 March", "14 March", None, ("7/3",)),))
+LAUNCH = Change("launch", "7 March", "14 March", None, ("7/3",))
+DECISION = Decision("The launch moves.", (LAUNCH,), ("the price",))
 PASSAGE = Passage("row", "Plan", "Launch | 7 March", 3, "Task | Date")
 COVERAGE = Coverage(
     sources=(SourceChecked("notion", "s", "Wiki", READ, documents=2, read_at="2026-12-30"),),

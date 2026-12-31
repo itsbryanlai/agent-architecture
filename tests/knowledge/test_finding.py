@@ -459,12 +459,14 @@ async def test_what_either_of_two_answers_names_is_found(finder):
         ({"verdict": "change", "new": "14 March"}, {"verdict": "leave it"}, False),
         ({"verdict": "change", "new": "14 March"}, {"verdict": "correct it"}, True),
         ({"verdict": "change", "new": "14 March"}, {}, True),
+        ({"verdict": "change", "new": "14 March"}, {"n": [1], "verdict": "leave it"}, True),
         ({"verdict": "unsure"}, {"verdict": "leave it"}, False),
     ],
     ids=[
         "another thing",
         "the thing itself",
         "no answer",
+        "not a number",
         "unsure, another",
     ],
 )

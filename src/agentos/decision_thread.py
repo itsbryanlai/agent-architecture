@@ -4,7 +4,8 @@ question a model is asked about it, and what of the answer is taken. Pure: no I/
 * The words of the person who asked count even where the rest of the thread can't be read.
 * A thread that was not read to its end is never taken for the whole: the person is asked.
 * The model says from what to what something changes. Code checks that both are there, that they
-  differ and that the messages it names exist; anything else is "not clear".
+  differ and that the messages it names exist; anything else is "not clear". Where one change is
+  complete, another without its old value is not looked for, and the list says so.
 """
 
 from __future__ import annotations
@@ -240,13 +241,16 @@ def read_understood(reply: str, count: int) -> Understood:
         return Understood()
     changes = tuple(_change(c) for c in given)
     not_clear = Understood(draft=Change(changes[0].what, changes[0].old, changes[0].new))
-    # What is new and replaces nothing, such as the day a change starts, makes no document wrong.
-    if any(change.old for change in changes):
-        given = [said for change, said in zip(changes, given) if change.old]
-        changes = tuple(change for change in changes if change.old)
     sentence = _words(raw.get("decision"), SENTENCE_CHARS)
     if raw.get("settled") is not True or not sentence or len(changes) > MAX_CHANGES:
         return not_clear
+    # Often a detail that replaces nothing, such as the day a change starts. The form takes one
+    # change, so asking would lose the others: the list names what was not looked for.
+    unknown: tuple[str, ...] = ()
+    if any(change.old for change in changes):
+        unknown = tuple(change.what or change.new for change in changes if not change.old)
+        given = [said for change, said in zip(changes, given) if change.old]
+        changes = tuple(change for change in changes if change.old)
     named: set[int] = set()
     for change, said in zip(changes, given):
         numbers = said.get("messages")
@@ -255,7 +259,8 @@ def read_understood(reply: str, count: int) -> Understood:
         if not all(type(n) is int and 1 <= n <= count for n in numbers):
             return not_clear
         named.update(numbers)
-    return Understood(Decision(sentence, changes), tuple(sorted(named)))
+    found = Decision(sentence, changes, tuple(name for name in unknown if name))
+    return Understood(found, tuple(sorted(named)))
 
 
 # --- the form --------------------------------------------------------------------------------

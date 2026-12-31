@@ -383,8 +383,10 @@ else), when it is a routine that runs whatever was decided, or when nothing in t
 it to the thing decided. That it lies near it in time is no tie, and neither is that the new \
 value was worked out by moving it as far.
 - "verdict": "correct it" when the words are out of date because of the decision; "leave it" when \
-the tie is "none", when the document or the passage is a record of the past, or when the words \
-stay right after the decision or already say what was decided.
+the tie is "none", when the document or the passage is a record of the past, when the words \
+already say what was decided, or when they stay right after it: words that only name the thing \
+and say nothing of how it was before, such as "ask the person in charge" or "a week before the \
+launch" without a day, are right whatever was decided.
 
 Reply with this JSON and nothing else:
 {"claims": [{"n": 1, "about": "...", "tie": "...", "verdict": "correct it"}]}"""
@@ -475,18 +477,10 @@ def check_data(
 
 
 def read_check(reply: str, claims: Sequence[tuple[Pair, Judged]]) -> set[Pair]:
-    """The claims to leave out. One that was not answered stays, and so does one that only asks
-    people to look, unless nothing ties it to the decision."""
-    out: set[Pair] = set()
-    for answer in _listed(_read(reply).get("claims")):
-        if not isinstance(answer, dict) or answer.get("verdict") != "leave it":
-            continue
-        n = answer.get("n")
-        if type(n) is int and 1 <= n <= len(claims):
-            pair, said = claims[n - 1]
-            if said.new or answer.get("tie") == "none":
-                out.add(pair)
-    return out
+    """The claims to leave out. One that was not clearly answered stays."""
+    given = [c for c in _listed(_read(reply).get("claims")) if isinstance(c, dict)]
+    numbers = {c.get("n") for c in given if c.get("verdict") == "leave it"}
+    return {claims[n - 1][0] for n in numbers if type(n) is int and 1 <= n <= len(claims)}
 
 
 class Verdict(StrEnum):

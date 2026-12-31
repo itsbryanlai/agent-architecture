@@ -456,24 +456,16 @@ async def test_what_either_of_two_answers_names_is_found(finder):
 @pytest.mark.parametrize(
     ("said", "checked", "stays"),
     [
-        ({"verdict": "change", "new": "14 March"}, {"verdict": "leave it", "tie": "none"}, False),
-        (
-            {"verdict": "change", "new": "14 March"},
-            {"verdict": "leave it", "tie": "the same thing"},
-            False,
-        ),
+        ({"verdict": "change", "new": "14 March"}, {"verdict": "leave it"}, False),
         ({"verdict": "change", "new": "14 March"}, {"verdict": "correct it"}, True),
         ({"verdict": "change", "new": "14 March"}, {}, True),
-        ({"verdict": "unsure"}, {"verdict": "leave it", "tie": "none"}, False),
-        ({"verdict": "unsure"}, {"verdict": "leave it", "tie": "the same thing"}, True),
+        ({"verdict": "unsure"}, {"verdict": "leave it"}, False),
     ],
     ids=[
         "another thing",
-        "a record of it",
         "the thing itself",
         "no answer",
         "unsure, another",
-        "unsure, the same",
     ],
 )
 async def test_what_is_about_another_thing_is_not_listed(finder, said, checked, stays):

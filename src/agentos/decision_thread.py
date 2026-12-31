@@ -144,7 +144,8 @@ asks; what it says about the decision counts as decided. Of the others, take onl
 settled on, not what somebody only proposed. The last word on a value counts.
 
 First give "decision": one plain sentence that says what was decided, in the language of the \
-thread. Then, for each value that changes:
+thread: only the values below, what each belongs to, and whom or what it holds for. Leave out what \
+people say of other things, such as "and everything around it moves too". Then, for each value that changes:
 - "what": what the value belongs to, in a few words that say it to somebody who doesn't know the \
 thread, such as "launch of the new site".
 - "new": the value from now on, as the people wrote it. Empty when nobody says it.
@@ -239,6 +240,10 @@ def read_understood(reply: str, count: int) -> Understood:
         return Understood()
     changes = tuple(_change(c) for c in given)
     not_clear = Understood(draft=Change(changes[0].what, changes[0].old, changes[0].new))
+    # What is new and replaces nothing, such as the day a change starts, makes no document wrong.
+    if any(change.old for change in changes):
+        given = [said for change, said in zip(changes, given) if change.old]
+        changes = tuple(change for change in changes if change.old)
     sentence = _words(raw.get("decision"), SENTENCE_CHARS)
     if raw.get("settled") is not True or not sentence or len(changes) > MAX_CHANGES:
         return not_clear

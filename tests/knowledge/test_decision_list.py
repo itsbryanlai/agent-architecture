@@ -151,6 +151,19 @@ async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_fo
     assert "Alice told me what changes:" in listed and FOUND in listed
 
 
+async def test_a_detail_that_replaces_nothing_raises_no_question(talk):
+    """Fails if the agent asks back although it knows what changes from what to what, because
+    something else in the decision is only new."""
+    start = {"what": "who hears it first", "old": "", "new": "the press", "messages": [1]}
+    talk.understood = CLEAR | {"changes": [*CLEAR["changes"], start]}
+    talk.say(message("The launch moves from 7 March to 14 March. The press hears it first."))
+    await talk.tag()
+
+    assert await talk.ended() == "Listed"
+    [listed] = talk.said()
+    assert FOUND in listed
+
+
 async def test_only_people_who_may_use_the_agent_decide(talk):
     """Fails if what a guest, a program or somebody after the tag wrote counts, or the people
     left out are not said."""

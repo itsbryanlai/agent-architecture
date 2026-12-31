@@ -142,8 +142,8 @@ what was decided in the thread. These all mean the same request:
 You don't need to know what was decided: when the thread doesn't make it clear, the tool asks the \
 person itself. Don't search for the places yourself.
 
-It is not this request when somebody asks what a document says or whether it is right, how to fix \
-a problem, what was decided some time ago or what something means for themselves, or tells you \
+It is not this request when somebody asks what a document says or whether it is right, how to \
+repair a device or solve a technical problem, what was decided some time ago or what something means for themselves, or tells you \
 to change one document they name."""
 
 UNDERSTAND_PROMPT = """\

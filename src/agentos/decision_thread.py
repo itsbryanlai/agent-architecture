@@ -246,6 +246,8 @@ def read_understood(reply: str, count: int) -> Understood:
         return not_clear
     # Often a detail that replaces nothing, such as the day a change starts. The form takes one
     # change, so asking would lose the others: the list names what was not looked for.
+    if any(said.get("old") and not change.old for change, said in zip(changes, given)):
+        return not_clear  # an old value is given, but it is no words or too many
     unknown: tuple[str, ...] = ()
     if any(change.old for change in changes):
         unknown = tuple(change.what or change.new for change in changes if not change.old)

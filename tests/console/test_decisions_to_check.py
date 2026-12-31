@@ -159,6 +159,22 @@ async def test_decisions_are_checked_only_where_the_agent_may_list(on, ticked, c
     assert len(kept) == cases + (on and ticked)
 
 
+async def test_a_result_names_what_was_not_looked_for():
+    """Fails if a decision passes and nothing says that a part of it was never looked for."""
+    page = await a_decision_page()
+    page.unknown_before = ("who hears it first",)
+    case_id = await page.add(PLAN)
+    run = await page.begin()
+    await page.listed(run, case_id, PLAN)
+    await page.end(run)
+
+    shown = part_in(await page.read(OWNER), "decisions")
+
+    assert "Understood: 7 March to 14 March" in shown
+    assert "Not looked for, because the decision doesn't say what it was before" in shown
+    assert "who hears it first" in shown
+
+
 async def test_a_listed_document_that_belongs_counts_at_once():
     """Fails if a document taken over needs another paid check to count, or one that the check
     did not list can be added as if it had."""

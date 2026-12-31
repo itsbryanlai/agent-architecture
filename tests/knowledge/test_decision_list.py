@@ -123,7 +123,14 @@ async def test_the_words_of_the_tag_are_enough(talk, channel, kind):
 
 
 @pytest.mark.parametrize(
-    "understood", [NOT_CLEAR, CLEAR | {"settled": False}], ids=["no old value", "not agreed"]
+    "understood",
+    [
+        NOT_CLEAR,
+        CLEAR | {"settled": False},
+        CLEAR | {"changes": [*CLEAR["changes"] * 3, *NOT_CLEAR["changes"]]},
+        CLEAR | {"changes": [*CLEAR["changes"], CLEAR["changes"][0] | {"old": "x" * 201}]},
+    ],
+    ids=["no old value", "not agreed", "too many changes", "an old value too long"],
 )
 async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_for(talk, understood):
     """Fails if the agent guesses, takes an answer that is not from the person who asked, or

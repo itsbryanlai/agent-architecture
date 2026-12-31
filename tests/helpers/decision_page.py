@@ -34,6 +34,7 @@ class Starter:
 class DecisionPage:
     def __init__(self, h: ConsoleHarness, starter: Starter):
         self.h, self.starter = h, starter
+        self.unknown_before: tuple[str, ...] = ()  # what a run understood but can't look for
 
     async def set_actions(self, *actions: str) -> None:
         draft = await self.h.agents.get_version(TENANT, AGENT, 2)
@@ -81,7 +82,7 @@ class DecisionPage:
             now,
             now,
             state=FINDING,
-            decision=Decision("It moves.", (change,)),
+            decision=Decision("It moves.", (change,), self.unknown_before),
         )
         await self.h.rollouts.open(rollout)
         found = [RolloutPage("notion", p, title=TITLE, url=LINK.format(p)) for p in pages]

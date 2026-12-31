@@ -28,6 +28,7 @@
   {%- for line in row.cut %}<p class="small">{{ line }}</p>{% endfor %}
   {%- if row.old %}<p class="warn gap">The draft, this decision or its places changed after this run, so this result is older than what runs now.</p>{% endif %}
   {%- if row.changes %}<p class="small muted">Understood: {% for old, new in row.changes %}{{ old | reveal }} to {{ new | reveal }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
+  {%- if row.unknown_before %}<p class="small muted">Not looked for, because the decision doesn't say what it was before: {% for name in row.unknown_before %}{{ name | reveal }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
   {%- if row.missed %}<p class="small gap"><b>Missed</b></p><ul class="rows">{% for place, reason in row.missed %}<li class="small">{{ link(place.url, place.url) }}{% if reason %}<br><span class="muted">{{ reason }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
   {%- if row.also %}<p class="small gap"><b>Also listed</b></p><ul class="rows">{% for key, title, address in row.also %}<li class="small line"><span class="grow">{{ link(address, title or address) }}</span>{% if editing %}{{ post_button(url ~ "/" ~ row.case.case_id ~ "/belongs", csrf, "It belongs here", {"key": key}, about=title or address) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
   {%- if row.not_judged %}<p class="small muted gap">{{ row.not_judged }} more {{ "document has" if row.not_judged == 1 else "documents have" }} the old value, but nobody judged {{ "it" if row.not_judged == 1 else "them" }}.</p>{% endif -%}

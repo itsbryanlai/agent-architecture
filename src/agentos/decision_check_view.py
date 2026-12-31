@@ -70,6 +70,7 @@ class DecisionRow:
     error: bool = False
     cut: tuple[str, ...] = ()
     changes: tuple[tuple[str, str], ...] = ()
+    unknown_before: tuple[str, ...] = ()
     missed: tuple[tuple[ExpectedPlace, str], ...] = ()
     also: tuple[tuple[str, str, str], ...] = ()
     not_judged: int = 0
@@ -95,9 +96,12 @@ def _row(review: DecisionReview, case: DecisionCase) -> DecisionRow:
     search = review.searches.get(case.case_id, checks.Search())
     understood = search.decision.changes if search.decision else ()
     changes = tuple((c.old, c.new) for c in understood)
+    unknown = search.decision.unknown_before if search.decision else ()
     old = case.case_id in review.old
     if result.code == checks.CASE_STOPPED:
-        return DecisionRow(case, hidden, ("Stopped", ""), changes=changes, old=old)
+        return DecisionRow(
+            case, hidden, ("Stopped", ""), changes=changes, unknown_before=unknown, old=old
+        )
     cut = tuple(dict.fromkeys(_CUT.get(code, _STEP_FAILED) for code in result.cut))
     if result.code != checks.CHECKED:
         unread = result.code == checks.NOT_UNDERSTOOD
@@ -105,7 +109,15 @@ def _row(review: DecisionReview, case: DecisionCase) -> DecisionRow:
         # An unclear text is for the person to word better; the others ended the search.
         word = "Not clear" if result.code == checks.UNCLEAR else "Did not finish"
         return DecisionRow(
-            case, hidden, (word, "warn"), "", "" if cut else why, unread, cut, changes, old=old
+            case,
+            hidden,
+            (word, "warn"),
+            why="" if cut else why,
+            error=unread,
+            cut=cut,
+            changes=changes,
+            unknown_before=unknown,
+            old=old,
         )
     score = checks.score(case.places, result)
     counts = f"Found {len(score.found)} of {len(case.places)} · also listed {len(score.also)}"
@@ -116,6 +128,7 @@ def _row(review: DecisionReview, case: DecisionCase) -> DecisionRow:
         counts,
         cut=cut,
         changes=changes,
+        unknown_before=unknown,
         missed=tuple((p, checks.MISSED_TEXT.get(code, "")) for p, code in score.missed),
         also=tuple((key, *search.pages.get(key, ("", ""))) for key in score.also),
         not_judged=len(result.not_judged),

@@ -890,11 +890,11 @@ class RolloutActivities:
             )
         }
         near = await self._near_the_decision(now, waiting)
-        opened = tuple(
-            f"{page.connector}:{page.page_id}" for page, _ in near if page.key not in waiting
-        )
-        if opened:
-            now = await self._advance(now, replace(now.run.progress, around=opened))
+        opened = [f"{p.connector}:{p.page_id}" for p, _ in near if p.key not in waiting]
+        # Another attempt may have noted its own: both were read.
+        while not set(opened) <= set(now.run.progress.around):
+            noted = tuple(dict.fromkeys([*now.run.progress.around, *opened]))
+            now = await self._advance(now, replace(now.run.progress, around=noted))
         # Opening took a while, and the right to read a document may be gone.
         now = await self._begin(now.ref, until=now.until)
         values = now.decision.old_values()

@@ -204,9 +204,9 @@ async def test_the_list_that_was_started_gets_no_second_button(talk):
     assert START not in shown
 
 
-async def test_the_list_a_specialist_started_gets_no_second_button(talk):
-    """Fails if the button stands under a specialist's answer that says the list is coming: the
-    steps of a turn that was handed over are kept under other keys."""
+async def test_a_list_started_under_any_kind_of_step_gets_no_second_button(talk):
+    """Fails if the button stands under an answer that says the list is coming, when a specialist
+    gave it or it was asked for again with its sources."""
     row = {"user_id": ALICE, "channel": CHANNEL, "thread_ts": THREAD, "ts": TAG}
     content, chat = talk.acts.content, ids.conversation_id(TENANT, CHANNEL, THREAD)
     await content.put_inbound(TENANT, "Ev1", row | {"channel_kind": "channel"})
@@ -214,14 +214,18 @@ async def test_the_list_a_specialist_started_gets_no_second_button(talk):
     text = "I'm looking. Is that all?"
     said = [{"type": "text", "text": text}]
     ctx = TurnContext(TENANT, AGENT, 1, ALICE, CHANNEL, THREAD, "channel")
-    for event, first in (("Ev1", said), ("Ev1:h1", [used])):
-        await content.put_step(TENANT, chat, f"{event}:s0", StoredStep("end_turn", first, ""))
-        await content.put_step(TENANT, chat, f"{event}:s1", StoredStep("end_turn", said, text))
+    started = StoredStep("tool_use", [used])
+    answer = StoredStep("end_turn", said, text)
+    await content.put_step(TENANT, chat, "Ev1:h1:s0", started)
+    await content.put_step(TENANT, chat, "Ev2:s0", started)
+    await content.put_inbound(TENANT, "Ev2", row | {"channel_kind": "channel"})
+    for key in ("Ev1:s1", "Ev1:h1:s1", "Ev2:s1:cite"):
+        await content.put_step(TENANT, chat, key, answer)
         ts = await talk.slack.post_message(CHANNEL, "Thinking…", THREAD)
         finalize = talk.acts.finalize_model_reply
-        await ActivityEnvironment().run(finalize, ctx, ts, f"{event}:s1", [], False)
+        await ActivityEnvironment().run(finalize, ctx, ts, key, [], False)
 
-    assert [START in shown for shown in talk.answers()] == [True, False]
+    assert [START in shown for shown in talk.answers()] == [True, False, False]
 
 
 async def test_a_detail_that_replaces_nothing_raises_no_question(talk):

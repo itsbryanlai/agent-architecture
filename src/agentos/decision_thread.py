@@ -146,6 +146,14 @@ It is not this request when somebody asks what one document says or whether that
 how to repair a device or solve a technical problem, what was decided some time ago or what \
 something means for themselves, or tells you to change one document they name."""
 
+_QUESTION = re.compile(r"[?？؟](?=\W|$)")
+
+
+def asks_back(reply: str) -> bool:
+    """Whether an answer of the agent holds a question."""
+    return bool(_QUESTION.search(reply))
+
+
 UNDERSTAND_PROMPT = """\
 People talked in a Slack thread, and one of them asked what a decision affects. You say what was \
 decided, as values that change from something to something else.

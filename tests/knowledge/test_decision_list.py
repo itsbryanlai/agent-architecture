@@ -11,6 +11,7 @@ from temporalio.exceptions import ApplicationError
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.finding import JUDGE_PROMPT
 from agentos.llm import UnreadableReply
+from agentos.models import LLMResponse
 from agentos.rollout_store import BUSY, ENDED, InMemoryRolloutStore
 from agentos.slack_client import SlackHistoryUnavailable
 from agentos.switches import CONNECTOR, DRIVE, NOTION
@@ -28,7 +29,7 @@ from tests.helpers.decisions import (
     message,
     visible,
 )
-from tests.helpers.finding import AGENT, LosesAnswers, paragraph, spend_the_budget
+from tests.helpers.finding import A_CALL, AGENT, LosesAnswers, paragraph, spend_the_budget
 from tests.helpers.knowledge import plain
 
 DECIDED = "The launch moves from 7 March to 14 March."
@@ -156,6 +157,48 @@ async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_fo
         "that are wrong now. The list comes in this thread."
     )
     assert "Alice told me what changes:" in listed and FOUND in listed
+
+
+START = "[List what this decision affects]"
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "stands"),
+    [
+        ("Which decision do you mean?", True, True),
+        ("The launch is on 7 March.", True, False),
+        ("Which decision do you mean?", False, False),
+    ],
+    ids=["it asks back", "it answers", "no talk before"],
+)
+async def test_an_answer_that_asks_back_can_start_the_list(talk, text, before, stands):
+    """Fails if the person who is asked back must write it all again, or if the button stands
+    under answers it does not belong to."""
+    talk.say(message(DECIDED))
+    talk.world.llm.answers = lambda call: LLMResponse(text, [], "end_turn", usage=A_CALL)
+
+    await talk.tag(ts=TAG if before else THREAD)
+
+    shown = await eventually(lambda: next((t for t in talk.answers() if text in t), None))
+    assert (START in shown) is stands
+
+
+async def test_the_list_that_was_started_gets_no_second_button(talk):
+    """Fails if an answer that says the list is coming offers to start it again."""
+    talk.say(message(DECIDED))
+    answers = talk.world.llm.answers
+
+    def asks_too(call):
+        last = call["messages"][-1]["content"]
+        done = any(block["type"] == "tool_result" for block in last)
+        text = "I'm looking. Is that all?"
+        return LLMResponse(text, [], "end_turn", usage=A_CALL) if done else answers(call)
+
+    talk.world.llm.answers = asks_too
+    await talk.tag()
+
+    shown = await eventually(lambda: next((t for t in talk.answers() if "all?" in t), None))
+    assert START not in shown
 
 
 async def test_a_detail_that_replaces_nothing_raises_no_question(talk):

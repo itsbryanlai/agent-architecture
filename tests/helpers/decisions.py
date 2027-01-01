@@ -14,6 +14,7 @@ from agentos.activities import AgentActivities
 from agentos.config import TASK_QUEUE
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.finding import (
+    BACKGROUND_PROMPT,
     CHECK_PROMPT,
     FOLLOW_PROMPT,
     JUDGE_PROMPT,
@@ -59,7 +60,8 @@ def message(text: str, n: int = 1, user: str = BOB, **more) -> ThreadMessage:
 def reply_to(call: dict, understood: dict) -> LLMResponse:
     """A model that starts the list for every tag, and reads ``understood`` in every thread."""
     relies = (RELIES_PROMPT, RELIES_STEPS_PROMPT)
-    if call["system"] in (JUDGE_PROMPT, *relies, FOLLOW_PROMPT, CHECK_PROMPT):
+    other = (BACKGROUND_PROMPT, FOLLOW_PROMPT, CHECK_PROMPT)
+    if call["system"] in (JUDGE_PROMPT, *relies, *other):
         return a_careful_reader(call)
     if call["system"] == UNDERSTAND_PROMPT:
         return LLMResponse(json.dumps(understood), [], "end_turn", usage=A_CALL)
@@ -181,6 +183,14 @@ class Talk:
         await self.acts.content.put_inbound(TENANT, answer_id, row, delivered=True)
         handle = self.world.client.get_workflow_handle(run.rollout_id)
         await handle.signal("decision_given", answer_id)
+
+    def answers(self) -> list[str]:
+        """What the turns' own answers say, with their buttons."""
+        return [
+            visible(call)
+            for name, call in self.slack.calls
+            if name == "update_message" and call.get("blocks")
+        ]
 
     def said(self) -> list[str]:
         """What stands in the thread by itself now, besides the turns' own answers."""

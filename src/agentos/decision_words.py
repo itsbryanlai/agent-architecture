@@ -33,6 +33,7 @@ from agentos.switches import DRIVE
 
 ANSWER_ACTION = "decision_answer"
 ANSWER_CALLBACK = "decision_form"
+START_ACTION = "decision_start"
 
 MAX_PLACES = 50
 PART_BLOCKS = 40
@@ -75,6 +76,37 @@ def _names(names: Iterable[str]) -> str:
     if len(shown) > 5:
         shown = [*shown[:4], _count(len(shown) - 4, "other", "others")]
     return shown[0] if len(shown) == 1 else f"{', '.join(shown[:-1])} and {shown[-1]}"
+
+
+# --- the button under an answer that asks back -------------------------------------------------
+
+LOOKING = "I'm looking for what this decision affects. The list comes in this thread."
+
+
+def start_button(event_id: str, agent_id: str, agent_version: int) -> dict:
+    """Starts the list for the message ``event_id``. It carries references only."""
+    value = {"event_id": event_id, "agent_id": agent_id, "agent_version": agent_version}
+    button = {
+        "type": "button",
+        "action_id": START_ACTION,
+        "text": {"type": "plain_text", "text": "List what this decision affects"},
+        "value": json.dumps(value),
+    }
+    return {"type": "actions", "elements": [button]}
+
+
+def started_blocks(blocks: object) -> list[dict] | None:
+    """The blocks of the answer whose button was clicked, with ``LOOKING`` in its place. None
+    when they hold no such button."""
+    if not isinstance(blocks, list):
+        return None
+    shown = [
+        section(LOOKING)
+        if any(e.get("action_id") == START_ACTION for e in block.get("elements") or [])
+        else block
+        for block in blocks
+    ]
+    return None if shown == blocks else shown
 
 
 # --- the question ------------------------------------------------------------------------------

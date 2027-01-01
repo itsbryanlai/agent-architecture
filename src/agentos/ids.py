@@ -6,6 +6,7 @@ never collide and every ID says whose data it belongs to.
 
 import hashlib
 import re
+import uuid
 from datetime import date, datetime
 
 from agentos.connectors.base import is_custom_connector
@@ -76,6 +77,12 @@ def rollout_id(tenant: str, uuid: str) -> str:
     """One run that looks for what a decision affects. Its model calls and costs carry this ID
     where a turn's carry their conversation."""
     return f"{_rollout_prefix(tenant)}{uuid}"
+
+
+def started_rollout_id(tenant: str, event_id: str) -> str:
+    """The run that the button under an answer starts: one for the message that was answered,
+    however often it is clicked."""
+    return rollout_id(tenant, str(uuid.uuid5(uuid.NAMESPACE_URL, f"{tenant}:{event_id}")))
 
 
 def no_question_prefixes(tenant: str) -> list[str]:

@@ -186,7 +186,8 @@ from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.custom_reads import SYSTEM_RULES, CustomReads
 from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
-from agentos.decision_thread import DECISION_RULES
+from agentos.decision_thread import DECISION_RULES, asks_back
+from agentos.decision_words import start_button
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
 from agentos.heartbeats import heartbeats
@@ -2304,14 +2305,50 @@ class AgentActivities:
         return ts
 
     def _answer_buttons(
-        self, ctx: TurnContext, conversation_id: str, text: str
+        self, ctx: TurnContext, conversation_id: str, text: str, start: dict | None = None
     ) -> Callable[[str], list[dict]]:
-        """The feedback buttons of one answer, built from the ts of the message that shows it."""
+        """The buttons of one answer, built from the ts of the message that shows it: ``start``,
+        if there is one, above those for feedback."""
 
         def buttons(answer_ts: str) -> list[dict]:
-            return answer_blocks(text, conversation_id, answer_ts, ctx.agent_id, ctx.agent_version)
+            *answer, votes = answer_blocks(
+                text, conversation_id, answer_ts, ctx.agent_id, ctx.agent_version
+            )
+            return [*answer, *([start] if start else []), votes]
 
         return buttons
+
+    async def _start_button(
+        self, ctx: TurnContext, conversation_id: str, step_key: str, text: str
+    ) -> dict | None:
+        """The button that lists what a decision affects, under an answer that asks back in the
+        thread of other people's messages. The model is shown only what is written to it, so it
+        may ask what was decided though the thread says it."""
+        nobody = ctx.trigger_id or ctx.asked_by is not None or ids.is_test_run(ctx.channel)
+        if nobody or not asks_back(text):
+            return None
+        event_id, _, rest = step_key.partition(":")
+        row = await self.content.get_inbound(ctx.tenant_id, event_id) or {}
+        if not row.get("ts") or row["ts"] == ctx.thread_ts:
+            return None  # the message began the thread: there is no talk before it
+        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        catalog = await self.catalog.tools(ctx.tenant_id, agent)
+        starts = {
+            name
+            for name, spec in catalog.items()
+            if spec.kind == ROLLOUT_KIND and may_use(catalog, agent, name)
+        }
+        if not starts:
+            return None
+        before, _, last = rest.partition(":")[0].rpartition("s")
+        for number in range(int(last) if last.isdigit() else 0):
+            step = await self.content.get_step(
+                ctx.tenant_id, conversation_id, f"{event_id}:{before}s{number}"
+            )
+            used = {b.get("name") for b in (step.content if step else [])}
+            if used & starts:
+                return None  # the list is on its way
+        return start_button(event_id, ctx.agent_id, ctx.agent_version)
 
     @activity.defn(name="finalize_model_reply")
     async def finalize_model_reply(
@@ -2419,11 +2456,10 @@ class AgentActivities:
         full = rendered + footer
         # A fixed stop text (agent off or unavailable, budget) is recorded as an answer but
         # is not one: it carries no feedback buttons.
-        buttons_for = (
-            self._answer_buttons(ctx, conversation_id, full)
-            if step.stop_reason not in FIXED_STOP_REASONS
-            else None
-        )
+        buttons_for = None
+        if step.stop_reason not in FIXED_STOP_REASONS:
+            start = await self._start_button(ctx, conversation_id, step_key, text)
+            buttons_for = self._answer_buttons(ctx, conversation_id, full, start)
         await self._show_final_text(ctx, slack, placeholder_ts, full, post_key, buttons_for)
         await self._record(
             ctx,

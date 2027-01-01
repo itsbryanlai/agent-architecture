@@ -219,13 +219,13 @@ async def test_a_list_started_under_any_kind_of_step_gets_no_second_button(talk)
     await content.put_step(TENANT, chat, "Ev1:h1:s0", started)
     await content.put_step(TENANT, chat, "Ev2:s0", started)
     await content.put_inbound(TENANT, "Ev2", row | {"channel_kind": "channel"})
-    for key in ("Ev1:s1", "Ev1:h1:s1", "Ev2:s1:cite"):
+    for key in ("Ev1:s1", "Ev1:h1:s1", "Ev1:h1:s1:cite", "Ev2:s1:cite"):
         await content.put_step(TENANT, chat, key, answer)
         ts = await talk.slack.post_message(CHANNEL, "Thinking…", THREAD)
         finalize = talk.acts.finalize_model_reply
         await ActivityEnvironment().run(finalize, ctx, ts, key, [], False)
 
-    assert [START in shown for shown in talk.answers()] == [True, False, False]
+    assert [START in shown for shown in talk.answers()] == [True, False, False, False]
 
 
 async def test_a_detail_that_replaces_nothing_raises_no_question(talk):

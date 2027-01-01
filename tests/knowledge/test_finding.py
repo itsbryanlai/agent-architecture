@@ -584,6 +584,28 @@ async def test_what_is_opened_for_the_background_is_in_the_audit_log(finder):
     assert "notion:" + plain(PAGE_A2) in read["opened_ids"]
 
 
+async def test_what_two_attempts_opened_for_the_background_is_all_noted(finder):
+    """Fails if the note of an attempt that overlapped this one is overwritten, or this one's is
+    lost because the other stored first."""
+    finder.add_item("Launch 7 March")
+    finder.notion.set_blocks(PAGE_A2, [paragraph("The launch is the day the hall opens.")])
+    await finder.index()
+    finder.llm.run_after(1, lambda: agent_off(finder))
+    advance, others = finder.store.advance, ["notion:other"]
+
+    async def after_the_other(run, progress, found=()):
+        if progress.around and others:
+            await advance(run, replace(run.progress, around=(others.pop(),)), [])
+        return await advance(run, progress, found)
+
+    finder.store.advance = after_the_other
+
+    await finder.find()
+
+    [(_, _, read)] = finder.audited()
+    assert {"notion:other", "notion:" + plain(PAGE_A2)} <= set(read["opened_ids"])
+
+
 async def test_only_the_check_thinks(finder):
     """Fails if what is about to be listed is checked without thinking, or if every document
     costs the price of it."""

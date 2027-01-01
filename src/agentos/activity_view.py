@@ -76,6 +76,13 @@ _TEST_CASE = {
     "add": "added a test question to",
     "expect": "set what a test question expects of",
     "remove": "removed a test question from",
+    "decision_add": "added a decision to check to",
+    "decision_change": "changed a decision to check of",
+    "decision_remove": "removed a decision to check from",
+}
+_CHECK = {
+    "decision_check": "ran the check on decisions of",
+    "decision_stop": "stopped the check on decisions of",
 }
 _WEBHOOK = {
     "show": "looked at the Notion webhook token",
@@ -256,6 +263,8 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
     """What was done, and its result, for everything that is not a question."""
     agent = names.agent(event.agent_id) if event.agent_id else "all agents"
     tool, target = event.tool or "", event.target or ""
+    if event.kind == "test_run" and tool in _CHECK:
+        return f"{_CHECK[tool]} {agent}", ""
     if event.kind in _AGENT_DID:
         with_what = "With their own AI assistant" if tool == OWN_ASSISTANT else ""
         return f"{_AGENT_DID[event.kind]} {agent}", with_what

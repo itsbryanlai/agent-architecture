@@ -162,6 +162,12 @@ SEEDS = {
     "trigger_events": "INSERT INTO trigger_events "
     "(tenant_id, agent_id, trigger_id, what_sha256, item, seen_at) "
     "VALUES (%(t)s, 'aa', 'tr-00000001', 'w', 'i', now())",
+    "decision_cases": "INSERT INTO decision_cases "
+    "(tenant_id, agent_id, version, case_id, decision, places, seq, created_by) "
+    "VALUES (%(t)s, 'aa', 1, 'k', 'It moves.', '[]', 1, 'u')",
+    "decision_runs": "INSERT INTO decision_runs "
+    "(tenant_id, run_id, agent_id, version, status, started_by, definition_sha256, case_ids) "
+    "VALUES (%(t)s, 'r', 'aa', 1, 'running', 'u', repeat('a', 64), '{}')",
     "rollouts": "INSERT INTO rollouts "
     "(tenant_id, rollout_id, agent_id, state, created_at, last_step_at) "
     "VALUES (%(t)s, 'r', 'aa', 'finding', now(), now())",
@@ -244,6 +250,8 @@ PRIVILEGES = {
     "trigger_runs": "SELECT INSERT UPDATE DELETE",
     "trigger_watches": "SELECT INSERT UPDATE DELETE",
     "trigger_events": "SELECT INSERT UPDATE DELETE",
+    "decision_cases": "SELECT INSERT UPDATE DELETE",
+    "decision_runs": "SELECT INSERT UPDATE",
     "rollouts": "SELECT INSERT UPDATE DELETE",
     "rollout_pages": "SELECT INSERT UPDATE DELETE",
     "rollout_places": "SELECT INSERT UPDATE DELETE",

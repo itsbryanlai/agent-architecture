@@ -6,6 +6,8 @@ import json
 import time
 from urllib.parse import urlencode
 
+from temporalio.common import WorkflowIDReusePolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from agentos.gateway.relay import InboundRelay
@@ -34,7 +36,14 @@ class FakeTemporalClient:
         self.fail_next_signal: Exception | None = None
 
     async def start_workflow(self, workflow, arg=None, **kwargs):
+        once = kwargs.get("id_reuse_policy") == WorkflowIDReusePolicy.REJECT_DUPLICATE
+        if once and any(start.get("id") == kwargs["id"] for start in self.signal_with_starts):
+            raise WorkflowAlreadyStartedError(kwargs["id"], str(workflow))
         self.signal_with_starts.append({"workflow": workflow, "arg": arg, **kwargs})
+
+    def started(self, workflow: str) -> list:
+        """What each run of ``workflow`` was started with."""
+        return [s["arg"] for s in self.signal_with_starts if s["workflow"] == workflow]
 
     def get_workflow_handle(self, workflow_id):
         return FakeHandle(self, workflow_id)

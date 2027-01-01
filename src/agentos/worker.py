@@ -88,7 +88,8 @@ from agentos.crypto_keys import (
 )
 from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
 from agentos.custom_systems import CustomSystems, custom_systems_on
-from agentos.decision_activities import DecisionActivities
+from agentos.decision_check_activities import DecisionCheckActivities
+from agentos.decision_checks import PostgresDecisionCheckStore
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -140,6 +141,7 @@ from agentos.weekly_findings import WeeklyFindingsActivities
 from agentos.workflows.audience_watch import AudienceWatchWorkflow
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.creator_access import CreatorAccessWorkflow
+from agentos.workflows.decision_check import DecisionCheckWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
@@ -550,7 +552,9 @@ async def main() -> None:
             ).all()
             + SystemCheckActivities(registry, systems).all()
             + trigger_runs.all()
-            + DecisionActivities(activities, PostgresRolloutStore(pool), reads).all()
+            + DecisionCheckActivities(
+                activities, PostgresRolloutStore(pool), reads, PostgresDecisionCheckStore(pool)
+            ).all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.
@@ -613,12 +617,12 @@ async def main() -> None:
             max_concurrent_activities=settings.max_concurrent_activities,
         )
         # Test runs poll their own queue, so a burst of them never parks the turns and
-        # tasks of the main queue. The same activities serve both; only TestRunWorkflow
-        # is registered here, and it calls no write activity.
+        # tasks of the main queue. The same activities serve both; only the two
+        # workflows of tests are registered here, and they call no write activity.
         test_worker = Worker(
             client,
             task_queue=TEST_TASK_QUEUE,
-            workflows=[TestRunWorkflow],
+            workflows=[TestRunWorkflow, DecisionCheckWorkflow],
             activities=all_activities,
             max_concurrent_activities=settings.max_concurrent_activities,
         )

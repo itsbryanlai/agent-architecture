@@ -7,10 +7,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
 
+from agentos import ids
+from agentos.content_store import StoredStep
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.finding import JUDGE_PROMPT
 from agentos.llm import UnreadableReply
+from agentos.models import LLMResponse, TurnContext
 from agentos.rollout_store import BUSY, ENDED, InMemoryRolloutStore
 from agentos.slack_client import SlackHistoryUnavailable
 from agentos.switches import CONNECTOR, DRIVE, NOTION
@@ -28,7 +32,7 @@ from tests.helpers.decisions import (
     message,
     visible,
 )
-from tests.helpers.finding import AGENT, LosesAnswers, paragraph, spend_the_budget
+from tests.helpers.finding import A_CALL, AGENT, LosesAnswers, paragraph, spend_the_budget
 from tests.helpers.knowledge import plain
 
 DECIDED = "The launch moves from 7 March to 14 March."
@@ -122,10 +126,20 @@ async def test_the_words_of_the_tag_are_enough(talk, channel, kind):
     assert (post["channel"], post["thread_ts"]) == (channel, TAG)
 
 
-async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_for(talk):
+@pytest.mark.parametrize(
+    "understood",
+    [
+        NOT_CLEAR,
+        CLEAR | {"settled": False},
+        CLEAR | {"changes": [*CLEAR["changes"] * 3, *NOT_CLEAR["changes"]]},
+        CLEAR | {"changes": [*CLEAR["changes"], CLEAR["changes"][0] | {"old": "x" * 201}]},
+    ],
+    ids=["no old value", "not agreed", "too many changes", "an old value too long"],
+)
+async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_for(talk, understood):
     """Fails if the agent guesses, takes an answer that is not from the person who asked, or
     leaves the button on a question that was answered."""
-    talk.understood = NOT_CLEAR
+    talk.understood = understood
     talk.say(message("The launch moves to 14 March."))
     await talk.tag()
     run = await talk.waiting()
@@ -146,6 +160,87 @@ async def test_an_unclear_decision_is_asked_for_once_and_the_answer_is_looked_fo
         "that are wrong now. The list comes in this thread."
     )
     assert "Alice told me what changes:" in listed and FOUND in listed
+
+
+START = "[List what this decision affects]"
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "stands"),
+    [
+        ("Which decision do you mean?", True, True),
+        ("The launch is on 7 March.", True, False),
+        ("Which decision do you mean?", False, False),
+    ],
+    ids=["it asks back", "it answers", "no talk before"],
+)
+async def test_an_answer_that_asks_back_can_start_the_list(talk, text, before, stands):
+    """Fails if the person who is asked back must write it all again, or if the button stands
+    under answers it does not belong to."""
+    talk.say(message(DECIDED))
+    talk.world.llm.answers = lambda call: LLMResponse(text, [], "end_turn", usage=A_CALL)
+
+    await talk.tag(ts=TAG if before else THREAD)
+
+    shown = await eventually(lambda: next((t for t in talk.answers() if text in t), None))
+    assert (START in shown) is stands
+
+
+async def test_the_list_that_was_started_gets_no_second_button(talk):
+    """Fails if an answer that says the list is coming offers to start it again."""
+    talk.say(message(DECIDED))
+    answers = talk.world.llm.answers
+
+    def asks_too(call):
+        last = call["messages"][-1]["content"]
+        done = any(block["type"] == "tool_result" for block in last)
+        text = "I'm looking. Is that all?"
+        return LLMResponse(text, [], "end_turn", usage=A_CALL) if done else answers(call)
+
+    talk.world.llm.answers = asks_too
+    await talk.tag()
+
+    shown = await eventually(lambda: next((t for t in talk.answers() if "all?" in t), None))
+    assert START not in shown
+
+
+async def test_a_list_started_under_any_kind_of_step_gets_no_second_button(talk):
+    """Fails if the button stands under an answer that says the list is coming, when a specialist
+    gave it or it was asked for again with its sources."""
+    row = {"user_id": ALICE, "channel": CHANNEL, "thread_ts": THREAD, "ts": TAG}
+    content, chat = talk.acts.content, ids.conversation_id(TENANT, CHANNEL, THREAD)
+    await content.put_inbound(TENANT, "Ev1", row | {"channel_kind": "channel"})
+    used = {"type": "tool_use", "id": "t", "name": "find_affected_places", "input": {}}
+    text = "I'm looking. Is that all?"
+    said = [{"type": "text", "text": text}]
+    ctx = TurnContext(TENANT, AGENT, 1, ALICE, CHANNEL, THREAD, "channel")
+    started = StoredStep("tool_use", [used])
+    answer = StoredStep("end_turn", said, text)
+    await content.put_step(TENANT, chat, "Ev1:h1:s0", started)
+    await content.put_step(TENANT, chat, "Ev2:s0", started)
+    await content.put_inbound(TENANT, "Ev2", row | {"channel_kind": "channel"})
+    for key in ("Ev1:s1", "Ev1:h1:s1", "Ev1:h1:s1:cite", "Ev2:s1:cite"):
+        await content.put_step(TENANT, chat, key, answer)
+        ts = await talk.slack.post_message(CHANNEL, "Thinking…", THREAD)
+        finalize = talk.acts.finalize_model_reply
+        await ActivityEnvironment().run(finalize, ctx, ts, key, [], False)
+
+    assert [START in shown for shown in talk.answers()] == [True, False, False, False]
+
+
+async def test_a_detail_that_replaces_nothing_raises_no_question(talk):
+    """Fails if the agent asks back although it knows what changes from what to what, because
+    something else in the decision is only new, or if the list hides that it did not look for
+    that."""
+    start = {"what": "who hears it first", "old": "", "new": "the press", "messages": [1]}
+    talk.understood = CLEAR | {"changes": [*CLEAR["changes"], start]}
+    talk.say(message("The launch moves from 7 March to 14 March. The press hears it first."))
+    await talk.tag()
+
+    assert await talk.ended() == "Listed"
+    [listed] = talk.said()
+    not_looked_for = "because the thread doesn't say what it was before: who hears it first"
+    assert FOUND in listed and not_looked_for in listed
 
 
 async def test_only_people_who_may_use_the_agent_decide(talk):

@@ -24,7 +24,8 @@ from agentos.connectors.drive import DriveReader
 from agentos.connectors.google_iam import DriveSection
 from agentos.connectors.notion import text_block
 from agentos.content_store import InMemoryContentStore
-from agentos.decision_activities import DecisionActivities
+from agentos.decision_check_activities import DecisionCheckActivities
+from agentos.decision_checks import InMemoryDecisionCheckStore
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.finding import Change, Coverage, Decision
 from agentos.knowledge.drive_indexing import DriveIndexActivities
@@ -47,6 +48,7 @@ from agentos.switches import InMemorySwitchStore
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.usage import InMemoryUsageStore, Prices, UsageRecorder
 from agentos.workflows.conversation import ConversationWorkflow
+from agentos.workflows.decision_check import DecisionCheckWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.rollout import RolloutWorkflow
@@ -143,7 +145,8 @@ class Finder:
     budgets: InMemoryBudgetStore
     switches: InMemorySwitchStore
     reads: InMemoryKnowledgeReadStore
-    steps: DecisionActivities | None = None
+    steps: DecisionCheckActivities | None = None
+    checks: InMemoryDecisionCheckStore = field(default_factory=InMemoryDecisionCheckStore)
     clock_step: float = 0.0  # how long each look at the clock takes
     now: float = field(default=0.0)
 
@@ -223,6 +226,7 @@ async def a_finder(
     store: InMemoryRolloutStore | None = None,
     audit: InMemoryAuditStore | None = None,
     in_slack: bool = False,
+    checks: InMemoryDecisionCheckStore | None = None,
 ) -> AsyncIterator[Finder]:
     """``it-helper`` with a wiki, the list and a Drive folder; ``grants`` replaces those of
     Notion by name. Nothing is indexed before ``index``. ``in_slack``: people talk with it in
@@ -287,9 +291,12 @@ async def a_finder(
         reads,
     )
     acts.visibility_interval = 0
-    steps = DecisionActivities(acts, finder.store, reads, finder.monotonic)
+    finder.checks = checks or finder.checks
+    steps = DecisionCheckActivities(
+        acts, finder.store, reads, finder.checks, monotonic=finder.monotonic
+    )
     finder.steps = steps
-    talk = [ConversationWorkflow, RolloutWorkflow] if in_slack else []
+    talk = [ConversationWorkflow, RolloutWorkflow, DecisionCheckWorkflow] if in_slack else []
     worker = Worker(
         temporal.client,
         task_queue=temporal.task_queue,

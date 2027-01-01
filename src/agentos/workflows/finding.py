@@ -77,7 +77,8 @@ async def _find(ref: FindRef, limit: timedelta) -> FindOutcome:
         if not await _in_time(_search(ref, cut), limit):
             cut.append(TIME)
         counts: FindCounts = await run_step(RolloutActivities.finish_finding, ref, cut)
-        await _in_time(_repeat(RolloutActivities.find_people, cut, ref), PEOPLE_LIMIT)
+        if ref.draft_version is None:  # a test shows nobody
+            await _in_time(_repeat(RolloutActivities.find_people, cut, ref), PEOPLE_LIMIT)
     except StepEnded as end:
         return FindOutcome(ended=end.code, cut=cut)
     return FindOutcome(counts=counts, cut=cut)

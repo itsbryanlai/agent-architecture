@@ -1778,7 +1778,8 @@ wrong now in the thread. It changes nothing.
 
 - **Who can start it:** a person who tags the agent in Slack. Not an agent that works by itself, one
   that another agent asked, a test question, or a person's own assistant. On the setup page "Try the
-  draft" says that there is no thread to read.
+  draft" says that there is no thread to read. A draft is tried on its own page instead (see
+  [Decisions to check](#decisions-to-check)).
 - **What counts as decided:** what people wrote who may use the agent, up to the message with the
   tag. The list says how many people were left out. A thread of more than 500 messages or 100,000
   characters, one that Slack takes more than 15 minutes to give out, or one Slack doesn't show is not
@@ -1825,6 +1826,42 @@ run the query again: only `superseded` versions may be left. Then start the old 
 whose open history holds the start of such a run can't be continued by it: its next message gets no
 answer until the thread's workflow is ended and a new one starts. A thread closes by itself after seven
 quiet days. The tables may stay.
+
+### Decisions to check
+
+On the page of a draft with that tick, its creator and admins write down what was decided and link
+the places they know are wrong now. **Run** searches with the draft and shows for each decision how
+many places it found, why it missed the others, and what else it listed. It changes nothing, posts
+nothing in a channel, and sends whoever started it one Slack message when it ends.
+
+- **What a decision holds:** up to 2,000 characters and 1 to 20 links to Notion pages, items of a
+  Notion list or Google files. A version has at most five. A new draft takes them over.
+- **When it passes:** at least nine in ten of the places were listed, and at most one in five of
+  those listed are others. **It belongs here** adds a listed document to the places, and the result
+  counts again without a run.
+- **Limits:** each decision takes 10 minutes and 0.20 USD at most, so five cost about 1 USD at most.
+  The last call may go over by its own cost. It counts in the organisation's usage. A version has one
+  run at a time.
+- **Stop:** no new step starts, and what is being read ends first. Results that are there stay.
+  Changing what the draft is told, reads or may do ends its run too.
+- **Who runs it and sees what it found:** while the draft reads something that no admin has approved,
+  only an admin, because a result tells what a document says. An admin who runs it must have chosen
+  the Notion pages that are new, as for "Try". The creator sees that it ran, and when.
+- **Publishing** never waits for it. Beside the button the admin reads what failed, did not finish or
+  is older than the version, or that nobody has checked.
+- **A run that died** is shown as not finished 85 minutes after its start, and the next one closes it.
+- **What stays:** the decisions, and for each result codes and the IDs of documents, stay with the
+  version. Titles go with the search's rows ([Retention](#retention)); the page then shows links.
+
+Order of the release: migration `066_decision_checks.sql` (as the owner role), then every worker,
+then the console. A worker of the release before doesn't know the run.
+
+Going back: the console first, so that nobody starts one. Wait until this query, as the owner role,
+finds nothing (75 minutes at most, or press **Stop**), then the workers:
+
+    SELECT tenant_id, run_id, started_at FROM decision_runs WHERE status = 'running';
+
+A row older than 85 minutes belongs to a run that died; it doesn't count. The tables may stay.
 
 ## A person's own assistant
 
@@ -3083,7 +3120,8 @@ query per section over the rows the worker and the gateway already write
 (`audit_events`, `answer_feedback`, `conversation_messages`; migration `039` adds the
 per-agent indexes): no new data collection.
 
-**Creator test sets.** On a draft's version page, the agent's creator and admins write
+**Creator test sets.** (What a decision affects is tried another way, see
+[Decisions to check](#decisions-to-check).) On a draft's version page, the agent's creator and admins write
 test cases: a question and an expected behaviour — answers citing a granted page, Drive
 file, folder or shared drive (or anything under it), drafts
 a write to a granted database, refuses, or hands off to a listed specialist (the target

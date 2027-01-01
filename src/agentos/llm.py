@@ -98,8 +98,11 @@ class LLMClient(Protocol):
         messages: list[dict],
         tools: list[dict],
         max_tokens: int | None = None,
+        think: bool = False,
     ) -> LLMResponse:
-        """One model call. ``max_tokens`` limits the reply below ``MAX_TOKENS``."""
+        """One model call. ``max_tokens`` limits the reply below ``MAX_TOKENS``. ``think`` lets
+        the model reason before it answers, where the provider has a switch for it (Qwen):
+        slower, and what it thinks is billed as output."""
         ...
 
 
@@ -136,6 +139,7 @@ class AnthropicLLMClient:
         messages: list[dict],
         tools: list[dict],
         max_tokens: int | None = None,
+        think: bool = False,
     ) -> LLMResponse:
         kwargs: dict = {
             "model": self._model,
@@ -228,6 +232,7 @@ class QwenLLMClient:
         messages: list[dict],
         tools: list[dict],
         max_tokens: int | None = None,
+        think: bool = False,
     ) -> LLMResponse:
         kwargs: dict = {
             "model": self._model,
@@ -235,7 +240,7 @@ class QwenLLMClient:
             "max_tokens": max_tokens or MAX_TOKENS,
             # Not a standard OpenAI parameter, so the SDK must send it in the
             # request body as an extra field.
-            "extra_body": {"enable_thinking": self._thinking},
+            "extra_body": {"enable_thinking": self._thinking or think},
         }
         if tools:
             kwargs["tools"] = to_openai_tools(tools)
@@ -431,6 +436,7 @@ class ScriptedLLMClient:
         messages: list[dict],
         tools: list[dict],
         max_tokens: int | None = None,
+        think: bool = False,
     ) -> LLMResponse:
         self.calls.append(
             {
@@ -438,6 +444,7 @@ class ScriptedLLMClient:
                 "messages": copy.deepcopy(messages),
                 "tools": copy.deepcopy(tools),
                 "max_tokens": max_tokens,
+                "think": think,
             }
         )
         if self.responses:

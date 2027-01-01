@@ -104,6 +104,10 @@ def said(text: str) -> list[tuple[str, list[str]]]:
 _env.filters["said"] = said
 
 
+# What a script asks for the news of a run at, after the address of the run's page.
+_RUN_NEWS = re.compile(r"/(?:test-run|decision-check)$")
+
+
 def web_address(url: str) -> str:
     """The address when it leads to a page on the web, else ""."""
     try:
@@ -184,9 +188,9 @@ class TalkPages:
         if not wants_fragment(request):
             return None
         path = request.scope.get("raw_path", b"").decode("ascii")
-        page = re.sub(r"/talk/.*", "/talk", path.removesuffix("/test-run"))
+        page = re.sub(r"/talk/.*", "/talk", _RUN_NEWS.sub("", path))
         sign_in = f"/login?{urlencode({'next': page})}"
-        if path.endswith("/test-run"):
+        if _RUN_NEWS.search(path):
             return _page("_test_run_ended.html", 401, sign_in=sign_in)
         return _page(
             "_talk_ended.html",

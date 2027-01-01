@@ -94,8 +94,15 @@ from agentos.content_store import ContentStore, InMemoryContentStore
 from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
 from agentos.custom_systems import CustomSystems, Ended
+from agentos.decision_activities import RolloutStart
 from agentos.decision_thread import form_problems
-from agentos.decision_words import ANSWER_ACTION, ANSWER_CALLBACK
+from agentos.decision_words import (
+    ANSWER_ACTION,
+    ANSWER_CALLBACK,
+    LOOKING,
+    START_ACTION,
+    started_blocks,
+)
 from agentos.decision_words import form as decision_form
 from agentos.drive_connections import USER, DriveConnectionStore
 from agentos.feedback import (
@@ -129,6 +136,7 @@ from agentos.models import (
     EditRequest,
     ExternalUpdate,
     NudgeRequest,
+    TurnContext,
     blank_limits,
     doc_edit_fields,
     field_error,
@@ -158,6 +166,10 @@ APPROVER_DECLINE = "approver_decline"
 DECLINE_CALLBACK = "approver_decline"
 NOT_WAITING_FOR_APPROVER = "This request no longer waits for your answer, so nothing was sent. Your card says how it ended."
 QUESTION_CLOSED = "This question is closed, so nothing was sent. Tag the agent again in the thread."
+NOT_YOUR_TAG = (
+    "Only the person who asked can use this button. Tag the agent yourself in the thread."
+)
+TAG_AGAIN = "This is too old to use. Tag the agent again in the thread."
 NOT_YOUR_QUESTION = "Only the person who asked can answer this."
 # The Slack events that end a tenant: the app was uninstalled, or its bot token was
 # revoked. Both disable the tenant and delete its Slack credential; Notion is kept.
@@ -555,6 +567,9 @@ async def _handle_actions(d: GatewayDeps, tenant: str, payload: dict, clicker: s
             continue
         if action.get("action_id") == ANSWER_ACTION:
             await _decision_clicked(d, tenant, payload, action, clicker)
+            continue
+        if action.get("action_id") == START_ACTION:
+            await _start_clicked(d, tenant, payload, action, clicker)
             continue
         vote = FEEDBACK_ACTIONS.get(action.get("action_id"))
         if vote is not None:
@@ -1182,6 +1197,57 @@ async def _decision_clicked(
     draft = None if run.thread is None else run.thread.draft
     view = decision_form(run.rollout_id, uuid.uuid4().hex, draft)
     await slack.open_view(payload.get("trigger_id", ""), view)
+
+
+async def _start_clicked(
+    d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
+) -> None:
+    """Start the list of what a decision affects for the message the agent answered, as if the
+    agent had started it then. It acts for the person who wrote that message, so nobody else may
+    click. The run itself checks the agent, its action and the person."""
+    try:
+        value = json.loads(action.get("value") or "{}")
+        event_id, agent_id = str(value["event_id"]), str(value["agent_id"])
+        version = int(value["agent_version"])
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored start click with a bad value", tenant)
+        return
+    channel = (payload.get("channel") or {}).get("id")
+    message = payload.get("message") or {}
+    if d.slack_for is None or d.content is None:
+        raise RuntimeError("the gateway has no Slack client or content store to start a list with")
+    if not channel or not clicker:
+        return
+    row = await d.content.get_inbound(tenant, event_id) or {}
+    slack = await d.slack_for(tenant)
+    if row.get("channel") != channel or row.get("user_id") != clicker:
+        told = NOT_YOUR_TAG if row else TAG_AGAIN
+        await slack.post_ephemeral(channel, clicker, told, message.get("thread_ts"))
+        return
+    ctx = TurnContext(
+        tenant, agent_id, version, clicker, channel, row["thread_ts"], row["channel_kind"]
+    )
+    start = RolloutStart(ctx, ids.conversation_id(tenant, channel, row["thread_ts"]), event_id)
+    workflow_id = ids.started_rollout_id(tenant, event_id)
+    try:
+        await d.temporal_client.start_workflow(
+            "RolloutWorkflow",
+            start,
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError:
+        log.info("tenant_id=%s workflow_id=%s list already started", tenant, workflow_id)
+    blocks = started_blocks(message.get("blocks"))
+    try:
+        async with asyncio.timeout(NOTICE_TIMEOUT_SECONDS):
+            if blocks is not None and message.get("ts") and isinstance(message.get("text"), str):
+                await slack.update_message(channel, message["ts"], message["text"], blocks=blocks)
+            else:
+                await slack.post_ephemeral(channel, clicker, LOOKING, message.get("thread_ts"))
+    except Exception as err:  # noqa: BLE001 - the run has started, and says itself how it ends
+        log.warning("tenant_id=%s start not shown error_type=%s", tenant, type(err).__name__)
 
 
 async def _decision_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Response:

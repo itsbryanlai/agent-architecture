@@ -82,6 +82,25 @@ JUDGED = "judged"
 NO_MATCH = "no_match"  # as it is now, the old value is not in it
 PAST_LIMIT = "past_limit"
 
+# --- why a document could not be opened ---
+MOVED = "moved"  # gone, or no longer where the agent's grants reach
+NOT_GRANTED = "not_granted"
+SOURCE_OFF = "source_off"
+REFUSED = "refused"  # the source refuses the connection
+UNREADABLE = "unreadable"  # the source refuses this one document
+NO_ANSWER = "no_answer"
+KIND = "kind"  # a file of a kind that is not read
+
+# --- why a run ends without a result, as the type of the error a step fails with ---
+NOT_LIVE = "AgentNotLive"
+ACTION_OFF = "ActionOff"  # the deployment or the agent's creator took the action away
+NO_BUDGET = "NoBudget"
+DRAFT_CHANGED = "DraftChanged"  # the version that is tried, since its test began
+
+# Why a search stops asking the model.
+CAP = "cap"
+BUDGET = "budget"
+
 # --- how it was found ---
 VIA_EXACT = "exact"
 VIA_WEAK = "weak"
@@ -135,6 +154,8 @@ class Progress:
     documents: int | None = None
     lists: dict[str, ListRead] = field(default_factory=dict)
     by_meaning: bool = False
+    # Documents opened only for what they say of the thing decided, as "connector:page ID".
+    around: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         return {
@@ -144,6 +165,7 @@ class Progress:
             "documents": self.documents,
             "lists": {list_id: vars(read) for list_id, read in self.lists.items()},
             "by_meaning": self.by_meaning,
+            "around": list(self.around),
         }
 
     @classmethod
@@ -163,6 +185,7 @@ class Progress:
             raw["documents"],
             lists,
             raw["by_meaning"],
+            tuple(raw.get("around", ())),
         )
 
 
@@ -320,6 +343,12 @@ class RolloutStore(Protocol):
     ) -> list[RolloutPage]:
         """The next documents in ``state``, of ``rank`` or better: the best matches first, and of
         those the latest edited."""
+        ...
+
+    async def documents(
+        self, tenant_id: str, rollout_id: str, page_ids: Collection[str]
+    ) -> list[RolloutPage]:
+        """Those of the run's documents that have one of these IDs, in whatever state."""
         ...
 
     async def settle(
@@ -686,6 +715,17 @@ class PostgresRolloutStore:
             )
             return [_page(row) for row in await cur.fetchall()]
 
+    async def documents(
+        self, tenant_id: str, rollout_id: str, page_ids: Collection[str]
+    ) -> list[RolloutPage]:
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                f"SELECT {_PAGE} FROM rollout_pages WHERE {_KEY} AND page_id = ANY(%(ids)s)"
+                ' ORDER BY connector COLLATE "C", page_id COLLATE "C"',
+                {"t": tenant_id, "r": rollout_id, "ids": list(page_ids)},
+            )
+            return [_page(row) for row in await cur.fetchall()]
+
     async def settle(
         self, run: Rollout, page: RolloutPage, before: str, places: Collection[Place] = ()
     ) -> bool:
@@ -1007,6 +1047,12 @@ class InMemoryRolloutStore:
     ) -> list[RolloutPage]:
         pages = self._of(tenant_id, rollout_id).values()
         return _in_turn([p for p in pages if p.state == state and p.rank <= rank])[:limit]
+
+    async def documents(
+        self, tenant_id: str, rollout_id: str, page_ids: Collection[str]
+    ) -> list[RolloutPage]:
+        found = [p for p in self._of(tenant_id, rollout_id).values() if p.page_id in page_ids]
+        return sorted(found, key=lambda p: (p.connector, p.page_id))
 
     async def settle(
         self, run: Rollout, page: RolloutPage, before: str, places: Collection[Place] = ()

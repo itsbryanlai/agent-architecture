@@ -12,7 +12,8 @@ from agentos import ids
 from agentos import rollout_store as rows
 from agentos.config import Settings, TenantsConfig
 from agentos.decision_thread import Thread
-from agentos.decision_words import question
+from agentos.decision_words import question, start_button
+from agentos.feedback import answer_blocks
 from agentos.finding import Change
 from agentos.gateway.app import create_app
 from agentos.rollout_store import InMemoryRolloutStore, Rollout
@@ -69,6 +70,21 @@ class Gateway:
         )
         views = self.slack.views()
         return views[-1]["view"] if views else None
+
+    def start(self, user: str = ALICE, event: str = "Ev1") -> None:
+        """Press the button under the answer that asked back."""
+        button = start_button(event, "it-helper", 3)
+        blocks = [*answer_blocks("Which one?", "c", "2.0", "it-helper", 3), button]
+        message = {"ts": "2.0", "thread_ts": "1.0", "text": "Which one?", "blocks": blocks}
+        self.send(
+            {
+                "type": "block_actions",
+                "user": {"id": user},
+                "channel": {"id": "C_GENERAL"},
+                "message": message,
+                "actions": button["elements"],
+            }
+        )
 
     def submit(self, form: dict, user: str = ALICE, **values) -> dict:
         """Send the form. Returns what is wrong, by field; nothing when it was taken."""
@@ -152,3 +168,45 @@ async def test_an_answer_that_does_not_count_keeps_the_form_open(gateway, change
 
     assert gateway.submit(form, **change) == problems
     assert gateway.temporal.signals == []
+
+
+async def a_tag(gateway) -> None:
+    row = {"user_id": ALICE, "channel": "C_GENERAL", "thread_ts": "1.0", "ts": "1.5"}
+    await gateway.content.put_inbound(TENANT, "Ev1", row | {"channel_kind": "channel"})
+
+
+async def test_one_click_starts_the_list_for_the_message_that_was_answered(gateway):
+    """Fails if the click starts nothing, a second click starts another list, the list is for
+    somebody else or another message, or the button stays."""
+    await a_tag(gateway)
+
+    gateway.start()
+    gateway.start()
+
+    [started] = gateway.temporal.started("RolloutWorkflow")
+    ctx = started.ctx
+    assert (started.event_id, ctx.requester_user_id, ctx.agent_id) == ("Ev1", ALICE, "it-helper")
+    assert (ctx.channel, ctx.thread_ts) == ("C_GENERAL", "1.0")
+    shown = str(gateway.slack.calls[-1][1]["blocks"])
+    assert "The list comes in this thread." in shown
+    assert "decision_start" not in shown
+
+
+@pytest.mark.parametrize(
+    ("user", "event", "told"),
+    [
+        (BOB, "Ev1", "Only the person who asked can use this button."),
+        (ALICE, "Ev9", "This is too old to use."),
+    ],
+    ids=["somebody else", "the message is gone"],
+)
+async def test_a_click_that_may_not_start_the_list_says_why(gateway, user, event, told):
+    """Fails if somebody starts a list in another person's name, or gets no word about it."""
+    await a_tag(gateway)
+
+    gateway.start(user, event)
+
+    assert gateway.temporal.started("RolloutWorkflow") == []
+    [note] = gateway.slack.ephemerals()
+    assert (note["user_id"], note["thread_ts"]) == (user, "1.0")
+    assert note["text"].startswith(told)

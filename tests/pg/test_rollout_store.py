@@ -31,7 +31,8 @@ from agentos.rollout_store import (
 )
 
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
-DECISION = Decision("The launch moves.", (Change("launch", "7 March", "14 March", None, ("7/3",)),))
+LAUNCH = Change("launch", "7 March", "14 March", None, ("7/3",))
+DECISION = Decision("The launch moves.", (LAUNCH,), ("the price",))
 PASSAGE = Passage("row", "Plan", "Launch | 7 March", 3, "Task | Date")
 COVERAGE = Coverage(
     sources=(SourceChecked("notion", "s", "Wiki", READ, documents=2, read_at="2026-12-30"),),
@@ -360,3 +361,17 @@ async def test_a_thread_is_read_on_from_where_it_was_and_its_words_go(store, ten
     await store.end(tenant, "r1", rows.ENDED)
     run = await store.get(tenant, "r1")
     assert (run.thread, run.thread_cursor, run.asked_text) == (None, None, "")
+
+
+async def test_the_documents_asked_for_are_those_of_the_run(store, tenant, other_tenant):
+    """Fails if a title of another run or another tenant is shown with a result."""
+    for t, name in ((tenant, "r1"), (tenant, "r2"), (other_tenant, "r1")):
+        await store.open(a_run(t, name, thread_ts=name))
+        run = await store.get(t, name)
+        found = [a_page(p, title=f"{t} {name}") for p in ("p1", "p2")]
+        await store.advance(run, Progress(), found)
+
+    [page] = await store.documents(tenant, "r1", ["p2", "elsewhere"])
+
+    assert (page.page_id, page.title) == ("p2", f"{tenant} r1")
+    assert await store.documents(tenant, "r1", []) == []

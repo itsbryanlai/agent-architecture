@@ -116,6 +116,7 @@ from agentos.connectors.manifest import ToolSpec, selectable_actions
 from agentos.connectors.notion import normalize_id
 from agentos.connectors.registry import connector_words
 from agentos.control import (
+    DECISIONS_OFF,
     ControlPlane,
     DriveLocation,
     Forbidden,
@@ -124,6 +125,13 @@ from agentos.control import (
 )
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
+from agentos.decision_check_view import (
+    RUN_REFUSED,
+    DecisionRefusal,
+    check_doubts,
+    decision_rows,
+)
+from agentos.decision_checks import CASES_MAX, LinksRefused
 from agentos.drive_connections import USER
 from agentos.findings import WINDOW, sentence
 from agentos.google_signin import (
@@ -216,6 +224,7 @@ from agentos.test_sets import (
     QuestionRefused,
     TestCase,
     TestRun,
+    TestSetError,
     case_targets,
 )
 from agentos.test_sets import REASON_TEXT as CASE_REASON_TEXT
@@ -347,6 +356,16 @@ TEST_NOTICES = {
     "they finish.",
 }
 
+# The same for the decisions a version is checked on.
+DECISION_NOTICES = {
+    "decision-added": "Decision added.",
+    "decision-changed": "Decision saved.",
+    "decision-removed": "Decision removed.",
+    "place-added": "Added to the places this decision should find.",
+    "decision-check": "The run has started. Results appear here, and you get a Slack message when "
+    "it finishes.",
+}
+
 # The same for work an agent does by itself, on the page of a version and on the agent's.
 WORK_NOTICES = {
     "work-added": "Added. It starts once this change is on.",
@@ -355,7 +374,11 @@ WORK_NOTICES = {
     "work-resumed": "Resumed.",
 }
 # The part of the page a step's notice is said in.
-NOTICE_PARTS = dict.fromkeys(TEST_NOTICES, "#tests") | dict.fromkeys(WORK_NOTICES, "#by-itself")
+NOTICE_PARTS = (
+    dict.fromkeys(TEST_NOTICES, "#tests")
+    | dict.fromkeys(DECISION_NOTICES, "#decisions")
+    | dict.fromkeys(WORK_NOTICES, "#by-itself")
+)
 
 # What the version page shows after a refused publish. Like NOTICES, the redirect
 # carries a fixed key, never the error text.
@@ -777,10 +800,6 @@ def case_choices(
     ]
 
 
-# Stands for a question in ``CaseRefusal.case_id``: what was refused is "Run tests".
-RUN_REFUSED = "run"
-
-
 @dataclass(frozen=True)
 class CaseRefusal:
     """A refused form of the test questions, and what was typed in it."""
@@ -961,6 +980,13 @@ class WebUI:
         self.route("POST", version + "/test-cases/{case_id}/remove", self.remove_test_case)
         self.route("GET", version + "/test-run", self.test_run)
         self.route("POST", version + "/test-run", self.run_tests)
+        self.route("POST", version + "/decisions", self.save_decision)
+        self.route("POST", version + "/decisions/{case_id}", self.save_decision)
+        self.route("POST", version + "/decisions/{case_id}/remove", self.remove_decision)
+        self.route("POST", version + "/decisions/{case_id}/belongs", self.place_belongs)
+        self.route("GET", version + "/decision-check", self.decision_check)
+        self.route("POST", version + "/decision-check", self.check_decisions)
+        self.route("POST", version + "/decision-check/stop", self.stop_decision_check)
         self.route("POST", agent + "/test-cases", self.case_from_feedback)
         app.add_route(NOTION_CALLBACK_PATH, self.notion_callback, methods=["GET"])
         app.add_route(GOOGLE_CALLBACK_PATH, self.google_callback, methods=["GET"])
@@ -1857,6 +1883,7 @@ class WebUI:
         reports: list | None = None,
         tests_notice: str | None = None,
         case_refusal: CaseRefusal | None = None,
+        decision_refusal: DecisionRefusal | None = None,
         actions: list[str] | None = None,
         typed_base: str = "",
         stale: bool = False,
@@ -1910,6 +1937,13 @@ class WebUI:
         run_review = await ctx.plane.test_run_review(
             ctx.tenant_id, ctx.principal, agent_id, version
         )
+        decisions = await ctx.plane.decision_review(ctx.tenant_id, ctx.principal, agent_id, version)
+        check = decisions.run if decisions else None
+        decisions_notice = DECISION_NOTICES.get(request.query_params.get("done", ""))
+        if not (check and check.status == RUNNING) and (
+            decisions_notice == DECISION_NOTICES["decision-check"]
+        ):
+            decisions_notice = None
         drive_configured = calendar_configured = False
         calendar = drive = None
         if editor or ctx.is_admin:
@@ -1949,7 +1983,7 @@ class WebUI:
             users=[record.created_by, record.submitted_by, record.approved_by, *approvers]
             + [t.owner for t in agent.triggers]
             + ([newer.created_by] if newer else [])
-            + ([run.started_by] if run else [])
+            + [r.started_by for r in (run, check) if r]
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
             channels=[*audience.effective.channels]
             + [p.place for p in (audience.summary.places if audience.summary else [])]
@@ -1979,6 +2013,13 @@ class WebUI:
             shown = {"", RUN_REFUSED, *(row.case.case_id for row in listing.rows if row.case)}
             if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
                 error, case_refusal = case_refusal.text, None
+        if decision_refusal is not None:
+            ticked_now = decisions is not None and decisions.ticked
+            forms = {c.case_id for c in decisions.cases} if decisions else set()
+            if ticked_now:
+                forms |= {RUN_REFUSED} | ({""} if len(decisions.cases) < CASES_MAX else set())
+            if not (editor and record.status == DRAFT and decision_refusal.case_id in forms):
+                error, decision_refusal = decision_refusal.text, None
         may_add_work = editor and record.status == DRAFT and ctx.plane.triggers_on
         if work_form is not None and not may_add_work:
             error = work_form.refusal
@@ -2103,6 +2144,12 @@ class WebUI:
             case_reason=CASE_REASON_TEXT,
             case_refusal=case_refusal,
             run_refused=RUN_REFUSED,
+            decisions=decisions,
+            decision_rows=decision_rows(decisions) if decisions else [],
+            decision_refusal=decision_refusal,
+            decisions_notice=decisions_notice,
+            check_doubts=check_doubts(decisions),
+            cases_max=CASES_MAX,
             tests_notice=tests_notice,
             base=self.base(ctx),
             carried=self.carried(ctx, request),
@@ -2443,6 +2490,119 @@ class WebUI:
             expect_labels=EXPECT_LABELS,
             case_names=await self.case_names_of(ctx, record.agent()),
             case_reason=CASE_REASON_TEXT,
+        )
+
+    # --- decisions to check -----------------------------------------------------------
+
+    async def save_decision(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, case_id: str = ""
+    ):
+        decision, links = ctx.get("decision"), ctx.get("links")
+        try:
+            await ctx.plane.save_decision(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                decision,
+                links,
+                case_id,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            typed = DecisionRefusal(case_id, decision, links, isinstance(err, LinksRefused))
+            return await self.decision_refused(request, ctx, agent_id, version, err, typed)
+        done = "decision-changed" if case_id else "decision-added"
+        return _redirect(self.version_url(ctx, agent_id, version, done))
+
+    async def decision_refused(
+        self,
+        request: Request,
+        ctx: Ctx,
+        agent_id: str,
+        version: int,
+        err: Exception,
+        typed: DecisionRefusal | None = None,
+    ) -> Response:
+        """The page again with the refusal beside its form, or at the top without ``typed``."""
+
+        async def again(status: int, message: str) -> Response:
+            refusal = None if typed is None else replace(typed, text=message)
+            error = message if typed is None else None
+            return await self.version_page(
+                request, ctx, agent_id, version, status, error, decision_refusal=refusal
+            )
+
+        return await self.failure(request, ctx, err, rerender=again)
+
+    async def remove_decision(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, case_id: str
+    ):
+        try:
+            await ctx.plane.remove_decision(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                case_id,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.decision_refused(request, ctx, agent_id, version, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "decision-removed"))
+
+    async def place_belongs(
+        self, request: Request, ctx: Ctx, agent_id: str, version: int, case_id: str
+    ):
+        try:
+            await ctx.plane.place_belongs(
+                ctx.tenant_id, ctx.user_id, agent_id, version, case_id, ctx.get("key")
+            )
+        except REFUSALS as err:
+            return await self.decision_refused(request, ctx, agent_id, version, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "place-added"))
+
+    async def check_decisions(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        try:
+            await ctx.plane.check_decisions(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                request_id=_form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            pressed = DecisionRefusal(RUN_REFUSED)
+            return await self.decision_refused(request, ctx, agent_id, version, err, pressed)
+        return _redirect(self.version_url(ctx, agent_id, version, "decision-check"))
+
+    async def stop_decision_check(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        try:
+            await ctx.plane.stop_decision_check(ctx.tenant_id, ctx.user_id, agent_id, version)
+        except REFUSALS as err:
+            return await self.decision_refused(request, ctx, agent_id, version, err)
+        return _redirect(f"{self.version_url(ctx, agent_id, version)}#decisions")
+
+    async def decision_check(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """How far the latest check on decisions is, as ``test_run`` says it of the questions."""
+        url = self.version_url(ctx, agent_id, version)
+        if not wants_fragment(request):
+            query = f"?{request.url.query}" if request.url.query else ""
+            return _redirect(f"{url}{query}#decisions")
+        review = await ctx.plane.decision_review(ctx.tenant_id, ctx.principal, agent_id, version)
+        if review is None:
+            raise TestSetError(DECISIONS_OFF)
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        if review.run is not None:
+            await ctx.names.resolve(users=[review.run.started_by])
+        return _page(
+            "_decision_check.html",
+            ctx=ctx,
+            decisions=review,
+            decision_rows=decision_rows(review),
+            editing=record.status == DRAFT,
+            check_url=f"{url}/decision-check",
+            cases_url=f"{url}/decisions",
         )
 
     async def case_from_feedback(self, request: Request, ctx: Ctx, agent_id: str):

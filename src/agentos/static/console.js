@@ -121,11 +121,10 @@ function fetched(address, options) {
 
 // A test run that is going: its counts and results appear as they come. Only those parts are
 // replaced, so what is typed or open in the forms beside them stays. A question that is not on
-// screen is left out, and none moves while someone looks.
-(function () {
-  var latest = document.getElementById("run-latest");
-  if (!latest) { return; }
-  var tests = document.getElementById("tests");
+// screen is left out, and none moves while someone looks. A page can have one such part for each
+// kind of run.
+function follow(latest) {
+  var tests = latest.closest("section");
   var link = latest.querySelector("a");
   var going = true;
   var asking = false;
@@ -158,7 +157,7 @@ function fetched(address, options) {
     latest.hidden = !news.querySelector("[data-part=run-latest]");
     news.querySelectorAll("[data-part]").forEach(put);
     if (news.dataset.running === "no") {
-      tests.querySelectorAll("form[action$='/test-run'] button").forEach(function (one) {
+      tests.querySelectorAll("form button:disabled").forEach(function (one) {
         one.disabled = false;
       });
     }
@@ -188,7 +187,8 @@ function fetched(address, options) {
   document.addEventListener("visibilitychange", look);
   latest.hidden = true;
   look();
-})();
+}
+document.querySelectorAll("[data-part=run-latest][data-url]").forEach(follow);
 
 // The setup conversation: send without a reload, and look each second for what is new while an
 // answer is being written. The server sends the changed parts of the page as it renders them;

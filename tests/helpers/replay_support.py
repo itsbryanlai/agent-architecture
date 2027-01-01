@@ -65,7 +65,13 @@ from agentos.custom_reads import CustomReads
 from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
 from agentos.custom_writes import CustomWrites
-from agentos.decision_activities import DecisionActivities
+from agentos.decision_check_activities import DecisionCheckActivities
+from agentos.decision_checks import (
+    DecisionCase,
+    DecisionRun,
+    InMemoryDecisionCheckStore,
+    place_of_link,
+)
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore, week_of
@@ -117,6 +123,7 @@ from agentos.test_sets import (
     TestCase,
     TestRun,
     case_set_sha256,
+    run_definition_sha256,
 )
 from agentos.tool_catalog import ManifestCatalog
 from agentos.trigger_runs import Ended, TriggerRunActivities
@@ -144,6 +151,7 @@ from agentos.workflows.conversation import (
     ConversationWorkflow,
 )
 from agentos.workflows.creator_access import CreatorAccessWorkflow
+from agentos.workflows.decision_check import DecisionCheckWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
 from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
@@ -273,6 +281,7 @@ class Rig:
     google: object
     drive_connections: InMemoryDriveConnectionStore
     rollouts: InMemoryRolloutStore
+    checks: InMemoryDecisionCheckStore
 
     @property
     def client(self) -> Client:
@@ -331,7 +340,7 @@ async def rig(key_dir: Path, *, workflows=None):
         budgets=BudgetGuard(budgets, usage, ttl_seconds=0),
     )
     acts.visibility_interval = 0
-    rollouts = InMemoryRolloutStore()
+    rollouts, checks = InMemoryRolloutStore(), InMemoryDecisionCheckStore()
     index = IndexActivities(
         registry,
         knowledge,
@@ -401,6 +410,7 @@ async def rig(key_dir: Path, *, workflows=None):
             SystemCheckWorkflow,
             TriggerRunWorkflow,
             RolloutWorkflow,
+            DecisionCheckWorkflow,
         ],
         activities=acts.all()
         + index.all()
@@ -409,7 +419,7 @@ async def rig(key_dir: Path, *, workflows=None):
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
         + findings_acts.all()
         + TriggerRunActivities(acts).all()
-        + DecisionActivities(acts, rollouts, InMemoryKnowledgeReadStore()).all()
+        + DecisionCheckActivities(acts, rollouts, InMemoryKnowledgeReadStore(), checks).all()
         + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
@@ -432,6 +442,7 @@ async def rig(key_dir: Path, *, workflows=None):
                 google,
                 drive_connections,
                 rollouts,
+                checks,
             )
         finally:
             await env.shutdown()
@@ -2650,11 +2661,69 @@ async def trigger_run(r: Rig) -> list[Recorded]:
     return [posted, await current(r, "failed", workflow_id)]
 
 
-async def _lists_effects(r: Rig) -> None:
-    """The IT helper may list what a decision affects, and one item holds the old date."""
+def _lists_effects(r: Rig) -> None:
+    """The deployment has the action that lists what a decision affects, and prices for it."""
     r.acts.settings = dataclasses.replace(r.acts.settings, decisions="1")
     r.acts.catalog = ManifestCatalog(True)
     r.acts.usage = UsageRecorder(r.usage, Prices([price(A_CALL.model)]))
+
+
+async def _checked(r: Rig, *decisions: str) -> DecisionRun:
+    """A check of a draft that ticks the action, on ``decisions``; vague ones are not clear."""
+    _lists_effects(r)
+    await r.acts.members.add_member(TENANT, ADMIN, "admin", "U_ROOT")
+    draft = await r.acts.agents.create_draft(TENANT, "it-helper", ADMIN)
+    definition = {**draft.definition, "actions": ["search_items", "find_affected_places"]}
+    await r.acts.agents.replace_draft(TENANT, "it-helper", draft.version, definition)
+    item = r.notion.add_page(DB_ID, {"Name": title_prop("Launch on 7 March")})
+    place = place_of_link(f"https://www.notion.so/{normalize_id(item['id'])}")
+
+    def answers(call):
+        vague = "vague" in str(call["messages"])
+        return reply_to(call, NOT_CLEAR if vague else CLEAR)
+
+    r.llm.answers = answers
+    case_ids = []
+    for number, decision in enumerate(decisions):
+        case_ids.append(ids.decision_case_id(TENANT, f"c{number}"))
+        case = DecisionCase(TENANT, "it-helper", draft.version, case_ids[-1], decision, (place,))
+        await r.checks.add_case(TENANT, case)
+    run_id = ids.decision_check_id(TENANT, "replay")
+    saved = await r.acts.agents.get_version(TENANT, "it-helper", draft.version)
+    sha256 = run_definition_sha256(saved.agent())
+    run = DecisionRun(TENANT, run_id, "it-helper", draft.version, ADMIN, sha256, tuple(case_ids))
+    assert await r.checks.start_run(TENANT, run)
+    await r.client.execute_workflow(
+        DecisionCheckWorkflow.run,
+        args=[TENANT, run_id, "https://console.example.com/ui"],
+        id=run_id,
+        task_queue=TASK_QUEUE,
+    )
+    return await r.checks.get_run(TENANT, run_id)
+
+
+async def decision_check(r: Rig) -> list[Recorded]:
+    """A check of two decisions: one is found, the other one is not clear."""
+    run = await _checked(r, "The launch moves from 7 March to 14 March.", "It is vague.")
+    assert run.status == "done"
+    assert [result.code for result in run.results.values()] == ["checked", "unclear"]
+    [_] = r.slack.posts()
+    return [await current(r, "", run.run_id)]
+
+
+async def decision_check_stopped(r: Rig) -> list[Recorded]:
+    """A check that is stopped while the model reads the first of its two decisions."""
+    run_id = ids.decision_check_id(TENANT, "replay")
+    r.llm.run_after(1, lambda: r.checks.ask_stop(TENANT, run_id))
+    run = await _checked(r, *["The launch moves from 7 March to 14 March."] * 2)
+    assert run.status == "stopped"
+    assert [result.code for result in run.results.values()] == ["stopped"]
+    return [await current(r, "", run.run_id)]
+
+
+async def _may_be_tagged(r: Rig) -> None:
+    """The IT helper may list what a decision affects, and one item holds the old date."""
+    _lists_effects(r)
     r.slack.users[ALICE] = SlackUser(ALICE, r.slack.team_id, display_name="Alice")
     actions = ["search_items", "find_affected_places"]
     await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=actions))
@@ -2664,7 +2733,7 @@ async def _lists_effects(r: Rig) -> None:
 async def rollout_busy(r: Rig) -> list[Recorded]:
     """A second person tags while a run works for the first: they are told so, or get a run of
     their own when the first ends just then."""
-    await _lists_effects(r)
+    await _may_be_tagged(r)
     r.llm.answers = lambda call: reply_to(call, CLEAR)
     claim = r.rollouts.claim
     runs: dict[str, str] = {}
@@ -2700,7 +2769,7 @@ async def rollout_busy(r: Rig) -> list[Recorded]:
 async def rollout(r: Rig) -> list[Recorded]:
     """What a decision affects, once for each way a run goes: the thread says it, the person
     answers the question, nobody does, or somebody asks again. And the turn that starts one."""
-    await _lists_effects(r)
+    await _may_be_tagged(r)
     understood = CLEAR
     r.llm.answers = lambda call: reply_to(call, understood)
 
@@ -3277,6 +3346,9 @@ SCENARIOS["proposed"] = proposed
 # A run that lists what a decision affects carries references only: one shape.
 SCENARIOS["rollout"] = rollout
 SCENARIOS["rollout_busy"] = rollout_busy
+# A check of a draft on decisions, too.
+SCENARIOS["decision_check"] = decision_check
+SCENARIOS["decision_check_stopped"] = decision_check_stopped
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -3420,6 +3492,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             SetupTurnWorkflow,
             TriggerRunWorkflow,
             RolloutWorkflow,
+            DecisionCheckWorkflow,
         ],
         interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.

@@ -3,6 +3,7 @@
 {% from "macros.html" import button, channel, error_box, filter_field, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
 {% from "_agent.html" import may_do, other_agent, when_and_where, where_it_answers, who_else %}
 {% from "_tests.html" import did, outcome, run_parts with context %}
+{% from "_decisions.html" import check_parts, check_result, check_state, decision_fields, stop_part with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
 {% set editing = editor and is_draft %}
@@ -46,6 +47,7 @@
   <label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent can access<span class="d">{{ head_count(seen.total) }}: {{ seen.guests }} guest{{ "" if seen.guests == 1 else "s" }}, {{ seen.external }} from another workspace.</span></span></label>
   {% endif %}
   {% if run_doubts %}<p class="warn gap">{{ run_doubts | join(" ") }} <a href="#tests">See the test questions</a></p>{% endif %}
+  {% if check_doubts %}<p class="warn gap">{{ check_doubts | join(" ") }} <a href="#decisions">See the decisions</a></p>{% endif %}
   <div class="actions gap">{{ button("Turn on" if turning_on else "Publish", "primary") }}</div>
 </form>
 {% endmacro %}
@@ -402,6 +404,49 @@
   <div class="actions gap">{{ post_button(version_url ~ "/test-run", ctx.csrf, "Run tests", {"request_id": new_token()}, off=running) }}<span class="small muted">First choose what the agent should do with each question. One run spends at most $0.20, counted in this organisation's usage.</span></div>
   {% endif %}
 </section>
+
+{% if decisions and (decisions.cases or (decisions.ticked and (editing or approving))) %}
+{% set check, check_url, cases_url = decisions.run, version_url ~ "/decision-check", version_url ~ "/decisions" %}
+{% set checking = check and check.status == "running" %}
+<section class="card part" id="decisions"><h2>Decisions to check</h2>
+  <div data-part="notice">{{ notice_box(decisions_notice) }}</div>
+  {% if editing %}<p class="muted">Give a decision and the places you know are wrong now. The run looks for them with this draft, changes nothing and posts nothing in a channel.</p>{% endif %}
+  {% if check %}{{ check_parts(decisions, ctx.names) }}{% endif %}
+  {% if checking %}<div data-part="run-latest" data-url="{{ check_url }}"><p class="small"><a href="{{ check_url }}{{ "?" ~ along | urlencode if along }}">Show the latest</a></p></div>{% endif %}
+  {{ stop_part(check, check_url, ctx.csrf) }}
+  <ul class="rows cases">
+  {% for row in decision_rows %}
+  {% set c = row.case %}
+  {% set refused = decision_refusal if decision_refusal and decision_refusal.case_id == c.case_id else none %}
+  <li data-case="{{ c.case_id }}"><div class="line"><div class="grow"><p>{{ c.decision | truncate(400, True) | reveal }}</p></div>
+    {{ check_state(row) }}
+    {% if editing %}
+    <details class="confirm"{% if refused %} open{% endif %}><summary class="btn quiet">Change<span class="sr">: {{ c.decision | truncate(60, True) | reveal }}</span></summary>
+    <form method="post" action="{{ cases_url }}/{{ c.case_id }}">{{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+      {{ refusal_line(refused, "decision-" ~ loop.index) }}
+      {{ decision_fields("decision-" ~ loop.index, refused.decision if refused else c.decision, refused.links if refused else row.links, refused) }}
+      <div class="actions">{{ button("Save", about=c.decision | truncate(60, True)) }}</div></form></details>
+    {{ post_button(cases_url ~ "/" ~ c.case_id ~ "/remove", ctx.csrf, "Remove", {"request_id": new_token()}, "quiet", c.decision | truncate(60, True)) }}{% endif %}</div>
+    {{ check_result(row, cases_url, ctx.csrf, editing) }}
+    {% if row.hidden %}<p class="small muted">An admin added {{ row.hidden }} more link{{ "" if row.hidden == 1 else "s" }}.</p>{% endif %}
+    {% if not editing %}<details class="fold gap"><summary class="line small"><b class="grow">Places it should find: {{ c.places | length + row.hidden }}</b></summary><div class="small">{% for place in c.places %}{% set to = place.url | web_address %}<p>{% if to %}<a href="{{ to }}" rel="noreferrer">{{ place.url | reveal }}</a>{% endif %}</p>{% endfor %}</div></details>{% endif %}</li>
+  {% else %}<li class="muted">No decisions yet.</li>{% endfor %}
+  </ul>
+  {% if editing and not decisions.ticked %}<p class="warn gap">{{ decisions.blocked }}</p>
+  {% elif editing %}
+  {% if decisions.cases | length < cases_max %}
+  {% set refused = decision_refusal if decision_refusal and not decision_refusal.case_id else none %}
+  <form method="post" action="{{ cases_url }}" class="gap">{{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+    {{ refusal_line(refused, "decision-new") }}
+    {{ decision_fields("decision-new", refused.decision if refused else "", refused.links if refused else "", refused) }}
+    <div class="actions gap">{{ button("Add decision") }}</div></form>
+  {% else %}<p class="small muted gap">A version can have {{ cases_max }} decisions. Remove one to add another.</p>{% endif %}
+  {% if decision_refusal and decision_refusal.case_id == run_refused %}<p class="error" id="check-refused" tabindex="-1" autofocus>{{ decision_refusal.text }}</p>{% endif %}
+  {% if decisions.blocked %}<p class="warn gap">{{ decisions.blocked }}</p>
+  {% elif decisions.cases %}<div class="actions gap">{{ post_button(check_url, ctx.csrf, "Run", {"request_id": new_token()}, off=checking) }}<span class="small muted">At most $0.20 and 10 minutes for each decision, counted in this organisation's usage.</span></div>{% endif %}
+  {% endif %}
+</section>
+{% endif %}
 
 {% if turning_on %}
 <section class="card part" id="finish"><h2>Turn on</h2>

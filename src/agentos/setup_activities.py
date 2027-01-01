@@ -99,7 +99,8 @@ TRY_NOT_WRITTEN = (
 TRY_NOT_ASKED = "This is a try in the setup page: the other agent is not asked here."
 TRY_NOT_LISTED = (
     "This is a try in the setup page: there is no Slack thread to read a decision from. In Slack, "
-    "the agent lists in the thread what a decision affects."
+    "the agent lists in the thread what a decision affects. To check what this draft finds, use "
+    "'Decisions to check' on the page of this version."
 )
 TRY_NOT_HANDED = "This is a try in the setup page: the other agent does not answer here."
 

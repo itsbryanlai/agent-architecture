@@ -187,6 +187,17 @@ async def test_qwen_thinking_flag():
     assert fake_on.calls[0]["extra_body"] == {"enable_thinking": True}
 
 
+async def test_qwen_thinks_for_the_one_call_that_asks_for_it():
+    """Fails if a call that asks for thinking gets none, or if the next one thinks too."""
+    fake = FakeOpenAI()
+    client, hi = _qwen(fake), [{"role": "user", "content": "hi"}]
+
+    await client.complete("sys", hi, [], think=True)
+    await client.complete("sys", hi, [])
+
+    assert [call["extra_body"]["enable_thinking"] for call in fake.calls] == [True, False]
+
+
 def test_settings_provider_is_read_from_the_environment(monkeypatch):
     """Fails if the provider variable is ignored, read case-sensitively, or an unknown provider is accepted."""
     for name in PROVIDER_VARS:

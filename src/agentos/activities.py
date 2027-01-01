@@ -186,6 +186,8 @@ from agentos.content_store import ContentStore, InMemoryContentStore, StoredStep
 from agentos.custom_reads import SYSTEM_RULES, CustomReads
 from agentos.custom_systems import CustomSystems
 from agentos.custom_tools import CustomCatalog
+from agentos.decision_thread import DECISION_RULES, asks_back
+from agentos.decision_words import start_button
 from agentos.drive_connections import SERVICE_ACCOUNT, DriveConnectionStore
 from agentos.feedback import answer_blocks
 from agentos.heartbeats import heartbeats
@@ -2002,6 +2004,8 @@ class AgentActivities:
             system = f"{system}\n\n{KNOWLEDGE_RULES}"
         if agent.grants.forms:
             system = f"{system}\n\n{FORM_RULES}"
+        if any(catalog[t["name"]].kind == ROLLOUT_KIND for t in tools):
+            system = f"{system}\n\n{DECISION_RULES}"
         if custom:
             system = f"{system}\n\n{SYSTEM_RULES}"
         if agent.grants.calendars:
@@ -2301,14 +2305,52 @@ class AgentActivities:
         return ts
 
     def _answer_buttons(
-        self, ctx: TurnContext, conversation_id: str, text: str
+        self, ctx: TurnContext, conversation_id: str, text: str, start: dict | None = None
     ) -> Callable[[str], list[dict]]:
-        """The feedback buttons of one answer, built from the ts of the message that shows it."""
+        """The buttons of one answer, built from the ts of the message that shows it: ``start``,
+        if there is one, above those for feedback."""
 
         def buttons(answer_ts: str) -> list[dict]:
-            return answer_blocks(text, conversation_id, answer_ts, ctx.agent_id, ctx.agent_version)
+            *answer, votes = answer_blocks(
+                text, conversation_id, answer_ts, ctx.agent_id, ctx.agent_version
+            )
+            return [*answer, *([start] if start else []), votes]
 
         return buttons
+
+    async def _start_button(
+        self, ctx: TurnContext, conversation_id: str, step_key: str, text: str
+    ) -> dict | None:
+        """The button that lists what a decision affects, under an answer that asks back in the
+        thread of other people's messages. The model is shown only what is written to it, so it
+        may ask what was decided though the thread says it."""
+        nobody = ctx.trigger_id or ctx.asked_by is not None or ids.is_test_run(ctx.channel)
+        if nobody or not asks_back(text):
+            return None
+        event_id, _, rest = step_key.partition(":")
+        row = await self.content.get_inbound(ctx.tenant_id, event_id) or {}
+        if not row.get("ts") or row["ts"] == ctx.thread_ts:
+            return None  # the message began the thread: there is no talk before it
+        agent = await self._agent(ctx.tenant_id, ctx.agent_id)
+        catalog = await self.catalog.tools(ctx.tenant_id, agent)
+        starts = {
+            name
+            for name, spec in catalog.items()
+            if spec.kind == ROLLOUT_KIND and may_use(catalog, agent, name)
+        }
+        if not starts:
+            return None
+        # "s2", "h1:s2" for the specialist a turn was handed to, and ":cite" after either.
+        key = re.match(r"(.*?)s(\d+)", rest)
+        before, last = key.groups() if key else ("", 0)
+        for number in range(int(last)):
+            step = await self.content.get_step(
+                ctx.tenant_id, conversation_id, f"{event_id}:{before}s{number}"
+            )
+            used = {b.get("name") for b in (step.content if step else [])}
+            if used & starts:
+                return None  # the list is on its way
+        return start_button(event_id, ctx.agent_id, ctx.agent_version)
 
     @activity.defn(name="finalize_model_reply")
     async def finalize_model_reply(
@@ -2416,11 +2458,10 @@ class AgentActivities:
         full = rendered + footer
         # A fixed stop text (agent off or unavailable, budget) is recorded as an answer but
         # is not one: it carries no feedback buttons.
-        buttons_for = (
-            self._answer_buttons(ctx, conversation_id, full)
-            if step.stop_reason not in FIXED_STOP_REASONS
-            else None
-        )
+        buttons_for = None
+        if step.stop_reason not in FIXED_STOP_REASONS:
+            start = await self._start_button(ctx, conversation_id, step_key, text)
+            buttons_for = self._answer_buttons(ctx, conversation_id, full, start)
         await self._show_final_text(ctx, slack, placeholder_ts, full, post_key, buttons_for)
         await self._record(
             ctx,
@@ -3707,25 +3748,43 @@ class AgentActivities:
         the run's row; no question, answer or reason is in it.
         """
         self._log("tell_test_run", tenant_id, "-")
-        runtime = self._runtime(tenant_id)
+        self._runtime(tenant_id)
         run = await self.test_sets.get_run(tenant_id, run_id)
         if run is None or run.status == RUNNING:
             log.warning(
                 "test run not closed, nobody told tenant_id=%s run_id=%s", tenant_id, run_id
             )
             return
-        starter = run.started_by
-        agent = await self.agents.get_agent(tenant_id, run.agent_id)
-        record = await self.agents.get_version(tenant_id, run.agent_id, run.version)
+        await self.tell_starter(
+            tenant_id,
+            run.started_by,
+            (run.agent_id, run.version),
+            ids.test_run_notice_key(run_id),
+            lambda name: _test_run_text(run, name, page_url),
+        )
+
+    async def tell_starter(
+        self,
+        tenant_id: str,
+        starter: str,
+        tested: tuple[str, int],
+        key: str,
+        text_for: Callable[[str], str],
+    ) -> None:
+        """One direct message to who started a test of an agent's version, if they may still open
+        its page. ``text_for`` gets the agent's name."""
+        runtime = self._runtime(tenant_id)
+        agent = await self.agents.get_agent(tenant_id, tested[0])
+        record = await self.agents.get_version(tenant_id, *tested)
         member = await self.members.get_member(tenant_id, starter)
         role = role_in(starter, runtime.config.admins, member)
         if agent is None or record is None or not may_edit_agent(role, starter, agent.created_by):
             return
         await self._post_once(
             tenant_id,
-            ids.test_run_notice_key(run_id),
+            key,
             await runtime.slack.open_dm(starter),
-            _test_run_text(run, record.agent().name, page_url),
+            text_for(record.agent().name),
             None,
         )
 

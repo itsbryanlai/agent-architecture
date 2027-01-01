@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -46,11 +47,16 @@ from agentos.connectors.notion import NotionAPI, NotionConnector, bulk_priority,
 from agentos.connectors.registry import error_classes
 from agentos.content_store import StoredStep
 from agentos.finding import (
+    BACKGROUND_PROMPT,
+    CHECK_PROMPT,
     FAILED,
+    FOLLOW_PROMPT,
     JUDGE_PROMPT,
     NOT_REACHED,
     OFF,
     READ,
+    RELIES_PROMPT,
+    RELIES_STEPS_PROMPT,
     UNKNOWN,
     Coverage,
     Decision,
@@ -62,7 +68,10 @@ from agentos.finding import (
     SourceChecked,
     Verdict,
     Window,
+    background_data,
+    check_data,
     cut_long,
+    follow_data,
     is_exact,
     judge_data,
     mark_near,
@@ -72,16 +81,20 @@ from agentos.finding import (
     passages_of_sections,
     place,
     read_answers,
+    read_background,
+    read_check,
+    read_lines,
     split,
     storable,
     windows,
+    with_background,
 )
 from agentos.finding import NOT_READ as NOT_READ_YET
 from agentos.finding_match import OldValue
 from agentos.heartbeats import heartbeats
 from agentos.knowledge import reads as knowledge_reads
 from agentos.knowledge.drive_search import DriveChecker, connector_of
-from agentos.knowledge.embedder import embed_billed
+from agentos.knowledge.embedder import BATCH_SIZE, embed_billed
 from agentos.knowledge.notion_text import (
     PageUnavailable,
     fetch_page,
@@ -96,6 +109,19 @@ from agentos.knowledge.store import ChunkHit, ScannedPage
 from agentos.llm import UnreadableReply
 from agentos.models import ROLLOUT_KIND, AuditEvent
 from agentos.rollout_store import (
+    ACTION_OFF,
+    BUDGET,
+    CAP,
+    DRAFT_CHANGED,
+    KIND,
+    MOVED,
+    NO_ANSWER,
+    NO_BUDGET,
+    NOT_GRANTED,
+    NOT_LIVE,
+    REFUSED,
+    SOURCE_OFF,
+    UNREADABLE,
     ListRead,
     Progress,
     Rollout,
@@ -118,17 +144,18 @@ LIST_ROWS = 2000
 ITEMS_READ = 200
 PAGES_OPENED = 60
 MEANING_PIECES = 60
-MEANING_PAGES = 30
+MEANING_PAGES = 60
+# Documents read for what the others say of the thing decided.
+BACKGROUND_PAGES = 20
+ITEM_CHARS = 2000  # of an item, what a search by meaning looks at
 # A source or a model that does not answer is tried this often before its document is given up.
 TRIES = 3
 
-# Why a run ends without a result, as the type of the error a step fails with.
+# Why a run ends without a result, as the type of the error a step fails with, besides those
+# in ``rollout_store``.
 CLOSED = "RolloutClosed"
-NOT_LIVE = "AgentNotLive"
-ACTION_OFF = "ActionOff"  # the deployment or the agent's creator took the action away
 NO_ACCESS = "NoAccess"  # the person who asked may not use the agent there any more
 PAUSED = "Paused"  # the agent, in that channel
-NO_BUDGET = "NoBudget"
 ENDINGS = (
     CLOSED,
     NOT_LIVE,
@@ -136,24 +163,14 @@ ENDINGS = (
     NO_ACCESS,
     PAUSED,
     NO_BUDGET,
+    DRAFT_CHANGED,
     "AgentOff",
     "AgentUnavailable",
     "TenantDisabled",
 )
 
-# Why a search stops asking the model.
-CAP = "cap"
-BUDGET = "budget"
-_TIME = "time"  # of one step only
+_TIME = "time"  # why one step stops asking the model
 
-# Why a document could not be opened.
-MOVED = "moved"  # gone, or no longer where the agent's grants reach
-NOT_GRANTED = "not_granted"
-SOURCE_OFF = "source_off"
-REFUSED = "refused"  # the source refuses the connection
-UNREADABLE = "unreadable"  # the source refuses this one document
-NO_ANSWER = "no_answer"
-KIND = "kind"  # a file of a kind that is not read
 # Nothing was asked of the source for these, so they take no place among the pages opened.
 _NOT_TRIED = (NOT_GRANTED, SOURCE_OFF, REFUSED)
 
@@ -172,12 +189,13 @@ _READ_STATES = {
 
 @dataclass
 class FindRef:
-    """What a search is for. ``draft_version`` names the version that is tried, for a test;
-    without one the live version works."""
+    """What a search is for. ``draft_version`` names the version that is tried, for a test, and
+    ``test_run_id`` the test it belongs to; without a version the live one works."""
 
     tenant_id: str
     rollout_id: str
     draft_version: int | None = None
+    test_run_id: str = ""
 
 
 @dataclass
@@ -488,7 +506,8 @@ class RolloutActivities:
         if agent is None:
             raise ApplicationError("the agent is not live", type=NOT_LIVE, non_retryable=True)
         await self._gate(run)
-        if run.channel and not await self._has_action(tenant_id, agent):
+        tagged_or_tried = run.channel or ref.draft_version is not None
+        if tagged_or_tried and not await self._has_action(tenant_id, agent):
             raise ApplicationError("the action is off", type=ACTION_OFF, non_retryable=True)
         if run.agent_version != agent.version:
             await self._store.note_version(run, agent.version)
@@ -679,7 +698,10 @@ class RolloutActivities:
         via = await asyncio.to_thread(_best, values, texts)
         page = replace(page, too_deep=opened.too_deep, edited=opened.edited)
         if not via:
-            return replace(page, state=rows.SEARCHED)
+            # Its words are kept until the run ends, for the search by meaning.
+            words = "\n".join(text for text in texts if text)[:ITEM_CHARS]
+            pieces = (words,) if words else ()
+            return replace(page, state=rows.SEARCHED, rank=rows.RANK_MEANING, pieces=pieces)
         rank = rows.RANK_EXACT if via == rows.VIA_EXACT else rows.RANK_WEAK
         return replace(page, state=rows.TO_OPEN, rank=rank, via=(via, rows.VIA_ITEM))
 
@@ -690,38 +712,95 @@ class RolloutActivities:
         async with _step(ref):
             now = await self._begin(ref)
             turn, progress = self.turn, now.run.progress
-            if progress.by_meaning or not now.roots:
+            if progress.by_meaning or turn.knowledge is None or turn.embedder is None:
                 return FindStep()
-            if turn.knowledge is None or turn.embedder is None:
+            if not now.roots and not now.lists:
                 return FindStep()
-            stop = await self._may_not_pay(now)
-            if stop:
-                return FindStep(stop=stop)
-            changes = now.decision.changes
-            query = "\n".join([now.decision.sentence, *(change.old for change in changes)])
-            model = turn.embedder.model
-
-            async def record(billed: int | None) -> None:
-                if turn.usage is not None:
-                    recorded = await turn.usage.embedding(
-                        tenant_id=now.tenant_id,
-                        key=self._usage_key(now, "meaning"),
-                        model=model,
-                        billed=billed,
-                        conversation_id=ref.rollout_id,
-                    )
-                    if not recorded.stored:
-                        await self._store.mark_spend_unknown(now.run)
-
-            [vector] = await embed_billed(turn.embedder, record, [query])
-            hits = await turn.knowledge.search(
-                now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
-            )
+            try:
+                step = await self._call(now, "follow", follow_data(now.decision), FOLLOW_PROMPT)
+                lines = read_lines(step.reply_text or "")
+            except _Stop as err:
+                return FindStep(left=True) if err.code == _TIME else FindStep(stop=err.code)
+            except _NotOpened:
+                lines = []
+            changes, model = now.decision.changes, turn.embedder.model
+            sentence = "\n".join([now.decision.sentence, *(change.old for change in changes)])
+            try:
+                now = await self._may_embed(now)
+                asked = await self._embed(now, "meaning", [sentence, *lines])
+                near = await self._near_items(now, asked)
+                now = await self._begin(ref, until=now.until)
+            except _Stop as err:
+                return FindStep(stop=err.code)
+            hits: list[ChunkHit] = []
+            for vector in asked:
+                hits += await turn.knowledge.search(
+                    now.tenant_id, list(now.roots), vector, limit=MEANING_PIECES, embed_model=model
+                )
+            near += [(hit.distance, _of_hit(hit)) for hit in hits]
             furthest = embed_max_distance(model, turn.settings.embed_max_distance)
             if furthest is not None:
-                hits = [hit for hit in hits if hit.distance <= furthest]
-            await self._advance(now, replace(progress, by_meaning=True), _near(hits))
+                near = [(distance, page) for distance, page in near if distance <= furthest]
+            await self._advance(now, replace(now.run.progress, by_meaning=True), _near(near))
             return FindStep()
+
+    async def _near_items(
+        self, now: _Now, asked: list[list[float]]
+    ) -> list[tuple[float, RolloutPage]]:
+        """The items of lists that hold no old value and may still be read, each with how far
+        its text is from what is looked for."""
+        store = self._store
+        waiting = await store.pages(now.tenant_id, now.ref.rollout_id, rows.SEARCHED, ITEMS_READ)
+        items = [page for page in waiting if page.pieces]
+        # One request each: a refused one costs nothing, and its items are asked for one by one.
+        groups = [items[n : n + BATCH_SIZE] for n in range(0, len(items), BATCH_SIZE)]
+        near: list[tuple[float, RolloutPage]] = []
+        while groups:
+            group = groups.pop(0)
+            now = await self._may_embed(now)
+            group = [page for page in group if now.may_read(page)]
+            if not group:
+                continue
+            part = f"item:{group[0].page_id}:{len(group)}"
+            try:
+                vectors = await self._embed(now, part, [page.pieces[0] for page in group])
+            except Exception as err:
+                if not _is_lasting(err):
+                    raise
+                if len(group) > 1:
+                    groups = [[page] for page in group] + groups
+                    continue
+                refused = replace(group[0], state=rows.NOT_SEARCHED, reason=FAILED, pieces=())
+                await store.settle(now.run, refused, rows.SEARCHED)
+                continue
+            near += zip(await asyncio.to_thread(_distances, asked, vectors), map(_of_item, group))
+        return near
+
+    async def _may_embed(self, now: _Now) -> _Now:
+        """The run as it is before something is embedded: what may be read and what may be paid
+        can have changed since the last time."""
+        now = await self._begin(now.ref, until=now.until)
+        stop = await self._may_not_pay(now)
+        if stop:
+            raise _Stop(stop)
+        return now
+
+    async def _embed(self, now: _Now, part: str, texts: list[str]) -> list[list[float]]:
+        turn = self.turn
+
+        async def record(billed: int | None) -> None:
+            if turn.usage is not None:
+                recorded = await turn.usage.embedding(
+                    tenant_id=now.tenant_id,
+                    key=self._usage_key(now, part),
+                    model=turn.embedder.model,
+                    billed=billed,
+                    conversation_id=now.ref.rollout_id,
+                )
+                if not recorded.stored:
+                    await self._store.mark_spend_unknown(now.run)
+
+        return await embed_billed(turn.embedder, record, texts)
 
     # --- opening and judging ---------------------------------------------------------------
 
@@ -770,15 +849,105 @@ class RolloutActivities:
         """Ask the model about every document that is opened."""
         async with _step(ref):
             now = await self._begin(ref)
+            background: str | None = None
             while True:
                 waiting = await self._store.pages(now.tenant_id, ref.rollout_id, rows.TO_JUDGE, 1)
                 if not waiting:
                     return FindStep()
-                stop = await self._judge(now, waiting[0])
+                try:
+                    if background is None:
+                        background = await self._background(now)
+                    stop = await self._judge(now, waiting[0], background)
+                except _Stop as err:
+                    stop = err.code
                 if stop:
                     return FindStep(left=True) if stop == _TIME else FindStep(stop=stop)
 
-    async def _judge(self, now: _Now, page: RolloutPage) -> str:
+    async def _background(self, now: _Now) -> str:
+        """What the team's documents say of the thing decided, for the one who judges a single
+        document: asked once a run, before the first is judged. Without it the search goes on."""
+        step = await self.turn.content.get_step(now.tenant_id, now.ref.rollout_id, "background")
+        try:
+            if step is None:
+                now, documents = await self._around(now)
+                data = await asyncio.to_thread(background_data, now.decision, documents)
+                if not data:
+                    return ""
+                # Asked though the step's time may be up: put off, all would be read again.
+                asking = replace(now, until=math.inf)
+                step = await self._call(asking, "background", data, BACKGROUND_PROMPT)
+        except (_Stop, _NotOpened):
+            return ""
+        return read_background(step.reply_text or "")
+
+    async def _around(self, now: _Now) -> tuple[_Now, list[tuple[str, list[Passage]]]]:
+        """By document, the passages with the old value and those nearest to the decision. What
+        was opened for it is noted for the audit log before any of it is used."""
+        waiting = {
+            page.key: page
+            for page in await self._store.pages(
+                now.tenant_id, now.ref.rollout_id, rows.TO_JUDGE, PAGES_OPENED
+            )
+        }
+        near = await self._near_the_decision(now, waiting)
+        opened = [f"{p.connector}:{p.page_id}" for p, _ in near if p.key not in waiting]
+        # Another attempt may have noted its own: both were read.
+        while not set(opened) <= set(now.run.progress.around):
+            noted = tuple(dict.fromkeys([*now.run.progress.around, *opened]))
+            now = await self._advance(now, replace(now.run.progress, around=noted))
+        # Opening took a while, and the right to read a document may be gone.
+        now = await self._begin(now.ref, until=now.until)
+        values = now.decision.old_values()
+
+        def gather() -> list[tuple[str, list[Passage]]]:
+            found, told = [], set()
+            for page in filter(now.may_read, waiting.values()):
+                matched = matched_passages(page.passages, values)
+                told |= {(page.key, position) for position in matched}
+                found.append((page.title, [p for p in page.passages if p.position in matched]))
+            for page, passages in near:
+                if now.may_read(page):
+                    rest = [p for p in passages if (page.key, p.position) not in told]
+                    found.append((page.title, rest))
+            return found
+
+        return now, await asyncio.to_thread(gather)
+
+    async def _near_the_decision(
+        self, now: _Now, waiting: dict[rows.PageKey, RolloutPage]
+    ) -> list[tuple[RolloutPage, list[Passage]]]:
+        """The passages nearest to the decision in meaning. A document that waits to be judged
+        was opened already, each other one is read as it is now."""
+        turn = self.turn
+        if turn.knowledge is None or turn.embedder is None or not now.roots:
+            return []
+        decision = now.decision
+        texts = [decision.sentence, *(f"{c.what} {c.old}" for c in decision.changes)]
+        now = await self._may_embed(now)
+        hits: list[ChunkHit] = []
+        for vector in await self._embed(now, "around", texts):
+            hits += await turn.knowledge.search(
+                now.tenant_id,
+                list(now.roots),
+                vector,
+                limit=BACKGROUND_PAGES,
+                embed_model=turn.embedder.model,
+            )
+        sources, found = _Sources(self, now), []
+        for page in _near((hit.distance, _of_hit(hit)) for hit in hits)[:BACKGROUND_PAGES]:
+            if self._monotonic() >= now.until - STEP_SECONDS / 2:
+                break  # the rest of the step is for the question itself
+            known = waiting.get(page.key)
+            if known is None:
+                try:
+                    known = await sources.open(page)
+                except _NotOpened:
+                    continue
+            near = [p for p in mark_near(known.passages, page.pieces) if p.near]
+            found.append((known, near))
+        return found
+
+    async def _judge(self, now: _Now, page: RolloutPage, background: str) -> str:
         """Judge one document and store its places. Returns why the model may not be asked any
         more, if so: what it had said by then is kept, and the rest is not judged. When only the
         step's time is up nothing is stored: the answers are, and the next step reads them."""
@@ -788,7 +957,8 @@ class RolloutActivities:
         stop = cut = ""
         try:
             for number, window in enumerate(windows(page.passages, matched)):
-                await self._ask(now, page, window, str(number), judged)
+                await self._ask_twice(now, page, window, str(number), judged, background)
+                await self._check(now, page, window, str(number), judged, background)
         except _Stop as err:
             if err.code == _TIME:
                 return _TIME
@@ -803,28 +973,89 @@ class RolloutActivities:
         await self._store.settle(now.run, after, rows.TO_JUDGE, places)
         return stop
 
-    async def _ask(
+    async def _ask_twice(
         self,
         now: _Now,
         page: RolloutPage,
         window: Window,
         key: str,
         judged: dict[Pair, Judged],
+        background: str,
+    ) -> None:
+        """Ask about one window. Where no old value points to a passage the model overlooks some,
+        and not the same ones each way: it is asked in two ways, and what either names counts."""
+        ways = {key: JUDGE_PROMPT}
+        if not window.asked:
+            ways = {key: RELIES_PROMPT, f"{key}again": RELIES_STEPS_PROMPT}
+        answers: list[dict[Pair, Judged]] = [{} for _ in ways]
+        asks = (
+            self._ask(now, page, window, k, prompt, said, background)
+            for (k, prompt), said in zip(ways.items(), answers)
+        )
+        ended = await asyncio.gather(*asks, return_exceptions=True)
+        for said in answers:
+            for pair, answer in said.items():
+                judged.setdefault(pair, answer)
+        for err in ended:
+            if err is not None:
+                raise err
+
+    async def _check(
+        self,
+        now: _Now,
+        page: RolloutPage,
+        window: Window,
+        key: str,
+        judged: dict[Pair, Judged],
+        background: str,
+    ) -> None:
+        """Ask whether what is about to be listed is about the thing that was decided. The model
+        may think here: few documents get this far, and a wrong word costs people most."""
+        claims = sorted(
+            (pair, said)
+            for pair, said in judged.items()
+            if pair[0] in window.shown and said.verdict in (Verdict.CHANGE, Verdict.UNSURE)
+        )
+        if not claims:
+            return
+        passages = {p.position: p for p in page.passages}
+        data = check_data(now.decision, page.title, passages, window.shown, claims)
+        prompt, data = with_background(CHECK_PROMPT, data, background)
+        part = f"check:{page.connector}:{page.page_id}:{key}"
+        try:
+            step = await self._call(now, part, data, prompt, page=page, think=True)
+        except _Stop as err:
+            if err.code == _TIME:
+                raise
+            return  # nothing more may be paid: the document is judged, and what was said stays
+        for pair in read_check(step.reply_text or "", claims):
+            judged[pair] = Judged(Verdict.LEAVE)
+
+    async def _ask(
+        self,
+        now: _Now,
+        page: RolloutPage,
+        window: Window,
+        key: str,
+        prompt: str,
+        judged: dict[Pair, Judged],
+        background: str,
         last: bool = False,
     ) -> None:
         """Ask about one window, and once more for what was not answered or misquoted. A reply
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
+        asked, data = with_background(prompt, data, background)
         step = await self._call(
-            now, f"judge:{page.connector}:{page.page_id}:{key}", data, page=page
+            now, f"judge:{page.connector}:{page.page_id}:{key}", data, asked, page=page
         )
         missing: tuple[Pair, ...] = window.asked
         if step.stop_reason == MAX_TOKENS_STOP:
             halves = split(window)
             if halves is not None:
                 for half, name in zip(halves, "ab"):
-                    await self._ask(now, page, half, key + name, judged, last)
+                    await self._ask(now, page, half, key + name, prompt, judged, background, last)
                 return
         else:
             said, missing = read_answers(
@@ -840,7 +1071,8 @@ class RolloutActivities:
             return
         near = {p + step for p, _ in missing for step in (-1, 0, 1)}
         shown = tuple(p for p in window.shown if p in near)
-        await self._ask(now, page, Window(shown, missing), key + "+", judged, last=True)
+        again = Window(shown, missing)
+        await self._ask(now, page, again, key + "+", JUDGE_PROMPT, judged, background, last=True)
 
     async def _call(
         self,
@@ -850,6 +1082,7 @@ class RolloutActivities:
         prompt: str = JUDGE_PROMPT,
         states: tuple[str, ...] = (rows.FINDING,),
         page: RolloutPage | None = None,
+        think: bool = False,
     ) -> StoredStep:
         """The model's answer under ``key``: the stored one, else a call that is paid once.
         ``page`` is the document it is about, if it is about one."""
@@ -868,7 +1101,10 @@ class RolloutActivities:
             raise _Stop(stop)
         try:
             resp = await turn.llm.complete(
-                prompt, [{"role": "user", "content": [{"type": "text", "text": data}]}], []
+                prompt,
+                [{"role": "user", "content": [{"type": "text", "text": data}]}],
+                [],
+                think=think,
             )
         except UnreadableReply:
             # It was billed, and nobody can say what it cost.
@@ -967,6 +1203,7 @@ class RolloutActivities:
                     for page in pages
                     if not was_item or rows.VIA_ITEM in page.via
                 ]
+            opened = list(dict.fromkeys([*opened, *run.progress.around]))
             await self.turn.audit.record(
                 AuditEvent(
                     tenant_id=tenant_id,
@@ -988,7 +1225,7 @@ class RolloutActivities:
                         ),
                         "list_rows": sum(read.rows or 0 for read in run.progress.lists.values()),
                         "opened": len(opened),
-                        "opened_ids": opened[:PAGES_OPENED],
+                        "opened_ids": opened[: PAGES_OPENED + BACKGROUND_PAGES],
                     },
                 )
             )
@@ -1202,27 +1439,45 @@ def _tally(batch: list[ScannedPage]) -> dict[str, SourceScanned]:
     return met
 
 
-def _near(hits: list[ChunkHit]) -> list[RolloutPage]:
-    """The documents of the hits, nearest first, each with what was found of it."""
+def _distances(asked: Sequence[Sequence[float]], texts: Sequence[Sequence[float]]) -> list[float]:
+    """How far each text is from the nearest of what is looked for, as the index measures it."""
+
+    def distance(a: Sequence[float], b: Sequence[float]) -> float:
+        size = math.hypot(*a) * math.hypot(*b)
+        return 1 - math.sumprod(a, b) / size if size else 1.0
+
+    return [min(distance(one, text) for one in asked) for text in texts]
+
+
+def _of_hit(hit: ChunkHit) -> RolloutPage:
+    return RolloutPage(
+        connector_of(hit.scope),
+        hit.page_id,
+        rank=rows.RANK_MEANING,
+        via=(rows.VIA_MEANING,),
+        scopes=(hit.scope,),
+        title=hit.title,
+        url=hit.url,
+        pieces=(hit.text,),
+    )
+
+
+def _of_item(item: RolloutPage) -> RolloutPage:
+    return replace(item, state=rows.TO_OPEN, via=(rows.VIA_ITEM, rows.VIA_MEANING))
+
+
+def _near(hits: Iterable[tuple[float, RolloutPage]]) -> list[RolloutPage]:
+    """The documents of the hits, nearest first, each with all that was found of it."""
     found: dict[rows.PageKey, RolloutPage] = {}
-    for hit in hits:
-        connector = connector_of(hit.scope)
-        key = rows.PageKey(connector, hit.page_id)
-        page = found.get(key)
+    for _, hit in sorted(hits, key=lambda pair: pair[0]):
+        page = found.get(hit.key)
         if page is None:
-            page = RolloutPage(
-                connector,
-                hit.page_id,
-                state=rows.TO_OPEN if len(found) < MEANING_PAGES else rows.PAST_LIMIT,
-                rank=rows.RANK_MEANING,
-                via=(rows.VIA_MEANING,),
-                title=hit.title,
-                url=hit.url,
-            )
-        found[key] = replace(
+            full = len(found) >= MEANING_PAGES
+            page = replace(hit, state=rows.PAST_LIMIT) if full else hit
+        found[hit.key] = replace(
             page,
-            scopes=tuple(sorted({*page.scopes, hit.scope})),
-            pieces=tuple(dict.fromkeys([*page.pieces, hit.text])),
+            scopes=tuple(sorted({*page.scopes, *hit.scopes})),
+            pieces=tuple(dict.fromkeys([*page.pieces, *hit.pieces])),
         )
     return list(found.values())
 

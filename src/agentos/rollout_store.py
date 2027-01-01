@@ -154,6 +154,8 @@ class Progress:
     documents: int | None = None
     lists: dict[str, ListRead] = field(default_factory=dict)
     by_meaning: bool = False
+    # Documents opened only for what they say of the thing decided, as "connector:page ID".
+    around: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         return {
@@ -163,6 +165,7 @@ class Progress:
             "documents": self.documents,
             "lists": {list_id: vars(read) for list_id, read in self.lists.items()},
             "by_meaning": self.by_meaning,
+            "around": list(self.around),
         }
 
     @classmethod
@@ -182,6 +185,7 @@ class Progress:
             raw["documents"],
             lists,
             raw["by_meaning"],
+            tuple(raw.get("around", ())),
         )
 
 

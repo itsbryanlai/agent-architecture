@@ -2340,7 +2340,8 @@ class AgentActivities:
         }
         if not starts:
             return None
-        before, _, last = rest.partition(":")[0].rpartition("s")
+        # "s2", or "h1:s2" for the specialist a turn was handed to.
+        before, _, last = rest.rpartition("s")
         for number in range(int(last) if last.isdigit() else 0):
             step = await self.content.get_step(
                 ctx.tenant_id, conversation_id, f"{event_id}:{before}s{number}"

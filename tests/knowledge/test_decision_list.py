@@ -7,11 +7,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
 
+from agentos import ids
+from agentos.content_store import StoredStep
 from agentos.decision_thread import UNDERSTAND_PROMPT
 from agentos.finding import JUDGE_PROMPT
 from agentos.llm import UnreadableReply
-from agentos.models import LLMResponse
+from agentos.models import LLMResponse, TurnContext
 from agentos.rollout_store import BUSY, ENDED, InMemoryRolloutStore
 from agentos.slack_client import SlackHistoryUnavailable
 from agentos.switches import CONNECTOR, DRIVE, NOTION
@@ -199,6 +202,26 @@ async def test_the_list_that_was_started_gets_no_second_button(talk):
 
     shown = await eventually(lambda: next((t for t in talk.answers() if "all?" in t), None))
     assert START not in shown
+
+
+async def test_the_list_a_specialist_started_gets_no_second_button(talk):
+    """Fails if the button stands under a specialist's answer that says the list is coming: the
+    steps of a turn that was handed over are kept under other keys."""
+    row = {"user_id": ALICE, "channel": CHANNEL, "thread_ts": THREAD, "ts": TAG}
+    content, chat = talk.acts.content, ids.conversation_id(TENANT, CHANNEL, THREAD)
+    await content.put_inbound(TENANT, "Ev1", row | {"channel_kind": "channel"})
+    used = {"type": "tool_use", "id": "t", "name": "find_affected_places", "input": {}}
+    text = "I'm looking. Is that all?"
+    said = [{"type": "text", "text": text}]
+    ctx = TurnContext(TENANT, AGENT, 1, ALICE, CHANNEL, THREAD, "channel")
+    for event, first in (("Ev1", said), ("Ev1:h1", [used])):
+        await content.put_step(TENANT, chat, f"{event}:s0", StoredStep("end_turn", first, ""))
+        await content.put_step(TENANT, chat, f"{event}:s1", StoredStep("end_turn", said, text))
+        ts = await talk.slack.post_message(CHANNEL, "Thinking…", THREAD)
+        finalize = talk.acts.finalize_model_reply
+        await ActivityEnvironment().run(finalize, ctx, ts, f"{event}:s1", [], False)
+
+    assert [START in shown for shown in talk.answers()] == [True, False]
 
 
 async def test_a_detail_that_replaces_nothing_raises_no_question(talk):

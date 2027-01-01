@@ -551,6 +551,39 @@ async def test_the_background_shows_no_document_that_may_not_be_read(finder):
     assert "the day the hall opens" not in gathered
 
 
+async def test_the_background_shows_nothing_the_agent_may_no_longer_read(finder):
+    """Fails if a connector is turned off while the background is gathered, and the model is
+    still shown what was opened before."""
+    finder.add_item("Launch 7 March")
+    await finder.index()
+    embed = finder.acts.embedder.embed
+
+    async def notion_off(texts):
+        await finder.switches.switch_off(TENANT, CONNECTOR, NOTION, "U_ADMIN", datetime.now(UTC))
+        return await embed(texts)
+
+    finder.acts.embedder.embed = notion_off  # asked for the background before any judging
+
+    await finder.find()
+
+    assert "Launch 7 March" not in str([call["messages"] for call in finder.llm.calls])
+
+
+async def test_what_is_opened_for_the_background_is_in_the_audit_log(finder):
+    """Fails if a document that only told the model what the decision is about is read without a
+    trace."""
+    finder.add_item("Launch 7 March")
+    finder.notion.set_blocks(PAGE_A2, [paragraph("The launch is the day the hall opens.")])
+    await finder.index()
+    finder.llm.run_after(1, lambda: agent_off(finder))  # before any other document is opened
+
+    await finder.find()
+
+    assert "the day the hall opens" in asked_with(finder, BACKGROUND_PROMPT)[0]
+    [(_, _, read)] = finder.audited()
+    assert "notion:" + plain(PAGE_A2) in read["opened_ids"]
+
+
 async def test_only_the_check_thinks(finder):
     """Fails if what is about to be listed is checked without thinking, or if every document
     costs the price of it."""

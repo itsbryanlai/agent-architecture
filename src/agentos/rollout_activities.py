@@ -869,10 +869,7 @@ class RolloutActivities:
         step = await self.turn.content.get_step(now.tenant_id, now.ref.rollout_id, "background")
         try:
             if step is None:
-                documents = [
-                    *await self._with_old_value(now),
-                    *await self._near_the_decision(now),
-                ]
+                now, documents = await self._around(now)
                 data = await asyncio.to_thread(background_data, now.decision, documents)
                 if not data:
                     return ""
@@ -883,21 +880,44 @@ class RolloutActivities:
             return ""
         return read_background(step.reply_text or "")
 
-    async def _with_old_value(self, now: _Now) -> list[tuple[str, list[Passage]]]:
-        """The passages with the old value, of the documents that wait to be judged."""
-        waiting = await self._store.pages(
-            now.tenant_id, now.ref.rollout_id, rows.TO_JUDGE, PAGES_OPENED
+    async def _around(self, now: _Now) -> tuple[_Now, list[tuple[str, list[Passage]]]]:
+        """By document, the passages with the old value and those nearest to the decision. What
+        was opened for it is noted for the audit log before any of it is used."""
+        waiting = {
+            page.key: page
+            for page in await self._store.pages(
+                now.tenant_id, now.ref.rollout_id, rows.TO_JUDGE, PAGES_OPENED
+            )
+        }
+        near = await self._near_the_decision(now, waiting)
+        opened = tuple(
+            f"{page.connector}:{page.page_id}" for page, _ in near if page.key not in waiting
         )
+        if opened:
+            now = await self._advance(now, replace(now.run.progress, around=opened))
+        # Opening took a while, and the right to read a document may be gone.
+        now = await self._begin(now.ref, until=now.until)
         values = now.decision.old_values()
 
-        def matching(page: RolloutPage) -> tuple[str, list[Passage]]:
-            matched = matched_passages(page.passages, values)
-            return page.title, [p for p in page.passages if p.position in matched]
+        def gather() -> list[tuple[str, list[Passage]]]:
+            found, told = [], set()
+            for page in filter(now.may_read, waiting.values()):
+                matched = matched_passages(page.passages, values)
+                told |= {(page.key, position) for position in matched}
+                found.append((page.title, [p for p in page.passages if p.position in matched]))
+            for page, passages in near:
+                if now.may_read(page):
+                    rest = [p for p in passages if (page.key, p.position) not in told]
+                    found.append((page.title, rest))
+            return found
 
-        return await asyncio.to_thread(lambda: [matching(p) for p in waiting if now.may_read(p)])
+        return now, await asyncio.to_thread(gather)
 
-    async def _near_the_decision(self, now: _Now) -> list[tuple[str, list[Passage]]]:
-        """The passages nearest to the decision in meaning, each document read as it is now."""
+    async def _near_the_decision(
+        self, now: _Now, waiting: dict[rows.PageKey, RolloutPage]
+    ) -> list[tuple[RolloutPage, list[Passage]]]:
+        """The passages nearest to the decision in meaning. A document that waits to be judged
+        was opened already, each other one is read as it is now."""
         turn = self.turn
         if turn.knowledge is None or turn.embedder is None or not now.roots:
             return []
@@ -917,12 +937,14 @@ class RolloutActivities:
         for page in _near((hit.distance, _of_hit(hit)) for hit in hits)[:BACKGROUND_PAGES]:
             if self._monotonic() >= now.until - STEP_SECONDS / 2:
                 break  # the rest of the step is for the question itself
-            try:
-                opened = await sources.open(page)
-            except _NotOpened:
-                continue
-            near = [p for p in mark_near(opened.passages, page.pieces) if p.near]
-            found.append((opened.title, near))
+            known = waiting.get(page.key)
+            if known is None:
+                try:
+                    known = await sources.open(page)
+                except _NotOpened:
+                    continue
+            near = [p for p in mark_near(known.passages, page.pieces) if p.near]
+            found.append((known, near))
         return found
 
     async def _judge(self, now: _Now, page: RolloutPage, background: str) -> str:
@@ -1181,6 +1203,7 @@ class RolloutActivities:
                     for page in pages
                     if not was_item or rows.VIA_ITEM in page.via
                 ]
+            opened = list(dict.fromkeys([*opened, *run.progress.around]))
             await self.turn.audit.record(
                 AuditEvent(
                     tenant_id=tenant_id,
@@ -1202,7 +1225,7 @@ class RolloutActivities:
                         ),
                         "list_rows": sum(read.rows or 0 for read in run.progress.lists.values()),
                         "opened": len(opened),
-                        "opened_ids": opened[:PAGES_OPENED],
+                        "opened_ids": opened[: PAGES_OPENED + BACKGROUND_PAGES],
                     },
                 )
             )

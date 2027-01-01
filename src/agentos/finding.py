@@ -472,8 +472,9 @@ passage that says nothing of it."""
 
 
 def with_background(prompt: str, data: str, background: str) -> tuple[str, str]:
-    """A question about one document, with what the other documents say of the thing decided."""
-    return (prompt + _USE_BACKGROUND, f"{data}\n{background}") if background else (prompt, data)
+    """A question about one document, with what the other documents say of the thing decided. It
+    stands first: what all questions of a search begin with is billed at the price of a cache."""
+    return (prompt + _USE_BACKGROUND, f"{background}\n{data}") if background else (prompt, data)
 
 
 def background_data(decision: Decision, documents: Iterable[tuple[str, Sequence[Passage]]]) -> str:

@@ -18,6 +18,7 @@ from agentos.connectors.google_iam import DrivePerson, DriveSection, GoogleError
 from agentos.connectors.notion import text_block
 from agentos.content_store import InMemoryContentStore
 from agentos.finding import (
+    BACKGROUND_PROMPT,
     CHECK_PROMPT,
     FOLLOW_PROMPT,
     JUDGE_PROMPT,
@@ -52,6 +53,7 @@ from tests.helpers.finding import (
     DECISION,
     RUN,
     LosesAnswers,
+    a_careful_reader,
     a_finder,
     add_launch_files,
     notion_error,
@@ -286,7 +288,9 @@ async def test_a_list_and_its_items_are_read_up_to_a_limit_and_the_rest_is_said(
 def costs(usage: Usage):
     def answer(finder):
         inner = finder.llm.answers
-        finder.llm.answers = lambda call: replace(inner(call), usage=usage)
+        finder.llm.answers = lambda call: replace(
+            inner(call), usage=A_CALL if call["system"] == BACKGROUND_PROMPT else usage
+        )
 
     return answer
 
@@ -309,11 +313,11 @@ def usage_is_not_stored(finder):
 @pytest.mark.parametrize(
     ("prepare", "calls", "judged", "cut"),
     [
-        (costs(Usage(input_tokens=100_000, model="m")), 1, 1, "cap"),
-        (costs(Usage(input_tokens=1, model="nobody-knows")), 1, 1, "cap"),
+        (costs(Usage(input_tokens=100_000, model="m")), 2, 1, "cap"),
+        (costs(Usage(input_tokens=1, model="nobody-knows")), 2, 1, "cap"),
         (spend_the_budget, 0, 0, "budget"),
         (unreadable, 1, 0, "cap"),
-        (usage_is_not_stored, 1, 1, "cap"),
+        (usage_is_not_stored, 0, 0, "cap"),
     ],
     ids=[
         "the cap is reached",
@@ -347,7 +351,7 @@ async def test_a_model_that_is_away_for_a_moment_is_asked_again(finder):
     finder.add_item("Launch 7 March")
     request = httpx.Request("POST", "https://model.test")
     away = httpx.Response(503, request=request)
-    finder.llm.queue(anthropic.InternalServerError("away", response=away, body=None))
+    finder.llm.queue(reply(), anthropic.InternalServerError("away", response=away, body=None))
 
     outcome = await finder.find()
 
@@ -399,6 +403,8 @@ async def test_only_a_real_leave_drops_a_match(finder, first, second, found):
     replies = [first, second]
 
     def answer(call):
+        if call["system"] == BACKGROUND_PROMPT:
+            return reply()
         said = replies.pop(0) if replies else None
         asked = [(n, c) for n, changes, _ in shown(call) for c in changes]
         if said is None or not asked:
@@ -494,6 +500,66 @@ async def test_the_check_is_told_why_something_was_named(finder):
 
     assert len(checked) == 1
     assert "two weeks before the launch&quot; n=&quot;2" in checked[0]
+
+
+ABOUT_THE_LAUNCH = {"thing": ["The launch is the opening day."], "others": [], "tied": []}
+
+
+def knows_the_launch(call):
+    """A careful reader that also says what the documents tell of the launch."""
+    if call["system"] != BACKGROUND_PROMPT:
+        return a_careful_reader(call)
+    return LLMResponse(json.dumps(ABOUT_THE_LAUNCH), [], "end_turn", usage=A_CALL)
+
+
+def asked_with(finder, prompt: str) -> list[str]:
+    """What the model read each time it was asked with ``prompt``."""
+    calls = [call for call in finder.llm.calls if call["system"].startswith(prompt)]
+    return [call["messages"][0]["content"][0]["text"] for call in calls]
+
+
+async def test_whoever_judges_one_document_knows_what_the_others_say(finder):
+    """Fails if what other documents say of the thing decided is not gathered once, or does not
+    reach the judging and the check of each document."""
+    add_launch_files(finder)
+    finder.notion.set_blocks(PAGE_A2, [paragraph("The launch is the day the hall opens.")])
+    await finder.index()
+    finder.llm.answers = knows_the_launch
+
+    await finder.find()
+
+    [gathered] = asked_with(finder, BACKGROUND_PROMPT)
+    assert "the day the hall opens" in gathered
+    assert "7 March" in gathered
+    for prompt in (JUDGE_PROMPT, CHECK_PROMPT):
+        asked = asked_with(finder, prompt)
+        assert len(asked) >= 3
+        assert all("The launch is the opening day." in data for data in asked)
+
+
+async def test_the_background_shows_no_document_that_may_not_be_read(finder):
+    """Fails if a page that is in the trash by now still tells the model something."""
+    finder.add_item("Launch 7 March")
+    finder.notion.set_blocks(PAGE_A2, [paragraph("The launch is the day the hall opens.")])
+    await finder.index()
+    finder.notion.trash_page(PAGE_A2)
+
+    await finder.find()
+
+    [gathered] = asked_with(finder, BACKGROUND_PROMPT)
+    assert "Launch 7 March" in gathered
+    assert "the day the hall opens" not in gathered
+
+
+async def test_only_the_check_thinks(finder):
+    """Fails if what is about to be listed is checked without thinking, or if every document
+    costs the price of it."""
+    finder.add_item("Launch 7 March")
+
+    await finder.find()
+
+    thinking = {call["system"] for call in finder.llm.calls if call["think"]}
+    assert thinking == {CHECK_PROMPT}
 
 
 @pytest.mark.parametrize(
@@ -788,7 +854,7 @@ async def test_what_may_not_be_read_any_more_is_not_judged(finder, items):
     async def notion_off():
         await finder.switches.switch_off(TENANT, CONNECTOR, NOTION, "U_ADMIN", datetime.now(UTC))
 
-    finder.llm.run_after(1, notion_off)
+    finder.llm.run_after(2, notion_off)  # the first call is about the decision only
 
     await finder.find()
 
@@ -932,4 +998,4 @@ async def test_a_long_document_is_judged_in_parts_and_whole(finder):
     outcome = await finder.find()
 
     assert outcome.counts.change == 13  # and the one in the plan
-    assert max(len(str(call["messages"])) for call in finder.llm.calls) < 12_000
+    assert max(len(str(call["messages"])) for call in finder.llm.calls if shown(call)) < 12_000

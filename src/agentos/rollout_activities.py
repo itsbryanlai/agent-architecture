@@ -47,6 +47,7 @@ from agentos.connectors.notion import NotionAPI, NotionConnector, bulk_priority,
 from agentos.connectors.registry import error_classes
 from agentos.content_store import StoredStep
 from agentos.finding import (
+    BACKGROUND_PROMPT,
     CHECK_PROMPT,
     FAILED,
     FOLLOW_PROMPT,
@@ -67,6 +68,7 @@ from agentos.finding import (
     SourceChecked,
     Verdict,
     Window,
+    background_data,
     check_data,
     cut_long,
     follow_data,
@@ -79,11 +81,13 @@ from agentos.finding import (
     passages_of_sections,
     place,
     read_answers,
+    read_background,
     read_check,
     read_lines,
     split,
     storable,
     windows,
+    with_background,
 )
 from agentos.finding import NOT_READ as NOT_READ_YET
 from agentos.finding_match import OldValue
@@ -141,6 +145,8 @@ ITEMS_READ = 200
 PAGES_OPENED = 60
 MEANING_PIECES = 60
 MEANING_PAGES = 60
+# Documents read for what the others say of the thing decided.
+BACKGROUND_PAGES = 20
 ITEM_CHARS = 2000  # of an item, what a search by meaning looks at
 # A source or a model that does not answer is tried this often before its document is given up.
 TRIES = 3
@@ -843,15 +849,83 @@ class RolloutActivities:
         """Ask the model about every document that is opened."""
         async with _step(ref):
             now = await self._begin(ref)
+            background: str | None = None
             while True:
                 waiting = await self._store.pages(now.tenant_id, ref.rollout_id, rows.TO_JUDGE, 1)
                 if not waiting:
                     return FindStep()
-                stop = await self._judge(now, waiting[0])
+                try:
+                    if background is None:
+                        background = await self._background(now)
+                    stop = await self._judge(now, waiting[0], background)
+                except _Stop as err:
+                    stop = err.code
                 if stop:
                     return FindStep(left=True) if stop == _TIME else FindStep(stop=stop)
 
-    async def _judge(self, now: _Now, page: RolloutPage) -> str:
+    async def _background(self, now: _Now) -> str:
+        """What the team's documents say of the thing decided, for the one who judges a single
+        document: asked once a run, before the first is judged. Without it the search goes on."""
+        step = await self.turn.content.get_step(now.tenant_id, now.ref.rollout_id, "background")
+        try:
+            if step is None:
+                documents = [
+                    *await self._with_old_value(now),
+                    *await self._near_the_decision(now),
+                ]
+                data = await asyncio.to_thread(background_data, now.decision, documents)
+                if not data:
+                    return ""
+                # Asked though the step's time may be up: put off, all would be read again.
+                asking = replace(now, until=math.inf)
+                step = await self._call(asking, "background", data, BACKGROUND_PROMPT)
+        except (_Stop, _NotOpened):
+            return ""
+        return read_background(step.reply_text or "")
+
+    async def _with_old_value(self, now: _Now) -> list[tuple[str, list[Passage]]]:
+        """The passages with the old value, of the documents that wait to be judged."""
+        waiting = await self._store.pages(
+            now.tenant_id, now.ref.rollout_id, rows.TO_JUDGE, PAGES_OPENED
+        )
+        values = now.decision.old_values()
+
+        def matching(page: RolloutPage) -> tuple[str, list[Passage]]:
+            matched = matched_passages(page.passages, values)
+            return page.title, [p for p in page.passages if p.position in matched]
+
+        return await asyncio.to_thread(lambda: [matching(p) for p in waiting if now.may_read(p)])
+
+    async def _near_the_decision(self, now: _Now) -> list[tuple[str, list[Passage]]]:
+        """The passages nearest to the decision in meaning, each document read as it is now."""
+        turn = self.turn
+        if turn.knowledge is None or turn.embedder is None or not now.roots:
+            return []
+        decision = now.decision
+        texts = [decision.sentence, *(f"{c.what} {c.old}" for c in decision.changes)]
+        now = await self._may_embed(now)
+        hits: list[ChunkHit] = []
+        for vector in await self._embed(now, "around", texts):
+            hits += await turn.knowledge.search(
+                now.tenant_id,
+                list(now.roots),
+                vector,
+                limit=BACKGROUND_PAGES,
+                embed_model=turn.embedder.model,
+            )
+        sources, found = _Sources(self, now), []
+        for page in _near((hit.distance, _of_hit(hit)) for hit in hits)[:BACKGROUND_PAGES]:
+            if self._monotonic() >= now.until - STEP_SECONDS / 2:
+                break  # the rest of the step is for the question itself
+            try:
+                opened = await sources.open(page)
+            except _NotOpened:
+                continue
+            near = [p for p in mark_near(opened.passages, page.pieces) if p.near]
+            found.append((opened.title, near))
+        return found
+
+    async def _judge(self, now: _Now, page: RolloutPage, background: str) -> str:
         """Judge one document and store its places. Returns why the model may not be asked any
         more, if so: what it had said by then is kept, and the rest is not judged. When only the
         step's time is up nothing is stored: the answers are, and the next step reads them."""
@@ -861,8 +935,8 @@ class RolloutActivities:
         stop = cut = ""
         try:
             for number, window in enumerate(windows(page.passages, matched)):
-                await self._ask_twice(now, page, window, str(number), judged)
-                await self._check(now, page, window, str(number), judged)
+                await self._ask_twice(now, page, window, str(number), judged, background)
+                await self._check(now, page, window, str(number), judged, background)
         except _Stop as err:
             if err.code == _TIME:
                 return _TIME
@@ -878,7 +952,13 @@ class RolloutActivities:
         return stop
 
     async def _ask_twice(
-        self, now: _Now, page: RolloutPage, window: Window, key: str, judged: dict[Pair, Judged]
+        self,
+        now: _Now,
+        page: RolloutPage,
+        window: Window,
+        key: str,
+        judged: dict[Pair, Judged],
+        background: str,
     ) -> None:
         """Ask about one window. Where no old value points to a passage the model overlooks some,
         and not the same ones each way: it is asked in two ways, and what either names counts."""
@@ -887,7 +967,7 @@ class RolloutActivities:
             ways = {key: RELIES_PROMPT, f"{key}again": RELIES_STEPS_PROMPT}
         answers: list[dict[Pair, Judged]] = [{} for _ in ways]
         asks = (
-            self._ask(now, page, window, k, prompt, said)
+            self._ask(now, page, window, k, prompt, said, background)
             for (k, prompt), said in zip(ways.items(), answers)
         )
         ended = await asyncio.gather(*asks, return_exceptions=True)
@@ -899,9 +979,16 @@ class RolloutActivities:
                 raise err
 
     async def _check(
-        self, now: _Now, page: RolloutPage, window: Window, key: str, judged: dict[Pair, Judged]
+        self,
+        now: _Now,
+        page: RolloutPage,
+        window: Window,
+        key: str,
+        judged: dict[Pair, Judged],
+        background: str,
     ) -> None:
-        """Ask whether what is about to be listed is about the thing that was decided."""
+        """Ask whether what is about to be listed is about the thing that was decided. The model
+        may think here: few documents get this far, and a wrong word costs people most."""
         claims = sorted(
             (pair, said)
             for pair, said in judged.items()
@@ -911,9 +998,10 @@ class RolloutActivities:
             return
         passages = {p.position: p for p in page.passages}
         data = check_data(now.decision, page.title, passages, window.shown, claims)
+        prompt, data = with_background(CHECK_PROMPT, data, background)
         part = f"check:{page.connector}:{page.page_id}:{key}"
         try:
-            step = await self._call(now, part, data, CHECK_PROMPT, page=page)
+            step = await self._call(now, part, data, prompt, page=page, think=True)
         except _Stop as err:
             if err.code == _TIME:
                 raise
@@ -929,21 +1017,23 @@ class RolloutActivities:
         key: str,
         prompt: str,
         judged: dict[Pair, Judged],
+        background: str,
         last: bool = False,
     ) -> None:
         """Ask about one window, and once more for what was not answered or misquoted. A reply
         that was cut off is asked for in two halves."""
         passages = {p.position: p for p in page.passages}
         data = judge_data(now.decision, page.title, passages, window)
+        asked, data = with_background(prompt, data, background)
         step = await self._call(
-            now, f"judge:{page.connector}:{page.page_id}:{key}", data, prompt, page=page
+            now, f"judge:{page.connector}:{page.page_id}:{key}", data, asked, page=page
         )
         missing: tuple[Pair, ...] = window.asked
         if step.stop_reason == MAX_TOKENS_STOP:
             halves = split(window)
             if halves is not None:
                 for half, name in zip(halves, "ab"):
-                    await self._ask(now, page, half, key + name, prompt, judged, last)
+                    await self._ask(now, page, half, key + name, prompt, judged, background, last)
                 return
         else:
             said, missing = read_answers(
@@ -959,9 +1049,8 @@ class RolloutActivities:
             return
         near = {p + step for p, _ in missing for step in (-1, 0, 1)}
         shown = tuple(p for p in window.shown if p in near)
-        await self._ask(
-            now, page, Window(shown, missing), key + "+", JUDGE_PROMPT, judged, last=True
-        )
+        again = Window(shown, missing)
+        await self._ask(now, page, again, key + "+", JUDGE_PROMPT, judged, background, last=True)
 
     async def _call(
         self,
@@ -971,6 +1060,7 @@ class RolloutActivities:
         prompt: str = JUDGE_PROMPT,
         states: tuple[str, ...] = (rows.FINDING,),
         page: RolloutPage | None = None,
+        think: bool = False,
     ) -> StoredStep:
         """The model's answer under ``key``: the stored one, else a call that is paid once.
         ``page`` is the document it is about, if it is about one."""
@@ -989,7 +1079,10 @@ class RolloutActivities:
             raise _Stop(stop)
         try:
             resp = await turn.llm.complete(
-                prompt, [{"role": "user", "content": [{"type": "text", "text": data}]}], []
+                prompt,
+                [{"role": "user", "content": [{"type": "text", "text": data}]}],
+                [],
+                think=think,
             )
         except UnreadableReply:
             # It was billed, and nobody can say what it cost.

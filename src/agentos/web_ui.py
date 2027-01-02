@@ -327,7 +327,7 @@ NOTICES = {
     "calendar-busy-only": "Calendar added. It is shared with the agent for free and busy times only: "
     "the agent sees when it is free, and no titles.",
     "calendar-look-only": "Calendar added. It is shared with the agent only to look. To let it "
-    "create or move events, choose “Make changes to events” in Google Calendar.",
+    "create or move events, choose “Make changes and see all event details” in Google Calendar.",
     "calendar-removed": "Calendar removed.",
     "actions-saved": "Actions saved.",
     "may-ask-saved": "Saved. It applies once this change is on.",

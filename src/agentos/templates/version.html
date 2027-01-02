@@ -184,7 +184,7 @@
   {% elif is_draft %}
   <form method="post" action="{{ version_url }}/calendar/add" class="gap">
     {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(along)) }}
-    <p class="small">First share the calendar in Google Calendar with this address, and choose “See all event details”, or “Make changes to events” if it should also create and move them:</p>
+    <p class="small">First share the calendar in Google Calendar with this address, and choose “See event details”, or “Make changes and see all event details” if it should also create and move them:</p>
     <div class="copy"><code id="calendar-address">{{ calendar_address }}</code><button type="button" class="btn" data-copy="calendar-address">Copy address</button></div>
     <div class="field gap"><label for="calendar">Address or link of the calendar</label>
     <input type="text" id="calendar" name="calendar" value="{{ pasted_calendar }}" autocomplete="off" required>

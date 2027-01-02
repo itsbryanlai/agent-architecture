@@ -72,6 +72,7 @@ from agentos.connectors.google_calendar import (
     DeletedEvent,
     EventPage,
     NewEvent,
+    description_as_typed,
     parse_busy,
     parse_event,
     parse_found,
@@ -1389,7 +1390,7 @@ class RealGoogleAccounts:
         if event.place:
             body["location"] = event.place
         if event.description:
-            body["description"] = event.description
+            body["description"] = description_as_typed(event.description)
         if event.guests:
             body["attendees"] = [{"email": g} for g in event.guests]
         made = await self._one_event(

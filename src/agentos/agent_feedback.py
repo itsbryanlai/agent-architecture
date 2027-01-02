@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -46,6 +46,9 @@ from agentos.audit import canonical_sha256
 from agentos.knowledge.search import NO_MATCH
 from agentos.models import NO_ANSWER
 from agentos.stores import STARTS_A_TURN, tenant_transaction
+
+if TYPE_CHECKING:
+    from agentos.findings import Finding
 
 # The windows the page offers, in days; the first is the default.
 FEEDBACK_DAYS = (30, 90, 365)
@@ -94,6 +97,8 @@ class AgentFeedbackView:
     sections: list[FeedbackSection]
     ups: int = 0
     downs: int = 0
+    # What went wrong often enough to fix, counted over its own window (``findings``).
+    findings: tuple[Finding, ...] = ()
 
 
 def empty_view(agent_id: str, since: datetime) -> AgentFeedbackView:
@@ -164,7 +169,7 @@ _SECTION_PREDICATES = {
 # the next turn's question is stored only after this turn ends, so the newest one at
 # or before the event is this turn's. The join runs only for rows whose turn stored a
 # question; a purged message leaves the row with its count and date.
-_QUESTION_JOIN = f"""
+QUESTION_JOIN = f"""
 LEFT JOIN LATERAL (
   SELECT m.seq,
          (SELECT b ->> 'text' FROM jsonb_array_elements(m.content) b
@@ -182,7 +187,7 @@ _AUDIT_SECTION_SQL = (
     "SELECT e.at, e.agent_version, e.kind, e.tool, e.conversation_id,"
     " q.question, q.seq AS question_seq, count(*) OVER () AS total"
     " FROM audit_events e"
-    + _QUESTION_JOIN
+    + QUESTION_JOIN
     + " WHERE e.tenant_id = %(t)s AND e.agent_id = %(a)s AND e.at >= %(since)s"
     " AND ({predicate})"
     " ORDER BY e.at DESC, e.seq DESC LIMIT %(limit)s"
@@ -286,7 +291,7 @@ class PostgresAgentFeedbackStore:
         return None if row is None else row[0]
 
 
-def _is_question(message: dict) -> bool:
+def is_question(message: dict) -> bool:
     """The Python twin of ``stores.STARTS_A_TURN``: a user message with visible text
     and no tool result."""
     content = message.get("content")
@@ -389,7 +394,7 @@ class InMemoryAgentFeedbackStore:
         messages = self._history.messages.get(key, [])
         times = self._history.times.get(key, [])
         for i in range(len(messages) - 1, -1, -1):
-            if times[i] <= event.at and _is_question(messages[i]):
+            if times[i] <= event.at and is_question(messages[i]):
                 text = next(b["text"] for b in messages[i]["content"] if b.get("type") == "text")
                 return text, i + 1
         return None, None

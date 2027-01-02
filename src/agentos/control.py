@@ -267,6 +267,7 @@ from agentos.drive_connections import (
     DriveConnection,
     DriveConnectionStore,
 )
+from agentos.findings import CLOSED_WHY, WINDOW, FindingsStore, action_of, open_findings
 from agentos.google_signin import GoogleUserGrant
 from agentos.grant_checker import (
     GrantChecker,
@@ -522,6 +523,7 @@ class TenantSettingsView:
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
     automatic_changes: list[str] = field(default_factory=list)
+    weekly_findings: bool = True  # whether people get the weekly message about what to fix
     content_full: bool = False  # some content was left out: the workspace's limit is reached
 
 
@@ -707,6 +709,7 @@ class ControlPlane:
         request_lists: RequestLists | None = None,
         console_url: str | None = None,
         assistants: AssistantStore | None = None,
+        findings: FindingsStore | None = None,
     ):
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
@@ -761,9 +764,11 @@ class ControlPlane:
         # The feedback page's reads are read-only here too: the worker and the gateway
         # write the rows. None leaves the page with empty sections.
         self._feedback_reads = feedback_reads
+        # What goes wrong in an agent's use. None leaves the page without that part.
+        self._findings = findings
         # Stores in Postgres need a PostgresUnitOfWork; the default covers the in-memory ones.
         settings_stores = [
-            s for s in (credentials, tenant_store, webhook_tokens, drive) if s is not None
+            s for s in (credentials, tenant_store, webhook_tokens, drive, findings) if s is not None
         ]
         self._uow = (
             InMemoryUnitOfWork(
@@ -1011,16 +1016,95 @@ class ControlPlane:
         An admin reads any agent's, a creator their own; another creator's agent is
         refused the same as one that does not exist. The view never names who asked
         or who voted, and shows a question's text only while retention keeps it.
-        A plane built without a feedback store has empty sections.
+        A plane built without a feedback store has empty sections. ``findings`` is what went
+        wrong often enough to fix, over its own window, without what was closed.
         """
+        await self._require_sees(tenant_id, actor, agent_id)
+        now = self._clock()
+        since = now - timedelta(days=days)
+        if self._feedback_reads is None:
+            view = empty_view(agent_id, since)
+        else:
+            view = await self._feedback_reads.read(tenant_id, agent_id, since)
+        if self._findings is None:
+            return view
+        signals = await self._findings.signals(tenant_id, agent_id, now - WINDOW)
+        marks = await self._findings.marks(tenant_id, agent_id)
+        return replace(view, findings=tuple(open_findings(signals, marks)))
+
+    async def _require_sees(self, tenant_id: str, actor: Actor, agent_id: str) -> Principal:
+        """An admin, or the agent's creator. For anyone else the agent does not exist."""
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         agent = await self._agents.get_agent(tenant_id, agent_id)
         if agent is None or not who.sees(agent_id):
             raise AgentNotFound(f"agent '{agent_id}' does not exist")
-        since = self._clock() - timedelta(days=days)
-        if self._feedback_reads is None:
-            return empty_view(agent_id, since)
-        return await self._feedback_reads.read(tenant_id, agent_id, since)
+        return who
+
+    async def close_finding(
+        self,
+        tenant_id: str,
+        actor: Actor,
+        agent_id: str,
+        kind: str,
+        subject: str,
+        why: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Take a finding off the agent's feedback page, as fixed or as not a problem. Whoever
+        may read the page may close.
+
+        The count it has now is stored, which decides when it is back (``findings``). One that
+        is not listed any more changes nothing and records nothing, and so does a repeated
+        ``request_id``. The event names the kind and the action, never a field's name.
+        """
+        who = await self._require_sees(tenant_id, actor, agent_id)
+        if why not in CLOSED_WHY:
+            raise ConfigError("choose whether it is fixed or not a problem")
+        if self._findings is None:
+            raise ConfigError("findings cannot be closed on this console")
+        now = self._clock()
+        signals = await self._findings.signals(tenant_id, agent_id, now - WINDOW)
+        async with self._uow.begin(tenant_id) as conn:
+            if await self._already_done(tenant_id, "finding_close", request_id, conn):
+                return
+            marks = await self._findings.marks(tenant_id, agent_id, conn=conn)
+            found = next(
+                (f for f in open_findings(signals, marks) if f.key == (kind, subject)), None
+            )
+            if found is None:
+                return
+            version = await self._live_or_newest(tenant_id, agent_id, conn)
+            await self._findings.close(
+                tenant_id, agent_id, found.key, why, found.count, who.user_id, now, conn=conn
+            )
+            await self._record(
+                "finding_close",
+                tenant_id,
+                who.user_id,
+                version=version,
+                tool=why,
+                target=":".join(part for part in (kind, action_of(subject)) if part),
+                request_id=request_id,
+                conn=conn,
+            )
+
+    async def _already_done(
+        self, tenant_id: str, kind: str, request_id: str | None, conn: Any
+    ) -> bool:
+        """Whether this request was carried out before, so a repeat changes nothing."""
+        if request_id is None:
+            return False
+        key = self._event_key(tenant_id, kind, request_id)
+        return await self._audit.get(tenant_id, key, conn=conn) is not None
+
+    async def _live_or_newest(
+        self, tenant_id: str, agent_id: str, conn: Any
+    ) -> AgentVersionRecord | None:
+        """The version that is on, or the newest one of an agent with none on."""
+        live = await self._agents.published(tenant_id, agent_id, conn=conn)
+        if live is None:
+            return next(iter(await self._agents.versions(tenant_id, agent_id)), None)
+        return await self._agents.get_version(tenant_id, agent_id, live.version, conn=conn)
 
     async def versions(
         self, tenant_id: str, actor: Actor, agent_id: str
@@ -3030,6 +3114,7 @@ class ControlPlane:
                     )
                 else:
                     connections.append(ConnectionStatus(connector, CONNECTOR_HEALTHY))
+        stored = None if self._tenant_store is None else await self._tenant_store.load(tenant_id)
         return TenantSettingsView(
             default_agent=config.default_agent,
             channels=dict(config.channels),
@@ -3057,6 +3142,7 @@ class ControlPlane:
             drive_problem=drive_problem,
             drive_reconnect=drive_reconnect,
             connections=connections,
+            weekly_findings=stored is None or stored.weekly_findings,
             content_full=any(
                 r.full_at is not None for r in (await self._reads.all(tenant_id)).values()
             ),
@@ -3190,6 +3276,35 @@ class ControlPlane:
             request_id=request_id,
             conn=conn,
         )
+
+    async def set_weekly_findings(
+        self, tenant_id: str, actor: str, on: bool, request_id: str | None = None
+    ) -> None:
+        """Turn the weekly message about what to fix on or off for everyone. Only an admin.
+
+        Setting what is already in force, or repeating a ``request_id``, changes nothing and
+        records nothing. The pages show the findings either way.
+        """
+        await self._require_role(tenant_id, actor, ADMIN)
+        if self._tenant_store is None:
+            raise ConfigError("tenant settings cannot be changed on this console")
+        async with self._uow.begin(tenant_id) as conn:
+            row = await self._tenant_store.load(tenant_id, conn=conn)
+            if row is None or not row.enabled:
+                raise ConfigError(f"tenant '{tenant_id}' is not available")
+            repeated = await self._already_done(tenant_id, "tenant_settings", request_id, conn)
+            if repeated or row.weekly_findings == on:
+                return
+            await self._tenant_store.set_weekly_findings(tenant_id, on, conn=conn)
+            await self._record(
+                "tenant_settings",
+                tenant_id,
+                actor,
+                tool="weekly_findings",
+                target="on" if on else "off",
+                request_id=request_id,
+                conn=conn,
+            )
 
     async def set_approval_policy(
         self,

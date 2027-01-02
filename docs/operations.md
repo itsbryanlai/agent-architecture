@@ -1002,9 +1002,9 @@ approval. The calendar must be shared with "Make changes and see all event detai
 
 - **Never twice.** A new event carries an ID made from its task, so Google refuses a second one. A
   moved event carries a private mark of its task (`agentosTask`), and is moved only while its title,
-  times, guests and privacy are those the card was made from. An event changed in one of these,
-  deleted or started since is left alone, and the thread says so. Another change, such as a new
-  place, stays as it is and the event is moved.
+  times, guests and privacy are those the card was made from, and Google still names every guest.
+  Otherwise, or when it was deleted or the approved time has passed, it is left alone and the
+  thread says so. Another change, such as a new place, stays as it is and the event is moved.
 - **Descriptions are plain text.** Google shows a description as HTML, so one that holds HTML is sent
   escaped and reads in Google as it did on the card.
 - **Not confirmed.** When the answer is lost and Google can't be asked, the thread says that the

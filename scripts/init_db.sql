@@ -1568,6 +1568,34 @@ CREATE POLICY tenant_isolation ON assistant_calls
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Alerts to the people who run this deployment: one row per open fault, IDs and counts only.
+-- Same as migration 053.
+CREATE TABLE IF NOT EXISTS alerts (
+  tenant_id      text        NOT NULL,
+  kind           text        NOT NULL,
+  key            text        NOT NULL,   -- what is at fault: a queue, a schedule, a tenant
+  ids            jsonb       NOT NULL,
+  is_open        boolean     NOT NULL,
+  changed_at     timestamptz NOT NULL,   -- when is_open last changed
+  said           text        NOT NULL DEFAULT 'nothing' CONSTRAINT alerts_said_check
+    CHECK (said IN ('nothing', 'open', 'over')),
+  opened_at      timestamptz NOT NULL,   -- when the message in the channel was sent
+  posted_ts      text,                   -- that message; what follows goes in its thread
+  pending        text,                   -- the step being posted, until it is recorded
+  claimed_until  timestamptz,
+  PRIMARY KEY (tenant_id, kind, key)
+);
+
+REVOKE ALL ON alerts FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON alerts TO agentos_app;
+
+ALTER TABLE alerts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE alerts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON alerts;
+CREATE POLICY tenant_isolation ON alerts
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1579,5 +1607,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053')
 ON CONFLICT DO NOTHING;

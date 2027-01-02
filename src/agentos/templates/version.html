@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import button, channel, error_box, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
+{% from "macros.html" import button, channel, error_box, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
 {% from "_agent.html" import may_do, where_it_answers %}
 {% from "_tests.html" import did, outcome, run_parts with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
@@ -43,7 +43,7 @@
   <label class="opt"><input type="checkbox" name="widening" value="yes"><span>I have seen what this version adds and approve it<span class="d">It lets the agent reach or do more than before: {{ "the change" if count == 1 else "the " ~ count ~ " changes" }} marked “more access” above.</span></span></label>
   {% endif %}
   {% if seen %}
-  <label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent can access<span class="d">{{ seen.total }} people: {{ seen.guests }} guest{{ "" if seen.guests == 1 else "s" }}, {{ seen.external }} from another workspace.</span></span></label>
+  <label class="opt"><input type="checkbox" name="confirm" value="yes"><span>I confirm these people may see what this agent can access<span class="d">{{ head_count(seen.total) }}: {{ seen.guests }} guest{{ "" if seen.guests == 1 else "s" }}, {{ seen.external }} from another workspace.</span></span></label>
   {% endif %}
   {% if run_doubts %}<p class="warn gap">{{ run_doubts | join(" ") }} <a href="#tests">See the test questions</a></p>{% endif %}
   <div class="actions gap">{{ button("Turn on" if turning_on else "Publish", "primary") }}</div>
@@ -167,13 +167,13 @@
   {% set eff = audience.effective %}
   {% if audience.summary %}
   {% set sm = audience.summary %}
-  <p><strong>{{ sm.total }} people</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. <span class="muted">Counted from Slack just now.</span></p>
+  <p><strong>{{ head_count(sm.total) }}</strong> can reach this agent: {{ sm.guests }} guest{{ "" if sm.guests == 1 else "s" }}, {{ sm.external }} from another workspace. <span class="muted">Counted from Slack just now.</span></p>
   {% elif audience.problem %}<p class="error gap">Could not count the people who can reach this agent: {{ audience.problem }}.</p>{% endif %}
   {{ where_it_answers(eff, ctx.names) }}
   {% if eff.explicit and not eff.dm_everyone and not eff.dm_user_groups %}<p class="warn gap">Nobody can use it by direct message. {% if editing %}To let every full member, <a href="#definition">change where it answers</a>: add the line <code>dm: everyone</code> under <code>audience</code>.{% else %}This is set under Advanced, in <a href="#definition">its full definition</a>.{% endif %}</p>{% endif %}
   {% if audience.summary %}
   <ul class="rows gap">{% for p in audience.summary.places %}
-    <li class="line"><span class="grow">{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</span><span class="small">{{ p.total }} people, {{ p.guests }} guest{{ "" if p.guests == 1 else "s" }}, {{ p.external }} from another workspace</span></li>
+    <li class="line"><span class="grow">{% if p.place == "dm" %}Direct messages{% else %}{{ channel(p.place, ctx.names) }}{% endif %}</span><span class="small">{{ head_count(p.total) }}, {{ p.guests }} guest{{ "" if p.guests == 1 else "s" }}, {{ p.external }} from another workspace</span></li>
   {% endfor %}</ul>
   <p class="small muted">A person in several places counts once in the total. A guest in a channel is counted, though a guest is refused unless guests are allowed.</p>
   {% endif %}

@@ -1,5 +1,7 @@
+import asyncio
 import json
 import secrets
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from urllib.parse import urlencode
@@ -22,7 +24,7 @@ from agentos.credentials import (
     TenantCredentials,
 )
 from agentos.drive_connections import USER, InMemoryDriveConnectionStore
-from agentos.gateway.app import MAX_WEBHOOK_BODY, create_app
+from agentos.gateway.app import MAX_WEBHOOK_BODY, DatabaseProbe, create_app
 from agentos.models import ApprovalDecision, ConversationRef, InboundMessage
 from agentos.own_assistant_store import CODE, CodeGrant, InMemoryAssistantStore, challenge_of
 from agentos.setup_store import InMemorySetupStore, SetupThread
@@ -180,6 +182,34 @@ def test_gateway_interactivity_stale_card(client, secret, temporal):
 
 def test_gateway_healthz(client):
     assert client.get("/healthz").json() == {"ok": True}
+
+
+class Database:
+    """A pool whose one connection answers, refuses, or never says anything."""
+
+    def __init__(self, says: str):
+        self.says = says
+
+    @asynccontextmanager
+    async def connection(self):
+        if self.says == "refuses":
+            raise ConnectionError("refused")
+        yield self
+
+    async def execute(self, query):
+        if self.says == "nothing":
+            # As the real driver: told to give up, it first waits for the server to agree.
+            with suppress(asyncio.CancelledError):
+                await asyncio.Event().wait()
+            await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(("says", "status"), [("yes", 200), ("refuses", 503), ("nothing", 503)])
+def test_readyz_says_whether_the_database_answers(says, status):
+    """Fails if /readyz says ready, or never answers, while the database refuses or is silent."""
+    probe = DatabaseProbe(Database(says), seconds=0.05)
+    app = create_app(Settings(), None, None, None, None, database_answers=probe.answers)
+    assert TestClient(app).get("/readyz").status_code == status
 
 
 @pytest.mark.parametrize("route", ["/slack/events", "/slack/interactivity", "/notion/webhook"])

@@ -1,5 +1,5 @@
 // The whole hosted project as code: three app processes from the root
-// Dockerfile, three infrastructure images from deploy/. Apply with the Railway
+// Dockerfile, four infrastructure images from deploy/. Apply with the Railway
 // CLI (railway config plan, then railway config apply); deploys do not read
 // this file. Secrets are never written here: each is a project shared
 // variable, set once in the dashboard, and a service gets only the ones it
@@ -9,9 +9,9 @@
 // resolved from the same service's variables at run time.
 //
 // Public domains for gateway and console are generated in the dashboard (a
-// generated domain is not part of this file). postgres, temporal, ollama and
-// worker have no public domain: they are reachable only over the private
-// network at <service>.railway.internal.
+// generated domain is not part of this file). postgres, temporal,
+// temporal-server, ollama and worker have no public domain: they are reachable
+// only over the private network at <service>.railway.internal.
 import { defineRailway, github, preserve, project, service, volume } from "railway/iac";
 
 const REPO = "itsbryanlai/agent-architecture";
@@ -68,6 +68,45 @@ export default defineRailway(() => {
     volumeMounts: { "/data": temporalData },
   });
 
+  // Our own Temporal server, with Postgres as its store. It runs beside
+  // "temporal", which the app services still use. No volume.
+  const temporalServer = service("temporal-server", {
+    source: github(REPO, { branch: DEPLOY_BRANCH, rootDirectory: "deploy/temporal-server" }),
+    start: "/bin/sh /etc/temporal/start.sh",
+    // Makes the database role, both databases and their schemas; safe to repeat.
+    preDeploy: ["/bin/sh /etc/temporal/prepare.sh"],
+    deploy: {
+      preDeployTimeoutSeconds: 300,
+      healthcheckPath: "/api/v1/system-info",
+      healthcheckTimeout: 300,
+      restartPolicyType: "ON_FAILURE",
+      restartPolicyMaxRetries: 10,
+    },
+    env: {
+      DB: "postgres12_pgx",
+      POSTGRES_SEEDS: "postgres.railway.internal",
+      DB_PORT: "5432",
+      // The server's own database role; the pre-deploy command makes it.
+      POSTGRES_USER: "temporal",
+      POSTGRES_PWD: "${{shared.AGENTOS_TEMPORAL_DB_PASSWORD}}",
+      // Read only by the pre-deploy command, never by the server process.
+      OWNER_USER: "agentos",
+      OWNER_PWD: "${{shared.AGENTOS_OWNER_DB_PASSWORD}}",
+      // Fixed for the life of the database: it can't be changed after the first start.
+      NUM_HISTORY_SHARDS: "512",
+      BIND_ON_IP: "0.0.0.0",
+      // Smaller connection pools than the image's defaults (20 and 10).
+      SQL_MAX_CONNS: "10",
+      SQL_MAX_IDLE_CONNS: "5",
+      SQL_VIS_MAX_CONNS: "5",
+      SQL_VIS_MAX_IDLE_CONNS: "2",
+      // The HTTP port, which the health check uses; clients connect to 7233.
+      PORT: "7243",
+      // Old and new run together for a moment on a deploy: time for the old one to hand over.
+      RAILWAY_DEPLOYMENT_DRAINING_SECONDS: "30",
+    },
+  });
+
   const ollama = service("ollama", {
     source: github(REPO, { branch: DEPLOY_BRANCH, rootDirectory: "deploy/ollama" }),
     // The entrypoint reads PORT and OLLAMA_MODELS from the environment.
@@ -108,6 +147,10 @@ export default defineRailway(() => {
         "postgresql://agentos:${{shared.AGENTOS_OWNER_DB_PASSWORD}}@postgres.railway.internal:5432/agentos",
       AGENTOS_OWNER_DB_PASSWORD: "${{shared.AGENTOS_OWNER_DB_PASSWORD}}",
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
+      // Optional, and the same on the gateway: where faults are posted (docs/operations.md, Alerts).
+      AGENTOS_ALERT_CHANNEL: preserve(),
       AGENTOS_EMBED_BASE_URL: "http://ollama.railway.internal:11434/v1",
       AGENTOS_EMBED_MODEL: "bge-m3",
       // Tenant payload keys live in the database, wrapped by the master key; the same in the gateway
@@ -154,6 +197,12 @@ export default defineRailway(() => {
       AGENTOS_DATABASE_URL: APP_DATABASE_URL,
       AGENTOS_APP_DB_PASSWORD: "${{shared.AGENTOS_APP_DB_PASSWORD}}",
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
+      // Optional, and the same on the worker: where faults are posted (docs/operations.md, Alerts).
+      AGENTOS_ALERT_CHANNEL: preserve(),
+      // Optional: set to 1 to hold Slack messages in Postgres (docs/operations.md, Pausing delivery).
+      AGENTOS_PAUSE_DELIVERY: preserve(),
       // The same payload keys as the worker; the Notion webhook token is
       // encrypted with them in the database, so the gateway needs no volume.
       AGENTOS_KEY_SOURCE: "db",
@@ -190,6 +239,8 @@ export default defineRailway(() => {
       AGENTOS_APP_DB_PASSWORD: "${{shared.AGENTOS_APP_DB_PASSWORD}}",
       // "Run tests" on a version page starts its run on Temporal.
       AGENTOS_TEMPORAL_ADDRESS: TEMPORAL_ADDRESS,
+      // Optional, and the same on all three: unset means the "default" namespace.
+      AGENTOS_TEMPORAL_NAMESPACE: preserve(),
       // Sign-in with Slack is required to bind beyond loopback; all three
       // must be set. The console's Host and Origin allowlists are built from
       // AGENTOS_CONSOLE_URL, so it must be the exact public base URL.
@@ -232,6 +283,6 @@ export default defineRailway(() => {
   });
 
   return project("agent-architecture", {
-    resources: [postgres, temporal, ollama, worker, gateway, console],
+    resources: [postgres, temporal, temporalServer, ollama, worker, gateway, console],
   });
 });

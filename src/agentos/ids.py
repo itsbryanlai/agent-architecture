@@ -303,6 +303,12 @@ def slack_post_marker(tenant: str, idem_key: str) -> str:
     return hashlib.sha256(f"{tenant}:{idem_key}".encode()).hexdigest()[:32]
 
 
+def alert_post_marker(tenant: str, kind: str, key: str, opened_at: datetime, step: str) -> str:
+    """The marker of one post about an alert. ``opened_at`` names the message in the channel,
+    ``step`` what is said there (the alert, "over", "back again") and since when."""
+    return slack_post_marker(tenant, f"alert:{kind}:{key}:{opened_at.isoformat()}:{step}")
+
+
 def slack_post_write_key(idem_key: str) -> str:
     """The ``external_writes`` key that makes one Slack post happen once."""
     return f"{idem_key}:slack-post"

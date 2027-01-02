@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from agentos.config import DEFAULT_TEMPORAL_ADDRESS, ConfigError, load_settings
+from agentos.config import DEFAULT_TEMPORAL_ADDRESS, AlertChannel, ConfigError, load_settings
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
 
 
@@ -31,11 +31,13 @@ def test_prefixed_infra_vars_are_read(monkeypatch):
     """Fails if the AGENTOS_-prefixed database and Temporal variables are not read."""
     monkeypatch.setenv("AGENTOS_DATABASE_URL", "postgresql://u:p@db.example:6543/agentos")
     monkeypatch.setenv("AGENTOS_TEMPORAL_ADDRESS", "temporal.example:7234")
+    monkeypatch.setenv("AGENTOS_TEMPORAL_NAMESPACE", "agents-two")
 
     settings = load_settings()
 
     assert settings.require("database_url") == "postgresql://u:p@db.example:6543/agentos"
     assert settings.temporal_address == "temporal.example:7234"
+    assert settings.temporal_namespace == "agents-two"
 
 
 @pytest.mark.parametrize(
@@ -92,3 +94,24 @@ def test_the_setup_limits_are_read_and_a_bad_amount_is_refused(monkeypatch, raw,
     else:
         settings = load_settings()
         assert (settings.setup_org_limit_usd, settings.setup_person_limit_usd) == (expected,) * 2
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", None),
+        ("t-t0123abcdef:C0123ABCDEF", AlertChannel("t-t0123abcdef", "C0123ABCDEF")),
+        ("C0123ABCDEF", "refused"),
+        ("t-t0123abcdef:#alerts", "refused"),
+        ("t-t0123abcdef:", "refused"),
+        ("T0123ABCDEF:C0123ABCDEF", "refused"),
+    ],
+)
+def test_the_alert_channel_is_read_and_a_malformed_one_is_refused(monkeypatch, raw, expected):
+    """Fails if the tenant and the channel are not read, or a channel name or a missing half is accepted."""
+    monkeypatch.setenv("AGENTOS_ALERT_CHANNEL", raw)
+    if expected == "refused":
+        with pytest.raises(ConfigError, match="AGENTOS_ALERT_CHANNEL"):
+            load_settings()
+    else:
+        assert load_settings().alert_channel == expected

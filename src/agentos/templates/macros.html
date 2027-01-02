@@ -77,6 +77,10 @@
 {% elif line and line.level == "warning" %}<p class="warn">This workspace has used {{ line.percent }}% of its limit for this month ({{ line.spend | usd }} of {{ line.amount | usd2 }}).</p>{% endif %}
 {%- endmacro %}
 
+{% macro head_count(n) -%}
+{{ n }} {{ "person" if n == 1 else "people" }}
+{%- endmacro %}
+
 {% macro paused_channels(paused, resume_base, csrf, names) -%}
 {% if paused %}
 <section class="card part" id="paused"><h2>Paused channels</h2>
@@ -84,7 +88,7 @@
 <ul class="rows gap">
   {% for v in paused %}
   <li><p>{{ channel(v.pause.channel, names) }} {{ pause_reason(v.pause.reason) }} <span class="small muted">Since {{ v.pause.paused_at | stamp }}</span></p>
-    <p class="small">{% if v.summary %}<strong>{{ v.summary.total }} people</strong> are in it now: {{ v.summary.guests }} guest{{ "" if v.summary.guests == 1 else "s" }}, {{ v.summary.external }} from another workspace
+    <p class="small">{% if v.summary %}<strong>{{ head_count(v.summary.total) }}</strong> {{ "is" if v.summary.total == 1 else "are" }} in it now: {{ v.summary.guests }} guest{{ "" if v.summary.guests == 1 else "s" }}, {{ v.summary.external }} from another workspace
       {% elif v.problem %}<span class="error">Could not count: {{ v.problem }}</span>
       {% else %}The people in it were not counted.{% endif %}</p>
     <form method="post" action="{{ resume_base }}/{{ v.pause.channel | urlencode }}/resume">

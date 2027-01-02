@@ -3,6 +3,7 @@ error types: one adapter answers the deployment credential refresh and the API c
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import secrets
 from datetime import UTC, datetime, timedelta, timezone
@@ -2917,6 +2918,23 @@ async def test_a_new_event_is_sent_whole_under_its_own_id(deployment_key):
         "extendedProperties": {"private": {"agentosTask": "the-key"}},
     }
     assert (made.id, made.task_key, made.guests) == ("abc123", "the-key", ("dana@other.test",))
+
+
+@pytest.mark.parametrize(
+    ("approved", "sent_as"),
+    [
+        ("Bring cake & tea\nRoom > 2", "Bring cake & tea\nRoom > 2"),
+        ("<b>Free</b> & easy", "&lt;b&gt;Free&lt;/b&gt; &amp; easy"),
+        ("Write &lt; for less", "Write &amp;lt; for less"),
+    ],
+)
+async def test_a_description_reads_in_google_as_it_was_approved(approved, sent_as, deployment_key):
+    """Fails if Google, which shows a description as HTML, shows other words than the card did."""
+    event = dataclasses.replace(NEW_EVENT, description=approved)
+    client, calls = calendar_client([(200, MADE)], deployment_key)
+    await client.insert_event(EMAIL, TEAM_CALENDAR, event)
+    [sent] = calls()
+    assert json.loads(sent.body)["description"] == sent_as
 
 
 async def test_a_move_changes_the_times_only_while_the_event_is_as_approved(deployment_key):

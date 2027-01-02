@@ -269,7 +269,14 @@ class RealSlackPoster:
         )
 
     async def post_message(self, channel, text, thread_ts=None, blocks=None, metadata=None) -> str:
-        kwargs: dict = {"channel": channel, "text": text}
+        # No link previews: for a private file or event Slack shows the site's advert, and a
+        # preview makes Slack open an address that a model wrote.
+        kwargs: dict = {
+            "channel": channel,
+            "text": text,
+            "unfurl_links": False,
+            "unfurl_media": False,
+        }
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
         if blocks is not None:

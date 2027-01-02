@@ -4881,7 +4881,7 @@ class ControlPlane:
                 raise
             raise ConfigError(
                 f"Google does not show {label} to the agent. In Google Calendar, share it with "
-                f"{row.service_account_email} and choose 'See all event details', then try again."
+                f"{row.service_account_email} and choose 'See event details', then try again."
             ) from err
 
     async def add_calendar(

@@ -62,12 +62,12 @@ Nothing is on until the creator ticks it, and an admin approves the list when th
 | Change text on a slide | Editor access to any deck the agent can read (not a template) | Always |
 | Replace a section of a Doc | Editor access and a section chosen by its heading | Always |
 | Suggest edits in a Google Doc | Commenter access or higher to any Doc the agent can read (not a template). The Doc's owner accepts or rejects them | Always |
-| Create a calendar event | A calendar shared with "Make changes to events" | Always |
+| Create a calendar event | A calendar shared with "Make changes and see all event details" | Always |
 | Move a calendar event | The same. One date of a repeating event, never the whole series. Moving an event with guests also needs the agent to have its own Google Workspace account, because Google emails them | Always |
 | Create a calendar event with guests | The same, and the agent's own Google Workspace account. Up to 20 guests, each shown on the card. Google emails them | Always |
 | Suggest an edit to a section of a Doc (only on agents that already have it) | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
 
-- **What was approved is what runs.** If the Doc, the text on the slide, the Sheet's columns, the template or the calendar event changed after the card was sent, nothing is written and the agent says why.
+- **What was approved is what runs.** If the Doc, the text on the slide, the Sheet's columns, the template, or what the card shows of the calendar event changed after the card was sent, nothing is written and the agent says why.
 - **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
 - Changes appear under the app's name in Notion and under the agent's Google address in Drive and Google Calendar, not under the requester's name.
 - A section can hold text, tables and horizontal lines. One with an image, a chip, a page break,

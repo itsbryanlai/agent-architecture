@@ -54,7 +54,8 @@ NOT_GRANTED_TEXT = "That is not one of the calendars this agent was given."
 WHICH_CALENDAR_TEXT = "Say which calendar: this agent was given more than one."
 READ_ONLY_TEXT = (
     "The agent may only look at that calendar. In Google Calendar, its owner can share it with "
-    "the agent's address and choose 'Make changes to events'. Nothing was changed."
+    "the agent's address and choose 'Make changes and see all event details'. Nothing was "
+    "changed."
 )
 OWN_USER_TEXT = (
     "Google lets only an account in the organisation's own Google Workspace email guests. An "

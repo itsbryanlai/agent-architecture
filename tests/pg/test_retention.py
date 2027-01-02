@@ -141,6 +141,12 @@ def seed(db: TestDatabase, tenant: str, retention: str = "{}") -> None:
                 "VALUES (%s, %s, '{}', %s)",
                 (tenant, key, ago(at)),
             )
+        for week, at in [("old", 400), ("middle", 40)]:
+            c.execute(
+                "INSERT INTO finding_messages (tenant_id, week, person, items, state, created_at) "
+                "VALUES (%s, %s, 'u', '[]', 'sent', %s)",
+                (tenant, week, ago(at)),
+            )
         for session, expired_days_ago in [("gone", 3), ("just-expired", 0.5), ("valid", -2)]:
             c.execute(
                 "INSERT INTO sessions (tenant_id, session_hash, user_id, csrf_secret, expires_at) "
@@ -192,6 +198,7 @@ def remaining(db: TestDatabase, tenant: str) -> dict[str, set]:
         "setup_spend": "SELECT usage_key FROM setup_spend",
         "assistant_connections": "SELECT connection_id FROM assistant_connections",
         "idempotency": "SELECT idem_key FROM idempotency_records",
+        "finding_messages": "SELECT week FROM finding_messages",
         "sessions": "SELECT session_hash FROM sessions",
         "external_writes": "SELECT idem_key FROM external_writes",
         "task_links": "SELECT page_id FROM task_links",
@@ -228,6 +235,7 @@ async def test_only_this_tenants_expired_rows_go_and_what_a_live_task_reads_stay
     assert after["setup_spend"] == {"this-month"}  # the month's limit still reads it
     assert after["assistant_connections"] == {"in-use"}
     assert after["idempotency"] == {"middle", "young"}  # younger than the longest task life
+    assert after["finding_messages"] == {"middle"}  # as long as the record of its post
     assert after["sessions"] == {"just-expired", "valid"}
     assert after["external_writes"] == {"w"} and after["task_links"] == {"p"}
     assert after["audit"] == {"e"} and after["usage"] == {"k"}
@@ -378,7 +386,7 @@ async def test_the_purge_command_deletes_the_tenants_expired_rows_and_prints_cou
         f"tenant_id={tenant} messages=2 tool_outputs=1 idempotency=1 sessions=1 tool_inputs=1 "
         "model_steps=1 inbound_events=2 task_drafts=2 threads=1 owner_pings=1 answer_feedback=1 "
         "slack_directory=1 setup_conversations=1 setup_messages=1 setup_spend=1 "
-        "assistant_connections=1"
+        "assistant_connections=1 finding_messages=1"
     )
 
 

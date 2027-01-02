@@ -1235,6 +1235,7 @@ class AgentActivities:
         thread_ts: str | None,
         blocks: list[dict] | None = None,
         on_claim: Callable[[WriteClaim], None] | None = None,
+        since: datetime | None = None,
     ) -> str:
         """Post once per ``idem_key`` and return the message ts.
 
@@ -1250,6 +1251,9 @@ class AgentActivities:
         channel the bot has not joined) the post is made again and a possible duplicate is
         logged with the tenant and key; the scope is named once per tenant.
 
+        A retry that may come later than ``POST_LOOKUP_WINDOW_SECONDS`` names ``since``, a time
+        before the first attempt, so the look-up still reaches that attempt's post.
+
         A ts already stored under ``idem_key`` is returned without a call. A ``:pending``
         marker written by an earlier version, with no ts, counts as an attempt that sent.
         """
@@ -1259,11 +1263,13 @@ class AgentActivities:
         sent_before = await self.idem.get(tenant_id, f"{idem_key}:pending") is not None
         slack = self._runtime(tenant_id).slack
         marker = ids.slack_post_marker(tenant_id, idem_key)
-        since = self.clock().timestamp() - POST_LOOKUP_WINDOW_SECONDS
+        oldest = (
+            since.timestamp() if since else self.clock().timestamp() - POST_LOOKUP_WINDOW_SECONDS
+        )
 
         async def find() -> str | None:
             try:
-                return await slack.find_post(channel, thread_ts or None, marker, since)
+                return await slack.find_post(channel, thread_ts or None, marker, oldest)
             except SlackHistoryUnavailable as refused:
                 self._note_history_refused(tenant_id, refused)
                 log.warning(
@@ -1292,6 +1298,31 @@ class AgentActivities:
         )
         stored = await self.idem.put_if_absent(tenant_id, idem_key, {"channel": channel, "ts": ts})
         return stored["ts"]
+
+    async def post_dm_once(
+        self, tenant_id: str, idem_key: str, channel: str, text: str, since: datetime
+    ) -> str:
+        """``_post_once`` for a message whose retry may come days after ``since``."""
+        return await self._post_once(tenant_id, idem_key, channel, text, None, since=since)
+
+    async def was_posted(
+        self, tenant_id: str, idem_key: str, channel: str, since: datetime
+    ) -> bool:
+        """Whether an earlier attempt already posted this. Slack is asked only when one may
+        have. Raises ``SlackHistoryUnavailable`` where Slack refuses to show its history, so
+        nobody can tell."""
+        write_key = ids.slack_post_write_key(idem_key)
+        if await self.writes.result(tenant_id, write_key) is not None:
+            return True
+        if not await self.writes.may_be_sent(tenant_id, write_key):
+            return False
+        marker = ids.slack_post_marker(tenant_id, idem_key)
+        slack = self._runtime(tenant_id).slack
+        try:
+            return await slack.find_post(channel, None, marker, since.timestamp()) is not None
+        except SlackHistoryUnavailable as refused:
+            self._note_history_refused(tenant_id, refused)
+            raise
 
     def _note_history_refused(self, tenant_id: str, refused: SlackHistoryUnavailable) -> None:
         """Say once per tenant that Slack refused to show history, and what it lacks."""
@@ -4818,8 +4849,8 @@ class AgentActivities:
     async def record_approval_closed(self, spec: TaskSpec, task_id: str, tool: str) -> None:
         """Audit an approval that closed without a write: ``declined`` or ``expired``.
 
-        The event holds the hash of the proposed payload (the revision the card
-        named), never its text. The requester is the approver on a decline; an
+        The event holds the action as its target and the hash of the proposed payload (the
+        revision the card named), never its text. The requester is the approver on a decline; an
         expiry has no approver. A missing draft revision is non-retryable.
         """
         ctx = spec.ctx
@@ -4831,6 +4862,7 @@ class AgentActivities:
             ids.audit_approval_closed_key(task_id, spec.approval_nonce),
             task_id=task_id,
             tool=tool,
+            target=_spec_tool(spec),
             input_sha256=canonical_sha256(payload),
             approver_user_id=ctx.requester_user_id if tool == "declined" else None,
         )

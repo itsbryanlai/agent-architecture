@@ -296,6 +296,7 @@ class InMemoryContentStore:
         self.steps: dict[tuple[str, str, str], StoredStep] = {}
         self.tool_inputs: dict[tuple[str, str, str], object] = {}
         self.drafts: dict[tuple[str, str, int], dict] = {}
+        self.draft_times: dict[tuple[str, str, int], datetime] = {}
 
     async def put_inbound(
         self, tenant_id: str, event_id: str, payload: dict, delivered: bool = False
@@ -371,6 +372,7 @@ class InMemoryContentStore:
 
     async def put_draft(self, tenant_id: str, task_id: str, revision: int, payload: dict) -> None:
         self.drafts.setdefault((tenant_id, task_id, revision), copy.deepcopy(payload))
+        self.draft_times.setdefault((tenant_id, task_id, revision), datetime.now(UTC))
 
     async def get_draft(self, tenant_id: str, task_id: str, revision: int) -> dict | None:
         found = self.drafts.get((tenant_id, task_id, revision))

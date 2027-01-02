@@ -20,9 +20,11 @@ from agentos.audience_pauses import InMemoryPauseStore
 from agentos.audit import InMemoryAuditStore
 from agentos.budgets import InMemoryBudgetStore
 from agentos.config import TenantsConfig, parse_agents_config
+from agentos.content_store import InMemoryContentStore
 from agentos.control import ControlPlane
 from agentos.control_api import create_app
 from agentos.feedback import InMemoryFeedbackStore
+from agentos.findings import InMemoryFindingsStore
 from agentos.grant_checker import NotionGrantChecker
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
@@ -149,6 +151,8 @@ class ConsoleHarness:
         self.feedback = InMemoryFeedbackStore()
         self.history = InMemoryHistoryStore()
         self.feedback_reads = InMemoryAgentFeedbackStore(self.audit, self.feedback, self.history)
+        self.content = InMemoryContentStore()
+        self.findings = InMemoryFindingsStore(self.audit, self.feedback, self.history, self.content)
         self.usage = InMemoryUsageStore()
         self.budgets = InMemoryBudgetStore()
         self.pauses = InMemoryPauseStore()
@@ -216,6 +220,7 @@ class ConsoleHarness:
             ),
             console_url=console_url,
             assistants=self.assistants,
+            findings=self.findings,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)

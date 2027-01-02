@@ -145,7 +145,7 @@ async def test_declined_approval_is_audited(harness):
     assert await handle.result() == "cancelled"
 
     [event] = [e for e in h.audit.events if e.kind == "approval_closed"]
-    assert event.tool == "declined"
+    assert (event.tool, event.target) == ("declined", "create_item")
     assert event.requester_user_id == ALICE
     assert event.approver_user_id == ALICE
     assert event.agent_id == "it-helper"
@@ -176,7 +176,7 @@ async def test_expired_approval_is_audited(harness):
     assert await handle.result() == "expired"
 
     [event] = [e for e in h.audit.events if e.kind == "approval_closed"]
-    assert event.tool == "expired"
+    assert (event.tool, event.target) == ("expired", "create_item")
     assert event.requester_user_id == ALICE
     assert event.approver_user_id is None
     assert event.task_id == handle.id

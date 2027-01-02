@@ -81,6 +81,7 @@ from agentos.crypto_keys import (
     startup_key_failure,
 )
 from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
+from agentos.findings import PostgresFindingsStore
 from agentos.grant_picks import PostgresGrantPickStore
 from agentos.knowledge.drive_indexing import DriveIndexActivities
 from agentos.knowledge.embedder import Embedder, OpenAICompatibleEmbedder
@@ -113,10 +114,12 @@ from agentos.test_sets import PostgresTestSetStore
 from agentos.threads import PostgresOwnerPingStore, PostgresThreadStore
 from agentos.unit_of_work import PostgresUnitOfWork
 from agentos.usage import PostgresUsageStore, Prices, UsageRecorder, load_prices, utcnow
+from agentos.weekly_findings import WeeklyFindingsActivities
 from agentos.workflows.audience_watch import AudienceWatchWorkflow
 from agentos.workflows.conversation import ConversationWorkflow
 from agentos.workflows.creator_access import CreatorAccessWorkflow
 from agentos.workflows.drive_indexing import DriveIndexingWorkflow
+from agentos.workflows.findings import FindingsWorkflow
 from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.retention import RetentionWorkflow
@@ -468,11 +471,22 @@ async def main() -> None:
             AudienceWatchWorkflow,
             RetentionWorkflow,
             CreatorAccessWorkflow,
+            FindingsWorkflow,
         ]
         all_activities = (
             activities.all()
             + watch.all()
             + RetentionActivities(PostgresRetentionStore(pool)).all()
+            + WeeklyFindingsActivities(
+                registry,
+                PostgresTenantStore(pool),
+                PostgresFindingsStore(pool),
+                agent_store,
+                members,
+                slack_directory,
+                activities,
+                settings.console_url,
+            ).all()
             + CreatorAccessActivities(
                 registry,
                 agent_store,
@@ -512,7 +526,7 @@ async def main() -> None:
                 reads,
             ).all()
         client = await build_temporal_client(settings, keys)
-        # Every served tenant's nightly schedules (index, retention, creator-access, the Slack directory) are
+        # Every served tenant's nightly schedules (index, retention, creator-access, findings, the Slack directory) are
         # ensured here and kept current by the refresh below, so a tenant added by
         # "Add to Slack" needs no operator command. One tenant's failure is logged with
         # its ID and retried on the next pass; it never stops start-up or serving.

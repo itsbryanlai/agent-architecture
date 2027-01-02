@@ -93,6 +93,19 @@ def slack_directory_schedule_id(tenant: str) -> str:
     return f"{tenant}:slack-directory-schedule"
 
 
+def findings_workflow_id(tenant: str) -> str:
+    return f"{tenant}:findings"
+
+
+def findings_schedule_id(tenant: str) -> str:
+    return f"{tenant}:findings-schedule"
+
+
+def findings_message_key(tenant: str, week: str, person: str) -> str:
+    """The idempotency key of one person's message about a week."""
+    return f"{tenant}:findings:{week}:{person}"
+
+
 def notion_creator_kind(user_id: str) -> str:
     """The credential kind of one creator's kept Notion sign-in; the row carries the tenant."""
     return f"notion_creator:{user_id}"

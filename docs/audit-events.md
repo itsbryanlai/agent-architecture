@@ -6,7 +6,7 @@ table by `scripts/init_db.sql` and the migrations. A kind that is not in both ca
 
 Contents: [Columns](#columns) · [Conversation and tools](#conversation-and-tools) ·
 [Feedback](#feedback) ·
-[Writes](#writes) · [Agent lifecycle](#agent-lifecycle) · [Test sets](#test-sets) · [Members](#members) ·
+[Writes](#writes) · [Agent lifecycle](#agent-lifecycle) · [Test sets](#test-sets) · [What to fix](#what-to-fix) · [Members](#members) ·
 [Audiences](#audiences) · [Budgets and usage](#budgets-and-usage) · [Switches](#switches) ·
 [Agent health](#agent-health) · [Connector health](#connector-health) ·
 [Retention](#retention) · [Webhook token](#webhook-token) · [Install](#install) ·
@@ -85,7 +85,7 @@ or an expiry), with its own tool, target and approver as its row states.
 |---|---|---|---|---|
 | `approval` | The approved write starts, before anything is sent. Records the exact payload that was approved. | in: hash of the approved payload; out: - | Also written for a write refused later (switch, audience, idempotency method), because the approval did happen. A write offered again after a lost connection has one `approval` per card approved | `<task>:audit:approval:<approval nonce>` |
 | `write` | The write finished (or a reconciliation found it done): `ok`, or `policy` when it ran under the admin's no-approval policy (D-43). Or it was refused or failed for good: `error`. | in: hash of the payload; out: hash of `{page_id}`, `{comment_id}` or `{ts}` (a nudge DM) on `ok` or `policy`, - on `error` | Written with `error` when a kill switch covers writes or the connector, the agent was turned off, the requester left the audience, the agent no longer has the grant, the connector rejected it, Slack refused the nudge DM for good, or no connector manifest declares the idempotency method. Nothing was changed. `error` is not written when an earlier attempt may have sent the write. A refused policy write has no `approval` row either. | `<task>:<create, comment, append, replace or dm>:audit:write:<outcome>`; an `error` of a write offered again adds `:<approval nonce>`. Such a write can record an `error` and later an `ok` |
-| `approval_closed` | The approval closed without a write: the requester declined it, or it expired. Recorded before the card is updated. Tool is `declined` or `expired` (not the write tool's name); target is empty; the approver is the requester on a decline, empty on an expiry. | in: hash of the proposed payload (the revision the card named); out: - | Not written if the audit store stayed down through the activity's retries, or if the named draft revision is missing (non-retryable); either way the card still closes | `<task>:audit:approval-closed:<approval nonce>` |
+| `approval_closed` | The approval closed without a write: the requester declined it, or it expired. Recorded before the card is updated. Tool is `declined` or `expired` (not the write tool's name); target is the action that was asked for (`create_item`, `append_row`), empty on rows from before it was recorded; the approver is the requester on a decline, empty on an expiry. | in: hash of the proposed payload (the revision the card named); out: - | Not written if the audit store stayed down through the activity's retries, or if the named draft revision is missing (non-retryable); either way the card still closes | `<task>:audit:approval-closed:<approval nonce>` |
 
 A write that is never approved (declined, expired) records one `approval_closed` event and no `approval` or `write`: nothing ran. The one exception is a write offered again after a lost connection: its declined or expired card follows an earlier `approval` and `write` `error`.
 
@@ -122,6 +122,20 @@ A refused action (wrong role, bad case, no expectations chosen) writes nothing.
 | `test_run` | A run of a draft's cases starts | - | the run ID | hash of the draft definition the run runs against | The run's results, spend and finish are the run row's, not the log's; a start that fails closes the row as failed. The run's own reads and drafted writes write no `tool_call` rows: a creator's tests stay out of the feedback page's reads |
 
 Event key: the control key, `<tenant>:audit:control:<kind>:<request ID>`.
+
+## What to fix
+
+Written by the control plane in the same transaction, when someone who may read an agent's Feedback
+page closes something listed there. Requester and identity: the person, as `user:<Slack ID>`. The row
+names the agent, its live version (the newest one when none is live) and that version's hash. Closing
+what is not listed any more records nothing.
+
+| Kind | tool | target | Event key |
+|---|---|---|---|
+| `finding_close` | `fixed` or `not_a_problem` | the kind of problem and, where it has one, the action or notice: `card_edited:append_row`, `turn_failed:failure`. Never the name of a field | Control key: a retry with the same request ID records once |
+
+The counts themselves are read from the rows above and the stored questions each time, and the
+weekly message writes no row here.
 
 ## Members
 
@@ -296,6 +310,7 @@ an action that is not low-risk, such as a section replace, an unknown policy) re
 |---|---|---|---|---|---|---|---|
 | `tenant_settings` | The default agent changes, or one channel is fixed to an agent or freed | the admin / `user:<admin>` | none | `routing` | For the default agent `default=<agent or ->`, with `; reach_checked=<n>` after it when an admin turned the default agent off after confirming that this changes who reaches <n> agents; for a channel `<channel>-><agent or ->`. Cut at 300 characters. Older rows hold both together: `default=<agent or ->; <channel>-><agent>,...` | `ok` | Control key |
 | `tenant_settings` | The operator stops serving the workspace, or serves it again, with `python -m agentos.tenant_ops`; its data stays | `operator:<OS login>` for both | none | `disable` or `enable` | the Slack team ID | `ok` | Control key, by the printed request ID. A workspace already in that state records nothing |
+| `tenant_settings` | The weekly message about what to fix is switched on or off for everyone | the admin / `user:<admin>` | none | `weekly_findings` | `on` or `off` | `ok` | Control key |
 | `policy_change` | The tenant's approval policy for a low-risk action changes (D-43) | the admin / `user:<admin>` | none | the action's name (`add_comment`, `suggest_edit`) | the new policy: `none` or `requester_approval` | `ok` | Control key |
 
 ## Access review

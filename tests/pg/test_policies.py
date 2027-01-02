@@ -124,6 +124,11 @@ SEEDS = {
     "creator_access": "INSERT INTO creator_access "
     "(tenant_id, agent_id, notion_id, status, checked_at) "
     "VALUES (%(t)s, 'aa', 'n', 'verified', now())",
+    "agent_findings": "INSERT INTO agent_findings (tenant_id, agent_id, kind, subject) "
+    "VALUES (%(t)s, 'aa', 'no_answer', '')",
+    "finding_messages": "INSERT INTO finding_messages "
+    "(tenant_id, week, person, items, state, created_at) "
+    "VALUES (%(t)s, '2026-W53', 'u', '[]', 'waiting', now())",
     "answer_feedback": "INSERT INTO answer_feedback "
     "(tenant_id, conversation_id, answer_ts, voter, agent_id, agent_version, vote) "
     "VALUES (%(t)s, 'c', 'a1', 'u', 'aa', 1, 'up')",
@@ -189,6 +194,8 @@ PRIVILEGES = {
     "connector_health": "SELECT INSERT UPDATE",
     "alerts": "SELECT INSERT UPDATE DELETE",
     "creator_access": "SELECT INSERT UPDATE DELETE",
+    "agent_findings": "SELECT INSERT UPDATE",
+    "finding_messages": "SELECT INSERT UPDATE DELETE",
     "answer_feedback": "SELECT INSERT UPDATE DELETE",
     "approval_policies": "SELECT INSERT UPDATE",
     "drive_connections": "SELECT INSERT UPDATE DELETE",

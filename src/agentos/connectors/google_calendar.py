@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import itertools
 import re
 from dataclasses import dataclass, field, replace
@@ -126,6 +127,13 @@ class NewEvent:
     place: str = field(default="", repr=False)
     description: str = field(default="", repr=False)
     guests: tuple[str, ...] = field(default=(), repr=False)
+
+
+def description_as_typed(text: str) -> str:
+    """A description for Google, which shows it as HTML. One with no HTML in it is sent as it is:
+    other calendar apps show an escaped ``&`` as it was sent."""
+    plain = "<" not in text and html.unescape(text) == text
+    return text if plain else html.escape(text, quote=False)
 
 
 @dataclass(frozen=True)

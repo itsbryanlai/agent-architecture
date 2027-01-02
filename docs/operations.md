@@ -573,10 +573,11 @@ turn the button on for every tenant at once:
   appears in a repr. Set only one of the two and the console stops at start-up
   with a plain message.
 
-Google Cloud setup (once per deployment, in the same project):
+Google Cloud setup (once per deployment). The OAuth client may live in another project than the
+service account; step 1 is then done on both:
 
 1. Enable the **Google Drive API** (and the Sheets, Docs, Slides and Forms APIs) on the
-   project, as above.
+   project.
 2. On the OAuth consent screen choose **Internal** (the hosting company's own
    Google organisation) and add the scopes `openid`, `email` and
    `https://www.googleapis.com/auth/drive`. Moving to **External** later is a
@@ -966,13 +967,20 @@ and the thread says the section already reads as approved.
 
 An admin presses **Connect Google Calendar** on Settings. It uses the same built-in Google
 address as Drive, so it needs no setting of its own. People share a calendar with that address
-and choose "See all event details". A creator then pastes the calendar's address or link on the
+and choose "See event details". A creator then pastes the calendar's address or link on the
 agent's page. The connection is a row in `calendar_connections` (migration `056`), never a
 credential.
 
 **Maintainer setup (once per deployment).** Enable the **Google Calendar API** on the same Google
-Cloud project as Drive. Without it, connecting works, and Settings then says that Google refused the
-account's access.
+Cloud project as Drive, and on the project of the OAuth client when that is another one: calls made
+as the agent's own Google user count against the client's project. Without it, connecting works, and
+Settings then says that Google refused the account's access.
+
+**What the agent's own Google user can see.** Google shows it every calendar that is open to the whole
+organisation, which is the usual setting for a person's main calendar. A creator can therefore add a
+colleague's calendar by its address. The agent reads only the calendars on its page, and an admin
+approves each agent. An organisation that doesn't want this lowers the setting in Google's Admin
+console.
 
 - **What agents may read.** `find_free_times` says when the calendars it was given are
   free; `list_events` lists the events of one. Both look at 31 days at most and list at most 50.
@@ -990,12 +998,15 @@ account's access.
 - The connector switch (Console, Switches) stops all calendar reads and changes while it is off.
 
 **Changes.** `create_event`, `move_event` and `invite_to_event` always wait for the requester's
-approval. The calendar must be shared with "Make changes to events".
+approval. The calendar must be shared with "Make changes and see all event details".
 
 - **Never twice.** A new event carries an ID made from its task, so Google refuses a second one. A
-  moved event carries a private mark of its task (`agentosTask`), and is moved only while it is the
-  version the card showed. An event changed, deleted or started since is left alone, and the thread
-  says so.
+  moved event carries a private mark of its task (`agentosTask`), and is moved only while its title,
+  times, guests and privacy are those the card was made from, and Google still names every guest.
+  Otherwise, or when it was deleted or the approved time has passed, it is left alone and the
+  thread says so. Another change, such as a new place, stays as it is and the event is moved.
+- **Descriptions are plain text.** Google shows a description as HTML, so one that holds HTML is sent
+  escaped and reads in Google as it did on the card.
 - **Not confirmed.** When the answer is lost and Google can't be asked, the thread says that the
   change could not be confirmed. Look at the calendar before asking again.
 - **Guests.** Google lets a service account email nobody. An admin therefore signs in as the agent's

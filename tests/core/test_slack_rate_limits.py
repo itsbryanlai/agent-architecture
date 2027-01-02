@@ -336,6 +336,19 @@ async def test_post_waits_out_one_rate_limit(serve, no_waiting):
     assert server.requests == ["chat.postMessage", "chat.postMessage"]
 
 
+async def test_a_post_asks_slack_for_no_link_previews(serve):
+    """Fails if Slack opens the links of a post and shows previews of them under it."""
+    server, url = await serve([(200, None, {"ok": True, "ts": "1.2"})])
+
+    await RealSlackPoster("xoxb-test", TENANT, base_url=url).post_message("C1", "https://a.test")
+
+    [sent] = server.sent
+    assert [str(sent[k]).lower() for k in ("unfurl_links", "unfurl_media")] in (
+        ["false", "false"],
+        ["0", "0"],
+    )
+
+
 @pytest.mark.parametrize("thread_ts", ["1.1", None], ids=["thread post", "top-level post"])
 async def test_a_post_is_marked_and_looked_up_with_metadata_over_the_wire(serve, thread_ts):
     """Fails if the client stops sending the marker with a post, or reads history without asking for metadata."""

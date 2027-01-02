@@ -188,7 +188,7 @@ async def test_a_calendar_shared_only_to_look_gets_no_card(kind, role):
     """Fails if somebody approves a change Google would then refuse."""
     google = FakeGoogleAccounts()
     google.add_calendar(TEAM_CALENDAR, "Team", role=role, events=[there()])
-    with pytest.raises(ConnectorError, match="Make changes to events"):
+    with pytest.raises(ConnectorError, match="Make changes and see all event details"):
         await team_connector(google).draft_event(kind, INPUTS[kind], "x", NOW)
 
 

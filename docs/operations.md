@@ -573,11 +573,11 @@ turn the button on for every tenant at once:
   appears in a repr. Set only one of the two and the console stops at start-up
   with a plain message.
 
-Google Cloud setup (once per deployment; the OAuth client may live in another project than the
-service account, and the APIs are then enabled on both):
+Google Cloud setup (once per deployment). The OAuth client may live in another project than the
+service account; step 1 is then done on both:
 
 1. Enable the **Google Drive API** (and the Sheets, Docs, Slides and Forms APIs) on the
-   project, as above.
+   project.
 2. On the OAuth consent screen choose **Internal** (the hosting company's own
    Google organisation) and add the scopes `openid`, `email` and
    `https://www.googleapis.com/auth/drive`. Moving to **External** later is a
@@ -1001,10 +1001,10 @@ console.
 approval. The calendar must be shared with "Make changes and see all event details".
 
 - **Never twice.** A new event carries an ID made from its task, so Google refuses a second one. A
-  moved event carries a private mark of its task (`agentosTask`), and is moved only while the title,
-  the times and the guests are those the card showed. An event changed in one of these, deleted or
-  started since is left alone, and the thread says so. Another change, such as a new place, stays as
-  it is and the event is moved.
+  moved event carries a private mark of its task (`agentosTask`), and is moved only while its title,
+  times, guests and privacy are those the card was made from. An event changed in one of these,
+  deleted or started since is left alone, and the thread says so. Another change, such as a new
+  place, stays as it is and the event is moved.
 - **Descriptions are plain text.** Google shows a description as HTML, so one that holds HTML is sent
   escaped and reads in Google as it did on the card.
 - **Not confirmed.** When the answer is lost and Google can't be asked, the thread says that the

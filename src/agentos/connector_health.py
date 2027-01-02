@@ -3,8 +3,8 @@
 A tenant's connection to a system can break on its own: a revoked Notion integration
 token, a Drive agent user whose sign-in Google cancelled, a deleted Drive service
 account. Agent health (``agent_health.py``) suspends one agent whose grants fail; this
-tracks the tenant's **connector** itself, one row per tenant and connector (``notion``,
-``drive``). No row means healthy. A broken connector refuses its writes in plain words
+tracks the tenant's **connector** itself, one row per tenant and connector (the
+registry's names, ``connectors/registry.py``). No row means healthy. A broken connector refuses its writes in plain words
 with the cause and the one fix — at draft, at Submit and just before the write — while
 its reads still run, so a recovery is noticed. The kill switches (``switches.py``) stay
 the admin's intent, untouched; the gate reads both.
@@ -35,25 +35,19 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from enum import Enum
 from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
 from agentos import ids
 from agentos.audit import AuditStore, canonical_sha256
-from agentos.connectors import drive_errors, notion_errors
-from agentos.connectors.google_iam import (
-    DRIVE_DISABLED_REASONS,
-    GoogleAccounts,
-    GoogleError,
-)
-from agentos.drive_connections import DriveConnectionStore
+from agentos.connectors import registry as connectors
+from agentos.connectors.base import DEPLOYMENT_SETUP, ITEM, SIGN_IN_LOST, TRANSIENT
+from agentos.connectors.registry import Connections
 from agentos.members import ADMIN, MemberStore
 from agentos.models import AuditEvent
 from agentos.slack_client import SlackPoster
 from agentos.stores import IdempotencyStore, joined_transaction, tenant_transaction
-from agentos.switches import DRIVE, NOTION
 from agentos.tenants import TenantRegistry
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import utcnow
@@ -63,10 +57,8 @@ log = logging.getLogger("agentos.connector_health")
 HEALTHY = "healthy"
 BROKEN = "broken"
 
-SIGN_IN_LOST = "sign_in_lost"
-DEPLOYMENT_SETUP = "deployment_setup"
-TRANSIENT = "transient"
-ITEM = "item"
+__all__ = ["DEPLOYMENT_SETUP", "ITEM", "SIGN_IN_LOST", "TRANSIENT"]  # a caller's causes
+
 BREAKING_CAUSES = (SIGN_IN_LOST, DEPLOYMENT_SETUP)  # the causes that mark a connector broken
 
 IDENTITY = "system:connector-health"
@@ -75,41 +67,20 @@ IDENTITY = "system:connector-health"
 # A healthy connector is never polled: real calls find a break.
 CONNECTOR_RECHECK_SECONDS = 300.0
 
-# The plain words and the one fix per cause, in one table. The store keeps the code; the
-# words live here once. A deployment_setup cause is the operator's to fix, so its words say
-# so rather than asking the customer admin to reconnect.
-CAUSE_WORDS: dict[str, dict[str, tuple[str, str]]] = {
-    NOTION: {
-        SIGN_IN_LOST: (
-            "Notion no longer accepts this organisation's connection.",
-            "An admin can reconnect Notion on Settings.",
-        ),
-    },
-    DRIVE: {
-        SIGN_IN_LOST: (
-            "Google no longer accepts this organisation's Drive connection.",
-            "An admin can reconnect Drive on Settings.",
-        ),
-        DEPLOYMENT_SETUP: (
-            "This deployment's Google setup is not working.",
-            "Ask whoever runs this deployment to fix its Google setup.",
-        ),
-    },
-}
 
-
+# The plain words and the one fix per cause are the connector's own (``ConnectorEntry``);
+# the store keeps the code. A deployment_setup cause is the operator's to fix, so its words
+# say so rather than asking the customer admin to reconnect.
 def cause_text(connector: str, cause: str | None) -> str:
     """The plain words for a stored cause; an unknown cause still reads as a problem."""
-    return CAUSE_WORDS.get(connector, {}).get(cause or "", ("The connection reported a problem.",))[
-        0
-    ]
+    words = connectors.entry(connector).cause_words
+    return words.get(cause or "", ("The connection reported a problem.",))[0]
 
 
 def cause_fix(connector: str, cause: str | None) -> str:
     """The one thing to do for a stored cause."""
-    return CAUSE_WORDS.get(connector, {}).get(
-        cause or "", ("", "An admin can check the connection on Settings.")
-    )[1]
+    words = connectors.entry(connector).cause_words
+    return words.get(cause or "", ("", "An admin can check the connection on Settings."))[1]
 
 
 def broken_refusal_text(connector: str, cause: str | None) -> str:
@@ -124,7 +95,7 @@ def broken_notice_text(connector: str, cause: str | None) -> str:
 
 def recovered_notice_text(connector: str) -> str:
     """What the admins are told when a connector's access check passes again."""
-    return f"{connector.capitalize()} is connected again: its access check passed."
+    return f"{connectors.entry(connector).short} is connected again: its access check passed."
 
 
 class ConnectorBroken(Exception):
@@ -136,13 +107,6 @@ class ConnectorBroken(Exception):
         self.cause = cause
 
 
-def _notion_code(err: BaseException) -> str | None:
-    code = getattr(err, "code", None)
-    if code is None:
-        return None
-    return code.value if isinstance(code, Enum) else str(code)
-
-
 def classify(connector: str, err: BaseException) -> str:
     """The cause of a connector error: what it means for the connection's health.
 
@@ -151,42 +115,7 @@ def classify(connector: str, err: BaseException) -> str:
     or not shared) never change connector health. An error the connector's table does not
     recognise is transient: it never marks a connection broken on a guess.
     """
-    if connector == NOTION:
-        if not notion_errors.is_notion_error(err):
-            return TRANSIENT
-        entry = notion_errors.entry_for(err)
-        if entry is not None and entry.retryable:
-            return TRANSIENT
-        if _notion_code(err) == "unauthorized":
-            return SIGN_IN_LOST
-        return ITEM
-    if connector == DRIVE:
-        if not isinstance(err, GoogleError):
-            return TRANSIENT
-        if err.code == "reconnect_needed":
-            return SIGN_IN_LOST
-        if err.code in ("invalid_key", "not_configured", "oauth_client_rejected"):
-            return DEPLOYMENT_SETUP
-        if err.status is None:
-            # An IAM or settings error (no Drive read status): a refused mint means the
-            # deployment's service account lacks a role; not_found means Google could not
-            # find the account or the project. A mint for a missing account is not here:
-            # it carries status 401.
-            if err.code == "permission_denied":
-                return DEPLOYMENT_SETUP
-            if err.code == "not_found":
-                return SIGN_IN_LOST
-            return TRANSIENT
-        if err.status == 401:
-            # Google no longer accepts the token it minted for this account.
-            return SIGN_IN_LOST
-        if err.status == 403 and err.reason in DRIVE_DISABLED_REASONS:
-            return DEPLOYMENT_SETUP
-        entry = drive_errors.entry_for(err)
-        if entry is not None and entry.retryable:
-            return TRANSIENT
-        return ITEM
-    return TRANSIENT
+    return connectors.entry(connector).errors.classify(err)
 
 
 @dataclass(frozen=True)
@@ -557,32 +486,19 @@ class ConnectorHealthChecker:
 async def _recheck_one(
     checker: ConnectorHealthChecker,
     registry: TenantRegistry,
-    google: GoogleAccounts | None,
-    drive_connections: DriveConnectionStore | None,
+    connections: Connections,
     tenant_id: str,
     row: ConnectorHealth,
 ) -> None:
     """One cheap authenticated read of a broken connector; a pass marks it healthy.
 
-    Notion reads its own bot user; Drive lists the first page of what its account can see
-    (the same read the settings page makes). A connector with no client or connection row
-    is left broken: there is nothing to check it with.
+    What is read is the connector's own (``ConnectorEntry.recheck``). A connector with no
+    client or connection row is left broken: there is nothing to check it with.
     """
     connector = row.connector
+    recheck = connectors.entry(connector).recheck
     try:
-        if connector == NOTION:
-            api = registry.get(tenant_id).notion_api
-            if api is None:
-                return
-            await api.bot_user_id()
-        elif connector == DRIVE:
-            if google is None or drive_connections is None:
-                return
-            connection = await drive_connections.get(tenant_id)
-            if connection is None:
-                return
-            await google.list_shared(connection.service_account_email)
-        else:
+        if not await recheck(registry.get(tenant_id), connections):
             return
     except Exception as err:  # noqa: BLE001 - one connector's failed check never stops the pass
         cause = classify(connector, err)
@@ -600,8 +516,7 @@ async def _recheck_one(
 async def refresh_connector_health_once(
     checker: ConnectorHealthChecker,
     registry: TenantRegistry,
-    google: GoogleAccounts | None,
-    drive_connections: DriveConnectionStore | None,
+    connections: Connections,
     now: datetime,
     recheck_after: float = CONNECTOR_RECHECK_SECONDS,
 ) -> None:
@@ -617,7 +532,7 @@ async def refresh_connector_health_once(
                     continue
                 if (now - row.checked_at).total_seconds() < recheck_after:
                     continue
-                await _recheck_one(checker, registry, google, drive_connections, tenant_id, row)
+                await _recheck_one(checker, registry, connections, tenant_id, row)
         except Exception as err:  # noqa: BLE001 - one tenant never stops the pass
             log.error(
                 "tenant_id=%s connector health refresh failed error_type=%s",
@@ -629,8 +544,7 @@ async def refresh_connector_health_once(
 async def run_connector_health_refresh(
     checker: ConnectorHealthChecker,
     registry: TenantRegistry,
-    google: GoogleAccounts | None,
-    drive_connections: DriveConnectionStore | None,
+    connections: Connections,
     interval_seconds: float,
     clock: Callable[[], datetime] = utcnow,
 ) -> None:
@@ -638,8 +552,6 @@ async def run_connector_health_refresh(
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await refresh_connector_health_once(
-                checker, registry, google, drive_connections, clock()
-            )
+            await refresh_connector_health_once(checker, registry, connections, clock())
         except Exception as err:  # noqa: BLE001 - the loop must outlive one failed pass
             log.error("connector health refresh failed: %s", type(err).__name__)

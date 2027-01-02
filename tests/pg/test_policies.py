@@ -129,6 +129,9 @@ SEEDS = {
     "finding_messages": "INSERT INTO finding_messages "
     "(tenant_id, week, person, items, state, created_at) "
     "VALUES (%(t)s, '2026-W53', 'u', '[]', 'waiting', now())",
+    "approval_reasons": "INSERT INTO approval_reasons "
+    "(tenant_id, task_id, approver_nonce, decided_by, reason) "
+    "VALUES (%(t)s, 'k', 'n', 'u', 'why')",
     "answer_feedback": "INSERT INTO answer_feedback "
     "(tenant_id, conversation_id, answer_ts, voter, agent_id, agent_version, vote) "
     "VALUES (%(t)s, 'c', 'a1', 'u', 'aa', 1, 'up')",
@@ -137,6 +140,10 @@ SEEDS = {
     "drive_connections": "INSERT INTO drive_connections "
     "(tenant_id, service_account_email, status, connected_at) "
     "VALUES (%(t)s, 'ag-x@test-project.iam.gserviceaccount.com', 'connected', now())",
+    "calendar_connections": "INSERT INTO calendar_connections "
+    "(tenant_id, email, kind, status) VALUES (%(t)s, 'a@acme.test', 'service_account', 'connected')",
+    "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
+    "VALUES (%(t)s || '@acme.test', %(t)s)",
 }
 
 # Tables only the owner writes (the app role has SELECT): seeded through the owner connection.
@@ -196,9 +203,12 @@ PRIVILEGES = {
     "creator_access": "SELECT INSERT UPDATE DELETE",
     "agent_findings": "SELECT INSERT UPDATE",
     "finding_messages": "SELECT INSERT UPDATE DELETE",
+    "approval_reasons": "SELECT INSERT DELETE",
     "answer_feedback": "SELECT INSERT UPDATE DELETE",
     "approval_policies": "SELECT INSERT UPDATE",
     "drive_connections": "SELECT INSERT UPDATE DELETE",
+    "calendar_connections": "SELECT INSERT UPDATE DELETE",
+    "google_user_addresses": "SELECT INSERT DELETE",
     "audit_kinds": "",
     "schema_migrations": "SELECT",
 }

@@ -25,6 +25,7 @@ from agentos.control import ControlPlane
 from agentos.control_api import create_app
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore
+from agentos.google_connections import InMemoryGoogleAddressStore
 from agentos.grant_checker import NotionGrantChecker
 from agentos.knowledge.reads import InMemoryKnowledgeReadStore
 from agentos.knowledge.store import InMemoryKnowledgeStore
@@ -139,6 +140,7 @@ class ConsoleHarness:
         creator_access=None,
         drive=None,
         google=None,
+        calendar=None,
         google_signin=None,
         connector_health=None,
         start_test_run=None,
@@ -182,6 +184,7 @@ class ConsoleHarness:
         self.knowledge_reads = InMemoryKnowledgeReadStore()
         self.slack_directory = InMemorySlackDirectoryStore()
         self.assistants = InMemoryAssistantStore()
+        self.google_addresses = InMemoryGoogleAddressStore()
         self.plane = ControlPlane(
             self.agents,
             self.members,
@@ -207,6 +210,8 @@ class ConsoleHarness:
             test_sets=self.test_sets,
             drive=drive,
             google=google,
+            calendar=calendar,
+            google_addresses=self.google_addresses,
             connector_health=connector_health,
             start_test_run=start_test_run,
             name_lookup_seconds=name_lookup_seconds,

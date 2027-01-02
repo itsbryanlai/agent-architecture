@@ -307,6 +307,32 @@ def edit_event_id(unique: str) -> str:
     return f"edit:{unique}"
 
 
+def decline_event_id(unique: str) -> str:
+    """The ``inbound_events`` row that holds why an approver declined (not a Slack event)."""
+    return f"decline:{unique}"
+
+
+# The second person's approval. Each key names one offer to them by its nonce.
+
+
+def approvers_asked_key(task: str, nonce: str) -> str:
+    """The record of who is asked, so a retry asks the same people."""
+    return f"{task}:approvers:{nonce}"
+
+
+def approver_card_key(task: str, nonce: str, user_id: str) -> str:
+    return f"{task}:approver-card:{nonce}:{user_id}"
+
+
+def approver_reminder_key(task: str, nonce: str, user_id: str) -> str:
+    return f"{task}:approver-reminder:{nonce}:{user_id}"
+
+
+def approver_wait_key(task: str, nonce: str) -> str:
+    """The thread line that says whom the request waits for."""
+    return f"{task}:approver-wait:{nonce}"
+
+
 # Slack posts. Slack has no idempotency key, so a post carries an opaque marker in its message
 # metadata, and a retry that may have posted already looks the marker up before posting again.
 
@@ -348,6 +374,17 @@ def request_list_key(tenant: str, agent_id: str, page_id: str, title: str) -> st
 def request_list_marker(tenant: str, write_key: str) -> str:
     """The opaque marker in the description of the list ``write_key`` creates."""
     return hashlib.sha256(f"{tenant}:{write_key}".encode()).hexdigest()[:32]
+
+
+def calendar_event_id(tenant: str, task: str) -> str:
+    """The ID Google Calendar creates a task's event under, so a second create of the same task
+    is refused. Google takes the digits and the letters a to v."""
+    return hashlib.sha256(f"{tenant}:{task}:event".encode()).hexdigest()
+
+
+def calendar_task_key(tenant: str, task: str) -> str:
+    """The opaque key a task leaves on the event it created or moved."""
+    return hashlib.sha256(f"{tenant}:{task}:event-key".encode()).hexdigest()
 
 
 def list_columns_key(tenant: str, database_id: str) -> str:

@@ -1224,6 +1224,8 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     seed_event(h, "write", tool="create_item", approver=OWNER)
     seed_event(h, "approval_closed", tool="declined", approver=OWNER)
     seed_event(h, "approval_closed", tool="expired")
+    seed_event(h, "approval_closed", tool="declined_by_approver", approver=OWNER)
+    seed_event(h, "approval_closed", tool="expired_at_approver")
     seed_event(h, "answer")
     seed_event(h, "tool_call", tool="read_doc")
     seed_event(h, "tool_call", tool="tool_since_removed")
@@ -1235,6 +1237,8 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
         ("IT helper", f"looked something up for {ASKER}: Tool since removed"),
         ("IT helper", f"looked something up for {ASKER}: Read a Google Doc"),
         (ASKER, "asked IT helper"),
+        ("IT helper", f"stopped waiting for the approver of a change {ASKER} asked for"),
+        ("Olive Owner", "declined a change by IT helper"),
         ("IT helper", f"stopped waiting for {ASKER} to approve a change"),
         ("Olive Owner", "declined a change by IT helper"),
         ("IT helper", f"made a change for {ASKER}: Create Notion items"),
@@ -1403,6 +1407,10 @@ FORM_ROUTES = [
     ("settings/notion/disconnect", {}),
     ("settings/drive/connect", {}),
     ("settings/drive/disconnect", {}),
+    ("settings/drive/google/start", {}),
+    ("settings/calendar/connect", {}),
+    ("settings/calendar/google/start", {}),
+    ("settings/calendar/disconnect", {}),
     ("settings/webhook/reveal", {}),
     ("settings/webhook/confirm", {}),
     ("settings/webhook/clear", {}),
@@ -1418,6 +1426,8 @@ FORM_ROUTES = [
     ("agents/it-helper/versions/1/actions", {"action": "create_item"}),
     ("agents/it-helper/versions/1/drive/pick/choose", {"pick_0": "yes"}),
     ("agents/it-helper/versions/1/drive/remove", {"grant_id": "drive-folder-0001"}),
+    ("agents/it-helper/versions/1/calendar/add", {"calendar": "team@acme.test"}),
+    ("agents/it-helper/versions/1/calendar/remove", {"grant_id": "team@acme.test"}),
     ("agents/it-helper/test-cases", {"conversation_id": "c1", "question_seq": "1"}),
 ]
 

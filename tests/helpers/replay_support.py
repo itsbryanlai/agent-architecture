@@ -26,6 +26,7 @@ from pathlib import Path
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.slack_response import SlackResponse
 from temporalio import workflow
+from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
 from temporalio.converter import DataConverter
 from temporalio.testing import WorkflowEnvironment
@@ -63,6 +64,7 @@ from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import (
     ApprovalDecision,
+    ApproverDecision,
     AuditEvent,
     ConversationRef,
     EditRequest,
@@ -136,6 +138,7 @@ from tests.conftest import (
     make_fake_notion,
 )
 from tests.helpers.agents import republish
+from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -569,8 +572,17 @@ Scenario = Callable[[Rig], Awaitable[list[Recorded]]]
 
 
 async def current(r: Rig, name: str, workflow_id: str) -> Recorded:
-    history = await r.client.get_workflow_handle(workflow_id).fetch_history()
-    return Recorded(name, history)
+    # A step the workflow is still in would be recorded without its end.
+    open_step = (
+        EventType.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+        EventType.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+    )
+
+    async def settled() -> WorkflowHistory | None:
+        history = await r.client.get_workflow_handle(workflow_id).fetch_history()
+        return None if history.events[-1].event_type in open_step else history
+
+    return Recorded(name, await eventually(settled, timeout=30))
 
 
 async def dm_answer(r: Rig, stored: bool) -> list[Recorded]:
@@ -1025,6 +1037,80 @@ async def task_expired(r: Rig, stored: bool) -> list[Recorded]:
     else:
         handle = await start_legacy_task(r, thread)
     # Advance past the 72-hour expiry so the task closes; then result() returns at once.
+    await r.env.sleep(timedelta(hours=73))
+    assert await handle.result() == "expired"
+    return [await current(r, "", handle.id)]
+
+
+async def _name_approver(r: Rig, approvers: dict) -> None:
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(approval={"approvers": approvers})
+    )
+
+
+async def _at_the_approver(r: Rig, thread: str):
+    """A task whose requester approved; returns (handle, the approver's card's nonce)."""
+    await _name_approver(r, {"*": "U_DANA"})
+    handle, nonce = await stored_task(r, thread)
+    await approve(handle, nonce)
+
+    def asked() -> str | None:
+        for post in r.slack.posts():
+            for block in post.get("blocks") or []:
+                if block["type"] == "actions" and post["channel"] == "D-U_DANA":
+                    return json.loads(block["elements"][0]["value"])["nonce"]
+        return None
+
+    return handle, await eventually(asked, timeout=30)
+
+
+async def approver_none(r: Rig) -> list[Recorded]:
+    """Nobody else must approve: the requester's yes is enough, once that was asked."""
+    handle, nonce = await stored_task(r, thread_ts(300))
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_removed(r: Rig) -> list[Recorded]:
+    """The approver is taken away while the requester's card is open, and the requester
+    submits after the time that was kept for the approver began."""
+    await _name_approver(r, {"*": "U_DANA"})
+    handle, nonce = await stored_task(r, thread_ts(304))
+    await _name_approver(r, {})
+    await r.env.sleep(timedelta(hours=60))
+    await approve(handle, nonce)
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_approved(r: Rig) -> list[Recorded]:
+    """Both people say yes, and the item is filed."""
+    handle, nonce = await _at_the_approver(r, thread_ts(301))
+    await handle.signal(TaskWorkflow.approver_decision, ApproverDecision(nonce, "U_DANA", True))
+    await wait_state(handle, "watching")
+    await finish_watch(r, handle)
+    return [await current(r, "", handle.id)]
+
+
+async def approver_declined(r: Rig) -> list[Recorded]:
+    """The approver declines with a reason, which the history holds only by its ID."""
+    handle, nonce = await _at_the_approver(r, thread_ts(302))
+    reason_id = ids.decline_event_id("replay302")
+    row = {"kind": "decline", "task_id": handle.id, "user_id": "U_DANA", "text": "Not now."}
+    await r.acts.content.put_inbound(TENANT, reason_id, row, delivered=True)
+    await handle.signal(
+        TaskWorkflow.approver_decision, ApproverDecision(nonce, "U_DANA", False, reason_id)
+    )
+    assert await handle.result() == "cancelled"
+    return [await current(r, "", handle.id)]
+
+
+async def approver_expired(r: Rig) -> list[Recorded]:
+    """The approver is reminded and never answers."""
+    handle, _nonce = await _at_the_approver(r, thread_ts(303))
     await r.env.sleep(timedelta(hours=73))
     assert await handle.result() == "expired"
     return [await current(r, "", handle.id)]
@@ -1584,6 +1670,60 @@ async def drive_create_doc(r: Rig) -> list[Recorded]:
         await current(r, "", handle.id),
         await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
     ]
+
+
+async def _calendar_change(r: Rig, number: int, kind: str, ends: str, change=None):
+    """A calendar change from the question on: the model drafts it, ``change`` happens in Google
+    Calendar while the card waits, and the requester approves."""
+    thread = thread_ts(number)
+    google = await give_calendar(r)
+    r.llm.queue(tool_turn(ToolCall("tu_cal", kind, INPUTS[kind])), answer("Sent you a card."))
+    await start_conversation(r, "it-helper", thread, "please do it", stored=True)
+    [card] = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    task_id, nonce = card_ref(card)
+    handle = r.client.get_workflow_handle(task_id)
+    await wait_state(handle, "awaiting_approval")
+    if change:
+        change(google)
+    await approve(handle, nonce)
+    assert await handle.result() == ends
+    recorded = [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+    return google, recorded
+
+
+async def calendar_created(r: Rig) -> list[Recorded]:
+    """An approved event is created once, and nothing is watched after it."""
+    google, recorded = await _calendar_change(r, 331, "create_event", "done")
+    assert len(google.new_events) == 1 and google.guest_emails == []
+    return recorded
+
+
+async def calendar_moved(r: Rig) -> list[Recorded]:
+    """An approved move of an event with guests, whom Google emails."""
+    google, recorded = await _calendar_change(r, 332, "move_event", "done")
+    assert len(google.guest_emails) == 1
+    return recorded
+
+
+async def calendar_changed_meanwhile(r: Rig) -> list[Recorded]:
+    """An event somebody changed while its card waited is not moved."""
+
+    def renamed(google) -> None:
+        google.change_event(TEAM_CALENDAR, "ev-there", title="Something else")
+
+    google, recorded = await _calendar_change(r, 333, "move_event", "failed", renamed)
+    assert google.guest_emails == []
+    return recorded
+
+
+async def calendar_invited(r: Rig) -> list[Recorded]:
+    """An approved event with guests is created, and Google emails them once."""
+    google, recorded = await _calendar_change(r, 334, "invite_to_event", "done")
+    assert len(google.new_events) == len(google.guest_emails) == 1
+    return recorded
 
 
 async def drive_replace_section(r: Rig) -> list[Recorded]:
@@ -2516,6 +2656,12 @@ SCENARIOS["test_run_told"] = test_run_told
 SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 # The Drive walk carries references only: one shape, no message or task payload rides in it.
 SCENARIOS["drive_indexing"] = drive_indexing
+# A second person's approval is new: one shape (the stored draft), no legacy inline history.
+SCENARIOS["approver_none"] = approver_none
+SCENARIOS["approver_removed"] = approver_removed
+SCENARIOS["approver_approved"] = approver_approved
+SCENARIOS["approver_declined"] = approver_declined
+SCENARIOS["approver_expired"] = approver_expired
 # A Drive comment task is new: one shape (the stored draft), no legacy inline history exists.
 SCENARIOS["drive_comment"] = drive_comment
 # A Drive sheet append task is new too: one shape (the stored draft), no legacy inline history.
@@ -2536,6 +2682,11 @@ SCENARIOS["drive_suggest_doc_edit"] = drive_suggest_doc_edit
 SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).
 SCENARIOS["drive_read_label"] = drive_read_label
+# Changes to Google Calendar: created, moved, changed while the card waited, with guests.
+SCENARIOS["calendar_created"] = calendar_created
+SCENARIOS["calendar_moved"] = calendar_moved
+SCENARIOS["calendar_changed_meanwhile"] = calendar_changed_meanwhile
+SCENARIOS["calendar_invited"] = calendar_invited
 
 
 # --- files --------------------------------------------------------------------------------

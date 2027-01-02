@@ -132,6 +132,10 @@ FOUND_COMMENT = {"page_id": "p", "item_title": "Monitor", "item_url": "u", "comm
 SECTION = {"section_id": "s", "doc_id": "d", "heading": "h", "marker": "m", "text": "Up."}
 
 
+EVENT = {"event_id": "e", "title": "Sync", "start": "10:00", "end": "11:00", "guests": []}
+INVITATION = EVENT | {"guests": ["bo@acme.test"]}
+
+
 def sheet_row(**row) -> dict:
     return {"sheet_id": "s", "columns": ["name", "seats", "note"], "row": row}
 
@@ -156,6 +160,17 @@ async def one_cell_was_corrected(t):
     await t.approved("append_row")
 
 
+async def a_moved_event_was_corrected(t):
+    move = EVENT | {"etag": "1", "guests": ["bo@acme.test"]}
+    await t.card(move, move | {"start": "09:00"})
+    await t.approved("move_event")
+
+
+async def an_invitation_went_to_somebody_else(t):
+    await t.card(INVITATION, INVITATION | {"guests": ["al@acme.test"]})
+    await t.approved("invite_to_event")
+
+
 async def two_new_texts_were_corrected(t):
     await t.card(suggested("a", "b"), suggested("a2", "b2"))
     await t.approved("suggest_doc_edit")
@@ -172,8 +187,17 @@ async def declined_with_its_action(t):
     await t.closed("declined", "suggest_edit")
 
 
+def approved_and_then_at_the_approver(how: str):
+    async def turn(t):
+        await t.card(REQUEST, REQUEST | {"title": "Big monitor"})
+        await t.approved("create_item")
+        await t.closed(how, "create_item")
+
+    return turn
+
+
 async def expired_before_the_action_was_recorded(t):
-    for number, draft in enumerate([REQUEST, SECTION, sheet_row(name="bob"), COMMENT]):
+    for number, draft in enumerate([REQUEST, SECTION, sheet_row(name="bob"), COMMENT, EVENT]):
         await t.card(draft, task=f"t{number}")
         await t.closed("expired", task=f"t{number}")
 
@@ -246,9 +270,16 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (a_request_was_corrected, [("card_edited", "create_item:title")]),
         (an_untouched_comment_was_approved, []),
         (one_cell_was_corrected, [("card_edited", "append_row:name")]),
+        (a_moved_event_was_corrected, [("card_edited", "move_event:start")]),
+        (an_invitation_went_to_somebody_else, [("card_edited", "invite_to_event:guests")]),
         (two_new_texts_were_corrected, [("card_edited", "suggest_doc_edit:text")]),
         (approved_and_then_expired, []),
         (declined_with_its_action, [("card_declined", "suggest_edit")]),
+        (
+            approved_and_then_at_the_approver("declined_by_approver"),
+            [("card_declined_by_approver", "create_item")],
+        ),
+        (approved_and_then_at_the_approver("expired_at_approver"), []),
         (
             expired_before_the_action_was_recorded,
             [
@@ -256,6 +287,7 @@ async def drafted_before_the_window_and_approved_in_it(t):
                 ("card_expired", "section_change"),
                 ("card_expired", "append_row"),
                 ("card_expired", "add_comment"),
+                ("card_expired", "create_event"),
             ],
         ),
         (a_reminder_was_approved_in_two_parts, [("card_edited", "nudge:comment")]),

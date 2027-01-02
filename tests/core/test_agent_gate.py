@@ -382,7 +382,11 @@ def state(*rows: tuple[str, str]) -> SwitchState:
 )
 def test_each_switch_stops_exactly_the_effects_it_covers(off, stopped):
     """Fails if a switch stops an effect outside its scope, or leaves one inside it running."""
-    refused = {e for e in Effect if state(off).refusal("it-helper", e) is not None}
+    refused = {
+        e
+        for e in Effect
+        if state(off).refusal("it-helper", e, None if e == Effect.MODEL else NOTION) is not None
+    }
 
     assert refused == stopped
 
@@ -409,6 +413,9 @@ NOT_GATED = {
     "record_hand_off": "audit row of a hand-off that already happened",
     "record_audience_refusal": "audit row of a refusal",
     "record_approval_closed": "audit row of an approval that closed without a write",
+    "approver_for": "reads the agent's definition and Slack's directory; no model, connector or post",
+    "close_approver_cards": "must still run to take the buttons off when the agent is off",
+    "close_at_approver": "stores why the approver declined and the audit row of the close",
     "connector_broken": "reads the platform's own connector health row; no model, connector or post",
     "thread_agent": "reads which agent owns a thread; the workflow needs it to start a turn",
     "remember_thread_agent": "stores which agent a thread was handed to; no model or connector",

@@ -33,6 +33,10 @@ from agentos.credentials import TenantCredentials
 from agentos.crypto_keys import KeyStore
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
+from agentos.google_connections import (
+    PostgresCalendarConnectionStore,
+    PostgresGoogleAddressStore,
+)
 from agentos.grant_checker import NotionGrantChecker
 from agentos.grant_picks import PostgresGrantPickStore
 from agentos.knowledge.reads import PostgresKnowledgeReadStore
@@ -192,6 +196,8 @@ def build_plane(
         start_test_run=start_test_run,
         drive=None if google is None else PostgresDriveConnectionStore(pool),
         google=google,
+        calendar=None if google is None else PostgresCalendarConnectionStore(pool),
+        google_addresses=PostgresGoogleAddressStore(pool),
         connector_health=connector_checker,
         knowledge=PostgresKnowledgeStore(pool),
         knowledge_reads=PostgresKnowledgeReadStore(pool),

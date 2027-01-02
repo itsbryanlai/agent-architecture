@@ -59,6 +59,10 @@ NO_ANSWER = "no_answer"
 CARD_EDITED = "card_edited"
 CARD_DECLINED = "card_declined"
 CARD_EXPIRED = "card_expired"
+CARD_REFUSED = "card_declined_by_approver"
+# How a card can close without a write. ``expired_at_approver`` is no signal: the requester
+# wanted the change, and that the approver never answered says nothing about the agent.
+CARD_CLOSED = ("declined", "expired", "declined_by_approver", "expired_at_approver")
 TURN_FAILED = "turn_failed"
 VOTED_DOWN = "voted_down"
 ASKED_AGAIN = "asked_again"
@@ -289,11 +293,24 @@ _CARDS = {
     "replace_section": "section replacements",
     "suggest_edit": "suggested section changes",
     "suggest_doc_edit": "suggested document changes",
+    "create_event": "new events",
+    "invite_to_event": "new events with guests",
+    "move_event": "moved events",
     SECTION_CHANGE: "section changes",
     NUDGE: "reminders",
 }
 # The fields every card of a kind has. A column or a blank is named by its own name.
-_FIELDS = {"title": "Title", "details": "Details", "comment": "Comment", "text": "New text"}
+_FIELDS = {
+    "title": "Title",
+    "details": "Details",
+    "comment": "Comment",
+    "text": "New text",
+    "start": "Start",
+    "end": "End",
+    "place": "Where",
+    "description": "Description",
+    "guests": "Guests",
+}
 FIELD_NAME_MAX = 80
 
 
@@ -324,6 +341,8 @@ def sentence(finding: Finding) -> str:
             return f"{changed}{of} {_cards(finding.subject)} before approving."
         case "card_declined":
             return f"People declined {n} {_cards(finding.subject)}."
+        case "card_declined_by_approver":
+            return f"The approver declined {n} {_cards(finding.subject)}."
         case "card_expired":
             return f"{n} {_cards(finding.subject)} expired because nobody approved them."
         case "turn_failed" if finding.subject == "step_limit":
@@ -445,6 +464,10 @@ def _drafted_action(payload: Mapping[str, Any]) -> str:
         return "suggest_doc_edit"
     if "section_id" in payload:
         return SECTION_CHANGE
+    if "event_id" in payload:
+        if "etag" in payload:
+            return "move_event"
+        return "invite_to_event" if payload.get("guests") else "create_event"
     if "comment" in payload:
         host = urlsplit(str(payload.get("item_url") or "")).hostname or ""
         return "comment_on_file" if host.endswith(".google.com") else "add_comment"
@@ -501,6 +524,14 @@ def _card_signals(rows: _Rows) -> tuple[list[Signal], list[tuple[str, datetime]]
         drafts = [payload for _, payload in stored]
         at = stored[0][0] if stored else events[0].at
         if at < rows.since:
+            continue
+        # How the second approval ended beats the requester's yes before it.
+        if any(e.tool == "expired_at_approver" for e in events):
+            continue
+        refused = [e for e in events if e.tool == "declined_by_approver"]
+        if refused:
+            action = refused[-1].target or ""
+            signals.append(Signal(CARD_REFUSED, action, task_id, at, refused[-1].version))
             continue
         approvals = [e for e in events if e.kind == "approval"]
         event = (approvals or events)[-1]
@@ -673,7 +704,7 @@ _CARDS_SQL = """
 SELECT at, agent_version, kind, tool, target, task_id
 FROM audit_events
 WHERE tenant_id = %(t)s AND agent_id = %(a)s AND at >= %(since)s AND task_id IS NOT NULL
-  AND (kind = 'approval' OR (kind = 'approval_closed' AND tool IN ('declined', 'expired')))
+  AND (kind = 'approval' OR (kind = 'approval_closed' AND tool = ANY(%(closed)s)))
 ORDER BY at, seq
 """
 
@@ -733,6 +764,7 @@ class PostgresFindingsStore:
             "no_match": NO_MATCH_SHA256,
             "no_answer": NO_ANSWER_SHA256,
             "limit": QUESTIONS_READ + 1,
+            "closed": list(CARD_CLOSED),
         }
         async with tenant_transaction(self._pool, tenant_id) as conn:
 
@@ -998,10 +1030,7 @@ class InMemoryFindingsStore:
             _CardEvent(e.at, e.agent_version, e.kind, e.tool, e.target, e.task_id)
             for e in events
             if e.task_id
-            and (
-                e.kind == "approval"
-                or (e.kind == "approval_closed" and e.tool in ("declined", "expired"))
-            )
+            and (e.kind == "approval" or (e.kind == "approval_closed" and e.tool in CARD_CLOSED))
         ]
         drafts: dict[str, list[tuple[datetime, dict]]] = defaultdict(list)
         for key, payload in sorted(self._content.drafts.items(), key=lambda kv: kv[0]):

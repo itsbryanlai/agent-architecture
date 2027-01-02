@@ -28,8 +28,12 @@ from agentos.agent_store import InMemoryAgentStore, seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import TASK_QUEUE, Settings, parse_agents_config
 from agentos.connector_health import HEALTHY, ConnectorHealth, InMemoryConnectorHealthStore
+from agentos.connectors.google_calendar import CalendarError
+from agentos.connectors.google_iam import FakeGoogleAccounts
 from agentos.connectors.notion import ConnectorError
+from agentos.connectors.registry import NO_CONNECTIONS, Connections
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
+from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
 from agentos.models import ConversationRef, InboundMessage, LLMResponse, Usage
@@ -112,7 +116,7 @@ class Clock:
 class World:
     """One tenant's checker over fakes, with the stores a test reads back."""
 
-    def __init__(self, notion, cfg=None, store=None, clock=None):
+    def __init__(self, notion, cfg=None, store=None, clock=None, connections=NO_CONNECTIONS):
         self.cfg = cfg if cfg is not None else parse_agents_config(agents_dict())
         self.notion = notion
         self.slack = FakeSlack()
@@ -130,6 +134,7 @@ class World:
             self.idem,
             self.members,
             clock=clock if clock is not None else Clock(NOW),
+            connections=connections,
         )
 
     async def check(self) -> None:
@@ -231,6 +236,40 @@ async def send(scope, agent: str, event_id: str, ts: str) -> None:
         start_signal="message",
         start_signal_args=[InboundMessage(event_id, ALICE, "hello", "C_GENERAL", ts, "channel")],
     )
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "reason"),
+    [
+        ("shared", AVAILABLE, None),
+        ("no longer shared", UNAVAILABLE, "calendar 'Team': it is no longer shared"),
+        ("not connected", UNAVAILABLE, "Google Calendar is not connected"),
+        ("Google is down", None, None),
+        ("sign-in lost", AVAILABLE, None),
+    ],
+)
+async def test_the_check_reads_every_granted_calendar(case, status, reason):
+    """Fails if an agent whose calendar was taken away still answers, one that Google could not
+    check is called broken, or a lost sign-in is blamed on every agent's grants."""
+    raw = agents_dict()
+    calendars = [{"id": "team@acme.test", "name": "Team"}]
+    raw["agents"]["it-helper"]["grants"]["calendar"] = {"calendars": calendars}
+    google, rows = FakeGoogleAccounts(), InMemoryCalendarConnectionStore()
+    google.add_calendar("team@acme.test", "Team")
+    if case != "not connected":
+        await rows.connect(TENANT, "agent@x.test", NOW)
+    if case == "no longer shared":
+        google.calendars.clear()
+    if case in ("Google is down", "sign-in lost"):
+        code = 503 if case == "Google is down" else 401
+        google.calendar_errors["team@acme.test"] = CalendarError("refused", status=code)
+    world = World(
+        make_fake_notion(), parse_agents_config(raw), connections=Connections(google, None, rows)
+    )
+    await world.check()
+    row = await world.health.get(TENANT, "it-helper")
+    assert (None if row is None else row.status) == status
+    assert (reason in row.reason) if reason else (row is None or row.reason is None)
 
 
 async def test_a_broken_agent_beside_a_good_one_keeps_the_worker_serving(temporal_scope):

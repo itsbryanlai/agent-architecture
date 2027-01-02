@@ -41,6 +41,11 @@ WRITE_KINDS = {
     "revision": "replace_section",
     "revision_suggest": "replace_section",
     "revision_suggest_edits": "suggest_doc_edit",
+    # An event is created under an ID made from the task, without or with guests; one is moved
+    # only while it is as the card showed it, and then carries the task's key.
+    "event_id": "create_event",
+    "event_id_guests": "invite_to_event",
+    "event_etag": "move_event",
 }
 
 # The idempotency methods of the actions an admin may relax (D-43): a comment, and a
@@ -81,6 +86,9 @@ class ToolSpec:
     # The action that took this one's place: the console then offers this one only to a
     # version that already has it, which keeps it and may drop it (D-62).
     replaced_by: str = ""
+    # The action works only while the connection is the agent's own user in the customer's
+    # Google Workspace: Google lets no other account of ours invite people.
+    own_user: bool = False
 
     @property
     def is_write(self) -> bool:
@@ -138,6 +146,7 @@ def load_manifest(path: str | Path) -> Manifest:
             needs=str(spec.get("needs", "")).strip(),
             needs_text=str(spec.get("needs_text", "")).strip(),
             replaced_by=str(spec.get("replaced_by", "")).strip(),
+            own_user=bool(spec.get("own_user", False)),
             service=str(raw.get("service", "")).strip(),
         )
     return Manifest(connector=connector, tools=tools)

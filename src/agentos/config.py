@@ -28,7 +28,8 @@ from typing import Any
 
 import yaml
 
-from agentos.connectors.manifest import selectable_action_names
+from agentos.connectors.google_calendar import CALENDAR_ID
+from agentos.connectors.manifest import TOOLS, selectable_action_names
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -550,17 +551,31 @@ class DriveGrant:
     marker: str = ""
 
 
+@dataclass(frozen=True)
+class CalendarGrant:
+    """A Google calendar shared with the agent's address. ``id`` is the calendar's own address.
+    ``name`` and ``time_zone`` were read from Google when it was added; a definition written by
+    hand may leave the zone out."""
+
+    id: str
+    name: str
+    time_zone: str = ""
+
+
 @dataclass
 class Grants:
     notion_databases: list[NotionDatabaseGrant] = field(default_factory=list)
     notion_pages: list[NotionPageGrant] = field(default_factory=list)
     drive: list[DriveGrant] = field(default_factory=list)
+    calendars: list[CalendarGrant] = field(default_factory=list)
 
 
 # The most an agent definition may ask for. A task lives at most one approval window plus one
 # watch, so these bound how long a row a live task reads must be kept (see ``agentos.retention``).
 MAX_APPROVAL_EXPIRES_HOURS = 168
 MAX_WATCH_DAYS = 60
+# The key of ``ApprovalPolicy.approvers`` that covers every change without its own entry.
+EVERY_CHANGE = "*"
 
 
 @dataclass
@@ -578,6 +593,13 @@ class FollowUpPolicy:
 class ApprovalPolicy:
     expires_after_hours: int = 72
     reminder_after_hours: int = 24
+    # Who must approve a change after the requester did: an action, or ``EVERY_CHANGE`` for
+    # all of them, to a Slack user or user group ID. An action's own entry wins.
+    approvers: dict[str, str] = field(default_factory=dict)
+
+    def approver(self, action: str) -> str:
+        """The Slack user or user group that must approve ``action`` too, or empty."""
+        return self.approvers.get(action) or self.approvers.get(EVERY_CHANGE, "")
 
 
 DEFAULT_MAX_WRITES_PER_TURN = 2
@@ -586,6 +608,12 @@ MAX_WRITES_PER_TURN_RANGE = (1, 10)
 # Slack IDs: C for a public channel, G for a private one, S for a user group.
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9_]{2,}")
 _USER_GROUP_ID = re.compile(r"S[A-Z0-9_]{2,}")
+_USER_ID = re.compile(r"[UW][A-Z0-9_]{2,}")
+
+
+def is_user_group(slack_id: str) -> bool:
+    """Whether a Slack ID names a user group, not a person."""
+    return _USER_GROUP_ID.fullmatch(slack_id) is not None
 
 
 @dataclass
@@ -765,7 +793,7 @@ _AGENT_KEYS = frozenset(
         "actions",
     }
 )
-_GRANT_KEYS = frozenset({"notion", "drive"})
+_GRANT_KEYS = frozenset({"notion", "drive", "calendar"})
 _NOTION_KEYS = frozenset({"databases", "pages"})
 _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
 _PAGE_KEYS = frozenset({"id", "name"})
@@ -780,6 +808,11 @@ _DRIVE_SECTION_KEYS = frozenset({"id", "name", "doc_id", "heading", "marker"})
 _MARKER_SIGNATURE = re.compile(
     r"TITLE|SUBTITLE|HEADING_[1-6]|NORMAL_TEXT:(bold|underline|caps)(\+(bold|underline|caps)){0,2}"
 )
+_CALENDAR_KEYS = frozenset({"calendars"})
+_CALENDAR_ITEM_KEYS = frozenset({"id", "name", "time_zone"})
+_TIME_ZONE = re.compile(r"[A-Za-z0-9_+/-]{1,64}")
+# Google answers a free/busy question about at most this many calendars.
+MAX_CALENDARS = 50
 DRIVE_GRANT_KINDS = ("folder", "file", "shared_drive", "sheet", "template", "section")
 # A Drive file, folder or shared-drive ID: letters, digits, - and _, 10 to 128 of them (real
 # ones are under 50; the bound keeps the workflow and schedule IDs built from one short).
@@ -1063,6 +1096,28 @@ def _parse_drive_grants(agent_id: str, raw: Any) -> list[DriveGrant]:
     return grants
 
 
+def _parse_calendar_grants(agent_id: str, raw: Any) -> list[CalendarGrant]:
+    where = f"agent '{agent_id}' grants.calendar"
+    items = _list_of(f"{where}.calendars", _mapping(where, raw, _CALENDAR_KEYS).get("calendars"))
+    if len(items) > MAX_CALENDARS:
+        raise ConfigError(f"{where}: at most {MAX_CALENDARS} calendars")
+    grants: dict[str, CalendarGrant] = {}
+    for i, item in enumerate(items):
+        at = f"{where}.calendars[{i}]"
+        _mapping(at, item, _CALENDAR_ITEM_KEYS)
+        address = _text(at, "id", _require(item, "id", at))
+        if not CALENDAR_ID.fullmatch(address):
+            raise ConfigError(f"{at}: 'id' must be the calendar's address, in small letters")
+        zone = item.get("time_zone", "")
+        if zone != "" and not (isinstance(zone, str) and _TIME_ZONE.fullmatch(zone)):
+            raise ConfigError(f"{at}: 'time_zone' must be a time zone's name, like Europe/Berlin")
+        if address in grants:
+            raise ConfigError(f"{where}: '{address}' is granted more than once")
+        name = _text(at, "name", _require(item, "name", at))
+        grants[address] = CalendarGrant(address, name, zone)
+    return list(grants.values())
+
+
 def _parse_policy(
     where: str,
     raw: Any,
@@ -1080,6 +1135,43 @@ def _parse_policy(
         else:
             values[key] = _whole(where, key, value, *ranges[key])
     return cls(**values)
+
+
+def _parse_approval(where: str, raw: Any, strict: bool) -> ApprovalPolicy:
+    block = dict(_mapping(where, raw, frozenset(_APPROVAL_RANGES) | {"approvers"}))
+    approvers = _parse_approvers(where, block.pop("approvers", None), strict)
+    policy = _parse_policy(where, block, _APPROVAL_RANGES, ApprovalPolicy)
+    return dataclasses.replace(policy, approvers=approvers)
+
+
+def approvable_actions() -> frozenset[str]:
+    """The actions a second person can be asked to approve: every change an agent can make."""
+    return frozenset(name for name in selectable_action_names() if TOOLS[name].is_write)
+
+
+def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
+    """The ``approvers`` map. Not strict, an action no manifest knows any more is dropped: no
+    agent can run it."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 'approvers' must map an action to a Slack user or group ID")
+    known = approvable_actions() | {EVERY_CHANGE}
+    approvers = {}
+    for action, slack_id in raw.items():
+        if action not in known:
+            if not strict:
+                continue
+            raise ConfigError(
+                f"{where}: {action!r} is not a change somebody can approve "
+                f"(choose from: {', '.join(sorted(known))})"
+            )
+        if not isinstance(slack_id, str) or not (
+            _USER_ID.fullmatch(slack_id) or is_user_group(slack_id)
+        ):
+            raise ConfigError(f"{where}: {slack_id!r} is not a Slack user ID or user group ID")
+        approvers[action] = slack_id
+    return approvers
 
 
 def parse_agent(
@@ -1122,7 +1214,12 @@ def parse_agent(
         name=_text(where, "name", _require(raw, "name", where)),
         system_prompt=_text(where, "system_prompt", _require(raw, "system_prompt", where)),
         max_steps=_whole(where, "max_steps", _require(raw, "max_steps", where), *MAX_STEPS_RANGE),
-        grants=Grants(notion_databases=databases, notion_pages=pages, drive=drive),
+        grants=Grants(
+            notion_databases=databases,
+            notion_pages=pages,
+            drive=drive,
+            calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
+        ),
         follow_up=_parse_policy(
             f"{where} follow_up",
             raw.get("follow_up"),
@@ -1130,9 +1227,7 @@ def parse_agent(
             FollowUpPolicy,
             bool_keys=_FOLLOW_UP_BOOLS,
         ),
-        approval=_parse_policy(
-            f"{where} approval", raw.get("approval"), _APPROVAL_RANGES, ApprovalPolicy
-        ),
+        approval=_parse_approval(f"{where} approval", raw.get("approval"), strict),
         description=(description or "").strip(),
         specialists=_parse_specialists(where, raw.get("specialists")),
         audience=_parse_audience(where, raw.get("audience")),
@@ -1185,7 +1280,7 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
             }
         },
         "follow_up": dataclasses.asdict(agent.follow_up),
-        "approval": dataclasses.asdict(agent.approval),
+        "approval": _approval_definition(agent.approval),
         "specialists": list(agent.specialists),
         **optional,
     }
@@ -1197,6 +1292,13 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
             for kind in DRIVE_GRANT_KINDS
+        }
+    if agent.grants.calendars:
+        definition["grants"]["calendar"] = {
+            "calendars": [
+                {"id": g.id, "name": g.name, **({"time_zone": g.time_zone} if g.time_zone else {})}
+                for g in agent.grants.calendars
+            ]
         }
     return definition
 
@@ -1223,6 +1325,15 @@ def _drive_grant_entry(grant: DriveGrant) -> dict[str, Any]:
         if grant.marker:
             entry["marker"] = grant.marker
     return entry
+
+
+def _approval_definition(approval: ApprovalPolicy) -> dict[str, Any]:
+    """``approvers`` is left out when nobody is named, so such a definition keeps its hash and
+    loads in a release that doesn't know the field."""
+    block = dataclasses.asdict(approval)
+    if not approval.approvers:
+        del block["approvers"]
+    return block
 
 
 def _audience_definition(audience: Audience) -> dict[str, Any]:

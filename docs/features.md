@@ -22,7 +22,8 @@ Employees never open a console. They send the app a direct message, or @mention 
 | Ask a question | The agent answers in the thread from the sources it was given, and lists them as numbered links. |
 | Honest "I don't know" | When its sources don't have the answer, it says so. If it searched but used nothing, it shows what it searched. If a source couldn't be checked, it says that too. |
 | Progress | While it works, the message says what it is doing, such as reading Notion. |
-| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can approve. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both). |
+| Approval card | Before a change, the requester gets a card that previews it, with **Submit**, **Edit** and **Cancel**. Only the person who asked can submit it. An unanswered card reminds them after 24 hours and expires after 72 (the creator can change both; when a second person must approve, their time comes out of the same window). |
+| Second approval | When an admin named somebody else who must approve, that person gets a card after the requester submits, with **Approve** and **Decline**. Nothing is changed until both have approved. A decline comes with a reason, shown to the requester. |
 | Follow-up | After filing a Notion request, the agent watches it and posts in the same thread when it is done. It watches for 30 days by default. |
 | Nudge | If a request hasn't moved for 3 days, the agent offers to nudge the assignee: a comment on the item and a direct message, both shown for approval first. Two nudges per request by default. |
 | "Where is my request?" | Lists the asker's own requests, open ones first, with their status and links. |
@@ -39,6 +40,7 @@ A published agent answers only from what its creator gave it and an admin approv
 | Notion pages | A page and everything under it, including database rows | Read when chosen; then nightly, or within about 30 seconds of an edit when the Notion webhook is set up |
 | Notion databases | Searches items, and lists the asker's own | Live |
 | Google Drive | Docs and Slides as text, Sheets as tables: one file, a folder and everything in it, or a whole shared drive | Read when chosen; then nightly |
+| Google Calendar | When the calendars it was given are free, and what is on them, up to 31 days and 50 events at a time. An event marked private shows as "a private event" | Live |
 
 - Every page or file is checked again before it is cited. One that was deleted, moved out or unshared is left out at once.
 - Other file types, such as PDFs and Word files, are skipped.
@@ -57,14 +59,18 @@ Nothing is on until the creator ticks it, and an admin approves the list when th
 | Create a Doc from a template | A template with `{{blanks}}`, and Content manager access to the shared drive that holds the destination folder | Always |
 | Replace a section of a Doc | Editor access and a section chosen by its heading | Always |
 | Suggest edits in a Google Doc | Commenter access or higher to any Doc the agent can read (not a template). The Doc's owner accepts or rejects them | Always |
+| Create a calendar event | A calendar shared with "Make changes to events" | Always |
+| Move a calendar event | The same. One date of a repeating event, never the whole series. Moving an event with guests also needs the agent to have its own Google Workspace account, because Google emails them | Always |
+| Create a calendar event with guests | The same, and the agent's own Google Workspace account. Up to 20 guests, each shown on the card. Google emails them | Always |
 | Suggest an edit to a section of a Doc (only on agents that already have it) | Commenter access or higher. The Doc's owner accepts or rejects it | By default. An admin can turn it off |
 
-- **What was approved is what runs.** If the Doc, the Sheet's columns or the template changed after the card was sent, nothing is written and the agent says why.
+- **What was approved is what runs.** If the Doc, the Sheet's columns, the template or the calendar event changed after the card was sent, nothing is written and the agent says why.
 - **A change happens once,** even if a server restarts or a reply is lost. When the agent can't tell whether a change landed, it says so instead of repeating it.
-- Changes appear under the app's name in Notion and under the agent's Google address in Drive, not under the requester's name.
+- Changes appear under the app's name in Notion and under the agent's Google address in Drive and Google Calendar, not under the requester's name.
 - A section can hold text, tables and horizontal lines. One with an image, a chip, a page break,
   an equation or a footnote is refused.
 - Suggested edits mark only the words that change, up to 10 changes on one card. They reach paragraphs, lists and table cells, not headers, footers or footnotes, and not a Doc with several tabs.
+- A card for a calendar event shows the weekday, the time and the time zone. An event can't start in the past. The agent doesn't delete events, change their title or guests, or book rooms.
 - If a connection is lost after approval, the agent offers the same change again once it is back.
 
 ## Building an agent, for creators
@@ -77,6 +83,7 @@ A creator is someone an admin has given the creator role. They work in the web c
 | Choose from Notion | Signs the creator in to Notion and lists what they can see, so they can't give an agent more than they have themselves. What they tick is in the draft at once, with no ID to copy. |
 | Request lists | Choose a Notion list and the console works out which column is the status and who asked, asks when it can't tell, and offers to add a column that is missing. The actions a list needs are ticked on the same page. Or it creates a new list from a page and a title. |
 | Choose from Google Drive | Pick files, folders, Sheets, templates and Doc sections from what has been shared with the agent's Google address. |
+| Add a calendar | Paste the address or link of a Google calendar that is shared with the agent's Google address, and tick what the agent may do there. |
 | Action checklist | One tick per action, with a hint when an action needs something that hasn't been chosen. |
 | Audience | Which channels the agent answers in, who may message it directly, and whether guests may use it. The page counts the people who can reach it. |
 | Test cases | Questions with an expected result: cites a source, drafts a change, refuses, or hands off. A run writes nothing and costs at most $0.20. Its questions post nothing to Slack; whoever started it gets one message when it ends. |
@@ -90,13 +97,14 @@ Creators see only their own agents.
 | Feature | What it does |
 |---|---|
 | Install | **Add to Slack** creates the organisation. The person who installs it becomes the first admin. |
-| Connections | Connect Notion or Google Drive with one click each, see whether they work, and reconnect. |
+| Connections | Connect Notion, Google Drive or Google Calendar with one click each, see whether they work, and reconnect. The agent can have its own Google Workspace account instead of the built-in address, for Drive and for Calendar separately. |
 | Find by name | Search the workspace's people, channels and user groups by name. A private channel is shown only to people who are in it. Available through the API; no page uses it yet. |
 | Roles | Add admins and creators, change roles, remove people. |
 | Approval requests | When a creator submits a version, each other admin gets one direct message with a link to it. The creator is told when it is published or rejected. |
 | Approve and publish | See the agent's full instructions with what was added and removed, exactly what a new version changes, who can reach it and its test results, then publish or reject. Wider access needs an explicit tick. |
 | Routing | Questions are passed to the right agent automatically. Optionally choose a default agent instead, or send a channel to a particular agent. |
 | Approval policy | Turn approval off for the two low-risk actions above. |
+| Who else must approve | For each agent, name a person or a Slack group who must approve every change, or one kind of change, after the requester. Turning approval off doesn't skip them. |
 | Usage and cost | Tokens and dollars per month by agent, team and model, with a CSV download. Never by person. |
 | Budgets | Monthly limits for the organisation and each agent: a warning from 80%, and the agent stops at 100%. |
 | Switches | Turn off one agent, all agents, a connector or all writes. It applies from the next step, and covers changes that were approved but haven't run. |
@@ -118,9 +126,9 @@ Creators see only their own agents.
 ## Not in v1
 
 - Microsoft Teams, Telegram, email or web chat
-- Jira, Confluence, ServiceNow, Google Calendar or custom connectors
+- Jira, Confluence, ServiceNow or custom connectors
 - PDFs and Office files as sources
-- Approval by someone other than the requester, such as a manager
+- Approval in more than two steps, or by the requester's own manager, looked up automatically
 - Agents that run on a schedule or start by themselves
 - Agents built by every employee
 - Exporting the audit log, or changing how long data is kept, from the console

@@ -74,16 +74,21 @@ from agentos.config import (
     ASSISTANT_ID,
     TASK_QUEUE,
     TENANT_ID_PATTERN,
-    ConfigError,
     Settings,
     TenantsConfig,
     read_secret,
+)
+from agentos.connectors.calendar_drafts import (
+    OPTIONAL_FIELDS,
+    DraftProblem,
+    edited_event,
+    event_fields,
 )
 from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
-from agentos.credentials import GOOGLE_USER, SLACK_BOT, TenantCredentials
+from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
 from agentos.drive_connections import USER, DriveConnectionStore
 from agentos.feedback import (
@@ -96,10 +101,19 @@ from agentos.feedback import (
     voted_blocks,
 )
 from agentos.gateway.notion_signature import verify_notion_signature
+from agentos.google_connections import (
+    GoogleAddressStore,
+    google_services,
+    revoke_unless_held,
+    stored_sign_in,
+)
 from agentos.models import (
+    DECLINE_REASON_MAX,
     DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
+    EVENT_KINDS,
     ApprovalDecision,
+    ApproverDecision,
     AudienceEvent,
     AuditEvent,
     DraftView,
@@ -126,6 +140,11 @@ log = logging.getLogger("agentos.gateway")
 
 LEADING_MENTION = re.compile(r"^\s*<@[A-Z0-9]+>\s*")
 APPROVAL_ACTIONS = {"task_approve": True, "task_cancel": False}
+# The second person's buttons. They are never signalled as ``decision``, which is the requester's.
+APPROVER_APPROVE = "approver_approve"
+APPROVER_DECLINE = "approver_decline"
+DECLINE_CALLBACK = "approver_decline"
+NOT_WAITING_FOR_APPROVER = "This request no longer waits for your answer, so nothing was sent. Your card says how it ended."
 # The Slack events that end a tenant: the app was uninstalled, or its bot token was
 # revoked. Both disable the tenant and delete its Slack credential; Notion is kept.
 UNINSTALL_EVENTS = {"app_uninstalled", "tokens_revoked"}
@@ -146,8 +165,18 @@ NUDGE_ACTION = "task_nudge"
 STALE_EDIT = "This request changed after you opened the form. Close it and click Edit again."
 # Fixed-field labels. "text" is the section replace's new text only: a dynamic form's column
 # or blank named "text" keeps its own name (the label is chosen per tool in ``_edit_view``).
-FIELD_LABELS = {"title": "Title", "details": "Details", "comment": "Comment", "text": "New text"}
-MULTILINE_FIELDS = {"details", "comment", "text"}
+FIELD_LABELS = {
+    "title": "Title",
+    "details": "Details",
+    "comment": "Comment",
+    "text": "New text",
+    "start": "Start, like 2027-01-31 14:30",
+    "end": "End, like 2027-01-31 15:00",
+    "place": "Where",
+    "description": "Description",
+    "guests": "Guests, one email address on each line",
+}
+MULTILINE_FIELDS = {"details", "comment", "text", "description", "guests"}
 # Slack wants an answer to a click within 3 seconds and does not repeat it. The click's work
 # gets this long, and the "try again" notice a little less than what is left.
 CLICK_TIMEOUT_SECONDS = 2.0
@@ -200,11 +229,13 @@ class GatewayDeps:
     feedback: FeedbackStore | None = None
     # When a vote is recorded; tests inject a fixed clock.
     clock: Callable[[], datetime] = _utcnow
-    # The uninstall flow's Drive stores (D-45): the connection row is deleted with the
+    # The uninstall flow's Google stores (D-45): the connection rows are deleted with the
     # disable, the tenant's Google account best effort under the same tenant lock, row
-    # or no row. None (a gateway without Drive configured) leaves uninstall as it was.
+    # or no row. None (a gateway without Google configured) leaves uninstall as it was.
     drive: DriveConnectionStore | None = None
     google: GoogleAccounts | None = None
+    calendar: DriveConnectionStore | None = None
+    google_addresses: GoogleAddressStore | None = None
     # The workspace's names, deleted with the disable. None leaves them to the worker's run.
     slack_directory: SlackDirectoryStore | None = None
     setup: SetupStore | None = None
@@ -265,6 +296,8 @@ def create_app(
     credentials: TenantCredentials | None = None,
     drive: DriveConnectionStore | None = None,
     google: GoogleAccounts | None = None,
+    calendar: DriveConnectionStore | None = None,
+    google_addresses: GoogleAddressStore | None = None,
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
     assistants: AssistantStore | None = None,
@@ -298,6 +331,8 @@ def create_app(
             credentials=credentials,
             drive=drive,
             google=google,
+            calendar=calendar,
+            google_addresses=google_addresses,
             slack_directory=slack_directory,
             setup=setup,
             assistants=assistants,
@@ -437,6 +472,8 @@ def create_app(
                 async with asyncio.timeout(CLICK_TIMEOUT_SECONDS):
                     if (payload.get("view") or {}).get("callback_id") == FEEDBACK_CALLBACK:
                         return await _feedback_reason_submitted(d, tenant, payload)
+                    if (payload.get("view") or {}).get("callback_id") == DECLINE_CALLBACK:
+                        return await _decline_submitted(d, tenant, payload)
                     return await _edit_submitted(d, tenant, payload)
             except Exception as err:  # noqa: BLE001 - the form stays open with a message
                 log.warning(
@@ -479,6 +516,9 @@ async def _handle_actions(d: GatewayDeps, tenant: str, payload: dict, clicker: s
             continue
         if action.get("action_id") == NUDGE_ACTION:
             await _nudge_clicked(d, tenant, action, clicker)
+            continue
+        if action.get("action_id") in (APPROVER_APPROVE, APPROVER_DECLINE):
+            await _approver_clicked(d, tenant, payload, action, clicker)
             continue
         vote = FEEDBACK_ACTIONS.get(action.get("action_id"))
         if vote is not None:
@@ -577,10 +617,12 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
     """Disable the workspace's tenant and delete its Slack credential, once per event.
 
     In one unit of work: the tenant row disabled, its ``slack_bot`` credential deleted,
-    its Drive connection row deleted (D-45), the workspace's names and its
+    its Google connections (Drive, D-45, and Calendar) with their stored sign-ins and
+    addresses deleted, the workspace's names and its
     conversations about setting agents up deleted and one ``uninstall`` audit event (the event
     type in ``tool``, the team ID in ``target``, never a token). The Notion credential is
-    kept: a reinstall resumes the tenant with its data. The tenant's Google service
+    kept: a reinstall resumes the tenant with its data. A Google sign-in is revoked after the
+    commit, unless another tenant holds its address. The tenant's Google service
     account is deleted at Google under the same tenant lock, best effort: a refusal is
     logged with the tenant ID and never blocks the uninstall (a reconnect finds the same
     account by its deterministic ID). The delete is tried whenever Google is configured,
@@ -636,19 +678,23 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
             await d.setup.delete_tenant(tenant, conn=conn)
         if d.assistants is not None:
             await d.assistants.delete_tenant(tenant, conn=conn)
-        drive_row = None if d.drive is None else await d.drive.get(tenant, conn=conn)
-        user_token = None
-        if drive_row is not None:
-            if drive_row.kind == USER:
+        accounts: set[str] = set()
+        sign_ins: list[tuple[str, str]] = []
+        for service in google_services(d.drive, d.calendar).values():
+            google_row = await service.connections.get(tenant, conn=conn)
+            if google_row is None:
+                continue
+            if google_row.kind == USER:
                 # The agent's own Google user (D-53): its stored sign-in goes with the row.
-                try:
-                    user_token = await d.credentials.google_user_token(tenant)
-                except ConfigError:
-                    # Stored but not decryptable (its key is gone): the row is deleted
-                    # below and the token is only not revoked.
-                    user_token = None
-                await d.credentials.delete(tenant, GOOGLE_USER, conn=conn)
-            await d.drive.delete(tenant, conn=conn)
+                token = await stored_sign_in(d.credentials, tenant, service)
+                if token is not None:
+                    sign_ins.append((google_row.service_account_email, token))
+                await d.credentials.delete(tenant, service.credential, conn=conn)
+            else:
+                accounts.add(google_row.service_account_email)
+            await service.connections.delete(tenant, conn=conn)
+        if d.google_addresses is not None:
+            await d.google_addresses.keep(tenant, (), conn=conn)
         await d.audit.record(
             AuditEvent(
                 tenant_id=tenant,
@@ -666,30 +712,21 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
         if d.google is not None:
             # A user connection's row names the user, never an account to delete: the
             # service account kept from before is the derived one.
-            email = (
-                drive_row.service_account_email
-                if drive_row is not None and drive_row.kind != USER
-                else d.google.account_email(ids.drive_account_id(tenant))
-            )
-            if user_token is not None:
+            for email in accounts or {d.google.account_email(ids.drive_account_id(tenant))}:
                 try:
-                    await d.google.revoke_user(drive_row.service_account_email, user_token)
-                except Exception as err:  # noqa: BLE001 - the uninstall stands
+                    await d.google.delete_account(email)
+                except Exception as err:  # noqa: BLE001 - the uninstall stands without Google
                     log.warning(
-                        "tenant_id=%s google user token not revoked error_type=%s",
+                        "tenant_id=%s google account not deleted at Google error_type=%s",
                         tenant,
                         type(err).__name__,
                     )
-            try:
-                await d.google.delete_account(email)
-            except Exception as err:  # noqa: BLE001 - the uninstall stands even if Google refuses
-                log.warning(
-                    "tenant_id=%s drive account not deleted at Google error_type=%s",
-                    tenant,
-                    type(err).__name__,
-                )
-            else:
-                log.info("tenant_id=%s drive account deleted at Google", tenant)
+                else:
+                    log.info("tenant_id=%s google account deleted at Google", tenant)
+    if d.google is not None and d.google_addresses is not None:
+        # After the commit, so that the look sees that this tenant let go of the address.
+        for address, token in sign_ins:
+            await revoke_unless_held(d.google_addresses, d.google, address, token)
     log.info("tenant_id=%s team_id=%s uninstalled event=%s", tenant, team_id, kind)
 
 
@@ -926,6 +963,112 @@ async def _nudge_clicked(d: GatewayDeps, tenant: str, action: dict, clicker: str
     await _signal(d, tenant, task_id, "nudge", NudgeRequest(nonce, clicker))
 
 
+async def _approver_clicked(
+    d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
+) -> None:
+    """Pass on an approver's Approve, or open the form that asks why for a Decline.
+
+    Neither asks who clicked: the task asks Slack whether this person may decide."""
+    try:
+        value = json.loads(action.get("value") or "{}")
+        task_id, nonce = value["task_id"], value["nonce"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored approver click with a bad value", tenant)
+        return
+    if not task_id.startswith(f"{tenant}:"):
+        log.warning("tenant_id=%s ignored approver click for another tenant", tenant)
+        return
+    if action.get("action_id") == APPROVER_DECLINE:
+        if d.slack_for is None:
+            raise RuntimeError("the gateway has no Slack client to open the form with")
+        slack = await d.slack_for(tenant)
+        await slack.open_view(payload.get("trigger_id", ""), _decline_view(task_id, nonce))
+        return
+    if await _writes_off(d, tenant):
+        await _tell_writes_off(d, tenant, payload)
+        return
+    await _signal(
+        d, tenant, task_id, "approver_decision", ApproverDecision(nonce, clicker, approved=True)
+    )
+
+
+def _decline_view(task_id: str, nonce: str) -> dict:
+    """The form that asks an approver why. Its row's ID is fixed as it opens, so a form sent
+    twice is one reason. The submitter is the signed one, not metadata."""
+    return {
+        "type": "modal",
+        "callback_id": DECLINE_CALLBACK,
+        "private_metadata": json.dumps(
+            {
+                "task_id": task_id,
+                "nonce": nonce,
+                "reason_id": ids.decline_event_id(uuid.uuid4().hex),
+            }
+        ),
+        "title": {"type": "plain_text", "text": "Decline"},
+        "submit": {"type": "plain_text", "text": "Decline"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": "reason",
+                "label": {"type": "plain_text", "text": "Why?"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": "Shown in the conversation where this was asked.",
+                },
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "value",
+                    "multiline": True,
+                    "max_length": DECLINE_REASON_MAX,
+                },
+            }
+        ],
+    }
+
+
+async def _decline_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Response:
+    """Keep the reason in Postgres and tell the task which row holds it, never the words.
+
+    A signal that fails leaves the form open, and sending it again uses the same row."""
+    view = payload.get("view") or {}
+    try:
+        meta = json.loads(view.get("private_metadata") or "{}")
+        task_id, nonce, reason_id = meta["task_id"], meta["nonce"], meta["reason_id"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored decline form with bad metadata", tenant)
+        return Response(status_code=200)
+    if not task_id.startswith(f"{tenant}:"):
+        log.warning("tenant_id=%s ignored decline form for another tenant", tenant)
+        return Response(status_code=200)
+    values = (view.get("state") or {}).get("values") or {}
+    raw = ((values.get("reason") or {}).get("value") or {}).get("value")
+    reason = raw.strip() if isinstance(raw, str) else ""
+    if not reason:
+        return _form_errors({"reason": "This can't be empty."})
+    if len(reason) > DECLINE_REASON_MAX:
+        return _form_errors({"reason": f"Keep it to {DECLINE_REASON_MAX} characters or fewer."})
+    draft = await _query_draft(d, tenant, task_id)
+    if draft is None or draft.approver_nonce != nonce:
+        # Closing the form would read as declined, while the change may still be made.
+        return _form_errors({"reason": NOT_WAITING_FOR_APPROVER})
+    if d.content is None:
+        raise RuntimeError("the gateway has no content store to keep a reason in")
+    clicker = (payload.get("user") or {}).get("id", "")
+    # Stored as delivered: the relay delivers messages only.
+    await d.content.put_inbound(
+        tenant,
+        reason_id,
+        {"kind": "decline", "task_id": task_id, "user_id": clicker, "text": reason},
+        delivered=True,
+    )
+    await _signal(
+        d, tenant, task_id, "approver_decision", ApproverDecision(nonce, clicker, False, reason_id)
+    )
+    return Response(status_code=200)
+
+
 async def _open_edit_form(
     d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
 ) -> None:
@@ -973,6 +1116,8 @@ async def _stored_fields(d: GatewayDeps, tenant: str, task_id: str, draft: Draft
         return {column: str(row.get(column, "")) for column in stored.get("columns", [])}
     if draft.tool_name == "suggest_doc_edit":
         return doc_edit_fields(stored.get("edits", []))
+    if draft.tool_name in EVENT_KINDS and stored:
+        return event_fields(draft.tool_name, stored)
     if draft.tool_name == "create_doc":
         # A create-from-template's editable fields are the title and its draft's blanks —
         # one input each, empty for a blank the values left out — the same set apply_edit
@@ -1037,6 +1182,8 @@ def _edit_view(task_id: str, draft: DraftView, fields: dict) -> dict:
                 },
             }
         )
+        if draft.tool_name in EVENT_KINDS:
+            blocks[-1]["optional"] = name in OPTIONAL_FIELDS
         if draft.tool_name == "suggest_doc_edit":
             # An empty new text deletes the old one; Slack refuses an empty required input.
             blocks[-1]["optional"] = True
@@ -1085,6 +1232,16 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
         errors = {next(iter(fields), ""): STALE_EDIT}
     elif not draft.editable:
         errors = {next(iter(fields), ""): "This request can no longer be edited."}
+    elif draft.tool_name in EVENT_KINDS:
+        if d.content is None:
+            raise RuntimeError("the gateway has no content store to read a draft from")
+        stored = await d.content.get_draft(tenant, task_id, draft.revision)
+        try:
+            if stored is None:
+                raise DraftProblem(next(iter(fields), ""), "This request is no longer open.")
+            edited_event(draft.tool_name, stored, fields, d.clock())
+        except DraftProblem as err:
+            errors = {err.field: str(err)}
     else:
         # The workflow checks every field again; this is the same check, shown here.
         dynamic = draft.tool_name in ("append_row", "create_doc", "suggest_doc_edit")
@@ -1424,6 +1581,10 @@ async def _real_lifespan(app: FastAPI):
     from agentos.drive_connections import PostgresDriveConnectionStore
     from agentos.feedback import PostgresFeedbackStore
     from agentos.gateway.relay import InboundRelay
+    from agentos.google_connections import (
+        PostgresCalendarConnectionStore,
+        PostgresGoogleAddressStore,
+    )
     from agentos.notion_webhook import PostgresWebhookTokenStore, WebhookTokens
     from agentos.own_assistant_store import PostgresAssistantStore
     from agentos.schema_version import wait_for_current_schema
@@ -1515,6 +1676,8 @@ async def _real_lifespan(app: FastAPI):
             uow=PostgresUnitOfWork(pool),
             drive=drive,
             google=google,
+            calendar=None if google is None else PostgresCalendarConnectionStore(pool),
+            google_addresses=None if google is None else PostgresGoogleAddressStore(pool),
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),

@@ -22,12 +22,13 @@ from agentos.connector_health import (
 from agentos.connectors.google_iam import FakeGoogleAccounts, GoogleError
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.drive_connections import InMemoryDriveConnectionStore
+from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.google_signin import GoogleUserGrant
 from agentos.members import InMemoryMemberStore
 from agentos.notion_picker import WorkspaceGrant
 from agentos.slack_client import FakeSlack
 from agentos.stores import InMemoryIdempotencyStore
-from agentos.switches import DRIVE, NOTION
+from agentos.switches import CALENDAR, DRIVE, NOTION
 from agentos.tenant_store import InMemoryTenantStore
 from tests.conftest import TENANT, two_tenant_dicts
 from tests.helpers.console_harness import ROOT, ConsoleHarness
@@ -136,19 +137,21 @@ async def test_the_settings_view_shows_each_connection_state(case, monkeypatch):
         credentials=credentials,
         drive=drive,
         google=FakeGoogleAccounts(),
+        calendar=InMemoryCalendarConnectionStore(),
         connector_health=checker,
     )
     await h.seed_members()
     if case in ("healthy", "broken"):
         await h.plane.connect_notion(TENANT, ROOT, WorkspaceGrant("ntn_token", "ws-1", "Acme HQ"))
         await h.plane.connect_drive(TENANT, ROOT)
+        await h.plane.connect_calendar(TENANT, ROOT)
     if case in ("broken", "on the variable"):
         await checker.store.record(ConnectorHealth(TENANT, NOTION, BROKEN, SIGN_IN_LOST, NOW, NOW))
 
     view = await h.plane.tenant_settings(TENANT, ROOT)
 
     by_connector = {c.connector: c for c in view.connections}
-    assert set(by_connector) == {NOTION, DRIVE}
+    assert set(by_connector) == {NOTION, DRIVE, CALENDAR}
     notion = by_connector[NOTION]
     if case in ("broken", "on the variable"):
         assert notion.status == BROKEN
@@ -161,6 +164,7 @@ async def test_the_settings_view_shows_each_connection_state(case, monkeypatch):
         assert notion.status == expected
         assert notion.cause is None and notion.text is None and notion.since is None
         assert by_connector[DRIVE].status == expected
+        assert by_connector[CALENDAR].status == expected
 
 
 @pytest.mark.parametrize("connector", [NOTION, DRIVE])

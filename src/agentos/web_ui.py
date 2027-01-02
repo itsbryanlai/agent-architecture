@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode
@@ -47,7 +48,13 @@ from agentos.access_diff import (
     read_as,
     same_name,
 )
-from agentos.actions_view import action_hints, action_sections, list_action_rows
+from agentos.actions_view import (
+    action_hints,
+    action_sections,
+    approver_choices,
+    approver_rows,
+    list_action_rows,
+)
 from agentos.activity_view import (
     CONNECTOR_NAMES,
     Namer,
@@ -92,7 +99,7 @@ from agentos.config import (
     effective_actions,
 )
 from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
-from agentos.connectors.manifest import TOOLS
+from agentos.connectors.manifest import TOOLS, selectable_actions
 from agentos.connectors.notion import normalize_id
 from agentos.control import (
     ControlPlane,
@@ -103,10 +110,13 @@ from agentos.control import (
 )
 from agentos.control_errors import REFUSALS, page_status, status_of
 from agentos.crypto_keys import TenantKeyError
+from agentos.drive_connections import USER
 from agentos.findings import WINDOW, sentence
 from agentos.google_signin import (
+    ACCESS_MISSING,
     GOOGLE_CALLBACK_PATH,
     NOT_WORKSPACE,
+    AccessMissing,
     GoogleSignInError,
     NotWorkspaceAccount,
 )
@@ -147,7 +157,7 @@ from agentos.request_lists import (
 from agentos.sessions import SESSION_LIFETIME, session_hash
 from agentos.setup_chat import CardItem
 from agentos.setup_tools import SetupTools
-from agentos.slack_directory import search_key
+from agentos.slack_directory import GROUP, PERSON, SlackMatch, search_key
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_COOKIE,
@@ -180,6 +190,7 @@ from agentos.slack_signin import (
     return_cookie_value,
     session_cookie_value,
 )
+from agentos.switches import CALENDAR, DRIVE
 from agentos.test_sets import (
     EXPECT_LABELS,
     FAILED,
@@ -264,12 +275,24 @@ NOTICES = {
     "drive-user-connected": "Google Drive connected as the agent's Google account. Share folders "
     "and files with the address on this page; files shared with the built-in address need "
     "sharing again with this one.",
-    "drive-disconnected": "Google Drive disconnected. The organisation's account was deleted at Google.",
-    "drive-user-disconnected": "Google Drive disconnected. The agent's Google account was signed "
-    "out; its sign-in was revoked at Google and the built-in account, if there was one, deleted.",
+    "drive-disconnected": "Google Drive disconnected. Agents can't read or change anything there.",
+    "drive-user-disconnected": "Google Drive disconnected. Agents can't read or change anything there.",
+    "calendar-connected": "Google Calendar connected. Share calendars with the address on this page.",
+    "calendar-user-connected": "Google Calendar connected as the agent's Google account. Share "
+    "calendars with the address on this page; calendars shared with the built-in address need "
+    "sharing again with this one.",
+    "calendar-disconnected": "Google Calendar disconnected. Agents can't read or change calendars "
+    "any more.",
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
+    "calendar-added": "Calendar added.",
+    "calendar-busy-only": "Calendar added. It is shared with the agent for free and busy times only: "
+    "the agent sees when it is free, and no titles.",
+    "calendar-look-only": "Calendar added. It is shared with the agent only to look. To let it "
+    "create or move events, choose “Make changes to events” in Google Calendar.",
+    "calendar-removed": "Calendar removed.",
     "actions-saved": "Actions saved.",
+    "approver-saved": "Saved. It applies once this change is on.",
     "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
     "webhook-cleared": "Webhook token cleared. A new handshake is accepted.",
@@ -350,6 +373,7 @@ _env.filters["reveal"] = _reveal
 _env.filters["action_words"] = action_words
 _env.filters["notion_id"] = normalize_id
 _env.filters["listed"] = listed
+_env.filters["capitalize_first"] = lambda text: text[:1].upper() + text[1:]
 _env.filters["agent_label"] = lambda agent_id: BUILT_IN_NAMES.get(agent_id, agent_id)
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
@@ -841,6 +865,7 @@ class WebUI:
         self.route("GET", version, self.version)
         self.route("POST", version + "/edit", self.edit_draft)
         self.route("POST", version + "/actions", self.set_actions)
+        self.route("POST", version + "/approvers", self.set_approver)
         self.route("POST", version + "/check-grants", self.check_grants)
         self.route("POST", version + "/pick/start", self.pick_start)
         self.route("GET", version + "/pick", self.pick_page)
@@ -858,6 +883,8 @@ class WebUI:
         self.route("GET", version + "/drive/pick/section", self.drive_section_page)
         self.route("POST", version + "/drive/pick/section", self.drive_section_choose)
         self.route("POST", version + "/drive/remove", self.drive_remove)
+        self.route("POST", version + "/calendar/add", self.calendar_add)
+        self.route("POST", version + "/calendar/remove", self.calendar_remove)
         self.route("POST", version + "/test-cases", self.add_test_case)
         self.route("POST", version + "/test-cases/{case_id}/expect", self.set_case_expect)
         self.route("POST", version + "/test-cases/{case_id}/remove", self.remove_test_case)
@@ -889,8 +916,15 @@ class WebUI:
         self.route("POST", base + "/settings/notion/start", self.notion_connect_start)
         self.route("POST", base + "/settings/notion/disconnect", self.notion_disconnect)
         self.route("POST", base + "/settings/drive/connect", self.drive_connect)
-        self.route("POST", base + "/settings/drive/google/start", self.google_connect_start)
+        for connector in (DRIVE, CALENDAR):
+            self.route(
+                "POST",
+                f"{base}/settings/{connector}/google/start",
+                partial(self.google_connect_start, connector),
+            )
         self.route("POST", base + "/settings/drive/disconnect", self.drive_disconnect)
+        self.route("POST", base + "/settings/calendar/connect", self.calendar_connect)
+        self.route("POST", base + "/settings/calendar/disconnect", self.calendar_disconnect)
         self.route("POST", base + "/settings/webhook/reveal", self.webhook_reveal)
         self.route("POST", base + "/settings/webhook/confirm", self.webhook_confirm)
         self.route("POST", base + "/settings/webhook/clear", self.webhook_clear)
@@ -1447,12 +1481,13 @@ class WebUI:
         cases = await ctx.plane.test_cases(ctx.tenant_id, ctx.principal, agent_id, shown.version)
         listing = Listing.of(request, ctx, versions, lambda v: f"version {v.version}")
         await ctx.names.resolve(
-            users=[owner]
+            users=[owner, *definition.approval.approvers.values()]
             + [
                 u
                 for v in [*listing.rows, *([change] if change else [])]
                 for u in (v.created_by, v.submitted_by, v.approved_by)
             ],
+            groups=definition.approval.approvers.values(),
             channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
         )
         content_full = can_edit and await ctx.plane.content_left_out(
@@ -1487,6 +1522,7 @@ class WebUI:
             shown=shown,
             audience=audience,
             action_sections=action_sections(definition),
+            approver_rows=approver_rows(definition),
             cases=cases,
             listing=listing,
             versions_open=bool(_asked(request, ctx, "page")),
@@ -1711,8 +1747,12 @@ class WebUI:
         run_review = await ctx.plane.test_run_review(
             ctx.tenant_id, ctx.principal, agent_id, version
         )
-        drive_configured = drive_connected = False
+        drive_configured = drive_connected = calendar_configured = False
+        calendar = None
         if editor or ctx.is_admin:
+            calendar_configured, calendar = await ctx.plane.calendar_connection(
+                ctx.tenant_id, ctx.principal
+            )
             drive_configured, drive_connected = await ctx.plane.drive_connection_state(
                 ctx.tenant_id, ctx.principal
             )
@@ -1725,8 +1765,23 @@ class WebUI:
             else []
         )
         run = run_review.run if run_review else None
+        agent = record.agent()
+        diff = review.diff if review else None
+        approvers = [
+            *agent.approval.approvers.values(),
+            *(who for c in (diff.changes if diff else []) for who in c.people),
+        ]
+        find_approver = _asked(request, ctx, "approver_name")
+        found_approvers: list[SlackMatch] = []
+        if find_approver and ctx.is_admin and record.status == DRAFT:
+            for kind in (GROUP, PERSON):
+                matches = await ctx.plane.find_in_slack(
+                    ctx.tenant_id, ctx.principal, kind, find_approver
+                )
+                found_approvers += matches.results
         await ctx.names.resolve(
-            users=[record.created_by, record.submitted_by, record.approved_by]
+            groups=approvers,
+            users=[record.created_by, record.submitted_by, record.approved_by, *approvers]
             + ([newer.created_by] if newer else [])
             + ([run.started_by] if run else [])
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
@@ -1741,7 +1796,6 @@ class WebUI:
         unused_lists = []
         if picker is not None and editor:
             unused_lists = await ctx.plane.lists_to_set_up(ctx.tenant_id, ctx.principal, record)
-        agent = record.agent()
         # A grant that reads like another one, in this version or in the one it would replace.
         twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
         named = await self.case_names_of(ctx, agent)
@@ -1785,6 +1839,10 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
+            approver_rows=approver_rows(agent),
+            approver_choices=approver_choices(agent),
+            find_approver=find_approver,
+            found_approvers=found_approvers,
             agent=record.agent(),
             owner=await self.owner_of(ctx, agent_id),
             page_base=record.base_sha256,
@@ -1796,9 +1854,20 @@ class WebUI:
             # it is submitted from its own page, not from beside what was typed.
             can_submit=text is None and actions is None and not stale,
             actions_base=record.base_sha256 if actions is None else typed_base,
-            action_hints=action_hints(record.agent()),
+            action_hints=action_hints(
+                record.agent(), own_user=None if calendar is None else calendar.kind == USER
+            ),
             drive_configured=drive_configured,
             drive_connected=drive_connected,
+            calendar_grants=[(g, twins.get(("calendar", g.id))) for g in agent.grants.calendars],
+            calendar_configured=calendar_configured,
+            calendar_address=None if calendar is None else calendar.service_account_email,
+            calendar_actions=[
+                (a.name, a.label, not a.is_write)
+                for a in selectable_actions()[TOOLS["list_events"].service]
+                if a.name not in effective_actions(agent)
+            ],
+            pasted_calendar=ctx.get("calendar"),
             widens=bool(review and review.diff and review.diff.widens),
             picker_enabled=picker is not None,
             creator_consented=creator_consented,
@@ -1901,6 +1970,33 @@ class WebUI:
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "actions-saved"))
+
+    async def set_approver(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Name who else must approve one kind of change, or nobody with ``remove``."""
+        try:
+            record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if record is None:
+                raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+            approvers = dict(record.agent().approval.approvers)
+            action, approver = ctx.get("action"), ctx.get("approver")
+            if ctx.get("remove"):
+                approvers.pop(action, None)
+            elif approver:
+                approvers[action] = approver
+            else:
+                raise ConfigError("Choose a person or a group who must approve.")
+            await ctx.plane.set_draft_approvers(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                approvers,
+                request_id=_form_request_id(ctx),
+                base_sha256=await self.form_base(ctx, agent_id),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "approver-saved"))
 
     # --- test sets --------------------------------------------------------------------
 
@@ -2879,6 +2975,48 @@ class WebUI:
         )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-removed"))
 
+    async def calendar_add(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Give the draft the calendar whose address or link was pasted, and what was ticked."""
+        try:
+            info = await ctx.plane.add_calendar(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("calendar"),
+                ctx.getlist("action"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.version_page(
+                    request, ctx, agent_id, version, status=status, error=message
+                )
+
+            return await self.failure(request, ctx, err, rerender=again)
+        ticked = [TOOLS[name] for name in ctx.getlist("action") if name in TOOLS]
+        done = "calendar-added"
+        if info.role == "freeBusyReader":
+            done = "calendar-busy-only"
+        elif info.role == "reader" and any(spec.is_write for spec in ticked):
+            done = "calendar-look-only"
+        return _redirect(self.version_url(ctx, agent_id, version, done))
+
+    async def calendar_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        try:
+            await ctx.plane.remove_calendar_grant(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("grant_id"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "calendar-removed"))
+
     async def move_version(self, request: Request, ctx: Ctx, agent_id: str, version: int, action):
         plane = ctx.plane
         moves = {
@@ -3487,9 +3625,10 @@ class WebUI:
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.base(ctx) + "/settings?done=drive-connected")
 
-    async def google_connect_start(self, request: Request, ctx: Ctx) -> Response:
-        """Begin the sign-in as the agent's Google account: the picker's state mechanism,
-        bound to this admin's console session and tenant."""
+    async def google_connect_start(self, connector: str, request: Request, ctx: Ctx) -> Response:
+        """Begin the sign-in as the agent's Google account for one connection: the picker's
+        state mechanism, bound to this admin's console session and tenant. The state is what
+        says which connection the answer is for."""
         signin = self.deps.google_signin
         if signin is None:
             return _message(
@@ -3501,10 +3640,11 @@ class WebUI:
         await ctx.plane.require_settings_admin(ctx.tenant_id, ctx.principal)
         parsed = read_session_cookie(request.cookies.get(SESSION_COOKIE))
         token = parsed[1] if parsed else ""
-        flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose="google")
+        flow = Flow(ctx.tenant_id, ctx.user_id, session_hash(token), "", 0, purpose=connector)
         state = signin.sessions.begin(flow, ctx.now)
         return _forward(
-            google_authorize_url(signin.config, self.deps.console.sign_in, state), "Google"
+            google_authorize_url(signin.config, self.deps.console.sign_in, state, connector),
+            "Google",
         )
 
     async def google_callback(self, request: Request) -> Response:
@@ -3533,11 +3673,14 @@ class WebUI:
             return _redirect(back)
         try:
             grant = await signin.oauth.connect_user(
-                code, signin.config.redirect_uri(self.deps.console.sign_in)
+                code, signin.config.redirect_uri(self.deps.console.sign_in), flow.purpose
             )
-        except NotWorkspaceAccount:
-            return _message("Not a Workspace account", NOT_WORKSPACE, 422, back=back)
         except GoogleSignInError as err:
+            await self.deps.plane.refuse_google_sign_in(err.refused)
+            if isinstance(err, NotWorkspaceAccount):
+                return _message("Not a Workspace account", NOT_WORKSPACE, 422, back=back)
+            if isinstance(err, AccessMissing):
+                return _message("Not enough access", ACCESS_MISSING, 422, back=back)
             log.warning("google sign-in failed tenant_id=%s: %s", flow.tenant_id, err)
             return _message(
                 "Google unavailable",
@@ -3546,10 +3689,16 @@ class WebUI:
                 back=back,
             )
         try:
-            await self.deps.plane.connect_drive_user(flow.tenant_id, flow.user_id, grant)
+            plane = self.deps.plane
+            connect = (
+                plane.connect_calendar_user
+                if flow.purpose == CALENDAR
+                else plane.connect_drive_user
+            )
+            await connect(flow.tenant_id, flow.user_id, grant)
         except Forbidden as err:
             return _message("Not allowed", _console_refusal(err) or str(err), 403, back=back)
-        except ConfigError as err:
+        except (ConfigError, GoogleError) as err:
             return _message("Not possible now", str(err), 409, back=back)
         except TenantKeyError as err:
             log.warning("google connect refused tenant_id=%s: %s", flow.tenant_id, err)
@@ -3559,7 +3708,7 @@ class WebUI:
                 503,
                 back=back,
             )
-        return _redirect(back + "?done=drive-user-connected")
+        return _redirect(back + f"?done={flow.purpose}-user-connected")
 
     async def drive_disconnect(self, request: Request, ctx: Ctx) -> Response:
         try:
@@ -3579,6 +3728,35 @@ class WebUI:
             )
         done = "drive-user-disconnected" if kind == "user" else "drive-disconnected"
         return _redirect(self.base(ctx) + f"/settings?done={done}")
+
+    async def calendar_connect(self, request: Request, ctx: Ctx) -> Response:
+        """Connect Google Calendar with the organisation's built-in address, the same as
+        Drive's; the control plane checks the role."""
+        try:
+            await ctx.plane.connect_calendar(
+                ctx.tenant_id, ctx.user_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.settings_page(request, ctx, status, message)
+
+            return await self.failure(request, ctx, err, rerender=again)
+        return _redirect(self.base(ctx) + "/settings?done=calendar-connected")
+
+    async def calendar_disconnect(self, request: Request, ctx: Ctx) -> Response:
+        async def again(status: int, message: str) -> Response:
+            return await self.settings_page(request, ctx, status, message)
+
+        try:
+            changed = await ctx.plane.disconnect_calendar(
+                ctx.tenant_id, ctx.user_id, request_id=_form_request_id(ctx)
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err, rerender=again)
+        if not changed:
+            return await again(409, "Nothing to disconnect: Google Calendar is not connected.")
+        return _redirect(self.base(ctx) + "/settings?done=calendar-disconnected")
 
     async def webhook_reveal(self, request: Request, ctx: Ctx) -> Response:
         try:
@@ -3750,6 +3928,7 @@ def _held(agent) -> list[tuple[str, str, str]]:
         *((g.name, "Notion list", g.id) for g in grants.notion_databases),
         *((g.name, "Notion", g.id) for g in grants.notion_pages),
         *((g.name, "Google Drive", g.id) for g in grants.drive),
+        *((g.name, "Google Calendar", g.id) for g in grants.calendars),
     ]
     lines = Counter((read_as(name), source) for name, source, _ in rows)
     return [(n, s, i if lines[read_as(n), s] > 1 else "") for n, s, i in rows]

@@ -456,6 +456,10 @@ def _validated(agent_id: str, definition: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, TypeError, AttributeError) as err:
         # A value of the wrong type (a word where a number goes) is a bad definition too.
         raise ConfigError(f"agent '{agent_id}': the definition is invalid ({err})") from err
+    approval = stored.get("approval") or {}
+    if "approvers" in approval and not approval["approvers"]:
+        # Nobody named is the same as no field, for the hash and for an earlier release.
+        stored = {**stored, "approval": {k: v for k, v in approval.items() if k != "approvers"}}
     return stored
 
 

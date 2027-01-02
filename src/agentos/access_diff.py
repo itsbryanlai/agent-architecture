@@ -4,7 +4,8 @@ An admin approves a version knowing what it adds. ``diff_access`` lists the gran
 audience that were added, removed or changed, and says whether the version *widens*
 access: any new grant, a grant pointed at other properties, a new channel, direct
 messages opened wider, guests let in, or an agent it may hand over to
-answering in more places (``handover_reach``). A widening publish needs the approver's
+answering in more places (``handover_reach``), or a second person who no longer has to
+approve a change (``approver_changes``). A widening publish needs the approver's
 acknowledgement (``ControlPlane.publish_version``), which names the published version the
 diff was computed against. Every publish names what was shown of the access: the widening
 lines and where the version will answer (``AccessDiff.access_sha256``). With no published
@@ -29,8 +30,16 @@ from typing import Any
 
 from agentos.audience import EffectiveAudience, effective_audience
 from agentos.audit import canonical_sha256
-from agentos.config import AgentsConfig, AgentVersion, DriveGrant, Grants, effective_actions
-from agentos.connectors.manifest import selectable_actions
+from agentos.config import (
+    EVERY_CHANGE,
+    AgentsConfig,
+    AgentVersion,
+    DriveGrant,
+    Grants,
+    effective_actions,
+)
+from agentos.connectors.base import UnknownConnector
+from agentos.connectors.manifest import action_label, selectable_actions
 from agentos.connectors.notion import normalize_id
 
 
@@ -58,6 +67,8 @@ class AccessChange:
     channel: str | None = None  # the channel a line is about, for showing it by name
     # What was added or removed as a person says it. The ID stays in ``what``.
     plain: str = ""
+    # The people and user groups a line names by ID, for showing them by name.
+    people: tuple[str, ...] = ()
 
     def text(self) -> str:
         return f"{self.kind}: {self.what}"
@@ -143,6 +154,7 @@ _SAID = {
     "drive sheet": "Google Sheet",
     "drive template": "Google Doc template",
     "drive section": "section of a Google Doc",
+    "calendar": "Google calendar",
 }
 
 
@@ -155,18 +167,32 @@ _NOUNS = {
     "drive sheet": "Sheet",
     "drive template": "template",
     "drive section": "section",
+    "calendar": "calendar",
+}
+
+
+_SYSTEMS = {
+    "database": "notion",
+    "page": "notion",
+    **dict.fromkeys(_DRIVE_KIND_LABELS.values(), "drive"),
+    "calendar": "calendar",
 }
 
 
 def _system(kind: str) -> str:
-    """The system a kind of grant belongs to: all of Google Drive's kinds are one."""
-    return "drive" if kind.startswith("drive ") else "notion"
+    """The connector a kind of grant belongs to: all of Google Drive's kinds are one."""
+    if kind not in _SYSTEMS:
+        raise UnknownConnector(f"no connector has a grant of kind '{kind}'")
+    return _SYSTEMS[kind]
 
 
 def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[GrantKey]) -> str:
     """An added or removed grant in words. ``swapped`` are the added and removed grants of a
     system that has both: a name alone can look like the other one's, so each shows its ID."""
     said = f"{_SAID[key[0]]} '{label}'"
+    if key[0] == "calendar":
+        # Its ID is an address a person can read, so it is always shown.
+        return f"{said} ({key[1]})"
     other = {nid for kind, nid in swapped - {key} if _system(kind) == _system(key[0])}
     if key in swapped and key[1] in other:
         return f"{said}, the same item, given in another way (ID {key[1]})"
@@ -219,7 +245,7 @@ def listed(values: tuple[str, ...]) -> str:
 
 
 def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
-    """(kind, normalised ID) -> (label, mapping) of every Notion and Drive grant."""
+    """(kind, normalised ID) -> (label, mapping) of every grant."""
     found: dict[GrantKey, tuple[str, _Mapping]] = {}
     for db in agent.grants.notion_databases:
         # A property is identified by its ID, so a renamed column is no change.
@@ -253,12 +279,15 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
             for part, value in parts.items()
         }
         found[drive_key(grant)] = (grant.name, mapping)
+    for calendar in agent.grants.calendars:
+        found["calendar", calendar.id] = (calendar.name, {})
     return found
 
 
 def grants_beyond(old: AgentVersion | None, new: AgentVersion) -> dict[tuple[str, str], str]:
     """(kind, normalised ID) -> label of every grant ``new`` has and ``old`` has not, or has
-    pointed elsewhere. A Notion kind is ``database`` or ``page``; the others are Drive's."""
+    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``;
+    the others are Drive's."""
     before = {} if old is None else _grants(old)
     return {
         key: label
@@ -449,6 +478,9 @@ def _settings(agent: AgentVersion, twins: dict[GrantKey, str]) -> dict[Any, tupl
             which = named(drive_key(grant), grant.name)
             label = f"style that marks the heading of section {which}"
             settings["marker", grant.id] = (label, grant.marker)
+    for calendar in agent.grants.calendars:
+        which = named(("calendar", calendar.id), calendar.name)
+        settings["zone", calendar.id] = (f"time zone of calendar {which}", calendar.time_zone)
     return settings
 
 
@@ -502,6 +534,30 @@ def handover_reach(
             changes.append(
                 AccessChange("added", f"{who} every channel the tenant file does not map", True)
             )
+    return changes
+
+
+def approver_changes(old: dict[str, str], new: dict[str, str]) -> list[AccessChange]:
+    """Who else must approve what the agent changes. One who no longer must, or another one,
+    counts as more access: the change can be made without the person who had to agree."""
+    changes = []
+    for action in sorted({*old, *new}):
+        was = old.get(action) or old.get(EVERY_CHANGE, "")
+        now = new.get(action) or new.get(EVERY_CHANGE, "")
+        if was == now:
+            continue
+        what = "every change" if action == EVERY_CHANGE else f"'{action_label(action)}'"
+        if not was:
+            changes.append(
+                AccessChange("added", f"{now} must approve {what}", False, people=(now,))
+            )
+        elif not now:
+            changes.append(
+                AccessChange("removed", f"{was} must approve {what}", True, people=(was,))
+            )
+        else:
+            text = f"{now} must approve {what}, before it was {was}"
+            changes.append(AccessChange("changed", text, True, people=(now, was)))
     return changes
 
 
@@ -633,6 +689,7 @@ def diff_access(
                 new_audience.guests,
             )
         )
+    changes += approver_changes(old.approval.approvers if baseline else {}, new.approval.approvers)
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
         baseline=baseline,

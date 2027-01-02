@@ -16,6 +16,8 @@ object means the defaults below. What is purged:
 * inbound events already delivered to their workflow, and the saved Edit forms among them, older
   than the idempotency limit (an event not yet delivered is never purged);
 * the drafts of a task whose newest revision is older than the tool-output limit;
+* the reasons a second person gave for declining a change (``approval_reasons``), older than
+  the messages limit;
 * threads (the specialist a thread was handed to) idle for longer than the messages limit;
 * mentions of an agent's owner (``owner_pings``) older than two days, which is all they are read for;
 * names of a workspace's people, channels and user groups (``slack_directory``) that no complete
@@ -216,6 +218,7 @@ class PurgeCounts:
     setup_spend: int = 0
     assistant_connections: int = 0
     finding_messages: int = 0
+    approval_reasons: int = 0
 
     def add(self, other: PurgeCounts) -> None:
         self.messages += other.messages
@@ -235,6 +238,7 @@ class PurgeCounts:
         self.setup_spend += other.setup_spend
         self.assistant_connections += other.assistant_connections
         self.finding_messages += other.finding_messages
+        self.approval_reasons += other.approval_reasons
 
     def kinds(self) -> dict[str, int]:
         """The rows deleted, per kind, for a log line or the command line."""
@@ -456,6 +460,16 @@ class PostgresRetentionStore:
                 {"t": tenant_id, "cutoff": cutoff("idempotency_days"), "limit": limit},
             )
             counts.finding_messages = cur.rowcount
+            cur = await conn.execute(
+                """
+                DELETE FROM approval_reasons
+                WHERE (tenant_id, task_id, approver_nonce) IN (
+                  SELECT tenant_id, task_id, approver_nonce FROM approval_reasons
+                  WHERE tenant_id = %(t)s AND created_at < %(cutoff)s LIMIT %(limit)s)
+                """,
+                {"t": tenant_id, "cutoff": cutoff("messages_days"), "limit": limit},
+            )
+            counts.approval_reasons = cur.rowcount
             cur = await conn.execute(
                 """
                 DELETE FROM sessions

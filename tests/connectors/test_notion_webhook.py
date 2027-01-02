@@ -1,5 +1,7 @@
-"""The Notion webhook accepts only signed events and never logs the token."""
+"""The Notion webhook accepts only signed events, never logs the token, and an event about a
+list brings the next look of the work that watches it forward."""
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -8,7 +10,7 @@ import logging
 import os
 import secrets
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -33,6 +35,9 @@ from agentos.notion_webhook import (
 )
 from agentos.payload_codec import decrypt_for_tenant, encrypt_for_tenant
 from agentos.stores import InMemoryTaskLinkStore
+from agentos.trigger_store import InMemoryTriggerStore
+from agentos.trigger_watches import LOOK_EVERY, InMemoryWatchStore, Watched
+from agentos.triggers import TriggerWhen
 from agentos.unit_of_work import InMemoryUnitOfWork
 from tests.conftest import TENANT, make_fake_notion
 from tests.helpers.gateway import FakeTemporalClient
@@ -438,3 +443,186 @@ async def test_a_non_admin_cannot_touch_the_webhook_token(agents, command):
 
     assert (await store.get(TENANT)).state == "pending"
     assert audit.events == []
+
+
+# --- an event brings the next look forward ----------------------------------------------
+
+LIST_ID = "1234abcd-1234-abcd-1234-abcd1234abcd"
+WATCHING = "it-helper"
+NEW, CHANGED = "tr-0000000a", "tr-0000000b"
+LOOKED = NOW - timedelta(minutes=1)
+
+
+def list_event(event_type: str = "page.created", **over) -> dict:
+    parent = {"id": LIST_ID, "type": "database"}
+    return page_event(event_type) | {"data": {"parent": parent}} | over
+
+
+async def watching(*tenants: str) -> InMemoryWatchStore:
+    """A watch for new and one for changed items of the list, looked at a minute ago."""
+    watches = InMemoryWatchStore(InMemoryTriggerStore())
+    for tenant in tenants or (TENANT,):
+        live = [
+            Watched(WATCHING, trigger, TriggerWhen(kind, LIST_ID.replace("-", "")).sha256, LOOKED)
+            for trigger, kind in ((NEW, "notion_new"), (CHANGED, "notion_changed"))
+        ]
+        await watches.keep(tenant, live)
+        while look := await watches.take(tenant, LOOKED):
+            await watches.looked(look, [], [], LOOKED)
+    return watches
+
+
+async def due(watches, at: datetime, tenant: str = TENANT) -> set[str]:
+    taken = set()
+    while look := await watches.take(tenant, at):
+        taken.add(look.trigger_id)
+    return taken
+
+
+@pytest.fixture
+def hinted(agents, temporal, links, monkeypatch):
+    """A gateway with these watches, at ``NOW``."""
+    monkeypatch.setenv("NOTION_WEBHOOK_VERIFICATION_TOKEN", TOKEN)
+
+    def make(watches, settings: Settings | None = None):
+        return create_app(
+            settings or Settings(triggers="1", event_triggers="1"),
+            TenantsConfig.of(agents),
+            temporal,
+            links,
+            SignatureVerifier("x"),
+            agents=seeded_agent_store(agents),
+            clock=lambda: NOW,
+            watches=watches,
+        )
+
+    return make
+
+
+async def send(app, event: dict, token: str = TOKEN) -> int:
+    body = json.dumps(event).encode()
+    async with db_client(app) as client:
+        resp = await client.post(
+            "/notion/webhook", content=body, headers={"X-Notion-Signature": sign(body, token)}
+        )
+    return resp.status_code
+
+
+async def test_an_event_about_a_list_brings_its_looks_forward(hinted):
+    """Fails if new items aren't looked for at once, or changed ones not just after five quiet
+    minutes."""
+    watches = await watching()
+    assert await send(hinted(watches), list_event()) == 200
+    assert await due(watches, NOW) == {NEW}
+    periodic = LOOKED + LOOK_EVERY
+    while look := await watches.take(TENANT, periodic):
+        await watches.looked(look, [], [], periodic)
+    quiet = NOW + timedelta(minutes=5, seconds=30)
+    assert CHANGED not in await due(watches, quiet - timedelta(seconds=1))
+    assert CHANGED in await due(watches, quiet)
+
+
+@pytest.mark.parametrize(
+    ("event", "token", "switch", "status", "asked"),
+    [
+        (list_event("page.properties_updated"), TOKEN, "1", 200, True),
+        (list_event("page.deleted"), TOKEN, "1", 200, False),
+        (list_event("comment.created"), TOKEN, "1", 200, False),
+        (list_event(data={}), TOKEN, "1", 200, False),
+        (list_event(data={"parent": "database"}), TOKEN, "1", 200, False),
+        (list_event(entity={"id": PAGE_ID, "type": "database"}), TOKEN, "1", 200, False),
+        (list_event(), "another token", "1", 401, False),
+        (list_event(), TOKEN, None, 200, False),
+    ],
+    ids=[
+        "changed",
+        "deleted",
+        "comment",
+        "names-no-list",
+        "parent-not-an-object",
+        "not-a-page",
+        "unsigned",
+        "switched-off",
+    ],
+)
+async def test_which_events_ask_for_a_look(hinted, event, token, switch, status, asked):
+    """Fails if an event that names no list, is not about its items or is not Notion's brings a
+    look forward, or one does with the switch off."""
+    watches = await watching()
+    settings = Settings(triggers="1", event_triggers=switch)
+    assert await send(hinted(watches, settings), event, token) == status
+    assert await due(watches, NOW) == ({NEW} if asked else set())
+
+
+async def test_an_event_of_another_workspace_asks_for_nothing(hinted, agents):
+    """Fails if a look is brought forward for a workspace that is not the tenant's."""
+    agents.notion_workspace_id = "ours"
+    watches = await watching()
+    assert await send(hinted(watches), list_event(workspace_id="theirs")) == 200
+    assert await due(watches, NOW) == set()
+
+
+async def test_another_tenant_s_watch_of_the_same_list_is_left_alone(hinted):
+    """Fails if one tenant's event reaches another tenant's watches."""
+    watches = await watching(TENANT, "globex")
+    await send(hinted(watches), list_event())
+    assert await due(watches, NOW, "globex") == set()
+
+
+async def test_a_database_that_fails_changes_no_answer(hinted, temporal, caplog):
+    """Fails if a hint that can't be written turns the webhook's answer into an error, holds up
+    the task's signal, or puts anything of the event in the log."""
+    watches = await watching()
+
+    async def broken(*_):
+        raise OSError(f"no database for {LIST_ID}")
+
+    watches.ask_sooner = broken
+    assert await send(hinted(watches), list_event()) == 200
+    assert [name for _, name, _ in temporal.signals] == ["external_update"]
+    assert f"tenant_id={TENANT} early look not asked for error_type=OSError" in caplog.text
+    assert LIST_ID not in caplog.text
+
+
+async def test_notion_is_answered_before_the_database_is_asked(hinted):
+    """Fails if the webhook's answer waits for the hint, or a burst for one list asks the database
+    again while it is being asked."""
+    watches = await watching()
+    release, calls = asyncio.Event(), []
+
+    async def stuck(tenant, _wanted):
+        calls.append(tenant)
+        await release.wait()
+
+    watches.ask_sooner = stuck
+    app = hinted(watches)
+    body = json.dumps(list_event()).encode()
+    headers = [(b"x-notion-signature", sign(body).encode())]
+
+    async def post_raw():
+        answered = asyncio.get_running_loop().create_future()
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def respond(message):
+            if message["type"] == "http.response.body":
+                answered.set_result(None)
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/notion/webhook",
+            "query_string": b"",
+            "headers": headers,
+        }
+        task = asyncio.create_task(app(scope, receive, respond))
+        await asyncio.wait_for(answered, 5)
+        return task
+
+    first = await post_raw()
+    second = await post_raw()
+    await second
+    assert calls == [TENANT]
+    release.set()
+    await first

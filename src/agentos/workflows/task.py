@@ -7,6 +7,9 @@ Rules this workflow keeps:
   a card, behind the ``approval-policy`` marker, and the thread line says so. Only the
   requester can approve, and the approval nonce on the click must match the one on the
   card. Anything else is ignored and the workflow keeps waiting.
+* A change an agent proposed by itself (``TaskSpec.set_up_by``) has no requester. The approver
+  an admin named is the only one who can let it run (``_run_proposed``): no policy skips them,
+  and with nobody named nothing runs. Nothing is watched afterwards.
 * What was approved is exactly what runs: the payload is frozen before the card is posted,
   as revision 1 of the task's draft in Postgres (``task_drafts``); the spec carries the
   reference (``draft_ref``, ``revision``) and the nonce, never the text. The only thing that
@@ -54,7 +57,10 @@ from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
-    from agentos import custom_writes, ids, task_notices
+    from agentos import custom_writes, ids, proposals, task_notices
+
+    # Read from the sandbox's own modules when an ``AgentVersion`` with triggers is decoded.
+    from agentos import triggers as _triggers  # noqa: F401
     from agentos.activities import AgentActivities
     from agentos.agent_health import agent_unavailable_text
     from agentos.config import AgentVersion
@@ -144,6 +150,8 @@ SECOND_APPROVER_PATCH = "second-approver"
 APPROVER_PART = timedelta(hours=24)
 # The change of approver, while one offer is open, that ends the request.
 MAX_APPROVER_CHANGES = 3
+# How often the approver of a change nobody asked for is looked up while it waits.
+LOOK_AGAIN = timedelta(days=1)
 # What the approver's part needs is tried again after a pause, doubling up to the longest,
 # until the window ends: Slack being down never decides a request.
 ASK_AGAIN_FIRST = timedelta(minutes=1)
@@ -245,6 +253,7 @@ class TaskWorkflow:
             and self._decision is None
             and self._edit_pending is None
             and not self._spec.no_edit
+            and not self._spec.set_up_by
             and self._spec.tool_name != CALL_TOOL
             and self._edits < MAX_EDITS
         )
@@ -302,6 +311,9 @@ class TaskWorkflow:
             return
         # Only the requester may decide, and only with the nonce from the card.
         # The channel a click came from proves nothing, so it is not checked.
+        if self._spec.set_up_by:
+            workflow.logger.warning("ignored decision: nobody asked for this change")
+            return
         if d.nonce != self._spec.approval_nonce:
             workflow.logger.warning("ignored decision: nonce does not match")
             return
@@ -357,6 +369,12 @@ class TaskWorkflow:
 
     @workflow.run
     async def run(self, spec: TaskSpec) -> str:
+        if bool(spec.ctx.requester_user_id) == bool(spec.set_up_by):
+            raise ApplicationError(
+                "a task needs somebody who asked for it, or the work that proposed it",
+                type="ValueError",
+                non_retryable=True,
+            )
         if self._refs:
             workflow.patched(DRAFT_REFS_PATCH)
         try:
@@ -373,9 +391,8 @@ class TaskWorkflow:
             if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
                 # The activity's message is the fixed unavailable reply, built from the
                 # agent's name: a clean stop, not a failure. Nothing was written.
-                await self._act(
-                    AgentActivities.post_in_thread,
-                    spec.ctx,
+                await self._say(
+                    self._act,
                     self._closing(_reason(err)),
                     f"{task_id}:failed",
                 )
@@ -411,9 +428,8 @@ class TaskWorkflow:
                     payload: dict = await self._act(AgentActivities.prepare_comment, spec)
             except ActivityError as err:
                 if _is_agent_off(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_off_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -421,9 +437,8 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
                 if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_unavailable_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -444,9 +459,8 @@ class TaskWorkflow:
                         "I can't comment on that item: I couldn't find it, or it isn't in a "
                         "database I have access to."
                     )
-                await self._act(
-                    AgentActivities.post_in_thread,
-                    ctx,
+                await self._say(
+                    self._act,
                     refusal,
                     f"{task_id}:failed",
                 )
@@ -468,9 +482,8 @@ class TaskWorkflow:
                 )
             except ActivityError as err:
                 if _is_agent_off(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_off_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -478,18 +491,16 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
                 if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_unavailable_text(agent.name),
                         f"{task_id}:failed",
                     )
                     self._state = "cancelled"
                     await self._record()
                     return self._state
-                await self._act(
-                    AgentActivities.post_in_thread,
-                    ctx,
+                await self._say(
+                    self._act,
                     "I can't append to that sheet: I couldn't find it, or it isn't a sheet "
                     "I have access to.",
                     f"{task_id}:failed",
@@ -507,9 +518,8 @@ class TaskWorkflow:
                 )
             except ActivityError as err:
                 if _is_agent_off(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_off_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -517,9 +527,8 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
                 if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_unavailable_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -527,9 +536,8 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
                 what = "deck" if spec.tool == "create_slides_from_template" else "Doc"
-                await self._act(
-                    AgentActivities.post_in_thread,
-                    ctx,
+                await self._say(
+                    self._act,
                     f"I can't create a {what} from that template: I couldn't find it, or it "
                     "isn't a template I have access to.",
                     f"{task_id}:failed",
@@ -548,9 +556,8 @@ class TaskWorkflow:
                 )
             except ActivityError as err:
                 if _is_agent_off(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_off_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -558,9 +565,8 @@ class TaskWorkflow:
                     await self._record()
                     return self._state
                 if workflow.patched(AGENT_UNAVAILABLE_PATCH) and _is_agent_unavailable(err):
-                    await self._act(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._act,
                         agent_unavailable_text(agent.name),
                         f"{task_id}:failed",
                     )
@@ -578,11 +584,13 @@ class TaskWorkflow:
                     suggests = spec.tool in ("suggest_edit", "suggest_doc_edit")
                     verb = "suggest an edit there" if suggests else "change it"
                     line = f"I can't {verb}. {_reason(err)}"
-                await self._act(AgentActivities.post_in_thread, ctx, line, f"{task_id}:failed")
+                await self._say(self._act, line, f"{task_id}:failed")
                 self._state = "failed"
                 await self._record()
                 return self._state
             self._spec = dataclasses.replace(spec, revision=section.revision)
+        if spec.set_up_by:
+            return await self._run_proposed(task_id, agent)
         # Somebody else may have to approve too. Then nothing runs without a card, whatever
         # the policy below says, and a change nobody else could approve gets no card at all.
         if workflow.patched(SECOND_APPROVER_PATCH):
@@ -591,7 +599,7 @@ class TaskWorkflow:
             )
             refusal = APPROVER_UNCHECKED_TEXT if check is None else check.refusal
             if check is None or refusal:
-                await self._act(AgentActivities.post_in_thread, ctx, refusal, f"{task_id}:failed")
+                await self._say(self._act, refusal, f"{task_id}:failed")
                 self._state = "failed"
                 await self._record()
                 return self._state
@@ -633,6 +641,25 @@ class TaskWorkflow:
                     return self._state
                 card_ts = offered
 
+    async def _run_proposed(self, task_id: str, agent: AgentVersion) -> str:
+        """A change nobody asked for: the approver's yes is the only one, and nothing happens
+        without it. There is no requester to ask, no edit, no policy that skips approval, and
+        nothing is watched afterwards."""
+        self._state = "awaiting_approval"
+        await self._record()
+        window = timedelta(hours=agent.approval.expires_after_hours)
+        write_started = False
+        while True:
+            if not await self._await_approver(task_id, agent, "", workflow.now() + window):
+                return self._state
+            try:
+                return await self._check_and_write(task_id, agent, "")
+            except _Reoffer as stop:
+                write_started = write_started or self._state == "executing"
+                again = await self._offer_again(task_id, agent, "", stop.line, write_started)
+                if again is None:
+                    return self._state
+
     async def _decide_and_write(self, task_id: str, agent: AgentVersion, card_ts: str) -> str:
         """Wait for the requester's decision on one card, and for the second person's when one
         must approve, then run what they approved."""
@@ -650,11 +677,15 @@ class TaskWorkflow:
             await self._record()
             return self._state
 
-        if workflow.patched(SECOND_APPROVER_PATCH):
-            if not await self._await_approver(task_id, agent, card_ts, ends):
-                return self._state
-            spec = self._spec
+        if workflow.patched(SECOND_APPROVER_PATCH) and not await self._await_approver(
+            task_id, agent, card_ts, ends
+        ):
+            return self._state
+        return await self._check_and_write(task_id, agent, card_ts)
 
+    async def _check_and_write(self, task_id: str, agent: AgentVersion, card_ts: str) -> str:
+        """Ask once more whether the approved change may still be made, then make it."""
+        spec = self._spec
         if workflow.patched(PRE_WRITE_PATCH):
             # Pending cards do not outlive what let them run: an agent turned off, a channel
             # paused or an audience changed since the card was shown stops the write here.
@@ -785,6 +816,8 @@ class TaskWorkflow:
                 approved_by="",
             )
             if not check.approver:
+                if self._spec.set_up_by:
+                    return await self._stop_approval(task_id, card_ts, proposals.NOBODY_NAMED)
                 return True
             cards: list[ApproverCard] | None = await self._until(
                 ends,
@@ -810,7 +843,15 @@ class TaskWorkflow:
             if answer == "expired":
                 return await self._expire_at_approver(task_id, card_ts, cards)
             if answer == "changed":
-                await self._close_approvers(task_id, cards, "The approver was changed")
+                closed = "The approver was changed"
+                if self._spec.set_up_by:
+                    now: ApproverCheck | None = await self._until(
+                        ends, AgentActivities.approver_for, self._spec
+                    )
+                    if now is not None and now.refusal:
+                        await self._close_approvers(task_id, cards, now.refusal)
+                        return await self._stop_approval(task_id, card_ts, now.refusal)
+                await self._close_approvers(task_id, cards, closed)
                 changes += 1
                 if changes >= MAX_APPROVER_CHANGES:
                     return await self._stop_approval(task_id, card_ts, APPROVER_CHANGED_TEXT)
@@ -828,10 +869,12 @@ class TaskWorkflow:
         approver, or ``expired``.
 
         Clicks are asked about in order. One that Slack can't say anything about yet stays
-        first, and is asked about again until the window ends.
+        first, and is asked about again until the window ends. Nobody waits for a change that
+        nobody asked for, so who must approve it is looked up once a day as well.
         """
         remind_at: datetime | None = workflow.now() + (ends - workflow.now()) / 2
         ask_at: datetime | None = None
+        look_at = workflow.now() + LOOK_AGAIN if self._spec.set_up_by else None
         pause = ASK_AGAIN_FIRST
         while (now := workflow.now()) < ends:
             if self._clicks and (ask_at is None or now >= ask_at):
@@ -854,7 +897,12 @@ class TaskWorkflow:
                     return "changed", None
                 await self._remind_approvers(task_id, cards)
                 continue
-            stops = [at for at in (ends, remind_at, ask_at) if at is not None]
+            if look_at is not None and now >= look_at:
+                look_at = now + LOOK_AGAIN
+                if await self._approver_changed():
+                    return "changed", None
+                continue
+            stops = [at for at in (ends, remind_at, ask_at, look_at) if at is not None]
             try:
                 await workflow.wait_condition(
                     lambda: bool(self._clicks) and ask_at is None,  # noqa: B023 - awaited here
@@ -995,7 +1043,7 @@ class TaskWorkflow:
         self._approver_asked = False
         line = self._closing(line)
         await self._try(AgentActivities.update_card_line, self._spec, task_id, card_ts, line)
-        await self._try(AgentActivities.post_in_thread, self._spec.ctx, line, f"{task_id}:failed")
+        await self._say(self._try, line, f"{task_id}:failed")
         self._state = "cancelled"
         await self._record()
         return False
@@ -1004,7 +1052,6 @@ class TaskWorkflow:
         self, spec: TaskSpec, task_id: str, card_ts: str, agent: AgentVersion
     ) -> str:
         """Run the approved write, and watch what it created."""
-        ctx = spec.ctx
         if spec.tool_name == "add_comment":
             return await self._run_comment(spec, task_id, card_ts, agent.name)
         if spec.tool_name == "append_row":
@@ -1053,11 +1100,11 @@ class TaskWorkflow:
                     await self._try(
                         AgentActivities.update_card, spec, task_id, card_ts, "Not confirmed"
                     )
-                    await self._try(
-                        AgentActivities.post_in_thread,
-                        ctx,
+                    await self._say(
+                        self._try,
                         f"I couldn't confirm whether it was filed; please check {tracker}",
                         f"{task_id}:failed",
+                        task_notices.PROPOSAL_UNSURE,
                     )
                     self._state = "failed"
                     await self._record()
@@ -1083,6 +1130,10 @@ class TaskWorkflow:
         await self._notice(
             task_notices.FILED, f"{task_id}:filed", task_id, subject=item.title, url=item.url
         )
+        if spec.set_up_by:
+            self._state = "done"
+            await self._record(item.status or "")
+            return self._state
 
         # --- watch until done ----------------------------------------------------
         now = workflow.now()
@@ -1156,6 +1207,13 @@ class TaskWorkflow:
             card_ts,
             f"{line} {REOFFER_PROMISE}",
         )
+        if spec.set_up_by:
+            await self._notice(
+                task_notices.PROPOSAL_WAITS,
+                f"{task_id}:waits:{self._offers}",
+                task_id,
+                reason=f"{line} I'll ask for approval again once it is connected.",
+            )
         while True:
             now = workflow.now()
             if now >= deadline:
@@ -1173,6 +1231,8 @@ class TaskWorkflow:
                     await self._stop_for_tenant_disabled(spec, task_id)
                     return None
                 continue
+            if spec.set_up_by:
+                return card_ts  # its approver is asked again, with a new nonce
             try:
                 if workflow.patched(SECOND_APPROVER_PATCH):
                     check = await self._until(deadline, AgentActivities.approver_for, spec)
@@ -1201,12 +1261,14 @@ class TaskWorkflow:
 
     async def _expire(self, spec: TaskSpec, task_id: str, card_ts: str) -> str:
         """Close a request nobody approved in time."""
+        if spec.set_up_by:
+            await self._expire_at_approver(task_id, card_ts, [])
+            return self._state
         if workflow.patched(PATCH_APPROVAL_CLOSED):
             await self._try(AgentActivities.record_approval_closed, spec, task_id, "expired")
         await self._try(AgentActivities.update_card, spec, task_id, card_ts, "Expired")
-        await self._try(
-            AgentActivities.post_in_thread,
-            spec.ctx,
+        await self._say(
+            self._try,
             "The request expired without approval."
             + (f" Please check: {task_notices.MAY_BE_WRITTEN}." if spec.no_edit else ""),
             f"{task_id}:expired",
@@ -1867,8 +1929,11 @@ class TaskWorkflow:
             return custom_writes.UNKNOWN
 
     async def _say_call_stopped(self, spec: TaskSpec, task_id: str, line: str) -> None:
-        """An approved change of this kind that was stopped is named in the thread too."""
-        if spec.tool_name == CALL_TOOL:
+        """An approved change that was stopped is named in the thread too, where no card says
+        so (a change nobody asked for) or its kind calls for it."""
+        if spec.set_up_by:
+            await self._say(self._try, self._closing(line), f"{task_id}:ended")
+        elif spec.tool_name == CALL_TOOL:
             await self._notice(task_notices.CALL_STOPPED, f"{task_id}:ended", task_id, reason=line)
 
     async def _run_comment_under_policy(self, spec: TaskSpec, task_id: str, agent_name: str) -> str:
@@ -2282,6 +2347,16 @@ class TaskWorkflow:
             write_started=self._spec.no_edit,
         )
         await self._try(AgentActivities.post_in_thread, ctx, text, idem_key)
+
+    async def _say(self, run, line: str, idem_key: str, kind: str = "") -> None:
+        """Post ``line`` in the thread. ``run`` is ``_act`` or ``_try``. For a change nobody
+        asked for the words around it are ``agentos.proposals``' own, for ``kind``."""
+        if self._spec.set_up_by:
+            task_id = workflow.info().workflow_id
+            kind = kind or task_notices.PROPOSAL_STOPPED
+            await self._notice(kind, idem_key, task_id, reason=line)
+            return
+        await run(AgentActivities.post_in_thread, self._spec.ctx, line, idem_key)
 
     async def _record(self, status: str = "", listed: str = "") -> None:
         """Record the task's state in the platform's store, for the asker's ``my_tasks``.

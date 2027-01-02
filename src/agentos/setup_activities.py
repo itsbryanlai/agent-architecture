@@ -39,17 +39,17 @@ from agentos.control_errors import REFUSALS
 from agentos.history_view import close_open_tool_uses, drop_empty_text, window
 from agentos.knowledge.search import cited_markers
 from agentos.llm import MAX_TOKENS, LLMClient, UnreadableReply
-from agentos.models import NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
+from agentos.models import ASK_KIND, NO_ANSWER, READ_KIND, Citation, ToolCall, TurnContext, Usage
 from agentos.recorded_tools import RECORDED_TOOLS
 from agentos.setup_assistant import (
     LAST_STEP,
     SETUP_TOOLS,
-    SYSTEM,
     ToolCallContext,
     draft_summary,
     person_refusal,
     plain_refusal,
     run_tool,
+    told,
     tool_result,
 )
 from agentos.setup_chat import SetupAccess, SetupChat, SetupLimits
@@ -87,6 +87,7 @@ TRY_NOT_WRITTEN = (
     "This is a try in the setup page: nothing is sent or filed. Tell the person what you would "
     "have prepared for them to approve."
 )
+TRY_NOT_ASKED = "This is a try in the setup page: the other agent is not asked here."
 TRY_NOT_HANDED = "This is a try in the setup page: the other agent does not answer here."
 
 
@@ -261,7 +262,8 @@ class SetupActivities:
         record = await self._chat.current(turn.tenant_id, turn.member_id, turn.agent_id)
         tools = await self._access.plane.catalog.tools(turn.tenant_id, record.agent())
         summary = await draft_summary(self._tool_context(turn, None, ""), record)
-        system = f"{SYSTEM}\n\nThe draft now:\n{summary}"
+        plane = self._access.plane
+        system = f"{told(plane)}\n\nThe draft now:\n{summary}"
         last = step >= MAX_STEPS - 1
         if last:
             system = f"{system}\n\n{LAST_STEP}"
@@ -269,7 +271,7 @@ class SetupActivities:
             turn,
             system,
             said,
-            [tool.definition(tools) for tool in SETUP_TOOLS.values()],
+            [t.definition(tools) for t in SETUP_TOOLS.values() if t.turned_on(plane)],
             last,
             tools,
         )
@@ -434,9 +436,11 @@ class SetupActivities:
             return {"content": TRY_NOT_HANDED, "is_error": False}
         mine = self._this_turn(await self._store.messages(turn.of))
         ctx, agent = await self._try_context(turn, mine)
-        kind, problem = await self._agents.judge(ctx.tenant_id, agent, name, given)
+        kind, problem = await self._agents.judge(ctx, agent, name, given)
         if problem or not kind:
             return {"content": problem or "There is no such tool.", "is_error": True}
+        if kind == ASK_KIND:
+            return {"content": TRY_NOT_ASKED, "is_error": False}
         if kind != READ_KIND:
             return {"content": TRY_NOT_WRITTEN, "is_error": False}
         text, is_error, citations = await self._agents.draft_read(

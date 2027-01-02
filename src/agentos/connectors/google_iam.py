@@ -52,7 +52,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple, Protocol
@@ -305,6 +305,17 @@ class DriveFile:
     trashed: bool = False
     parents: tuple[str, ...] = ()
     drive_id: str = ""
+
+
+@dataclass(frozen=True)
+class FolderFile:
+    """One thing that is directly in a folder: when it was made, and the names of the
+    ``appProperties`` this app set on it."""
+
+    id: str
+    mime_type: str
+    created: datetime
+    app_properties: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -687,6 +698,11 @@ class GoogleAccounts(Protocol):
         are there. A folder the account cannot see raises ``GoogleError``."""
         ...
 
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        """Every non-trashed child of a folder, with what a look for new files needs. A folder
+        the account cannot see lists as empty."""
+        ...
+
     async def list_children(self, email: str, folder_id: str) -> list[DriveFile]:
         """Every non-trashed child of a folder (files and sub-folders), paging through
         Drive's list. Metadata only, never content."""
@@ -876,6 +892,17 @@ class GoogleAccounts(Protocol):
     ) -> tuple[list[FormAnswer], bool]:
         """Up to ``most`` answers sent at or after ``since``, in no promised order, and whether
         those are all."""
+        ...
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        """Every answer sent, or sent again, at or after ``since``: its ID and when. Google is
+        asked for nothing that a person wrote."""
+        ...
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        """One answer as it is now."""
         ...
 
 
@@ -1653,6 +1680,50 @@ class RealGoogleAccounts:
                     if not page_token:
                         break
                 return children
+            finally:
+                if self._drive_session is None:
+                    session.close()
+
+        return await self._with_token(DRIVE_CONNECTOR, email, call)
+
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        def call(token: str) -> list[FolderFile]:
+            session = self._drive_session_for_call()
+            try:
+                headers = {"Authorization": f"Bearer {token}"}
+                found: list[FolderFile] = []
+                page_token = None
+                while True:
+                    params = {
+                        "q": f"'{folder_id}' in parents and trashed=false",
+                        "fields": "nextPageToken,files(id,mimeType,createdTime,appProperties)",
+                        "includeItemsFromAllDrives": "true",
+                        "supportsAllDrives": "true",
+                        "pageSize": "1000",
+                    }
+                    if page_token:
+                        params["pageToken"] = page_token
+                    response = self._send(
+                        session, "GET", f"{DRIVE}/files", headers=headers, params=params
+                    )
+                    self._check_drive(response)
+                    body = _json_object(response)
+                    try:
+                        for file in body.get("files", []):
+                            found.append(
+                                FolderFile(
+                                    file["id"],
+                                    file["mimeType"],
+                                    datetime.fromisoformat(file["createdTime"]),
+                                    frozenset(file.get("appProperties") or ()),
+                                )
+                            )
+                    except (KeyError, TypeError, ValueError) as err:
+                        raise GoogleError("unavailable") from err
+                    page_token = body.get("nextPageToken")
+                    if not page_token:
+                        break
+                return found
             finally:
                 if self._drive_session is None:
                     session.close()
@@ -2512,21 +2583,53 @@ class RealGoogleAccounts:
     async def list_form_answers(
         self, email: str, form_id: str, since: datetime | None, most: int
     ) -> tuple[list[FormAnswer], bool]:
+        params = {"pageSize": str(min(most, FORM_PAGE_SIZE))}
+        if since is not None:
+            params |= _sent_since(since)
+        found: list[FormAnswer] = []
+        complete = True
+        async for page, more in self._form_answer_pages(email, form_id, params):
+            found += page
+            if len(found) >= most:
+                complete = not more and len(found) == most
+                break
+        return found[:most], complete
+
+    async def _form_answer_pages(
+        self, email: str, form_id: str, params: dict[str, str]
+    ) -> AsyncIterator[tuple[list[FormAnswer], bool]]:
+        """Each page of a form's answers, and whether another follows."""
+
         def parse(body: dict) -> tuple[list[FormAnswer], str]:
             page = [parse_answer(answer) for answer in body.get("responses", [])]
             return page, body.get("nextPageToken", "")
 
-        params = {"pageSize": str(min(most, FORM_PAGE_SIZE))}
-        if since is not None:
-            params["filter"] = f"timestamp >= {since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
         url = f"{FORMS}/forms/{quote(form_id, safe='')}/responses"
-        found: list[FormAnswer] = []
+        following = ""
         while True:
-            page, following = await self._drive_json(email, "GET", url, parse, params=params)
-            found += page
-            if not following or len(found) >= most:
-                return found[:most], not following and len(found) <= most
-            params = {**params, "pageToken": following}
+            asked = {**params, "pageToken": following} if following else params
+            page, following = await self._drive_json(email, "GET", url, parse, params=asked)
+            yield page, bool(following)
+            if not following:
+                return
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        fields = "responses(responseId,createTime,lastSubmittedTime),nextPageToken"
+        params = {"pageSize": str(FORM_PAGE_SIZE), "fields": fields, **_sent_since(since)}
+        pages = self._form_answer_pages(email, form_id, params)
+        return {answer.id: answer.sent_at async for page, _ in pages for answer in page}
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        answers = f"{FORMS}/forms/{quote(form_id, safe='')}/responses"
+        return await self._drive_json(
+            email, "GET", f"{answers}/{quote(answer_id, safe='')}", parse_answer
+        )
+
+
+def _sent_since(since: datetime) -> dict[str, str]:
+    return {"filter": f"timestamp >= {since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"}
 
 
 SUGGESTION_NOT_SAVED_TEXT = "Google did not save the suggestion."
@@ -3495,6 +3598,8 @@ class FakeGoogleAccounts:
         # Doc's; ``fill_doc`` applies the ordered literal replacements there. The copy and
         # fill failure injections live in ``_after_write``.
         self.drive_app_properties: dict[str, dict[str, str]] = {}
+        self.drive_created: dict[str, datetime] = {}
+        self.drive_clock: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.copy_calls: list[tuple[str, str]] = []
         self.app_search_calls: list[tuple[str, str]] = []
         self.fill_calls: list[tuple[str, str]] = []
@@ -3818,6 +3923,7 @@ class FakeGoogleAccounts:
             parents=(parent,) if parent is not None else (),
             drive_id=drive_id,
         )
+        self.drive_created[folder_id] = self.drive_clock()
         self.drive_children.setdefault(folder_id, [])
         if parent is not None:
             self.drive_children.setdefault(parent, []).append(folder_id)
@@ -3843,6 +3949,7 @@ class FakeGoogleAccounts:
             parents=(parent,),
             drive_id=drive_id,
         )
+        self.drive_created[file_id] = self.drive_clock()
         self.drive_content[file_id] = list(sections)
         self.drive_children.setdefault(parent, []).append(file_id)
 
@@ -4003,6 +4110,23 @@ class FakeGoogleAccounts:
             self.drive_files[c]
             for c in self.drive_children.get(folder_id, [])
             if c in self.drive_files and not self.drive_files[c].trashed
+        ]
+
+    async def list_folder_files(self, email: str, folder_id: str) -> list[FolderFile]:
+        try:
+            children = await self.list_children(email, folder_id)
+        except GoogleError as err:
+            if err.status != 404:
+                raise
+            return []
+        return [
+            FolderFile(
+                f.id,
+                f.mime_type,
+                self.drive_created[f.id],
+                frozenset(self.drive_app_properties.get(f.id, {})),
+            )
+            for f in children
         ]
 
     async def list_folder(self, email: str, folder_id: str) -> DriveListing:
@@ -4264,6 +4388,7 @@ class FakeGoogleAccounts:
             drive_id=folder.drive_id,
         )
         self.drive_files[new_id] = copied
+        self.drive_created[new_id] = self.drive_clock()
         self.drive_content[new_id] = list(self.drive_content.get(template_id, []))
         self.drive_segments[new_id] = list(self.drive_segments.get(template_id, []))
         self.drive_children.setdefault(folder_id, []).append(new_id)
@@ -4521,6 +4646,17 @@ class FakeGoogleAccounts:
     ) -> tuple[list[FormAnswer], bool]:
         found = [a for a in self._form(email, form_id)[1] if since is None or a.sent_at >= since]
         return found[:most], len(found) <= most
+
+    async def list_answer_times(
+        self, email: str, form_id: str, since: datetime
+    ) -> dict[str, datetime]:
+        return {a.id: a.sent_at for a in self._form(email, form_id)[1] if a.sent_at >= since}
+
+    async def read_form_answer(self, email: str, form_id: str, answer_id: str) -> FormAnswer:
+        for answer in self._form(email, form_id)[1]:
+            if answer.id == answer_id:
+                return answer
+        raise GoogleError("not_found", status=404)
 
     def accept_suggestions(self, file_id: str, only: str | None = None) -> None:
         """The Doc's owner accepting every pending suggestion, or ``only`` the changes that

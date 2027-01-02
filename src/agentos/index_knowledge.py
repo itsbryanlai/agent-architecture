@@ -76,6 +76,7 @@ __all__ = [
     "apply_schedules",
     "granted_roots",
     "plan_schedules",
+    "schedule_ids",
     "start_drive_indexing",
     "start_indexing",
 ]
@@ -157,21 +158,29 @@ def _schedule(agents: AgentsConfig, scope: str, root: str) -> Schedule:
     )
 
 
+async def schedule_ids(client: Client) -> list[str]:
+    """Every schedule there is, of every tenant."""
+    return [s.id async for s in await client.list_schedules()]
+
+
 async def apply_schedules(
     client: Client,
     agents: AgentsConfig,
     store: KnowledgeStore | None = None,
     wanted: Wanted | None = None,
+    existing: list[str] | None = None,
 ) -> SchedulePlan:
     """Create or update one nightly schedule per granted scope and delete stale ones.
 
     With a ``store``, the stored pages of every scope of this tenant that is
     no longer granted are deleted too, so a revoked grant leaves no rows.
-    ``wanted`` names the scopes instead of the published grants of ``agents``.
+    ``wanted`` names the scopes instead of the published grants of ``agents``, ``existing``
+    the schedule IDs there are, for a caller that listed them.
     """
     roots = granted_roots(agents) if wanted is None else wanted.notion
     drive_roots = granted_drive_roots(agents) if wanted is None else wanted.drive
-    existing = [s.id async for s in await client.list_schedules()]
+    if existing is None:
+        existing = await schedule_ids(client)
     plan = plan_schedules(agents, existing, roots)
     for scope, root in roots.items():
         schedule_id = ids.index_schedule_id(agents.tenant_id, scope)
@@ -263,7 +272,10 @@ def _drive_schedule(agents: AgentsConfig, scope: str, root_id: str) -> Schedule:
 
 
 async def apply_drive_schedules(
-    client: Client, agents: AgentsConfig, wanted: Wanted | None = None
+    client: Client,
+    agents: AgentsConfig,
+    wanted: Wanted | None = None,
+    existing: list[str] | None = None,
 ) -> SchedulePlan:
     """Create or update one nightly schedule per granted Drive scope and delete stale ones.
 
@@ -271,7 +283,8 @@ async def apply_drive_schedules(
     scope granted by either connector), so this only manages the schedules.
     """
     roots = granted_drive_roots(agents) if wanted is None else wanted.drive
-    existing = [s.id async for s in await client.list_schedules()]
+    if existing is None:
+        existing = await schedule_ids(client)
     plan = plan_drive_schedules(agents, existing, roots)
     for scope, grant in roots.items():
         schedule_id = ids.drive_index_schedule_id(agents.tenant_id, scope)

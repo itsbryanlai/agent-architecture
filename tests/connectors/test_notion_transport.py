@@ -1,12 +1,14 @@
 """RealNotionAPI over a mocked HTTP transport, with the Notion SDK's own error types."""
 
 import json
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 from notion_client.errors import APIResponseError, RequestTimeoutError
 
-from agentos.connectors.notion import RealNotionAPI
+from agentos.connectors.base import GrantDenied, UnknownItem
+from agentos.connectors.notion import ListItem, NotionConnector, RealNotionAPI
 from agentos.request_lists import RequestListRefused, RequestLists
 from agentos.stores import InMemoryExternalWriteStore
 
@@ -265,3 +267,153 @@ async def test_a_refused_new_list_says_what_to_do_and_is_sent_once(status, code,
         await lists.create("acme", "it-helper", "page-1", "IT requests")
 
     assert [(r.method, r.url.path) for r in requests] == [("POST", "/v1/databases")]
+
+
+def listed(name: str, minute: int, made_by: str) -> dict:
+    return {
+        "object": "page",
+        "id": name,
+        "created_time": f"2026-03-02T09:{minute:02}:00.000Z",
+        "created_by": {"object": "user", "id": made_by},
+    }
+
+
+async def test_what_was_made_in_a_list_is_read_to_the_last_page_with_who_made_it(agents):
+    """Fails if a look asks Notion for other than what was made since, misses what is on the
+    second page, or can't tell our own items by the bot of this very connection."""
+    second = "aaaaaaaa-0000-0000-0000-000000000002"
+
+    def notion(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/users/me":
+            return httpx.Response(200, json={"object": "user", "id": "b07-1", "type": "bot"})
+        last = "start_cursor" in json.loads(request.content)
+        found = listed(second, 7, "b07-1") if last else listed("item-1", 5, "ana-1")
+        page = {"object": "list", "results": [found], "has_more": not last}
+        return httpx.Response(200, json=page | {"next_cursor": None if last else "more"})
+
+    api, requests = api_with(notion)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+    since = datetime(2026, 3, 2, 9, 5, tzinfo=UTC)
+
+    found = await lists.new_items(DB, since)
+
+    assert found.items == [
+        ListItem("item1", since, "ana1"),
+        ListItem("aaaaaaaa000000000000000000000002", since.replace(minute=7), "b071"),
+    ]
+    assert found.own_id == "b071"
+    asked = [json.loads(r.content) for r in requests if r.url.path.endswith("/query")]
+    made_since = {
+        "timestamp": "created_time",
+        "created_time": {"on_or_after": "2026-03-02T09:05:00+00:00"},
+    }
+    assert asked == [{"filter": made_since}, {"filter": made_since, "start_cursor": "more"}]
+
+
+async def test_what_changed_in_a_list_is_read_with_who_changed_it_last(agents):
+    """Fails if a look asks for other than what changed since, misses the second page, takes an
+    item nobody touched since it was made, or takes a person's change of an agent's item for the
+    agent's because of the mark it carries."""
+    mark = {"id": "reqid1", "type": "rich_text", "rich_text": [{"plain_text": "acme:one"}]}
+
+    def changed(name: str, minute: int, by: str) -> dict:
+        return listed(name, 5, "b07-1") | {
+            "last_edited_time": f"2026-03-02T09:{minute:02}:00.000Z",
+            "last_edited_by": {"object": "user", "id": by},
+            "properties": {"Agent request ID": mark},
+        }
+
+    def notion(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/users/me":
+            return httpx.Response(200, json={"object": "user", "id": "b07-1", "type": "bot"})
+        last = "start_cursor" in json.loads(request.content)
+        found = (
+            [changed("item-3", 9, "b07-1")]
+            if last
+            else [changed("item-1", 5, "ana-1"), changed("item-2", 7, "ana-1")]
+        )
+        page = {"object": "list", "results": found, "has_more": not last}
+        return httpx.Response(200, json=page | {"next_cursor": None if last else "more"})
+
+    api, requests = api_with(notion)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+    since = datetime(2026, 3, 2, 9, 5, tzinfo=UTC)
+
+    found = await lists.changed_items(DB, since)
+
+    assert found.items == [
+        ListItem("item2", since.replace(minute=7), "ana1"),
+        ListItem("item3", since.replace(minute=9), "b071"),
+    ]
+    asked = [json.loads(r.content) for r in requests if r.url.path.endswith("/query")]
+    changed_since = {
+        "timestamp": "last_edited_time",
+        "last_edited_time": {"on_or_after": "2026-03-02T09:05:00+00:00"},
+    }
+    assert asked == [{"filter": changed_since}, {"filter": changed_since, "start_cursor": "more"}]
+
+
+@pytest.mark.parametrize(
+    ("made_by", "counts_as"), [("former-bot", "b071"), ("ana-1", "ana1")], ids=["ours", "a copy"]
+)
+async def test_an_item_with_our_mark_is_ours_unless_a_person_made_it(agents, made_by, counts_as):
+    """Fails if what an agent made before Notion was connected again starts work, or an item that
+    a person copied from one of an agent's is missed."""
+    mark = {"id": "reqid1", "type": "rich_text", "rich_text": [{"plain_text": "acme:one"}]}
+    item = listed("item-1", 5, made_by) | {"properties": {"Agent request ID": mark}}
+    users = [
+        {"object": "user", "id": "ana-1", "type": "person", "person": {}},
+        {"object": "user", "id": "b07-1", "type": "bot", "bot": {}},
+        {"object": "user", "id": "former-bot", "type": "bot", "bot": {}},
+    ]
+
+    def notion(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/users/me":
+            return httpx.Response(200, json=users[1])
+        found = users if request.url.path == "/v1/users" else [item]
+        page = {"object": "list", "results": found, "has_more": False, "next_cursor": None}
+        return httpx.Response(200, json=page)
+
+    api, _ = api_with(notion)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+
+    found = await lists.new_items(DB, datetime(2026, 3, 2, 9, tzinfo=UTC))
+
+    assert [i.by for i in found.items] == [counts_as]
+    assert found.own_id == "b071"
+
+
+async def test_a_list_that_is_not_granted_is_not_asked_for(agents):
+    """Fails if any request goes to Notion for a list the agent was not given."""
+    api, requests = api_with(lambda _request: httpx.Response(200, json={}))
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+    with pytest.raises(GrantDenied):
+        await lists.new_items("99999999-8888-7777-6666-555555555555", datetime.now(UTC))
+    assert requests == []
+
+
+GRANTED = {"type": "data_source_id", "data_source_id": "ds-1", "database_id": DB}
+ELSEWHERE = GRANTED | {"database_id": "99999999-8888-7777-6666-555555555555"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [
+        (httpx.Response(200, json=PAGE | {"parent": GRANTED}), None),
+        (httpx.Response(200, json=PAGE | {"parent": ELSEWHERE}), UnknownItem),
+        (httpx.Response(200, json=PAGE | {"parent": GRANTED, "in_trash": True}), UnknownItem),
+        (httpx.Response(404, json=error_body("object_not_found", "gone")), UnknownItem),
+        (httpx.Response(401, json=error_body("unauthorized", "signed out")), APIResponseError),
+    ],
+    ids=["granted", "another list", "trashed", "gone", "signed out"],
+)
+async def test_an_item_is_read_only_from_a_granted_list(agents, answer, error):
+    """Fails if an item that left the agent's lists is handed out, or a lost sign-in counts as an
+    item that is gone."""
+    api, _ = api_with(lambda _request: answer)
+    lists = NotionConnector(api, agents.agents["it-helper"].grants.notion_databases)
+    if error is None:
+        assert (await lists.granted_page("page-1"))["id"] == "page-1"
+        return
+    with pytest.raises(error):
+        await lists.granted_page("page-1")

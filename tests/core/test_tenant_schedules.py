@@ -20,10 +20,13 @@ from agentos.tenant_store import (
     import_tenant,
     startup_tenants,
 )
+from agentos.trigger_schedules import TriggerSchedules
 from agentos.worker import build_tenant_clients
 from tests.conftest import GLOBEX, ROOT_A, ROOT_B, TENANT, knowledge_agents_dict, two_tenant_dicts
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.knowledge import FakeScheduleClient
+from tests.helpers.trigger_runs import stored
+from tests.helpers.triggers import MONDAY
 
 ROOT_C = "cccccccc-0000-0000-0000-000000000001"
 
@@ -78,14 +81,15 @@ async def start_worker(monkeypatch, store, clock):
 
 
 class FailingScheduleClient(FakeScheduleClient):
-    """Creates naming one tenant fail, as a Temporal outage would; the flag is the injection point."""
+    """Creates whose ID starts with ``fail_prefix`` fail, as a Temporal outage would; the
+    attribute is the injection point."""
 
-    def __init__(self, fail_tenant=None):
+    def __init__(self, fail_prefix=None):
         super().__init__()
-        self.fail_tenant = fail_tenant
+        self.fail_prefix = fail_prefix
 
     async def create_schedule(self, schedule_id, schedule):
-        if self.fail_tenant is not None and schedule_id.startswith(f"{self.fail_tenant}:"):
+        if self.fail_prefix is not None and schedule_id.startswith(self.fail_prefix):
             raise ConnectionError("temporal is down")
         return await super().create_schedule(schedule_id, schedule)
 
@@ -159,7 +163,7 @@ async def test_one_tenants_failure_stops_neither_the_other_nor_the_next_pass(mon
     store, clock = InMemoryTenantStore(acme(), globex()), Clock()
     registry, _sync = await start_worker(monkeypatch, store, clock)
     agents = seeded_agent_store(acme(), globex())
-    client = FailingScheduleClient(fail_tenant=TENANT)
+    client = FailingScheduleClient(fail_prefix=f"{TENANT}:")
     ensured: dict = {}
 
     with caplog.at_level(logging.ERROR, logger="agentos.schedules"):
@@ -176,7 +180,7 @@ async def test_one_tenants_failure_stops_neither_the_other_nor_the_next_pass(mon
         ]
     )
 
-    client.fail_tenant = None
+    client.fail_prefix = None
     await refresh_schedules_once(client, registry, agents, ensured)
 
     assert sorted(i for i in client.schedules if i.startswith(f"{TENANT}:")) == sorted(
@@ -272,3 +276,108 @@ async def test_the_slack_directory_runs_at_once_only_for_a_tenant_with_no_names(
     assert installed == [["create", "trigger"], []]
     assert restarted == ["update"]
     assert reinstalled == ["update", "trigger"]
+
+
+# --- the work agents do by themselves ------------------------------------------------------
+
+
+def publish_work(agents, tenant, *triggers):
+    config = acme() if tenant == TENANT else globex()
+    definition = agent_definition(config.agents["it-helper"]) | {"triggers": list(triggers)}
+    agents.set_published_unchecked(tenant, "it-helper", definition)
+
+
+def starts(client, tenant=TENANT) -> list[tuple]:
+    """When each schedule of a tenant's triggers fires: the day (Sunday is 0), time and zone."""
+    prefix = ids.trigger_schedules_prefix(tenant)
+    specs = [s.spec for i, s in client.schedules.items() if i.startswith(prefix)]
+    return sorted(
+        (c.day_of_week[0].start, c.hour[0].start, c.minute[0].start, spec.time_zone_name)
+        for spec in specs
+        for c in spec.calendars
+    )
+
+
+async def test_a_schedule_follows_the_published_work(monkeypatch):
+    """Fails if work that is published, moved or removed keeps a wrong schedule or gets none, or a pass with nothing new lists or changes any."""
+    registry, _sync = await start_worker(monkeypatch, InMemoryTenantStore(acme()), Clock())
+    agents, client, ensured = seeded_agent_store(acme()), FakeScheduleClient(), {}
+    triggers = TriggerSchedules(True)
+
+    async def after_a_pass():
+        before = client.listings
+        await refresh_schedules_once(client, registry, agents, ensured, triggers=triggers)
+        return starts(client), client.listings - before
+
+    publish_work(agents, TENANT, stored())
+    assert await after_a_pass() == ([(1, 9, 0, "Asia/Singapore")], 1)
+    assert await after_a_pass() == ([(1, 9, 0, "Asia/Singapore")], 0)
+    sunday = MONDAY | {"days": ["sun"], "time": "17:30", "timezone": "Europe/London"}
+    publish_work(agents, TENANT, stored(schedule=sunday))
+    assert (await after_a_pass())[0] == [(0, 17, 30, "Europe/London")]
+    publish_work(agents, TENANT)
+    assert (await after_a_pass())[0] == []
+
+
+async def test_every_tenants_schedules_are_listed_once_in_a_pass(monkeypatch):
+    """Fails if a pass lists every schedule again for each tenant or kind."""
+    store = InMemoryTenantStore(acme(), globex())
+    registry, _sync = await start_worker(monkeypatch, store, Clock())
+    agents, client = seeded_agent_store(acme(), globex()), FakeScheduleClient()
+    for tenant in (TENANT, GLOBEX):
+        publish_work(agents, tenant, stored())
+    await refresh_schedules_once(client, registry, agents, {}, triggers=TriggerSchedules(True))
+    assert client.listings == 1
+    assert len(starts(client)) == len(starts(client, GLOBEX)) == 1
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same worker", "after a restart"])
+@pytest.mark.parametrize("change", ["uninstalled", "setting off"])
+async def test_work_that_may_not_run_keeps_no_schedule(monkeypatch, change, restarted):
+    """Fails if the schedules of a tenant that uninstalled, or of anyone once the setting is off, go on firing, or somebody else's are deleted."""
+    store, clock = InMemoryTenantStore(acme(), globex()), Clock()
+    registry, sync = await start_worker(monkeypatch, store, clock)
+    agents, client, ensured = seeded_agent_store(acme(), globex()), FakeScheduleClient(), {}
+    for tenant in (TENANT, GLOBEX):
+        publish_work(agents, tenant, stored())
+    triggers = TriggerSchedules(True)
+    await refresh_schedules_once(client, registry, agents, ensured, triggers=triggers)
+    nightly = {i for i in client.schedules if ids.trigger_schedule_tenant(i) is None}
+
+    if change == "uninstalled":
+        await store.set_enabled(GLOBEX, False)
+        clock.advance(6)
+        await sync.sync()
+    if restarted or change == "setting off":
+        triggers = TriggerSchedules(change != "setting off")
+    await refresh_schedules_once(client, registry, agents, ensured, triggers=triggers)
+
+    assert starts(client, GLOBEX) == []
+    assert len(starts(client)) == (0 if change == "setting off" else 1)
+    assert nightly <= set(client.schedules)
+
+
+@pytest.mark.parametrize(
+    ("failing", "made"),
+    [
+        (ids.trigger_schedules_prefix(TENANT), ids.retention_schedule_id(TENANT)),
+        (ids.retention_schedule_id(TENANT), ids.trigger_schedules_prefix(TENANT)),
+    ],
+    ids=["triggers fail", "nightly runs fail"],
+)
+async def test_one_kind_of_schedule_that_fails_does_not_hold_back_another(
+    monkeypatch, failing, made
+):
+    """Fails if a failure to make nightly schedules stops the agents' own work, or the other way round, or what failed is not made by the next pass."""
+    registry, _sync = await start_worker(monkeypatch, InMemoryTenantStore(acme()), Clock())
+    agents, ensured = seeded_agent_store(acme()), {}
+    publish_work(agents, TENANT, stored())
+    client, triggers = FailingScheduleClient(fail_prefix=failing), TriggerSchedules(True)
+
+    async def there():
+        await refresh_schedules_once(client, registry, agents, ensured, triggers=triggers)
+        return {p for p in (failing, made) if any(i.startswith(p) for i in client.schedules)}
+
+    assert await there() == {made}
+    client.fail_prefix = None
+    assert await there() == {failing, made}

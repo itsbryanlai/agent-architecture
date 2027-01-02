@@ -29,6 +29,7 @@ from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
 from temporalio.converter import DataConverter, WorkflowSerializationContext
+from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import (
     Interceptor,
@@ -114,6 +115,19 @@ from agentos.test_sets import (
     TestRun,
     case_set_sha256,
 )
+from agentos.trigger_runs import Ended, TriggerRunActivities
+from agentos.trigger_store import FAILED as RUN_FAILED
+from agentos.trigger_store import (
+    NO_EVENTS,
+    PLACES,
+    POSTED,
+    SILENT,
+    SKIPPED,
+    TriggerLimits,
+    TriggerRun,
+)
+from agentos.trigger_watches import InMemoryWatchStore, Seen, Watched
+from agentos.triggers import parse_triggers
 from agentos.usage import InMemoryUsageStore, PriceEntry, Prices, UsageEvent, UsageRecorder
 from agentos.weekly_findings import FindingsRun, WeeklyFindingsActivities
 from agentos.workflows import RETRY
@@ -135,6 +149,7 @@ from agentos.workflows.slack_directory import SlackDirectoryWorkflow
 from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
+from agentos.workflows.trigger_run import TriggerRunWorkflow
 from tests.conftest import (
     ALICE,
     BOB,
@@ -373,6 +388,7 @@ async def rig(key_dir: Path, *, workflows=None):
             SlackDirectoryWorkflow,
             FindingsWorkflow,
             SystemCheckWorkflow,
+            TriggerRunWorkflow,
         ],
         activities=acts.all()
         + index.all()
@@ -380,6 +396,7 @@ async def rig(key_dir: Path, *, workflows=None):
         + drive_index.all()
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
         + findings_acts.all()
+        + TriggerRunActivities(acts).all()
         + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
@@ -2562,6 +2579,233 @@ async def findings(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.findings_workflow_id(TENANT))]
 
 
+async def trigger_run(r: Rig) -> list[Recorded]:
+    """Work an agent does by itself: it waits for a place, reads, answers and posts, and a run
+    that fails for the third time in a row tells the owner."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Summarise open requests",
+    }
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger]))
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    # The run starts on the server's clock, which skips time.
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    others = [
+        TriggerRun(TENANT, f"o{n}", "hr-helper", f"tr-1{n:07x}", "e", 1, BOB, f"o{n}", started)
+        for n in range(PLACES)
+    ]
+    for other in others:
+        await r.acts.triggers.claim(other, TriggerLimits.of(r.acts.settings))
+    (schedule,) = parse_triggers([trigger])
+    args = [TENANT, "it-helper", "tr-0000000a", schedule.schedule.sha256]
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+
+    r.llm.queue(tool_turn(ToolCall("t1", "search_items", {"query": "open"})), answer("Two."))
+    handle = await r.client.start_workflow(
+        TriggerRunWorkflow.run, args=args, id=workflow_id, task_queue=TASK_QUEUE
+    )
+
+    async def is_waiting():
+        events = (await handle.fetch_history()).events
+        return any(e.HasField("timer_started_event_attributes") for e in events)
+
+    await eventually(is_waiting)
+    await r.acts.triggers.finish(TENANT, "o0", SILENT, None, started)
+    assert await handle.result() == Ended(POSTED)
+    posted = await current(r, "posted", workflow_id)
+
+    for n in range(2):
+        before = dataclasses.replace(
+            others[0], run_key=f"f{n}", agent_id="it-helper", trigger_id="tr-0000000a"
+        )
+        before = dataclasses.replace(before, event_key=f"f{n}", conversation_id=f"f{n}")
+        await r.acts.triggers.claim(before, TriggerLimits.of(r.acts.settings))
+        await r.acts.triggers.finish(TENANT, f"f{n}", RUN_FAILED, "error", started)
+    started += timedelta(days=7)
+    r.llm.queue(LLMResponse(text=None, tool_calls=[], stop_reason="refusal"))
+    await r.env.sleep(timedelta(days=7))
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run, args=args, id=workflow_id, task_queue=TASK_QUEUE
+    )
+    assert ended == Ended(RUN_FAILED, "no_answer")
+    return [posted, await current(r, "failed", workflow_id)]
+
+
+async def _hr_can_be_asked(r: Rig) -> None:
+    """The front door may ask HR, which can look things up for it."""
+    r.acts.settings = dataclasses.replace(r.acts.settings, partners="1")
+    about = {"description": "Leave and benefits.", "audience": {"dm": "everyone"}}
+    await republish(r.acts.agents, "hr-helper", lambda d: d.update(about))
+
+
+def _an_ask(call_id: str) -> ToolCall:
+    return ToolCall(call_id, "ask_agent", {"agent": "hr-helper", "request": "Is it covered?"})
+
+
+async def ask(r: Rig, stored: bool) -> list[Recorded]:
+    """Two asks in one reply: the first one looks something up while the thread says who is
+    asked, and answers; the model of the second fails. A message whose text is in the signal is
+    from a release that can't ask: its calls get an error."""
+    thread = thread_ts(402 if stored else 401)
+    await _hr_can_be_asked(r)
+    await republish(
+        r.acts.agents, "concierge", lambda d: d.update(partners=["hr-helper"], specialists=[])
+    )
+    r.llm.queue(tool_turn(_an_ask("tu_a"), _an_ask("tu_b")))
+    if stored:
+        r.llm.queue(
+            tool_turn(ToolCall("tu_r", "search_items", {"query": "cover"})),
+            ApplicationError("busy", next_retry_delay=timedelta(seconds=30)),
+            answer("Yes, after one month."),
+            ApplicationError("down", non_retryable=True),
+        )
+    r.llm.queue(answer("It is covered."))
+    await start_conversation(r, "concierge", thread, "is dental covered?", stored=stored)
+    if stored:
+        await eventually(lambda: len(r.llm.calls) == 3, timeout=30)
+        await r.env.sleep(timedelta(seconds=40))
+        said = ["Asking HR helper…", "It is covered.\n\nAsked HR helper."]
+    else:
+        said = ["It is covered."]
+    assert await replies(r, len(said)) == said
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+async def trigger_run_ask(r: Rig) -> list[Recorded]:
+    """Work an agent does by itself that asks another one before it posts."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Summarise open requests",
+    }
+    await _hr_can_be_asked(r)
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger], partners=["hr-helper"])
+    )
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    r.llm.queue(
+        tool_turn(_an_ask("tu_a")),
+        tool_turn(ToolCall("tu_r", "search_items", {"query": "cover"})),
+        answer("Yes, after one month."),
+        answer("Two are open."),
+    )
+    (parsed,) = parse_triggers([trigger])
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run,
+        args=[TENANT, "it-helper", "tr-0000000a", parsed.schedule.sha256],
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+    )
+    assert ended == Ended(POSTED)
+    assert "Asked HR helper." in said_text(r)
+    return [await current(r, "", workflow_id)]
+
+
+async def trigger_event_run(r: Rig) -> list[Recorded]:
+    """Work an agent does when a new item comes into its list: a run that posts about the item,
+    and one that finds nothing waiting."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "when": {"kind": "notion_new", "source": DB_ID},
+        "ask": "Say what came in",
+    }
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    r.notion.clock = lambda: started
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1", event_triggers="1")
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger]))
+    (parsed,) = parse_triggers([trigger])
+    watches = InMemoryWatchStore(r.acts.triggers)
+    what = parsed.starts.sha256
+    await watches.keep(TENANT, [Watched("it-helper", "tr-0000000a", what, started)])
+    made = r.notion.add_page(DB_ID, {"Name": {"title": [{"text": {"content": "New chair"}}]}})
+    look = await watches.take(TENANT, started)
+    await watches.looked(look, [Seen(normalize_id(made["id"]), True)], [r.notion.bot_id], started)
+    r.llm.queue(answer("A chair was asked for."))
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    recorded = []
+    for name, end in (("posted", Ended(POSTED)), ("nothing", Ended(SKIPPED, NO_EVENTS))):
+        ended = await r.client.execute_workflow(
+            TriggerRunWorkflow.run,
+            args=[TENANT, "it-helper", "tr-0000000a", "", what],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+        assert ended == end
+        recorded.append(await current(r, name, workflow_id))
+    return recorded
+
+
+async def proposed(r: Rig) -> list[Recorded]:
+    """A run that proposes two changes: the approver's yes files one, and the other's work is
+    paused between her yes and the write."""
+    trigger = {
+        "id": "tr-0000000a",
+        "owner": ALICE,
+        "schedule": {"days": ["mon"], "time": "09:00", "timezone": "Asia/Singapore"},
+        "ask": "Order what is missing",
+    }
+    approval = {"approvers": {"*": "U_DANA"}}
+    await republish(
+        r.acts.agents, "it-helper", lambda d: d.update(triggers=[trigger], approval=approval)
+    )
+    r.acts.settings = dataclasses.replace(r.acts.settings, triggers="1")
+    started = await r.env.get_current_time()
+    r.acts.clock = lambda: started
+    changes = [
+        ToolCall(f"t{n}", "create_item", {"title": title, "details": "We have none left."})
+        for n, title in enumerate(("New chair", "New monitor"))
+    ]
+    r.llm.queue(tool_turn(*changes), answer("I propose two."))
+    (parsed,) = parse_triggers([trigger])
+    workflow_id = ids.trigger_workflow_id(TENANT, "it-helper", "tr-0000000a")
+    ended = await r.client.execute_workflow(
+        TriggerRunWorkflow.run,
+        args=[TENANT, "it-helper", "tr-0000000a", parsed.schedule.sha256],
+        id=workflow_id,
+        task_queue=TASK_QUEUE,
+    )
+    assert ended == Ended(POSTED)
+    run = await current(r, "run", workflow_id)
+
+    def asked() -> list[dict]:
+        found = [
+            json.loads(block["elements"][0]["value"])
+            for post in r.slack.posts()
+            for block in post.get("blocks") or []
+            if block["type"] == "actions"
+        ]
+        return sorted(found, key=lambda card: card["task_id"]) if len(found) == 2 else []
+
+    async def says_yes(card: dict):
+        handle = r.client.get_workflow_handle_for(TaskWorkflow.run, card["task_id"])
+        yes = ApproverDecision(card["nonce"], "U_DANA", True)
+        await handle.signal(TaskWorkflow.approver_decision, yes)
+        return handle
+
+    first, second = await eventually(asked, timeout=30)
+    assert await (await says_yes(first)).result() == "done"
+    hang = r.slack.hang_next_update()
+    handle = await says_yes(second)
+    await hang.reached.wait()
+    await r.acts.triggers.pause(TENANT, "it-helper", "tr-0000000a", "by_hand", started, by=ALICE)
+    hang.release()
+    assert await handle.result() == "cancelled"
+    return [
+        run,
+        await current(r, "approved", first["task_id"]),
+        await current(r, "stopped", second["task_id"]),
+    ]
+
+
 async def system_check(r: Rig) -> list[Recorded]:
     """One nightly run over two systems that don't answer: the first doesn't stop the second."""
     done = await r.client.execute_workflow(
@@ -2859,6 +3103,7 @@ for _name, _fn in {
     "task_nudge": task_nudge,
     "task_nudge_comment_only": task_nudge_comment_only,
     "task_comment_policy": task_comment_policy,
+    "ask": ask,
 }.items():
     for _stored, _run in _both(_fn).items():
         SCENARIOS[f"{_name}{'_stored' if _stored else '_inline'}"] = _run
@@ -2876,6 +3121,11 @@ SCENARIOS["slack_directory"] = slack_directory
 SCENARIOS["findings"] = findings
 # The nightly look at a tenant's own systems carries their IDs only: one shape.
 SCENARIOS["system_check"] = system_check
+# Work an agent does by itself carries IDs, codes and counts only: one shape.
+SCENARIOS["trigger_run"] = trigger_run
+SCENARIOS["trigger_event_run"] = trigger_event_run
+SCENARIOS["trigger_run_ask"] = trigger_run_ask
+SCENARIOS["proposed"] = proposed
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -3012,6 +3262,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             FindingsWorkflow,
             SystemCheckWorkflow,
             SetupTurnWorkflow,
+            TriggerRunWorkflow,
         ],
         interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.

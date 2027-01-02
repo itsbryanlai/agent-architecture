@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
@@ -43,6 +44,13 @@ class HistoryStore(Protocol):
         A repeat with the same (tenant_id, conversation_id, step_key) stores nothing
         and returns the seq of the message already stored.
         """
+        ...
+
+    async def begin_with(
+        self, tenant_id: str, conversation_id: str, messages: list[tuple[str, str, list[dict]]]
+    ) -> bool:
+        """Store these (step key, role, content) as the first messages, all or none; False, and
+        nothing stored, where the conversation has any."""
         ...
 
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
@@ -157,6 +165,33 @@ class PostgresHistoryStore:
                 )
                 row = await cur.fetchone()
             return int(row[0])
+
+    async def begin_with(
+        self, tenant_id: str, conversation_id: str, messages: list[tuple[str, str, list[dict]]]
+    ) -> bool:
+        try:
+            async with tenant_transaction(self._pool, tenant_id) as conn:
+                for seq, (step_key, role, content) in enumerate(messages, 1):
+                    # A conversation that has begun has a first message, so this one collides.
+                    await conn.execute(
+                        """
+                        INSERT INTO conversation_messages
+                          (tenant_id, conversation_id, seq, step_key, role, content, char_len)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            tenant_id,
+                            conversation_id,
+                            seq,
+                            step_key,
+                            role,
+                            Jsonb(content),
+                            char_len({"role": role, "content": content}),
+                        ),
+                    )
+        except UniqueViolation:
+            return False
+        return True
 
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
         async with tenant_transaction(self._pool, tenant_id) as conn:
@@ -523,6 +558,15 @@ class InMemoryHistoryStore:
             self._fail_next_append = False
             raise RuntimeError("simulated lost result after the message was stored")
         return seq
+
+    async def begin_with(
+        self, tenant_id: str, conversation_id: str, messages: list[tuple[str, str, list[dict]]]
+    ) -> bool:
+        if self.messages.get((tenant_id, conversation_id)):
+            return False
+        for step_key, role, content in messages:
+            await self.append(tenant_id, conversation_id, step_key, role, content)
+        return True
 
     async def load(self, tenant_id: str, conversation_id: str) -> list[dict]:
         return copy.deepcopy(self.messages.get((tenant_id, conversation_id), []))

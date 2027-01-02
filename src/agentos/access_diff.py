@@ -5,9 +5,10 @@ audience that were added, removed or changed, and says whether the version *wide
 access: any new grant, a grant pointed at other properties, a new channel, direct
 messages opened wider, guests let in, or an agent it may hand over to
 answering in more places (``handover_reach``), or a second person who no longer has to
-approve a change (``approver_changes``). A widening publish needs the approver's
-acknowledgement (``ControlPlane.publish_version``), which names the published version the
-diff was computed against. Every publish names what was shown of the access: the widening
+approve a change (``approver_changes``), or work it does by itself that is new or changed
+(``trigger_changes``), or another agent it may ask (``partner_changes``). A widening
+publish needs the approver's acknowledgement (``ControlPlane.publish_version``), which
+names the published version the diff was computed against. Every publish names what was shown of the access: the widening
 lines and where the version will answer (``AccessDiff.access_sha256``). With no published
 version to compare with, everything the version grants and every place it answers is new, so
 a first publish widens whenever it grants or reaches anything. An audience that closes direct messages to nobody says so plainly, with
@@ -21,7 +22,6 @@ line by line.
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -48,6 +48,9 @@ from agentos.connectors.manifest import (
     tool_label,
 )
 from agentos.connectors.notion import normalize_id
+from agentos.hidden_text import read_as
+from agentos.proposals import labels_by_approver, proposable
+from agentos.triggers import Trigger
 
 
 class WideningNotAcknowledged(Exception):
@@ -74,7 +77,7 @@ class AccessChange:
     channel: str | None = None  # the channel a line is about, for showing it by name
     # What was added or removed as a person says it. The ID stays in ``what``.
     plain: str = ""
-    # The people and user groups a line names by ID, for showing them by name.
+    # The people, user groups and channels a line names by ID, for showing them by name.
     people: tuple[str, ...] = ()
 
     def text(self) -> str:
@@ -107,6 +110,8 @@ class AccessDiff:
     # Whether the widening or the reach also follows from other agents or the tenant's channels,
     # which change without this version or the published one changing.
     depends_on_others: bool = False
+    # The published agents that may ask this one, by ID, with their names.
+    asked_by: dict[str, str] = field(default_factory=dict)
     # The grants of either version whose name another one of them shares (see ``same_name``).
     same_name: dict[GrantKey, str] = field(default_factory=dict)
 
@@ -122,10 +127,11 @@ class AccessDiff:
 
     @property
     def access_sha256(self) -> str:
-        """Names the widening lines and the reach an approver was shown, so a publish can tell
-        whether they still hold."""
+        """Names the widening lines, the reach and the agents that ask this one, as an approver
+        was shown them, so a publish can tell whether they still hold."""
         lines = sorted([c.kind, c.what] for c in self.changes if c.widens)
-        return canonical_sha256([lines, self.reach_shown()])
+        asked_by = [sorted(self.asked_by)] if self.asked_by else []
+        return canonical_sha256([lines, self.reach_shown(), *asked_by])
 
     def reach_shown(self) -> dict[str, Any] | None:
         """``reach`` as plain values. The mapped channels count only for an agent that answers
@@ -215,11 +221,6 @@ def _said(key: GrantKey, label: str, twins: dict[GrantKey, str], swapped: set[Gr
     if key in twins:
         return f"{said}, a different {twins[key]} with the same name (ID {key[1]})"
     return f"{said} (ID {key[1]})" if key in swapped else said
-
-
-def read_as(label: str) -> str:
-    """``label`` as a person reads it: case and surrounding or repeated spaces don't count."""
-    return " ".join(unicodedata.normalize("NFC", label).casefold().split())
 
 
 def drive_key(grant: DriveGrant) -> GrantKey:
@@ -565,6 +566,52 @@ def handover_reach(
     return changes
 
 
+READ_ALONG = "People who read along in its channels, guests too, see those answers."
+
+
+def partner_changes(
+    old: AgentVersion | None,
+    new: AgentVersion,
+    published: Mapping[str, AgentVersion],
+    was: EffectiveAudience | None,
+    reach: EffectiveAudience,
+    names: Mapping[str, str],
+) -> list[AccessChange]:
+    """The agents this one may ask that are new or gone, and those it keeps when it answers more
+    people, or in more places, than it did (``was``). Either is more access: people get what that
+    agent can read. ``what`` carries its published version, so an approval holds only for the one
+    that was shown. ``names`` are those the reader may see."""
+    before, after = () if old is None else old.partners, new.partners
+    read_along = f" {READ_ALONG}" if reach.channels or reach.any_unmapped_channel else ""
+    opened = was is not None and (
+        bool(set(reach.channels) - set(was.channels))
+        or (reach.any_unmapped_channel and not was.any_unmapped_channel)
+        or (reach.guests and not was.guests)
+        or (reach.dm_everyone and not was.dm_everyone)
+        or (not was.dm_everyone and bool(set(reach.dm_user_groups) - set(was.dm_user_groups)))
+    )
+    changes = []
+    for partner in after:
+        if partner not in before or opened:
+            on = published.get(partner)
+            version = "not on" if on is None else f"version {on.version}"
+            who = f"{names[partner]} ({partner})" if partner in names else f"agent '{partner}'"
+            changes.append(
+                AccessChange(
+                    "added" if partner not in before else "changed",
+                    f"may ask agent '{partner}' ({version}) and use what it can read.{read_along}",
+                    True,
+                    plain=f"May ask {who} and use what that agent can read.{read_along}",
+                )
+            )
+    for partner in before:
+        if partner not in after:
+            who = f"{names[partner]} ({partner})" if partner in names else f"agent '{partner}'"
+            what = f"may ask agent '{partner}'"
+            changes.append(AccessChange("removed", what, False, plain=f"May ask {who}"))
+    return changes
+
+
 def approver_changes(
     old: dict[str, str], new: dict[str, str], tools: Mapping[str, ToolSpec]
 ) -> list[AccessChange]:
@@ -588,6 +635,92 @@ def approver_changes(
         else:
             text = f"{now} must approve {what}, before it was {was}"
             changes.append(AccessChange("changed", text, True, people=(now, was)))
+    return changes
+
+
+def _trigger_place(trigger: Trigger) -> str:
+    if trigger.post_to:
+        return f"posted in {trigger.post_to}"
+    return "sent to that person by direct message"
+
+
+def _starts(agent: AgentVersion, trigger: Trigger, twins: Mapping[GrantKey, str]) -> str:
+    said = agent.starts_words(trigger, str)
+    if trigger.when is None:
+        return said
+    twin = next((k for k in twins if trigger.when.watches(k[1])), None)
+    named = said if twin is None else f"{said} (ID {twin[1]})"
+    event = trigger.when.event
+    left_out = [f"not for {event.not_ours}" if event.not_ours else "", event.unwatched]
+    said_out = "; ".join(filter(None, left_out))
+    return f"{named} ({said_out})" if said_out else named
+
+
+def trigger_changes(old: AgentVersion | None, new: AgentVersion) -> list[AccessChange]:
+    """What the agent does by itself: when, for whom, where and what. Nobody is asked before
+    such a run, so any of the four that is new counts as more access."""
+    before_it = new if old is None else old
+    twins = same_name(before_it, new)
+
+    def line(kind: str, widens: bool, trigger: Trigger, was: Trigger) -> AccessChange:
+        now_in, was_in = (old if kind == "removed" else new), (new if kind == "added" else old)
+        assert now_in is not None and was_in is not None
+        parts = [
+            (
+                f"by itself {_starts(now_in, trigger, twins)}",
+                f"by itself {_starts(was_in, was, twins)}",
+            ),
+            (f"set up by {trigger.owner}", f"set up by {was.owner}"),
+            (_trigger_place(trigger), _trigger_place(was)),
+            (f"what it does: {trigger.ask}", f"what it does: {was.ask}"),
+        ]
+        said = [now if now == then else f"{now} (before: {then})" for now, then in parts]
+        named = dict.fromkeys((trigger.owner, was.owner, trigger.post_to, was.post_to))
+        return AccessChange(kind, ", ".join(said), widens, people=tuple(i for i in named if i))
+
+    before = {} if old is None else {t.trigger_id: t for t in old.triggers}
+    after = {t.trigger_id: t for t in new.triggers}
+    changes = []
+    for trigger_id, trigger in after.items():
+        was = before.get(trigger_id)
+        if was is None:
+            changes.append(line("added", True, trigger, trigger))
+        elif was != trigger:
+            changes.append(line("changed", True, trigger, was))
+    changes += [line("removed", False, t, t) for i, t in before.items() if i not in after]
+    return changes
+
+
+def proposal_changes(
+    old: AgentVersion | None, new: AgentVersion, tools: Mapping[str, ToolSpec]
+) -> list[AccessChange]:
+    """What the agent may propose by itself, and to whom. An action or an approver that is new
+    there counts as more access: the change then starts with nobody asking for it."""
+
+    def by_itself(agent: AgentVersion | None) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for trigger in () if agent is None else agent.triggers:
+            found |= proposable(agent, tools, trigger.owner)
+        return found
+
+    was, now = by_itself(old), by_itself(new)
+
+    def lines(kind: str, may: dict[str, str], widens: bool) -> list[AccessChange]:
+        return [
+            AccessChange(
+                kind,
+                f"by itself it may propose, and {who} approves: {', '.join(labels)}",
+                widens,
+                people=(who,),
+            )
+            for who, labels in labels_by_approver(may, tools).items()
+        ]
+
+    changes = lines("added", {a: who for a, who in now.items() if a not in was}, True)
+    changes += lines("changed", {a: w for a, w in now.items() if was.get(a, w) != w}, True)
+    changes += lines("removed", {a: who for a, who in was.items() if a not in now}, False)
+    if new.triggers and not now and (was or old is None or not old.triggers):
+        changes.append(AccessChange("added", "by itself it can only post", False))
     return changes
 
 
@@ -735,6 +868,8 @@ def diff_access(
     changes += approver_changes(
         old.approval.approvers if baseline else {}, new.approval.approvers, tools
     )
+    changes += trigger_changes(old if baseline else None, new)
+    changes += proposal_changes(old if baseline else None, new, tools)
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
         baseline=baseline,

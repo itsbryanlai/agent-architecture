@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
-{% from "macros.html" import button, channel, error_box, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
-{% from "_agent.html" import may_do, where_it_answers, who_else %}
+{% from "macros.html" import button, channel, error_box, filter_field, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
+{% from "_agent.html" import may_do, other_agent, when_and_where, where_it_answers, who_else %}
 {% from "_tests.html" import did, outcome, run_parts with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
@@ -68,6 +68,7 @@
 {% if hidden_instructions %}<p class="error">What it is told to do contains hidden characters, shown in brackets: see <a href="#instructions">What it is told to do</a>. Ask why they are there before you approve.</p>{% endif %}
 {{ paused_channels(paused, agent_url ~ "/channels", ctx.csrf, ctx.names) }}
 
+{% macro asked_by_line() %}{% if review.asked_by %}<p class="gap">{{ "Agents" if ctx.is_admin else "Your agents" }} that may ask it, and use what it can read: {{ review.asked_by | join(", ") | reveal }}.</p>{% endif %}{% endmacro %}
 {% if diff and diff.changes %}
 <section class="card part" id="changes"><h2>What changes</h2>
   <p class="muted">{% if diff.baseline %}Compared with the version that is on now.{% else %}Nothing is {{ "on" if along else "published" }} yet, so all of it is new.{% endif %}</p>
@@ -75,9 +76,9 @@
   {% for c in diff.changes | sort(attribute="widens", reverse=true) %}
     <li><span class="kind">{{ c.kind | capitalize }}</span><span class="grow">{{ change_what(c) }}</span>{% if c.widens %}{{ state("More access", "warn") }}{% endif %}</li>
   {% endfor %}
-  </ul></section>
+  </ul>{{ asked_by_line() }}</section>
 {% elif diff %}
-<section class="card part" id="changes"><h2>What changes</h2><p class="muted">Nothing: it is the same as the version that is on now.</p></section>
+<section class="card part" id="changes"><h2>What changes</h2><p class="muted">Nothing: it is the same as the version that is on now.</p>{{ asked_by_line() }}</section>
 {% endif %}
 
 <section class="card part" id="access"><h2>What it can read</h2>
@@ -218,6 +219,29 @@
   {% for h in action_hints %}<p class="warn gap" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
 </section>
 
+{% if asks.chosen or asking_on %}
+<section class="card part" id="may-ask"><h2>Agents it may ask</h2>
+  {% if not asking_on %}<p class="muted">Asking other agents is turned off here, so it asks none of them{% if editing %}, and none can be added{% endif %}.</p>
+  {% elif editing and (asks.chosen or asks.choices) %}<p class="muted">It can ask one of these for something it can't read itself, and use the answer. The conversation stays with this agent. An admin approves this as more access.</p>{% endif %}
+  {% if editing and asking_on and (asks.chosen or asks.choices) %}
+  {% set rows = asks.chosen + asks.choices %}
+  <form method="post" action="{{ version_url }}/may-ask" class="gap">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": asks_base} | merge(along)) }}
+    {% if rows | length > 10 %}{{ filter_field("may-ask-choices", "Find an agent") }}{% endif %}
+    <ul class="rows picks" id="may-ask-choices">
+      {% for a in rows %}<li><label class="opt"><input type="checkbox" name="agent" value="{{ a.agent_id }}"{% if a.agent_id in asks_ticked %} checked{% endif %}><span>{{ other_agent(a) }}</span></label></li>{% endfor %}
+    </ul>
+    <p class="small muted">At most {{ max_partners }}.</p>
+    <div class="actions gap">{{ button("Save agents it may ask") }}</div>
+  </form>
+  {% elif asks.chosen %}
+  <ul class="rows gap">{% for a in asks.chosen %}<li class="line"><div class="grow">{{ other_agent(a) }}</div>{% if editing %}{{ post_button(version_url ~ "/may-ask", ctx.csrf, "Remove", {"remove": a.agent_id, "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", a.called) }}{% endif %}</li>{% endfor %}</ul>
+  {% elif editing %}<p class="muted">There is no agent it can ask yet. One can be asked once it is on, says what it is for, and answers everybody by direct message{% if audience.effective.guests %}, guests too{% endif %}.</p>
+  {% else %}<p class="muted">None.</p>{% endif %}
+  {% if asks_refused and not editing %}<p class="warn gap">What you ticked was not saved.</p>{% endif %}
+</section>
+{% endif %}
+
 <section class="card part" id="approvers"><h2>Who else must approve</h2>
   {% if editing and ctx.is_admin %}
   <p class="muted">The person who asks approves each change first. Then this person, or one person of the group, approves it too. They see the whole request, even if they can't use this agent.</p>
@@ -264,6 +288,58 @@
   {% endif %}
   {% if editing %}<p class="small gap"><a href="#definition">Change where it answers</a></p>{% endif %}
 </section>
+
+{% if work or triggers_on or work_form %}
+<section class="card part" id="by-itself"><h2>Runs by itself</h2>
+  {{ notice_box(work_notice) }}
+  <p class="muted">Work it does without anybody asking. It reads what it can read and posts one message, or none when there is nothing to tell. A change it proposes is made only once whoever must approve it says yes.</p>
+  <ul class="rows gap">
+  {% for t in work %}
+  <li><div class="line"><div class="grow"><p>{{ t.ask | reveal }}</p><p class="small muted">{{ when_and_where(t, agent, ctx.names) }}</p><p class="small">{{ may_propose(t) | reveal }}</p></div>
+    {% if editing %}{{ post_button(version_url ~ "/by-itself/remove", ctx.csrf, "Remove", {"trigger_id": t.trigger_id, "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", t.ask | truncate(60, True)) }}{% endif %}</div>
+    {% set note = work_note(t) %}{% if note %}<p class="small">{{ note }}</p>{% endif %}</li>
+  {% else %}<li class="muted">Nothing yet.</li>{% endfor %}
+  </ul>
+  {% if may_add_work and not work_full %}
+  {% set typed_place = work_form.place %}
+  {% set dm_open = eff.dm_everyone or eff.dm_user_groups %}
+  <form method="post" action="{{ version_url }}/by-itself" class="gap" id="add-work">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": page_base} | merge(along)) }}
+    {% if work_form.refusal %}<p class="error" id="work-refused" tabindex="-1" autofocus>{{ work_form.refusal }}</p>{% endif %}
+    <div class="field"><label for="work-ask">What it should do</label><textarea class="prose" id="work-ask" name="ask" rows="3" maxlength="2000" required placeholder="Sum up the requests that are still open">{{ work_form.ask }}</textarea></div>
+    {% if happens %}{% set waits = work_form.starts == "event" %}
+    <fieldset class="field"><legend>When it runs</legend>
+      <label class="opt"><input type="radio" name="starts" value="schedule"{% if not waits %} checked{% endif %}><span>On a schedule</span></label>
+      <label class="opt"><input type="radio" name="starts" value="event"{% if waits %} checked{% endif %}><span>When something happens</span></label></fieldset>
+    <div class="field by-event"><label for="work-happens">What it waits for</label><select id="work-happens" name="happens" aria-describedby="work-counts">
+      {% if happens | length > 1 %}<option value="">Choose what it waits for</option>{% endif %}
+      {% if work_form.happens and work_form.happens not in happens %}<option value="{{ work_form.happens }}" selected>No longer in this draft</option>{% endif %}
+      {% for value, said in happens.items() %}<option value="{{ value }}"{% if value == work_form.happens %} selected{% endif %}>{{ said }}</option>{% endfor %}
+    </select><ul class="short small muted" id="work-counts"><li>{{ looks }}</li>
+      {% for kind, notes in happens_notes.items() %}{% for note in notes %}<li data-kind="{{ kind }}">{{ note }}</li>{% endfor %}{% endfor %}</ul></div>
+    {% elif may_wait %}<p class="field small muted">It can also start when something happens, such as a new item in a list. For that, first let it use a list, a form or a folder, under <a href="#access">What it can read</a>.</p>{% endif %}
+    <fieldset class="field by-time"><legend>Days</legend><div class="days">
+      {% for key, name in week.items() %}<label class="opt"><input type="checkbox" name="day" value="{{ key }}"{% if key in work_form.days %} checked{% endif %}><span>{{ name }}</span></label>{% endfor %}</div></fieldset>
+    <div class="field by-time"><label for="work-time">Time</label><input type="time" id="work-time" name="time" value="{{ work_form.time }}"{% if not happens %} required{% endif %}></div>
+    <div class="field by-time"><label for="work-zone">Time zone</label><select id="work-zone" name="timezone"{% if not happens %} required{% endif %}>
+      <option value="">Choose a time zone</option>
+      {% for region, names in zones.items() %}{% if region %}<optgroup label="{{ region }}">{% endif %}{% for z in names %}<option value="{{ z }}"{% if z == work_form.timezone %} selected{% endif %}>{{ (z.partition("/")[2] or z) | replace("_", " ") }}</option>{% endfor %}{% if region %}</optgroup>{% endif %}{% endfor %}
+    </select></div>
+    <div class="field"><label for="work-place">Where it posts</label><select id="work-place" name="place" required>
+      <option value="">Choose where</option>
+      {% if dm_open %}<option value="dm"{% if typed_place == "dm" %} selected{% endif %}>A direct message to me</option>{% endif %}
+      {% for c in eff.channels %}<option value="{{ c }}"{% if typed_place == c %} selected{% endif %}>#{{ ctx.names.channels.get(c, c) }}</option>{% endfor %}
+    </select><p class="small muted">It can post only where it answers.{% if not dm_open and not eff.channels %} It answers nowhere yet, so <a href="#definition">change where it answers</a> first.{% endif %}</p></div>
+    <div class="actions gap">{{ button("Add") }}</div>
+  </form>
+  {% elif may_add_work %}
+  {% if work_form.refusal %}<p class="error">{{ work_form.refusal }}</p>{% endif %}
+  <p class="small muted gap">An agent does at most {{ work | length }} things by itself. Remove one to add another.</p>
+  {% elif editing %}<p class="small muted gap">Work agents do by themselves is turned off here, so nothing can be added and none of this runs.</p>
+  {% endif %}
+  {% if work_form and work_form.refusal and not (may_add_work and not work_full) %}<p class="warn gap">What you typed, not saved: {{ work_form.ask | reveal }}</p>{% endif %}
+</section>
+{% endif %}
 
 <section class="card part" id="instructions"><h2>What it is told to do</h2>
   {% if hidden_instructions %}<p class="error gap">These instructions contain hidden characters, shown in brackets. Ask why they are there before you approve.</p>{% endif %}

@@ -630,6 +630,7 @@ def create_app(
                 else [
                     {"kind": c.kind, "what": c.what, "widens": c.widens} for c in found.diff.changes
                 ],
+                "asked_by": found.asked_by,
                 "picks": {
                     nid: {"picked_by": p.picked_by, "picked_at": p.picked_at}
                     for nid, p in found.picks.items()

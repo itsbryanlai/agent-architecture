@@ -81,6 +81,11 @@ NUDGE_PREPARE_FAILED = "nudge_prepare_failed"
 WAITING_FOR_APPROVER = "waiting_for_approver"
 DECLINED_BY_APPROVER = "declined_by_approver"
 EXPIRED_AT_APPROVER = "expired_at_approver"
+# A change nobody asked for (``agentos.proposals.notice``): stopped, waiting for a
+# connection, or nobody can tell whether it was made.
+PROPOSAL_STOPPED = "proposal_stopped"
+PROPOSAL_WAITS = "proposal_waits"
+PROPOSAL_UNSURE = "proposal_unsure"
 
 # Once a write had started, a later line cannot say what happened to it.
 MAY_BE_WRITTEN = "an earlier attempt may already have been written"

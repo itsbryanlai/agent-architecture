@@ -22,10 +22,16 @@ from agentos.models import LLMResponse
 from agentos.setup_assistant import SETUP_TOOLS
 
 HAND_OFF_TOOL = "hand_off"
+# Ends work an agent does by itself without a message. Offered only then.
+STAY_SILENT_TOOL = "stay_silent"
+# Asks another agent for something and goes on with what it answers.
+ASK_AGENT_TOOL = "ask_agent"
 
 # A tool that is no action an agent's creator chooses has no label in its manifest.
 _PHRASES = {
     HAND_OFF_TOOL: "Hand over to another agent",
+    STAY_SILENT_TOOL: "Post nothing",
+    ASK_AGENT_TOOL: "Ask another agent",
     "read_doc": "Read a Google Doc",
     "read_slides": "Read a Google Slides deck",
     "read_section": "Read a section of a Doc",
@@ -36,6 +42,10 @@ _PHRASES = {
     "set_basics": "Set the name and what it helps with",
     "set_audience": "Set who may use the agent",
     "set_actions": "Set what the agent may do",
+    "set_scheduled_work": "Set up scheduled work",
+    "set_event_work": "Set up work that starts when something happens",
+    "set_agents_to_ask": "Choose the agents it may ask",
+    "remove_scheduled_work": "Remove work it does by itself",
     "use_request_list": "Use a request list",
     "offer_connect": "Show the connect buttons",
     "offer_picker": "Choose pages, lists or files",
@@ -46,7 +56,7 @@ _PHRASES = {
 
 # A name without "_" is an ordinary word ("find"), so it stays. A new tool that has neither a
 # label nor a phrase stops the start here.
-_SHOWN = {HAND_OFF_TOOL: _PHRASES[HAND_OFF_TOOL]} | {
+_SHOWN = {name: _PHRASES[name] for name in (HAND_OFF_TOOL, STAY_SILENT_TOOL, ASK_AGENT_TOOL)} | {
     name: (TOOLS[name].label if name in TOOLS else "") or _PHRASES[name]
     for name in [*TOOLS, *SETUP_TOOLS]
     if "_" in name

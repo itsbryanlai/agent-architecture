@@ -33,7 +33,8 @@ people wrote into Temporal history:
   message, or an error on the form) and nothing is half done.
 * ``POST /notion/webhook/{tenant_id}``: a page update becomes an
   ``external_update`` signal to the task watching that page. Polling covers
-  anything the webhook misses. Events must carry a valid ``X-Notion-Signature``,
+  anything the webhook misses. With ``AGENTOS_EVENT_TRIGGERS``, an event about an item
+  of a list also brings forward the next look of the work that watches that list. Events must carry a valid ``X-Notion-Signature``,
   made with that tenant's own verification token; the subscription handshake's
   token is stored encrypted in the database as pending, confirmed by a host
   command, and never logged. ``POST /notion/webhook``
@@ -56,12 +57,13 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request, Response
+from starlette.background import BackgroundTask
 from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
@@ -76,6 +78,7 @@ from agentos.config import (
     TENANT_ID_PATTERN,
     Settings,
     TenantsConfig,
+    event_triggers_on,
     read_secret,
 )
 from agentos.connectors.calendar_drafts import (
@@ -136,6 +139,8 @@ from agentos.slack_format import from_slack_text
 from agentos.stores import TaskLinkStore
 from agentos.switches import WRITES_OFF_TEXT, SwitchStore, read_state
 from agentos.tenant_store import TenantSource, TenantStore, as_source
+from agentos.trigger_sources import looks_wanted
+from agentos.trigger_watches import WatchStore
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 
 log = logging.getLogger("agentos.gateway")
@@ -184,6 +189,7 @@ MULTILINE_FIELDS = {"details", "comment", "text", "description", "guests"}
 CLICK_TIMEOUT_SECONDS = 2.0
 NOTICE_TIMEOUT_SECONDS = 0.7
 READY_TIMEOUT_SECONDS = 2.0
+ASK_TIMEOUT_SECONDS = 2.0
 TRY_AGAIN = "That didn't go through. Please try again in a moment."
 
 
@@ -247,6 +253,10 @@ class GatewayDeps:
     systems: CustomSystems | None = None
     # Whether the database answers, for ``/readyz``. None: there is no database to ask.
     database_answers: Callable[[], Awaitable[bool]] | None = None
+    # What live work looks at, for a Notion event to bring a look forward. None: nothing is done.
+    watches: WatchStore | None = None
+    # The (tenant, list) pairs whose look is being brought forward now.
+    asking: set[tuple[str, str]] = field(default_factory=set)
 
 
 class DatabaseProbe:
@@ -307,6 +317,7 @@ def create_app(
     assistants: AssistantStore | None = None,
     systems: CustomSystems | None = None,
     database_answers: Callable[[], Awaitable[bool]] | None = None,
+    watches: WatchStore | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
     hide_query_strings()
@@ -343,6 +354,7 @@ def create_app(
             assistants=assistants,
             systems=systems,
             database_answers=database_answers,
+            watches=watches,
         )
 
     def deps(request: Request) -> GatewayDeps:
@@ -934,7 +946,42 @@ async def _notion_webhook(d: GatewayDeps, tenant: str, request: Request) -> Resp
                     refresh_id,
                     payload.get("type"),
                 )
-    return Response(status_code=200)
+    return Response(status_code=200, background=_look_sooner(d, tenant, payload))
+
+
+def _look_sooner(d: GatewayDeps, tenant: str, payload: dict) -> BackgroundTask | None:
+    """For an event about an item of a list: look at what watches that list sooner, after the
+    answer to Notion is sent. The event is only a hint, so nothing of it is kept, and one that
+    names no list does nothing: the next look comes anyway."""
+    kind = payload.get("type")
+    if d.watches is None or kind not in NOTION_PAGE_EVENTS or kind == "page.deleted":
+        return None
+    entity, data = payload.get("entity"), payload.get("data")
+    parent = data.get("parent") if isinstance(data, dict) else None
+    list_id = parent.get("id") if isinstance(parent, dict) else None
+    if not isinstance(entity, dict) or entity.get("type") != "page":
+        return None
+    if not isinstance(list_id, str) or not list_id:
+        return None
+    return BackgroundTask(_ask_sooner, d, d.watches, tenant, list_id)
+
+
+async def _ask_sooner(d: GatewayDeps, watches: WatchStore, tenant: str, list_id: str) -> None:
+    key = (tenant, list_id)
+    # A burst for one list asks once: the one under way asks for the same.
+    if key in d.asking:
+        return
+    d.asking.add(key)
+    try:
+        if event_triggers_on(d.settings):
+            async with asyncio.timeout(ASK_TIMEOUT_SECONDS):
+                await watches.ask_sooner(tenant, looks_wanted(list_id, d.clock()))
+    except Exception as err:  # noqa: BLE001 - the look comes anyway
+        log.warning(
+            "tenant_id=%s early look not asked for error_type=%s", tenant, type(err).__name__
+        )
+    finally:
+        d.asking.discard(key)
 
 
 def _token_file(directory: str, tenant: str) -> str:
@@ -1615,6 +1662,7 @@ async def _real_lifespan(app: FastAPI):
     from agentos.switches import PostgresSwitchStore
     from agentos.temporal_client import build_temporal_client
     from agentos.tenant_store import PostgresTenantStore, TenantDirectory, startup_tenants
+    from agentos.trigger_watches import PostgresWatchStore
     from agentos.unit_of_work import PostgresUnitOfWork
 
     logging.basicConfig(level=logging.INFO)
@@ -1707,6 +1755,7 @@ async def _real_lifespan(app: FastAPI):
                 uow=PostgresUnitOfWork(pool),
             ),
             database_answers=DatabaseProbe(pool).answers,
+            watches=PostgresWatchStore(pool),
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.
         relay_task = asyncio.create_task(relay.run(), name="inbound-relay")

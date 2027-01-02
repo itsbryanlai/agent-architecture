@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
+from agentos import ids
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
 from agentos.connectors.registry import connector_words
@@ -19,7 +20,7 @@ from agentos.connectors.registry import find as connector_find
 from agentos.findings import FIXED
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
-from agentos.tool_names import action_words
+from agentos.tool_names import ASK_AGENT_TOOL, action_words
 
 _TOOLS = {
     "search_knowledge": "Search its documents",
@@ -27,6 +28,7 @@ _TOOLS = {
     "nudge": "Nudge the assignee",
     "nudge_comment": "Comment to the assignee",
     "nudge_dm": "Message to the assignee",
+    "read_file": "Read a Drive file",
 }
 # What an approver confirms while publishing, each its own event after ``agent_publish``.
 _CONFIRMED = {"widening_confirm": "wider access", "audience_confirm": "who can use it"}
@@ -99,6 +101,8 @@ class Namer:
     agent: Callable[[str], str]
     # What the tenant calls a system it connected itself; empty when it has none by that ID.
     system: Callable[[str], str] = lambda _: ""
+    # Who set up the work behind a conversation that nobody began; empty when that is not known.
+    owner: Callable[[str], str] = lambda _: ""
 
 
 def people_in(event: AuditEvent) -> list[str]:
@@ -160,6 +164,46 @@ def _switch_target(event: AuditEvent, names: Namer) -> str:
     return names.agent(target)
 
 
+def nobody_asked(event: AuditEvent, names: Namer) -> str:
+    """What stands where a requester would."""
+    owner = names.owner(event.conversation_id or "")
+    if ids.is_asked(event.tenant_id, event.conversation_id or ""):
+        by = f"Asked by {names.agent(event.target or '')}"
+        return f"{by}, in work set up by {owner}" if owner else by
+    return f"By itself, set up by {owner}" if owner else "By itself"
+
+
+def _by_itself(event: AuditEvent, names: Namer) -> Line | None:
+    """A step of work the agent did with nobody asking, or None for anything else."""
+    agent, how = names.agent(event.agent_id or ""), nobody_asked(event, names)
+    how = how[:1].lower() + how[1:]
+    match event.kind:
+        case "answer":
+            return Line(agent, f"posted {how}", "")
+        case "tool_call" if event.tool == ASK_AGENT_TOOL:
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"asked {names.agent(event.target or '')} {how}", ended)
+        case "tool_call" if ids.is_asked(event.tenant_id, event.conversation_id or ""):
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"looked something up, {how}: {_tool(event)}", ended)
+        case "tool_call":
+            ended = "Could not finish" if event.outcome == "error" else ""
+            return Line(agent, f"looked something up {how}: {_tool(event)}", ended)
+        case "approval":
+            what = f"approved a change {agent} proposed {how}: {_tool(event)}"
+            return Line(names.person(event.approver_user_id or ""), what, "")
+        case "approval_closed" if event.tool == "expired_at_approver":
+            what = f"stopped waiting for the approver of a change it proposed {how}"
+            return Line(agent, what, "Not done")
+        case "approval_closed":
+            what = f"declined a change {agent} proposed {how}"
+            return Line(names.person(event.approver_user_id or ""), what, "Not done")
+        case "write":
+            ended = "Not done" if event.outcome == "error" else "Done"
+            return Line(agent, f"made a change it proposed {how}: {_tool(event)}", ended)
+    return None
+
+
 def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
     """A step of answering someone, or None for anything else. Only the end of a turn reads
     as a question; what the agent did on the way is the agent's, and an approval the
@@ -182,6 +226,10 @@ def _in_a_turn(event: AuditEvent, names: Namer) -> Line | None:
         case "audience_refused":
             ended = _REFUSED.get(tool, "Refused: may not use it there")
             return Line(asker, f"asked {agent}", ended)
+        case "tool_call" if tool == ASK_AGENT_TOOL:
+            ended = "Could not finish" if failed else ""
+            asked = names.agent(event.target or "")
+            return Line(agent, f"asked {asked} while answering {asker}", ended)
         case "tool_call":
             ended = "Could not finish" if failed else ""
             return Line(agent, f"looked something up for {asker}: {_tool(event)}", ended)
@@ -277,6 +325,10 @@ def _did(event: AuditEvent, names: Namer) -> tuple[str, str]:
             return f"changed approval of: {_tool(event)}", check
         case "feedback":
             return f"rated an answer from {agent}", "Helpful" if target == "up" else "Not helpful"
+        case "work_pause":
+            return f"paused work {agent} does by itself", ""
+        case "work_resume":
+            return f"resumed work {agent} does by itself", ""
         case "finding_close":
             closed = "Fixed" if tool == FIXED else "Not a problem"
             return f"closed something to fix in {agent}", closed
@@ -308,7 +360,7 @@ def describe(events: list[AuditEvent], names: Namer) -> Line:
     event = events[-1]
     if event.kind == "agent_publish" or event.kind in _CONFIRMED:
         return _published(events, names)
-    turn = _in_a_turn(event, names)
+    turn = _in_a_turn(event, names) if event.requester_user_id else _by_itself(event, names)
     return turn or Line(_who(event.requester_user_id, names), *_did(event, names))
 
 

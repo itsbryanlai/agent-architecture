@@ -6,7 +6,7 @@ never collide and every ID says whose data it belongs to.
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from agentos.connectors.base import is_custom_connector
 from agentos.connectors.notion import normalize_id
@@ -30,8 +30,41 @@ def thread_key(tenant: str, channel: str, thread_ts: str) -> str:
     return f"{tenant}:thread:{channel}:{thread_ts}"
 
 
+def asked_prefix(tenant: str) -> str:
+    """What the key of every conversation begins with in which one agent asked another."""
+    return f"{tenant}:asked:"
+
+
+def partner_key(tenant: str, parent_key: str, step_key: str, position: int) -> str:
+    """The conversation of one ask: the call at this place of this step of the conversation or
+    run ``parent_key``. A step of a conversation names its event and one of a run only its
+    number, so both parts are needed."""
+    made_in = f"{parent_key}\n{step_key}\n{position}"
+    return f"{asked_prefix(tenant)}{hashlib.sha256(made_in.encode()).hexdigest()}"
+
+
+def is_asked(tenant: str, conversation_id: str) -> bool:
+    return conversation_id.startswith(asked_prefix(tenant))
+
+
 def task_id(tenant: str, uuid: str) -> str:
     return f"{tenant}:task:{uuid}"
+
+
+def proposed_tasks_prefix(tenant: str, trigger: str) -> str:
+    """What the ID of every task that a trigger's runs proposed starts with."""
+    return f"{task_id(tenant, trigger)}:"
+
+
+def proposed_task_id(tenant: str, trigger: str, run_key: str, step: int, position: int) -> str:
+    """The task of the call at this place of a run: the same whenever the step is looked at."""
+    run = hashlib.sha256(run_key.encode()).hexdigest()[:20]
+    return f"{proposed_tasks_prefix(tenant, trigger)}{run}:{step}-{position}"
+
+
+def proposed_change_key(task: str) -> str:
+    """What a proposed change is, to tell the same one proposed again."""
+    return f"{task}:proposed"
 
 
 def knowledge_scope(page_id: str) -> str:
@@ -518,3 +551,58 @@ def setup_call_key(turn_no: int, call_id: str) -> str:
 def setup_change_nonce(workflow_id: str, call_id: str) -> str:
     """Names the draft change one tool call made, so its audit event is kept once."""
     return f"{workflow_id}:{call_id}"
+
+
+def trigger_id(tenant: str, agent_id: str, version: int, base_sha256: str, position: int) -> str:
+    """A trigger added to the definition with this hash, at this place in its list. The same
+    save sent twice names the same one."""
+    made_in = f"{tenant}:{agent_id}:{version}:{base_sha256}:{position}"
+    return f"tr-{hashlib.sha256(made_in.encode()).hexdigest()[:8]}"
+
+
+def trigger_event_key(schedule_sha256: str, day: date) -> str:
+    """What a scheduled run is for: one schedule, one local date."""
+    return f"{schedule_sha256}:{day.isoformat()}"
+
+
+def trigger_workflow_id(tenant: str, agent_id: str, trigger: str) -> str:
+    """The workflow a trigger's schedule starts. Temporal adds the time to it."""
+    return f"{tenant}:trigger:{agent_id}:{trigger}"
+
+
+def trigger_run_key(workflow_id: str, run_id: str) -> str:
+    """One run of a trigger. It names the run's conversation too, so that everything recorded
+    about the run leads back to it."""
+    return f"{workflow_id}:{run_id}"
+
+
+def trigger_schedules_prefix(tenant: str) -> str:
+    return f"{tenant}:trigger-schedule:"
+
+
+def trigger_schedule_id(tenant: str, agent_id: str, trigger: str, schedule_sha256: str) -> str:
+    """The Temporal schedule of one trigger at one time. A trigger that is moved gets another
+    one, so a schedule that exists is right as it is."""
+    return f"{trigger_schedules_prefix(tenant)}{agent_id}:{trigger}:{schedule_sha256[:12]}"
+
+
+def trigger_schedule_tenant(schedule_id: str) -> str | None:
+    """The tenant of a trigger's schedule; None for any other schedule."""
+    tenant = schedule_id.partition(":")[0]
+    return tenant if schedule_id.startswith(trigger_schedules_prefix(tenant)) else None
+
+
+def trigger_answer_key(run_key: str) -> str:
+    """The one message a run posts."""
+    return f"{run_key}:answer"
+
+
+def trigger_notice_key(tenant: str, trigger: str, what: str, since: str, person: str) -> str:
+    """One message to one person about a trigger. ``since`` is when it was paused, or the month
+    whose limit is reached."""
+    return f"{tenant}:trigger-notice:{trigger}:{what}:{since}:{person}"
+
+
+def trigger_store_lock(tenant: str) -> str:
+    """Serialises what decides whether a tenant's trigger may run."""
+    return f"{tenant}:triggers"

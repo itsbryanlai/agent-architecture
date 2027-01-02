@@ -96,7 +96,8 @@ Knowledge settings, used only when an agent has a Notion page grant:
 ## Notion webhook (optional)
 
 The webhook makes a task notice a finished Notion item sooner than the 15-minute
-poll. Notion signs every event, and the gateway refuses any event whose
+poll, and makes [work that starts when something happens](#work-that-starts-when-something-happens)
+start sooner. Notion signs every event, and the gateway refuses any event whose
 signature it cannot check, so set it up in this order:
 
 1. In the Notion integration, add a webhook subscription that points at
@@ -1426,7 +1427,7 @@ uv run python -m agentos.retention set --tenant acme --messages-days 180 --tool-
 
 | Setting | Default | What goes |
 |---|---|---|
-| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, and why an approver declined a request, older than this |
+| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, why an approver declined a request, older than this, and a trigger's runs that started longer ago than this |
 | `tool_outputs_days` | 90 | Tool output text, tool inputs and stored model replies older than this, in a conversation with no newer message; the drafts of a task whose newest revision is older than this; and answer feedback (votes and their reasons) older than this |
 | `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit and Decline forms) delivered longer ago than this |
 | `sessions_days` | 1 | Console sessions, this many days after they expired (they are also purged at sign-in) |
@@ -1435,7 +1436,8 @@ The first three are never shorter than the longest a task can live: an agent def
 ask for at most 168 hours of approval and a 60-day watch, so with the
 wait for a lost connection and the card offered again the floor is 82 days. `set` refuses
 a lower value, and the nightly job raises a lower stored one to it, so nothing a live approval or
-follow-up still needs is deleted. The record of when an agent's owner was last mentioned in a
+follow-up still needs is deleted. A trigger's runs are kept for at least 35 days, because its monthly
+limits count them. The record of when an agent's owner was last mentioned in a
 refusal (`owner_pings`) is purged after two days, and a stored Slack name (`slack_directory`) after 30
 days in which no complete listing returned it. A conversation about setting an agent up is purged
 30 days after its last message, and what each person's setup cost (`setup_spend`) after 32 days. The connection of a person's own AI assistant is purged once its
@@ -1544,6 +1546,226 @@ console register itself.
 - **An uninstall** disconnects all of them, also while the setting is off.
 - A sign-in under way is kept in the console process for ten minutes; after a restart the admin
   starts again. Run one console process, as for the other sign-ins.
+
+## Work agents do by themselves
+
+An agent's definition can hold up to ten triggers: a schedule (days, a time and a time zone), what
+to do, and the channel to post in (or a direct message to its owner). Off unless
+`AGENTOS_TRIGGERS=1` is set for the console and the worker; any value but `1` or `0` stops them from
+starting.
+
+At its time a trigger starts one run (`TriggerRunWorkflow`). The agent reads with its own access and
+posts one message, or nothing when it has nothing worth saying. It can't use a list that is
+somebody's own, or hand off, because nobody asked. A reply in the thread under the message is an
+ordinary conversation with that agent.
+
+A run may propose a change where an admin named who approves that action ("Who else must approve"),
+and that is not only the person who set the work up. With nobody named it can only post.
+
+- **What happens:** the run posts its message, which ends with who must approve. Then one
+  `TaskWorkflow` per change starts and sends the approvers their card. Nothing is changed without
+  their yes; the low-risk setting that turns approval off doesn't count here, and a reply in the
+  thread approves nothing. A run that posts nothing proposes nothing.
+- **How many:** at most three per run, no more than the agent may make in a turn, and at most three
+  per trigger that wait at once. The same change isn't proposed again while it waits.
+- **What stops one that waits:** the setting, the workspace, the agent's switch or health, the
+  trigger paused or removed, the action taken away, or its owner no longer let in at the trigger's
+  place. It is asked at the approver's click, at the reminder, once a day and right before the write.
+- **How it ends:** in the thread under the message: done, declined, expired, stopped, waiting for a
+  connection, or not known. An end without the change mentions the owner. When Slack doesn't show
+  where the message is, these lines go to the owner's direct messages.
+
+- **Schedules:** each trigger has its own Temporal schedule, `<tenant>:trigger-schedule:...`. The
+  worker makes, moves and deletes them within a minute of a publish, and deletes them when a
+  workspace uninstalls or the setting is turned off. Nobody edits them by hand. A run that is more
+  than 60 minutes late is skipped, and so is one whose trigger was changed since.
+- **What stops a run without counting as a failure:** the setting, the agent's switch or health, a
+  pause, a changed or removed trigger, a limit. It is asked at the start and again before each send.
+- **What pauses a trigger:** three failed runs in a row, or a channel or direct message the agent may
+  no longer post in (its owner is told); an owner who left, is a guest or is from another workspace
+  (the admins are told). Each is told once, with a link to that work on the agent's page. A person can
+  pause it there too.
+- **Setting one up:** on the page of a draft, under "Runs by itself". The time zone is the person's
+  from Slack (`users:read`). While the setting is off the form is away and what is there can only be
+  removed.
+- **Seeing and resuming it:** the agent's page shows each with its state, its next run and its last
+  ten runs with the reason a run was skipped or failed. Whoever set it up, while they may edit the
+  agent, and any admin can pause and resume it. A resume is refused while the owner or the place is
+  still not allowed: remove the work and add it again. Both are in Activity.
+- **Runs at once:** five per organisation. A sixth waits. What is not posted 60 minutes after its
+  time is skipped, also after a wait.
+- **Posting twice:** never on purpose. When Slack may have the message and does not show the
+  channel's history (no history scope, or the app is not in the channel), it is not sent again and
+  the run counts as posted; replies under it then go to the channel's own agent.
+- **Alerts:** the check for a nightly run that is missing leaves these schedules out, because they
+  don't fire every day.
+
+### Work that starts when something happens
+
+Off unless `AGENTOS_EVENT_TRIGGERS=1` is set as well, for the console and the worker. A trigger then
+holds a `when` in place of a schedule, `{"kind": <kind>, "source": <ID>}`, where the source is a
+list, form or Drive folder the agent is granted. A file or a shared drive granted as such is no
+folder. The form under "Runs by itself" and the setup assistant offer it, for what the agent uses
+now only. Off, neither offers it, it can't be added or changed, only paused and removed, and nothing
+is read for it.
+
+| Kind | Starts each time |
+|---|---|
+| `notion_new` | a new item comes into the Notion list |
+| `notion_changed` | an item of the Notion list changes |
+| `form_answer` | someone answers the Google Form, or edits an answer |
+| `drive_file` | a file comes into the Drive folder |
+
+- **What counts:** what happened after the publish that first had the trigger watch this source.
+  Times are compared by the minute, so what happened in the publish's own minute may count. Another
+  source, or work that was away for a publish, begins again.
+- **New items:** an item that an agent made does not count, also when it was filed for a person, and
+  neither does an older one that is moved into the list.
+- **Changed items:** a change counts once nobody has changed the item again for 5 minutes, so many in
+  a row are one. A person's change of an item an agent made counts; a change an agent made doesn't. Notion
+  names only the last person who changed an item, so a person's change that an agent's follows before
+  it counted is not seen. An item last changed in the minute it was made is only a new item.
+- **Answers:** each is read by its ID, with the form's questions. An edited answer counts again.
+- **Files:** only those directly in the folder: sub-folders aren't watched, and the bin isn't. A file
+  made from a template by an agent does not count. Drive says when a file was made, not when it came
+  into the folder, so at the first look a file made before the publish counts as there already, also
+  one that was moved in between the publish and that look (longer than usual when the look fails or
+  may not run). After it, every file not seen before counts, and one that leaves and comes back
+  starts nothing: what was seen is kept for as long as the folder is watched. A Doc or a deck is read
+  (4,000 characters at most); of any other file the agent gets the name, type and link.
+- **How soon:** the worker looks at each source every 5 minutes (`trigger_watches`), and each time 10
+  minutes further back than it must, for what Notion or Google shows late. One run
+  takes up to 20 items that wait (`trigger_events`), the oldest first, and no more than the changes it
+  may still propose. The rest waits for the next run. Both tables hold IDs and times, never what an
+  item says.
+- **When it can't start:** the items wait while the work is paused, turned off or at a limit. After
+  half of the day's runs the others are spread over what is left of the UTC day.
+  What waited 7 days is dropped, and the owner is told, once a day at most.
+- **What the agent's page says:** how much waits for the next run, and why it starts nothing now: a
+  limit, no free place, proposed changes that wait for approval, a paused channel or a system that is
+  turned off. After three looks in a row that failed it says that nothing new is found; what came in
+  before still starts a run.
+- **When a look fails:** nothing is lost, the next one looks from the same time. After three in a
+  row the owner is told once; check the Notion or Google Drive connection and that the list, form or
+  folder is still shared.
+- **When a run fails or is skipped:** its items go back and wait for the next run, unless its message
+  may have been sent. A run whose workflow is gone is ended by the worker within minutes.
+
+**Sooner with Notion's webhook (optional).** Everything works without it, within the 5 minutes
+above. With the [Notion webhook](#notion-webhook-optional) set up, and `AGENTOS_TRIGGERS=1` and
+`AGENTOS_EVENT_TRIGGERS=1` set for the gateway too, an event about an item of a list brings the next
+look at that list forward. In the Notion integration's webhook subscription, tick the page events
+**created**, **properties updated**, **content updated**, **moved** and **undeleted**. A new item is
+then looked for at the worker's next pass (30 seconds at most apart), a changed one once it has been
+quiet. The event is only a hint: nothing of it is kept, what is new is read from Notion, and one that
+names no list, or gets lost, changes nothing. However many events come, one list gets at most one
+early look in 30 seconds, and none while its looks fail.
+
+Order of the release: migrations `061_trigger_events.sql` and `062_trigger_look_again.sql` as the
+owner role, then the new release everywhere, then the setting. The release before can't read a
+definition with `when`: before
+going back, remove such work from every draft and waiting version, and publish the agents that had it
+without it.
+
+### Owners, limits and releases
+
+Whoever adds or changes one is its owner, whatever the definition says, and an admin's publish
+approves it like any other change that gives an agent more access. The publish asks Slack whether
+the owner may use the agent at that place, so it needs the Slack connection. The agents file can't
+hold triggers.
+
+| Setting | Default | What it limits |
+|---|---|---|
+| `AGENTOS_TRIGGER_RUNS_A_DAY` | 24 | Runs of one trigger, a UTC day |
+| `AGENTOS_TRIGGER_LIMIT_USD` | 2 | What one trigger's runs may cost, a UTC month |
+| `AGENTOS_TRIGGER_ORG_LIMIT_USD` | 10 | What all runs of an organisation may cost, a UTC month |
+
+The limits are read before each model call, so one can be passed by one call per run under way: at
+most five calls. When one of the two in USD is reached the owner is told, once a month; of the
+day's limit too, by a message of its own.
+
+A call whose price is not known counts as a reached limit until it is priced (`agentos.usage
+reprice`), and one that could not be recorded at all until the month ends.
+
+Leave `AGENTOS_TRIGGERS` off until the release in which a run can propose changes, with the review
+of what it may propose on the publish page, runs everywhere. No published trigger then starts to
+propose without an admin having seen that it may.
+
+Order of the release: apply migrations `059_triggers.sql` and `060_trigger_pauses.sql` as the
+owner role, then start the new release everywhere, and only then set `AGENTOS_TRIGGERS=1`. The
+release before can't read a definition that holds a trigger, so none may be saved while a process
+still runs it.
+
+Going back to that release: remove every trigger from every draft and every waiting version, publish
+the agents that had one without it, and only then start the old release. Setting `AGENTOS_TRIGGERS=0`
+is not enough: it stops new and changed triggers and leaves the ones that are there. An
+older version that held one stays as it is, and can't be opened or copied in that release. The two
+tables may stay.
+
+## Agents that ask other agents
+
+Off unless `AGENTOS_PARTNERS=1` is set for the console and the worker. On, people choose which other
+agents an agent may ask, an admin approves it, and the agent can ask them in the middle of its work:
+in a turn, and in work it does by itself on a schedule. Work that an event starts asks nobody, since
+what a stranger wrote would steer two agents. A test question and a question on the setup page don't
+ask either: the draft is told that it was only a test.
+
+A definition then holds `partners`, at most five agent IDs. Not to be mixed up with `specialists`: a
+front door gives a specialist the whole thread; an agent that asks another one keeps it. The
+form "Agents it may ask" and the setup assistant set it, and an admin approves each new one as more
+access. The agents file can't hold it.
+
+- **Which agents can be asked:** one that is on, says what it is for, and has an audience of its own
+  with `dm: everyone`; with `guests: true` too when the agent that asks lets guests in. One limited
+  to some people can't be asked, nor one that never got an audience.
+- **Who is offered what:** a creator their own agents and those open to everybody, an admin all.
+- **When that changes later:** an asked agent that is closed to some people, or is no longer on,
+  can't be asked from then on. It stays in the definitions that name it, with the reason on their
+  pages, and stops none of them from loading or being published. A version is refused only for what it
+  breaks itself: an agent it adds that can't be asked, or guests it lets in that an asked agent doesn't
+  answer.
+- **Off again:** nothing can be added, and no agent asks another one. What is there can be seen and
+  removed.
+
+What the asked agent does:
+
+- **Its own access:** it sees the request and nothing else of the thread. It only looks things up,
+  with its own grants: it changes nothing, asks nobody, and calls no system the tenant connected
+  itself. That it may be asked, that both agents are on, and both budgets are checked again before
+  each of its steps and before its answer is handed over.
+- **Limits:** three asks in a turn or run, one after the other; six steps for each; five minutes for
+  all of them together. After that, and when it finds nothing or is stopped, the agent that asked is
+  told that there is no answer, and goes on.
+- **What people see:** "Asking HR helper…" while they wait and "Asked HR helper." under the reply.
+  Activity shows it from both sides, without the request or the answer. The request is no question of
+  a person, so it is not in the feedback or the weekly message.
+- **After an answer:** for the rest of that turn or run every change waits for approval, also one
+  whose approval an admin turned off, its card says who was asked, and nothing is sent to a system the
+  tenant connected itself. A later turn of the thread is not held to this, though the answer is still
+  part of what its agent reads.
+- **Whose budget:** each call is paid by the agent that made it. For work an agent does by itself the
+  asked agent's calls also count for the limits of that work
+  (`usage_events.root_conversation_id`), and one whose cost is not known stops it.
+
+Order of the release: migration `063_asked_usage.sql` (as the owner role), then the new release
+everywhere, console, worker and gateway, and only then the setting. The release before works with the
+migration in place.
+
+Going back: set `AGENTOS_PARTNERS=0` first and let the running turns and runs end. The release before
+doesn't know the steps of an ask, so a thread whose open history holds one can't be continued by it:
+its next message gets no answer until this release runs again or the thread's workflow is ended and a new
+one starts. A thread closes by itself after seven quiet days. The column may stay.
+
+The release before also can't read a definition with `partners`. One published version that
+has it stops all agents of its tenant there, since they are read together. Setting
+`AGENTOS_PARTNERS=0` is not enough. Find what holds it, as the owner role:
+
+    SELECT tenant_id, agent_id, version, status FROM agent_versions
+     WHERE definition ? 'partners' ORDER BY 1, 2, 3;
+
+Remove it from every draft and waiting version, publish the agents that have it without it, and run
+the query again: only `superseded` versions may be left. Then start the old release. A superseded
+version that holds it stays as it is, and can't be opened or copied there.
 
 ## A person's own assistant
 
@@ -1965,6 +2187,9 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
 | `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
+| `AGENTOS_TRIGGERS`, `AGENTOS_TRIGGER_RUNS_A_DAY`, `AGENTOS_TRIGGER_LIMIT_USD`, `AGENTOS_TRIGGER_ORG_LIMIT_USD` | console, worker ; gateway the first, for Notion's webhook, with `AGENTOS_EVENT_TRIGGERS` | optional, off unless the first is `1`; the same values for both (see [Work agents do by themselves](#work-agents-do-by-themselves)) |
+| `AGENTOS_EVENT_TRIGGERS` | console, worker; gateway for Notion's webhook, with `AGENTOS_TRIGGERS` | optional, off unless `1`, and then only with `AGENTOS_TRIGGERS=1`; the same value for both (see [Work that starts when something happens](#work-that-starts-when-something-happens)) |
+| `AGENTOS_PARTNERS` | console, worker | optional, off unless `1`; the same value for both (see [Agents that ask other agents](#agents-that-ask-other-agents)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |

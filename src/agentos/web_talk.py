@@ -622,8 +622,8 @@ class TalkPages:
         )
         by_other = record.changed_by not in (None, ctx.user_id)
         await ctx.names.resolve(
-            users=[record.changed_by] if by_other else [],
-            channels=[*audience.effective.channels],
+            users=[record.changed_by if by_other else None, *(t.owner for t in agent.triggers)],
+            channels=[*audience.effective.channels, *(t.post_to for t in agent.triggers)],
         )
         changed = ""
         if by_other and (after or talk.lines):
@@ -656,6 +656,11 @@ class TalkPages:
             "held": _held(agent),
             "action_sections": action_sections(
                 agent, await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+            ),
+            "asks": (
+                (await ctx.plane.agents_to_ask(ctx.tenant_id, ctx.principal, agent)).chosen
+                if agent.partners
+                else []
             ),
             "audience": audience.effective,
             "reading": reading,

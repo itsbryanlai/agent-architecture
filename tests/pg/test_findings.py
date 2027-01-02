@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentos import ids
 from agentos.audit import canonical_sha256
 from agentos.feedback import AnswerFeedback
 from agentos.findings import FIXED, NOT_A_PROBLEM, WINDOW
@@ -54,7 +55,9 @@ class Turns:
     async def asks(self, text: str = LAPTOP, thread: str = "c1") -> None:
         await self.rows.said(thread, text, self.tick())
 
-    async def event(self, kind, *, agent="aa", version=1, thread="c1", output=None, **fields):
+    async def event(
+        self, kind, *, agent="aa", version=1, thread="c1", output=None, asker=ASKER, **fields
+    ):
         at = self.tick()
         await self.rows.event(
             AuditEvent(
@@ -63,7 +66,7 @@ class Turns:
                 kind=kind,
                 agent_id=agent,
                 agent_version=version,
-                requester_user_id=ASKER,
+                requester_user_id=asker,
                 identity=f"agent:{agent}",
                 conversation_id=thread,
                 output_sha256=None if output is None else canonical_sha256(output),
@@ -113,6 +116,13 @@ async def the_second_search_found_it(t):
     await t.searches(NO_MATCH)
     await t.searches("a passage")
     await t.answers()
+
+
+async def another_agent_asked(t):
+    asked = ids.partner_key(t.rows.tenant, "c1", "s0", 0)
+    await t.asks("Another agent asks you", asked)
+    await t.searches(NO_MATCH, thread=asked, asker="")
+    await t.searches(NO_MATCH, thread=asked, asker="", outcome="error")
 
 
 async def the_next_agent_found_it(t):
@@ -258,6 +268,12 @@ async def long_ago(t):
     await a_request_was_corrected(t)
 
 
+async def declined_what_an_agent_proposed_by_itself(t):
+    await t.card(REQUEST, REQUEST | {"title": "Big monitor"})
+    how = {"tool": "declined_by_approver", "target": "create_item", "task_id": "t1"}
+    await t.event("approval_closed", asker="", **how)
+
+
 async def drafted_before_the_window_and_approved_in_it(t):
     t.at = NOW - WINDOW - timedelta(minutes=2)
     await t.card(REQUEST, REQUEST | {"title": "Big monitor"})
@@ -273,6 +289,7 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (the_second_search_found_it, []),
         (the_next_agent_found_it, []),
         (tried_from_the_console, []),
+        (another_agent_asked, []),
         (a_request_was_corrected, [("card_edited", "create_item:title")]),
         (an_untouched_comment_was_approved, []),
         (one_cell_was_corrected, [("card_edited", "append_row:name")]),
@@ -307,6 +324,7 @@ async def drafted_before_the_window_and_approved_in_it(t):
         (follows("Yes please go ahead", "yes, please go ahead"), []),
         (long_ago, []),
         (drafted_before_the_window_and_approved_in_it, []),
+        (declined_what_an_agent_proposed_by_itself, []),
     ],
     ids=lambda value: getattr(value, "__name__", None),
 )

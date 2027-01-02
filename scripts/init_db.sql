@@ -1798,6 +1798,144 @@ CREATE POLICY tenant_isolation ON custom_tools
   USING (tenant_id = current_setting('app.tenant_id', true))
   WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
 
+-- Same as migration 059.
+-- trigger_state: whether a trigger of an agent is paused, and what counts towards that. No row
+-- is a trigger that runs.
+-- trigger_runs: one row per run that started or was refused. What a run spent is not here: it is read from
+-- usage_events and usage_adjustments by its conversation.
+CREATE TABLE IF NOT EXISTS trigger_state (
+  tenant_id         text        NOT NULL,
+  agent_id          text        NOT NULL CONSTRAINT trigger_state_agent_id_check
+    CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$'),
+  trigger_id        text        NOT NULL CONSTRAINT trigger_state_trigger_id_check
+    CHECK (trigger_id ~ '^tr-[0-9a-f]{8}$'),
+  paused_reason     text,                   -- null while it runs
+  paused_at         timestamptz,
+  paused_by         text,                   -- a person; null when the runtime paused it
+  failures          integer     NOT NULL DEFAULT 0 CHECK (failures >= 0),  -- in a row
+  told_limit_month  text,                   -- 'YYYY-MM' the owner was last told of a limit
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, agent_id, trigger_id),
+  CONSTRAINT trigger_state_paused_check CHECK ((paused_reason IS NULL) = (paused_at IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS trigger_runs (
+  tenant_id        text        NOT NULL,
+  run_key          text        NOT NULL,    -- the workflow ID and its run ID
+  agent_id         text        NOT NULL CONSTRAINT trigger_runs_agent_id_check
+    CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$'),
+  trigger_id       text        NOT NULL CONSTRAINT trigger_runs_trigger_id_check
+    CHECK (trigger_id ~ '^tr-[0-9a-f]{8}$'),
+  event_key        text        NOT NULL,    -- what it is for: a schedule and a local date
+  agent_version    integer     NOT NULL,
+  owner            text        NOT NULL,
+  conversation_id  text        NOT NULL,
+  started_at       timestamptz NOT NULL,
+  finished_at      timestamptz,
+  outcome          text        CONSTRAINT trigger_runs_outcome_check
+    CHECK (outcome IN ('posted', 'silent', 'skipped', 'failed')),
+  reason           text,
+  channel          text,
+  message_ts       text,                    -- null when Slack would not say whether it was posted
+  spend_unknown    boolean     NOT NULL DEFAULT false,
+  PRIMARY KEY (tenant_id, run_key),
+  CONSTRAINT trigger_runs_event_key UNIQUE (tenant_id, agent_id, trigger_id, event_key),
+  CONSTRAINT trigger_runs_finished_check CHECK (finished_at IS NULL OR outcome IS NOT NULL)
+);
+
+-- Whose thread a posted message is.
+CREATE INDEX IF NOT EXISTS trigger_runs_posted ON trigger_runs (tenant_id, channel, message_ts);
+-- The month's runs, for the limits, and the expired ones.
+CREATE INDEX IF NOT EXISTS trigger_runs_started ON trigger_runs (tenant_id, started_at);
+-- What a conversation cost, read before every model step of a run.
+CREATE INDEX IF NOT EXISTS usage_events_by_conversation
+  ON usage_events (tenant_id, conversation_id);
+
+REVOKE ALL ON trigger_state, trigger_runs FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE ON trigger_state TO agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON trigger_runs TO agentos_app;
+
+ALTER TABLE trigger_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trigger_state FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON trigger_state;
+CREATE POLICY tenant_isolation ON trigger_state
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE trigger_runs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trigger_runs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON trigger_runs;
+CREATE POLICY tenant_isolation ON trigger_runs
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+-- A person pausing or resuming one. Same as migration 060.
+INSERT INTO audit_kinds (kind) VALUES ('work_pause'), ('work_resume') ON CONFLICT DO NOTHING;
+
+-- Same as migration 061.
+-- trigger_watches: what each live trigger that starts by an event looks at, and how far.
+-- trigger_events: what a look saw. IDs and times, never what an item says. It is both what was
+-- seen and what waits, so a thing is new once for each watch.
+CREATE TABLE IF NOT EXISTS trigger_watches (
+  tenant_id     text        NOT NULL,
+  agent_id      text        NOT NULL CONSTRAINT trigger_watches_agent_id_check
+    CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$'),
+  trigger_id    text        NOT NULL CONSTRAINT trigger_watches_trigger_id_check
+    CHECK (trigger_id ~ '^tr-[0-9a-f]{8}$'),
+  what_sha256   text        NOT NULL,                -- the kind and the source
+  since         timestamptz NOT NULL,                -- when a version with it was first on
+  cursor        timestamptz NOT NULL,                -- everything before it has been looked at
+  next_look_at  timestamptz NOT NULL,
+  lease_until   timestamptz,
+  lease_token   text,
+  failures      integer     NOT NULL DEFAULT 0 CHECK (failures >= 0),  -- looks, in a row
+  own_ids       text[]      NOT NULL DEFAULT '{}',   -- who our connections were in the source
+  PRIMARY KEY (tenant_id, agent_id, trigger_id)
+);
+
+CREATE TABLE IF NOT EXISTS trigger_events (
+  tenant_id     text        NOT NULL,
+  agent_id      text        NOT NULL CONSTRAINT trigger_events_agent_id_check
+    CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$'),
+  trigger_id    text        NOT NULL CONSTRAINT trigger_events_trigger_id_check
+    CHECK (trigger_id ~ '^tr-[0-9a-f]{8}$'),
+  what_sha256   text        NOT NULL,
+  item          text        NOT NULL,
+  seen_at       timestamptz NOT NULL,
+  run_key       text        NOT NULL DEFAULT '',     -- '' waits, 'before', 'expired', or the run
+  PRIMARY KEY (tenant_id, agent_id, trigger_id, what_sha256, item)
+);
+
+-- What waits, and what a run took.
+CREATE INDEX IF NOT EXISTS trigger_events_waiting
+  ON trigger_events (tenant_id, seen_at) WHERE run_key = '';
+CREATE INDEX IF NOT EXISTS trigger_events_by_run ON trigger_events (tenant_id, run_key);
+
+REVOKE ALL ON trigger_watches, trigger_events FROM agentos_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON trigger_watches, trigger_events TO agentos_app;
+
+ALTER TABLE trigger_watches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trigger_watches FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON trigger_watches;
+CREATE POLICY tenant_isolation ON trigger_watches
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+ALTER TABLE trigger_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE trigger_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON trigger_events;
+CREATE POLICY tenant_isolation ON trigger_events
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
+-- Same as migration 062.
+ALTER TABLE trigger_watches ADD COLUMN IF NOT EXISTS look_again_at timestamptz;
+
+-- The conversation or run a call was made for, when another agent asked. Same as migration 063.
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS root_conversation_id text;
+CREATE INDEX IF NOT EXISTS usage_events_by_root
+  ON usage_events (tenant_id, root_conversation_id) WHERE root_conversation_id IS NOT NULL;
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1809,5 +1947,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055'), ('056'), ('057'), ('058'), ('059'), ('060'), ('061'), ('062'), ('063')
 ON CONFLICT DO NOTHING;

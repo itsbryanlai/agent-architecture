@@ -28,6 +28,11 @@ COLUMNS = {
     "VALUES (%(t)s, %(a)s, 'C1', 'channel_shared')",
     "grant_picks": "INSERT INTO grant_picks (tenant_id, agent_id, notion_id, kind, picked_by, "
     "picked_at) VALUES (%(t)s, %(a)s, 'n', 'page', 'u', now())",
+    "trigger_state": "INSERT INTO trigger_state (tenant_id, agent_id, trigger_id) "
+    "VALUES (%(t)s, %(a)s, 'tr-00000001')",
+    "trigger_runs": "INSERT INTO trigger_runs (tenant_id, run_key, agent_id, trigger_id, "
+    "event_key, agent_version, owner, conversation_id, started_at) "
+    "VALUES (%(t)s, 'k', %(a)s, 'tr-00000001', 'e', 1, 'u', 'c', now())",
     "kill_switches": "INSERT INTO kill_switches (tenant_id, scope, target, turned_off_by) "
     "VALUES (%(t)s, 'agent', %(a)s, 'u')",
 }

@@ -28,6 +28,8 @@ from agentos.models import NO_ANSWER, AuditEvent
 from agentos.notion_picker import HttpNotionOAuth, Picker, PickerConfig
 from agentos.slack_client import FakeSlack, SlackLookupError, SlackUser
 from agentos.slack_directory import DirectoryEntry
+from agentos.trigger_store import TriggerRun
+from agentos.usage import UsageEvent
 from agentos.web_ui import SKELETON, definition_text, parse_definition
 from tests.conftest import (
     DB_ID,
@@ -1252,6 +1254,89 @@ async def test_activity_names_who_acted_and_one_publish_is_one_line():
     assert len(re.findall("data-event=", page)) == len(h.audit.events)
 
 
+BY_ITSELF = "by itself, set up by Olive Owner"
+
+
+async def test_activity_says_what_an_agent_did_by_itself_and_who_set_it_up():
+    """Fails if work nobody asked for reads as somebody's request, or hides who set it up."""
+    h = await named_harness(directory())
+    await make_pending(h)
+    run = TriggerRun(TENANT, "run-1", "it-helper", "tr-0000000a", "e", 1, OWNER, "run-1", h.clock())
+    await h.triggers.skip(run, "late")
+    seed_event(h, "tool_call", tool="search_items", conversation="run-1", requester="")
+    for read in ("get_item", "read_form_responses", "read_file"):
+        seed_event(h, "tool_call", tool=read, conversation="run-1", requester="")
+    seed_event(h, "answer", conversation="run-1", requester="")
+    decided = {"conversation": "run-1", "requester": "", "approver": OWNER}
+    seed_event(h, "approval", tool="create_item", **decided)
+    seed_event(h, "write", tool="create_item", **decided)
+    seed_event(h, "approval_closed", tool="declined_by_approver", **decided)
+    seed_event(h, "approval_closed", tool="expired_at_approver", **decided)
+    seed_event(h, "answer", conversation="deleted since", requester="")
+    seed_event(h, "work_pause", requester=OWNER)
+    seed_event(h, "work_resume", requester=OWNER)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = html.unescape((await c.get(f"{UI}/activity")).text)
+    told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
+    looked = "looked something up by itself, set up by Olive Owner"
+    assert told[:12] == [
+        ("Olive Owner", "resumed work IT helper does by itself"),
+        ("Olive Owner", "paused work IT helper does by itself"),
+        ("IT helper", "posted by itself"),
+        ("IT helper", f"stopped waiting for the approver of a change it proposed {BY_ITSELF}"),
+        ("Olive Owner", f"declined a change IT helper proposed {BY_ITSELF}"),
+        ("IT helper", f"made a change it proposed {BY_ITSELF}: Create Notion items"),
+        ("Olive Owner", f"approved a change IT helper proposed {BY_ITSELF}: Create Notion items"),
+        ("IT helper", "posted by itself, set up by Olive Owner"),
+        ("IT helper", f"{looked}: Read a Drive file"),
+        ("IT helper", f"{looked}: Read the answers of a Google Form"),
+        ("IT helper", f"{looked}: Read a Notion item"),
+        ("IT helper", f"{looked}: Search Notion items"),
+    ]
+
+
+async def test_activity_says_which_agent_asked_which():
+    """Fails if an ask isn't told from both sides, what an asked agent did reads as its own idea or
+    as a person's request, or what was asked can be seen."""
+    h = await named_harness(directory(NAMES | {ASKER: "Alice Asker"}))
+    await make_pending(h)
+    await h.agents.create_agent(TENANT, "hr-helper", helper_block() | {"name": "HR helper"}, OWNER)
+    run = TriggerRun(TENANT, "run-1", "it-helper", "tr-0000000a", "e", 1, OWNER, "run-1", h.clock())
+    await h.triggers.skip(run, "late")
+    for key in ("run-1", "talk"):
+        asked = ids.partner_key(TENANT, key, "s0", 0)
+        call = UsageEvent(TENANT, f"u-{key}", "llm", "hr-helper", 1, "m", conversation_id=asked)
+        await h.usage.record(replace(call, root_conversation_id=key, at=h.clock()))
+        requester = "" if key == "run-1" else ASKER
+        read = {"tool": "search_items", "requester": "", "agent": "hr-helper"}
+        seed_event(h, "tool_call", conversation=asked, target="it-helper", **read)
+        ask = {"tool": "ask_agent", "conversation": key, "requester": requester}
+        seed_event(h, "tool_call", target="hr-helper", **ask)
+        seed_event(h, "tool_call", target="hr-helper", outcome="error", **ask)
+    c = await h.signed_in(ADMIN2)
+    async with using(c):
+        page = html.unescape((await c.get(f"{UI}/activity")).text)
+    told = re.findall(r'<span class="grow"><strong>(.*?)</strong> (.*?)</span>', page)
+    found = "Search Notion items"
+    assert told[:6] == [
+        ("IT helper", "asked HR helper while answering Alice Asker"),
+        ("IT helper", "asked HR helper while answering Alice Asker"),
+        ("HR helper", f"looked something up, asked by IT helper: {found}"),
+        ("IT helper", "asked HR helper by itself, set up by Olive Owner"),
+        ("IT helper", "asked HR helper by itself, set up by Olive Owner"),
+        (
+            "HR helper",
+            f"looked something up, asked by IT helper, in work set up by Olive Owner: {found}",
+        ),
+    ]
+    assert re.findall(r'<span class="small result">(.*?)</span>', page)[:2] == [
+        "Could not finish",
+        "",
+    ]
+    assert "Asked by IT helper, in work set up by Olive Owner" in page
+
+
 @pytest.mark.parametrize(
     "path, fields, kept",
     [
@@ -1428,6 +1513,11 @@ FORM_ROUTES = [
     ("agents/it-helper/versions/1/drive/remove", {"grant_id": "drive-folder-0001"}),
     ("agents/it-helper/versions/1/calendar/add", {"calendar": "team@acme.test"}),
     ("agents/it-helper/versions/1/calendar/remove", {"grant_id": "team@acme.test"}),
+    ("agents/it-helper/versions/1/may-ask", {"agent": "it-helper"}),
+    ("agents/it-helper/versions/1/by-itself", {"ask": "hello"}),
+    ("agents/it-helper/versions/1/by-itself/remove", {"trigger_id": "tr-0000000a"}),
+    ("agents/it-helper/by-itself/tr-0000000a/pause", {}),
+    ("agents/it-helper/by-itself/tr-0000000a/resume", {}),
     ("agents/it-helper/test-cases", {"conversation_id": "c1", "question_seq": "1"}),
 ]
 
@@ -1671,6 +1761,7 @@ async def test_other_tenants_data_is_not_reachable_through_a_session(h):
         for path, fields in (
             (f"/ui/{GLOBEX}/members", {"user_id": "U_NEW", "role": "admin"}),
             (f"/ui/{GLOBEX}/settings/routing", {"default_agent": "it-helper"}),
+            (f"/ui/{GLOBEX}/agents/globex-secret/by-itself/tr-0000000a/pause", {}),
         ):
             posted = await post(c, path, token, **fields)
             assert posted.status_code == 403, path
@@ -1697,20 +1788,24 @@ def seed_event(
     version=1,
     at=None,
     approver=None,
+    requester=ASKER,
+    agent="it-helper",
+    target=None,
 ):
-    """One audit row for it-helper, as the worker records it: IDs and hashes only."""
+    """One audit row of an agent, as the worker records it: IDs and hashes only."""
     h.audit.events.append(
         AuditEvent(
             tenant_id=TENANT,
             event_key=f"{TENANT}:seed:{len(h.audit.events)}",
             kind=kind,
-            agent_id="it-helper",
+            agent_id=agent,
             agent_version=version,
-            requester_user_id=ASKER,
-            identity="agent:it-helper",
+            requester_user_id=requester,
+            identity=f"agent:{agent}",
             outcome=outcome,
             conversation_id=conversation,
             tool=tool,
+            target=target,
             output_sha256=None if output is None else canonical_sha256(output),
             approver_user_id=approver,
             at=at if at is not None else datetime.now(UTC),

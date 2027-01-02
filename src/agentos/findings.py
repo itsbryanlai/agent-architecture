@@ -41,6 +41,7 @@ from agentos.agent_feedback import (
     QUESTION_JOIN,
     is_question,
 )
+from agentos.connectors.google_slides import SLIDES
 from agentos.hidden_text import mark_hidden
 from agentos.slack_format import escape_slack, name_as_code
 from agentos.stores import STARTS_A_TURN, joined_transaction, tenant_transaction
@@ -290,6 +291,8 @@ _CARDS = {
     "comment_on_file": "file comments",
     "append_row": "new sheet rows",
     "create_doc_from_template": "new documents",
+    "create_slides_from_template": "new decks",
+    "replace_slide_text": "changes to slides",
     "replace_section": "section replacements",
     "suggest_edit": "suggested section changes",
     "suggest_doc_edit": "suggested document changes",
@@ -456,8 +459,13 @@ def _drafted_action(payload: Mapping[str, Any]) -> str:
     Replacing a section and suggesting a change to it look alike."""
     if any(name.startswith("assignee_") for name in payload):
         return NUDGE
+    if "arguments" in payload:
+        return payload["action"]
     if "template_id" in payload:
-        return "create_doc_from_template"
+        deck = payload.get("file_type") == SLIDES
+        return "create_slides_from_template" if deck else "create_doc_from_template"
+    if "slide_id" in payload:
+        return "replace_slide_text"
     if "sheet_id" in payload:
         return "append_row"
     if "edits" in payload:

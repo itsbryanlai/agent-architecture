@@ -18,7 +18,7 @@ What a customer does to get a first agent working, as v1 is today. What agents c
 You also need a paid or free Slack workspace, and at least one of these:
 
 - **Notion:** a page with the knowledge the agent should use, or a database for requests
-- **Google Drive:** a folder or shared drive with the knowledge the agent should use. Creating Docs from a template needs a shared drive, which needs Google Workspace
+- **Google Drive:** a folder or shared drive with the knowledge the agent should use. Creating Docs or Slides decks from a template needs a shared drive, which needs Google Workspace
 
 ## The steps
 
@@ -68,8 +68,9 @@ You are now the first admin. Until the setup is finished, anyone who messages th
 |---|---|---|
 | Only answer from it | Viewer | Viewer |
 | Comment, or suggest edits | Commenter | Commenter |
-| Add rows to a Sheet, or replace a section | Editor | Contributor |
-| Create Docs from a template | Shared drive only | Content manager |
+| Add rows to a Sheet, replace a section, or change text on a slide | Editor | Contributor |
+| Read the answers of a Google Form | Editor, on the form itself | Contributor |
+| Create Docs or Slides decks from a template | Shared drive only | Content manager |
 
 Settings lists what the address can see. If your company blocks sharing outside the organisation, Google will refuse the address: talk to us first.
 
@@ -123,7 +124,9 @@ Or write it yourself. The rest of this step is for that: choose **Write the defi
 
 3. Click **Create draft**. The draft opens. To change the definition later, open **Advanced** at the foot of its page.
 
-**Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions; suggesting edits in a Doc needs neither, only that the agent can read the Doc.
+**Give it Google Drive content.** Under **Google Drive**, click **Choose from Google Drive** and pick files or folders. **Choose a template** and **Choose a section** are for those two actions; suggesting edits in a Doc needs neither, only that the agent can read the Doc. A template can be a Google Doc or a Google Slides deck.
+
+**Give it a Google Form.** Share the form with the agent's address as Editor. Open the form for editing, copy that address, paste it under **Google Forms** and click **Add form**. The link people answer with does not work here. The agent can then read every answer to that form, and answers can hold personal data.
 
 **Give it Notion content.** Click **Choose from Notion**, sign in, tick the pages and lists, and click **Add to this agent**. They are in the draft at once.
 

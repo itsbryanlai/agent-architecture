@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 import httpx
 import pytest
-from psycopg.errors import UniqueViolation
+from psycopg.errors import CheckViolation, UniqueViolation
 from slack_sdk.signature import SignatureVerifier
 
 from agentos import ids
@@ -569,6 +569,31 @@ async def test_agent_health_reports_a_transition_once_and_reads_the_last_check_b
 @pytest.fixture
 def connector_health(store_pool):
     return twin(store_pool, InMemoryConnectorHealthStore, PostgresConnectorHealthStore)
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [
+        ("custom:ab12cd34ef", True),
+        ("custom:", False),
+        ("custom:AB12CD34EF", False),
+        ("jira", False),
+    ],
+)
+async def test_health_is_kept_for_a_custom_connector_by_the_shape_of_its_name(
+    pool, tenant: str, name: str, kept: bool
+):
+    """Fails if the database refuses the health of a system a tenant connected itself, or takes
+    a name that is no connector's."""
+    store = PostgresConnectorHealthStore(pool)
+    row = ConnectorHealth(tenant, name, BROKEN, SIGN_IN_LOST, NOW, NOW)
+    if kept:
+        await store.record(row)
+    else:
+        with pytest.raises(CheckViolation):
+            await store.record(row)
+
+    assert await store.list(tenant) == ([row] if kept else [])
 
 
 async def test_connector_health_reports_a_transition_once_and_reads_the_last_check_back(

@@ -16,6 +16,7 @@ import pytest
 from agentos.access_diff import WideningNotAcknowledged, diff_access
 from agentos.audience import EffectiveAudience
 from agentos.config import LEGACY_ACTIONS, ApprovalPolicy, DriveGrant, NotionPageGrant
+from agentos.connectors.manifest import TOOLS
 from agentos.connectors.notion import normalize_id
 from agentos.control_api import create_app
 from agentos.creator_access import (
@@ -274,7 +275,7 @@ def test_which_changes_widen_access(grant_change, audience, widens):
         new.grants.notion_databases.clear()
     elif grant_change == "relabel":
         new.grants.notion_databases[0].name = "Tickets"
-    assert diff_access(old, new, BASE, audience).widens is widens
+    assert diff_access(old, new, BASE, audience, TOOLS).widens is widens
 
 
 def _set_database(**changes):
@@ -394,7 +395,7 @@ def test_what_a_grant_is_pointed_at_changes_in_plain_words(before, after, line):
     before(old)
     new = copy.deepcopy(old)
     after(new)
-    assert [c.plain or c.what for c in diff_access(old, new, BASE, BASE).changes] == [line]
+    assert [c.plain or c.what for c in diff_access(old, new, BASE, BASE, TOOLS).changes] == [line]
 
 
 GROUPS = replace(BASE, dm_user_groups=("S1", "S2"))
@@ -472,7 +473,7 @@ def test_a_changed_setting_is_listed(before, after, old_audience, audience, line
     new = copy.deepcopy(old)
     after(new)
 
-    [change] = diff_access(old, new, old_audience, audience).changes
+    [change] = diff_access(old, new, old_audience, audience, TOOLS).changes
 
     assert line in change.text()
 

@@ -50,6 +50,8 @@ from agentos.agent_store import AgentNotFound, AgentVersionRecord, DraftChanged,
 from agentos.config import ConfigError, Settings, TenantsConfig, load_settings
 from agentos.control import ControlPlane
 from agentos.control_errors import STATUS_BY_ERROR
+from agentos.custom_systems import custom_systems_on
+from agentos.custom_web import SYSTEM_CALLBACK_PATH
 from agentos.google_signin import (
     GOOGLE_CALLBACK_PATH,
     GoogleSignIn,
@@ -293,13 +295,14 @@ def create_app(
     google_signin: GoogleSignIn | None = None,
     setup: SetupChat | None = None,
     own_assistant: OwnAssistantConfig | None = None,
+    custom_systems: bool = False,
 ) -> FastAPI:
     """Build the API. Tests pass fakes; the real process fills ``deps`` on startup.
 
     With a ``console`` the app also serves the web pages, and ``identity`` should be
     ``SlackSession()``. The Host and Origin allowlists then include the console URL.
     ``own_assistant`` adds the way in for people's own AI assistants; without it no such
-    route exists.
+    route exists. ``custom_systems`` adds the pages for systems a tenant connects itself.
     """
     hide_query_strings()
     deps = ControlDeps(
@@ -367,17 +370,18 @@ def create_app(
         origin = headers.get("origin")
         if origin is not None and origin not in allowed_origins:
             return _error(403, "origin not allowed")
-        # Slack sends the browser back to the callback from another site; the callback
-        # is protected by its state cookie instead.
-        arrives_from_slack = console is not None and request.url.path in (
+        # Slack, or another system signed in to, sends the browser back to a callback from
+        # another site; the callback is protected by its state instead.
+        arrives_from_sign_in = console is not None and request.url.path in (
             CALLBACK_PATH,
             NOTION_CALLBACK_PATH,
             GOOGLE_CALLBACK_PATH,
             INSTALL_CALLBACK_PATH,
+            *((SYSTEM_CALLBACK_PATH,) if custom_systems else ()),
         )
         if (
             headers.get("sec-fetch-site") in ("cross-site", "same-site")
-            and not arrives_from_slack
+            and not arrives_from_sign_in
             and not is_console_page_navigation(request)
         ):
             return _error(403, "cross-site requests are not allowed")
@@ -777,7 +781,7 @@ def create_app(
         return out({"events": events, "next_before": next_before})
 
     if console is not None:
-        install_web_ui(app, own_assistant)
+        install_web_ui(app, own_assistant, custom_systems)
 
     return app
 
@@ -942,6 +946,7 @@ def build_process_app(
         blocked_teams_from_settings(settings)
         open_installs_from_settings(settings)  # on without its limits: no console
         own_assistant = own_assistant_from_settings(settings)
+        custom_systems = custom_systems_on(settings)
         sign_in = sign_in_from_settings(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err
@@ -988,6 +993,7 @@ def build_process_app(
         picker=picker,
         google_signin=google_signin,
         own_assistant=own_assistant,
+        custom_systems=custom_systems,
     )
 
 

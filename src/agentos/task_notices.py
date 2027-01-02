@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 
 from agentos.config import is_user_group
-from agentos.models import MOVE_EVENT
+from agentos.models import MOVE_EVENT, REPLACE_SLIDE_TEXT
 from agentos.slack_format import escape_slack
 
 # Notice kinds. The ones with a stored item (a filed item the watch follows) read it from the
@@ -63,6 +63,10 @@ EVENT_WRITTEN = "event_written"
 EVENT_SINCE_DELETED = "event_since_deleted"
 FAILED_EVENT = "failed_event"
 NOT_CONFIRMED_EVENT = "not_confirmed_event"
+# How a change in a system of the tenant's own ended (``custom_writes.outcome_text``), and the
+# line of one that was stopped before anything was tried: its thread is told too.
+CALL_ENDED = "call_ended"
+CALL_STOPPED = "call_stopped"
 # The fixed line a card shows when a write is stopped before it runs; a policy write
 # has no card, so the line goes to the thread as it is.
 STOPPED_COMMENT = "stopped_comment"
@@ -116,7 +120,14 @@ ITEM_NOTICES = (FILED, STOPPED_WATCH, STOPPED_UNREADABLE, DONE, STALE, CREATED)
 
 def subject(tool_name: str, payload: dict) -> str:
     """The short name of what a task is about, for card and thread lines."""
-    if tool_name in ("add_comment", "append_row", "nudge", "replace_section", "suggest_doc_edit"):
+    if tool_name in (
+        "add_comment",
+        "append_row",
+        "nudge",
+        "replace_section",
+        "suggest_doc_edit",
+        REPLACE_SLIDE_TEXT,
+    ):
         return payload.get("item_title") or payload.get("item") or ""
     return payload.get("title", "")
 
@@ -134,10 +145,12 @@ def notice_text(
     count: int = 0,
     approver: str = "",
     task_kind: str = "",
+    deck: bool = False,
 ) -> str:
     """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped.
     ``count`` is how many edits a suggestion has, or how many guests an event.
-    ``approver`` is the Slack ID of who must approve, or of who declined."""
+    ``approver`` is the Slack ID of who must approve, or of who declined. ``deck`` says that
+    what is created is a deck, not a Doc."""
     name = escape_slack(subject)
     check_first = f" Please check first: {MAY_BE_WRITTEN}." if write_started else ""
     if kind == WAITING_FOR_APPROVER:
@@ -198,7 +211,13 @@ def notice_text(
     if kind == FAILED_CREATE_DOC:
         return f"I couldn't create '{name}': {escape_slack(reason)}"
     if kind == NOT_CONFIRMED_CREATE_DOC:
-        return f"I couldn't confirm whether the Doc was created; please check {url}"
+        return f"I couldn't confirm whether the {'deck' if deck else 'Doc'} was created; please check {url}"
+    if task_kind == REPLACE_SLIDE_TEXT and kind == REPLACED:
+        return f"Changed the text on a slide of {name} ({url})."
+    if task_kind == REPLACE_SLIDE_TEXT and kind == FAILED_REPLACE_SECTION:
+        return f"I couldn't change the slide in '{name}': {escape_slack(reason)}"
+    if task_kind == REPLACE_SLIDE_TEXT and kind == NOT_CONFIRMED_REPLACE_SECTION:
+        return f"I couldn't confirm whether the slide was changed; please check {url}"
     if kind == REPLACED:
         return f"Replaced a section of {name} ({url})."
     if kind == FAILED_REPLACE_SECTION:
@@ -233,6 +252,8 @@ def notice_text(
         return _event_line(kind, name, escape_slack(reason), url, count, task_kind == MOVE_EVENT)
     if kind == STOPPED_COMMENT:
         return reason
+    if kind == CALL_STOPPED:
+        return f"'{name}' was not sent: {escape_slack(reason)}"
     if kind == NUDGED:
         return f"Nudged the assignee about '{name}': commented on the item and sent a DM."
     if kind == NUDGE_COMMENTED:

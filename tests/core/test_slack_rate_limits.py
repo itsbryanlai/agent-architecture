@@ -15,6 +15,7 @@ from agentos.activities import AgentActivities
 from agentos.agent_store import InMemoryAgentStore, seeded_agent_store
 from agentos.audit import InMemoryAuditStore
 from agentos.config import Settings, parse_agents_config
+from agentos.heartbeats import HEARTBEAT_SECONDS
 from agentos.llm import ScriptedLLMClient
 from agentos.models import TurnContext
 from agentos.review_notices import ReviewNotices
@@ -27,7 +28,6 @@ from agentos.slack_client import (
     post_metadata,
 )
 from agentos.slack_directory import (
-    HEARTBEAT_SECONDS,
     InMemorySlackDirectoryStore,
     SlackDirectoryActivities,
 )

@@ -3,9 +3,11 @@
 import pytest
 
 from agentos import ids
+from agentos.connectors.manifest import Stopped, ToolSet
 from agentos.models import LLMResponse, ToolCall
 from agentos.tool_names import without_tool_names
 from tests.conftest import TENANT, eventually
+from tests.helpers.catalog import CLOSE, LOOK_UP, custom_tool
 from tests.helpers.conversation import CHANNEL, THREAD, inbound, start_conversation, stored_history
 
 EDIT = "“Suggest an edit to a section of a Doc”"
@@ -37,6 +39,7 @@ SEARCH = "“Search Notion items”"
         ("```\nsuggest_edit(section='x')\n```", f"```\n{EDIT}\n```"),
         ("functions.suggest_edit failed", f"{EDIT} failed"),
         ("tools.create_item failed", f"{CREATE} failed"),
+        ("`x_ab12cd34ef_close_ticket_0d6ff1` failed.", "“Use a connected system” failed."),
         (
             "Use `my_tasks` tool or `search_knowledge` [1].",
             "Use “List your requests” or “Search the documents” [1].",
@@ -63,6 +66,17 @@ def test_a_reply_shows_what_an_action_is_called_not_its_function(reply, shown):
     out = without_tool_names(resp, "Can you fix the VPN page?")
 
     assert (out.text, out.content) == (shown, [{"type": "text", "text": shown}])
+
+
+def test_an_action_of_a_tenants_own_system_is_shown_by_its_title():
+    """Fails if a reply shows the made-up name of such an action, also of one that is paused."""
+    tools = ToolSet({LOOK_UP: custom_tool(LOOK_UP, "Look up tickets")})
+    tools.stopped[CLOSE] = Stopped("Close tickets", "Tickets", "is paused")
+    reply = LLMResponse(f"`{LOOK_UP}` worked, {CLOSE.upper()} did not.", [], "end_turn")
+
+    out = without_tool_names(reply, "", tools)
+
+    assert out.text == "“Look up tickets” worked, “Close tickets” did not."
 
 
 async def test_a_turn_posts_and_keeps_the_label_and_leaves_the_persons_own_word(harness):

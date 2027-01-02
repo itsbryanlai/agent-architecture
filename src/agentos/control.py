@@ -138,7 +138,7 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -210,6 +210,7 @@ from agentos.budgets import (
 )
 from agentos.config import (
     CHANNEL_ID,
+    EVERY_CHANGE,
     MAX_BLANK_NAME,
     MAX_COLUMN_NAME,
     MAX_SHEET_COLUMNS,
@@ -232,11 +233,12 @@ from agentos.connector_health import (
     HEALTHY as CONNECTOR_HEALTHY,
 )
 from agentos.connector_health import (
+    ConnectorHealth,
     ConnectorHealthChecker,
     cause_fix,
     cause_text,
 )
-from agentos.connectors import calendar_errors
+from agentos.connectors import calendar_errors, drive_errors
 from agentos.connectors.base import UnknownConnector
 from agentos.connectors.drive import (
     SHARED_DRIVE_FOLDER_TEXT,
@@ -249,9 +251,11 @@ from agentos.connectors.drive import (
     template_blank_names,
 )
 from agentos.connectors.google_calendar import CalendarError, CalendarInfo, calendar_id
+from agentos.connectors.google_forms import GoogleForm, form_id, is_answer_link
 from agentos.connectors.google_iam import (
     MIME_DOC,
     MIME_FOLDER,
+    TEMPLATE_MIMES,
     DriveFile,
     DriveItem,
     DriveListing,
@@ -259,12 +263,37 @@ from agentos.connectors.google_iam import (
     GoogleError,
     problem_text,
 )
-from agentos.connectors.manifest import TOOLS, low_risk_actions, request_list_actions
+from agentos.connectors.manifest import (
+    TOOLS,
+    ToolSpec,
+    low_risk_actions,
+    request_list_actions,
+    tool_label,
+)
+from agentos.connectors.mcp_client import OutsideTool
 from agentos.connectors.notion import normalize_id
 from agentos.connectors.registry import entry as connector_entry
 from agentos.creator_access import AccessRow, CreatorAccessStore, InMemoryCreatorAccessStore
 from agentos.credentials import CREATOR_USER_ID_PATTERN, NOTION, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
+from agentos.custom_connectors import (
+    READ,
+    WRITE,
+    CustomConnector,
+    CustomTool,
+    NameTaken,
+    clean_name,
+    is_reserved,
+)
+from agentos.custom_systems import (
+    Arrived,
+    CustomSystems,
+    Found,
+    Leaving,
+    SystemGone,
+    SystemRefused,
+)
+from agentos.custom_tools import CustomCatalog, label_of, turned_off, why_unusable
 from agentos.drive_connections import (
     CONNECTED,
     ERROR,
@@ -367,6 +396,7 @@ from agentos.test_sets import (
     case_targets,
     run_definition_sha256,
 )
+from agentos.tool_catalog import ManifestCatalog, ToolCatalog
 from agentos.unit_of_work import InMemoryUnitOfWork, UnitOfWork
 from agentos.usage import (
     InMemoryUsageStore,
@@ -487,6 +517,52 @@ class ConnectionStatus:
     since: datetime | None = None
 
 
+def _connection_status(
+    tenant_id: str, connector: str, row: ConnectorHealth | None, called: str = ""
+) -> ConnectionStatus:
+    """How a connected system is, from its health row. No row means nothing went wrong.
+    ``called`` is the tenant's name for a system it connected itself."""
+    if row is None or row.status != CONNECTOR_BROKEN:
+        return ConnectionStatus(connector, CONNECTOR_HEALTHY)
+    return ConnectionStatus(
+        connector,
+        row.status,
+        row.cause,
+        cause_text(tenant_id, connector, row.cause, called),
+        cause_fix(tenant_id, connector, row.cause, called),
+        row.since,
+    )
+
+
+@dataclass(frozen=True)
+class ToolChoices:
+    """What an admin ticked on a system's page, by action: the tools to have on, those of them
+    that run without asking, and the hash of each tool they were ``seen`` as."""
+
+    on: frozenset[str]
+    unasked: frozenset[str]
+    seen: Mapping[str, str]
+
+
+_CHANGED_MEANWHILE = "This changed since you opened the page. Look at it again."
+
+
+def _require_as_seen(tool: OutsideTool, sha256: str, seen: str) -> None:
+    """An admin turns on exactly what they were shown, and only what an agent can use."""
+    if sha256 != seen:
+        raise SystemRefused(_CHANGED_MEANWHILE)
+    if why := why_unusable(tool):
+        raise SystemRefused(f"'{label_of(tool)}' can't be used: {why}.")
+
+
+@dataclass(frozen=True)
+class SystemView:
+    """A system the tenant connected itself, and how its connection is."""
+
+    system: CustomConnector
+    connection: ConnectionStatus
+
+
 def automatic_changes(published: dict[str, AgentVersion]) -> list[str]:
     """What turning a default agent off would change about who reaches which agent, in words."""
     changes = []
@@ -554,6 +630,8 @@ class TenantSettingsView:
     # Each connector's own health (D-55), by connector name: healthy, or broken with the
     # cause's words, the fix and when it broke. Empty when no checker is wired.
     connections: list[ConnectionStatus] = field(default_factory=list)
+    # The systems the tenant connected itself; None while that is not on here.
+    systems: list[SystemView] | None = None
     automatic_changes: list[str] = field(default_factory=list)
     weekly_findings: bool = True  # whether people get the weekly message about what to fix
     content_full: bool = False  # some content was left out: the workspace's limit is reached
@@ -656,8 +734,36 @@ def _approvers(record: AgentVersionRecord) -> dict[str, str]:
     return record.agent().approval.approvers
 
 
-def _require_list_actions(actions: Sequence[str]) -> None:
-    if not set(actions) <= set(request_list_actions()):
+def _named_actions(agent: AgentVersion) -> frozenset[str]:
+    """Every action the definition names, to do it or to have somebody approve it."""
+    return effective_actions(agent) | (agent.approval.approvers.keys() - {EVERY_CHANGE})
+
+
+def _require_known_actions(
+    agent: AgentVersion, tools: Mapping[str, ToolSpec], before: AgentVersion | None = None
+) -> None:
+    """An action the edit adds must exist for this tenant. One the draft had already may be
+    gone: it is kept, so the rest of the draft can still be changed."""
+    had = frozenset() if before is None else _named_actions(before)
+    for name in sorted(_named_actions(agent) - had - tools.keys()):
+        raise ConfigError(f"There is no action {name}.")
+    asked = agent.approval.approvers.keys() - {EVERY_CHANGE}
+    asked -= frozenset() if before is None else before.approval.approvers.keys()
+    for name in sorted(asked & tools.keys()):
+        if not tools[name].is_write:
+            raise ConfigError(f"'{tool_label(tools, name)}' changes nothing somebody can approve.")
+
+
+def _require_no_gone_action(agent: AgentVersion, tools: Mapping[str, ToolSpec]) -> None:
+    """What is submitted or published may do only what exists now. A second person still set to
+    approve an action that is gone stops nothing: only an admin can remove them, and nothing is
+    left for them to approve."""
+    if gone := sorted(effective_actions(agent) - tools.keys()):
+        raise ConfigError(f"{tool_label(tools, gone[0])}. Untick it under 'What it may do'.")
+
+
+def _require_list_actions(actions: Sequence[str], tools: Mapping[str, ToolSpec]) -> None:
+    if not set(actions) <= set(request_list_actions(tools)):
         raise RequestListRefused("Choose only actions that work on a list.")
 
 
@@ -753,7 +859,14 @@ class ControlPlane:
         console_url: str | None = None,
         assistants: AssistantStore | None = None,
         findings: FindingsStore | None = None,
+        catalog: ToolCatalog | None = None,
+        systems: CustomSystems | None = None,
     ):
+        # Which tools exist for an agent. A definition is checked against it when it is
+        # saved, submitted and published; the pages list its actions.
+        if catalog is None:
+            catalog = ManifestCatalog() if systems is None else CustomCatalog(systems.store)
+        self.catalog = catalog
         # How a change came in, when not from this process's own pages (see ``through``).
         self._way_in: str | None = None
         # The connections of people's own AI assistants, which end with their role.
@@ -807,6 +920,8 @@ class ControlPlane:
         # Connector health (D-55): the settings page reads it; a reconnect marks a broken
         # connector healthy. None leaves the page without connection status.
         self._connector_health = connector_health
+        # The systems a tenant connects itself. None leaves that off.
+        self._systems = systems
         # Agent health is read-only here: the worker's checks write it. None leaves the
         # console without health to show.
         self._health = health
@@ -834,6 +949,7 @@ class ControlPlane:
                 self._test_sets,
                 self._assistants,
                 self._google_addresses,
+                *([] if systems is None else [systems.store]),
                 *settings_stores,
             )
             if unit_of_work is None
@@ -1264,6 +1380,7 @@ class ControlPlane:
         who = await self._require(tenant_id, actor, ADMIN, CREATOR)
         agents = [a for a in await self._agents.list_agents(tenant_id) if who.sees(a.agent_id)]
         state = await read_state(self._switches, tenant_id)
+        state = replace(state, names=await self.catalog.system_names(tenant_id))
         return SwitchesView.build(state, sorted(a.agent_id for a in agents))
 
     async def check_version_grants(
@@ -1313,7 +1430,11 @@ class ControlPlane:
 
         published = agents.get(agent_id)
         diff = diff_access(
-            published, new, None if published is None else reach(published), reach(new)
+            published,
+            new,
+            None if published is None else reach(published),
+            reach(new),
+            await self.catalog.tools(tenant_id, new),
         )
         diff.reach = reach(new)
         diff.published = "none" if published is None else str(published.version)
@@ -1554,6 +1675,9 @@ class ControlPlane:
             )
             if role != ADMIN and record.agent().approval.approvers:
                 raise ApproversLocked()
+            _require_known_actions(
+                record.agent(), await self.catalog.tools(tenant_id, record.agent())
+            )
             await self._record(
                 "agent_create", tenant_id, actor, version=record, request_id=request_id, conn=conn
             )
@@ -1806,6 +1930,11 @@ class ControlPlane:
             role = await self._role(tenant_id, actor, config.admins if config else (), conn)
             if role != ADMIN:
                 raise ApproversLocked()
+        if before:
+            agent = record.agent()
+            _require_known_actions(
+                agent, await self.catalog.tools(tenant_id, agent), before[0].agent()
+            )
         if record not in before:
             if before and (gone := _databases(before[0]) - _databases(record)):
                 await self._picks.set_aside(tenant_id, agent_id, gone, conn=conn)
@@ -1840,6 +1969,7 @@ class ControlPlane:
             raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
         if read.status == DRAFT and base_sha256 not in (None, read.base_sha256):
             raise draft_changed(read)
+        _require_no_gone_action(read.agent(), await self.catalog.tools(tenant_id, read.agent()))
         await self._require_picked(tenant_id, agent_id, version)
         # A sheet grant's header row and a template grant's blanks and destination drive are
         # read once here, as the definition is frozen for the admin's review, and stored as
@@ -1852,7 +1982,9 @@ class ControlPlane:
         template_reads = await self._template_reads(tenant_id, read)
         markers = await self._section_reads(tenant_id, read)
         calendars = await self._calendar_reads(tenant_id, read)
-        looked_up = any(r is not None for r in (columns, template_reads, markers, calendars))
+        forms = await self._form_reads(tenant_id, read)
+        reads = (columns, template_reads, markers, calendars, forms)
+        looked_up = any(r is not None for r in reads)
 
         def with_reads(current: AgentVersionRecord) -> dict[str, Any]:
             if current.base_sha256 != read.base_sha256:
@@ -1864,6 +1996,7 @@ class ControlPlane:
                     entry.update(columns[entry["id"]])
             for entry in drive_block.get("templates", []):
                 if template_reads is not None and entry["id"] in template_reads:
+                    entry.pop("file_type", None)
                     entry.update(template_reads[entry["id"]])
             for entry in drive_block.get("sections", []):
                 if markers is not None and entry["id"] in markers:
@@ -1871,6 +2004,9 @@ class ControlPlane:
             for entry in definition.get("grants", {}).get("calendar", {}).get("calendars", []):
                 if calendars is not None and entry["id"] in calendars:
                     entry.update(calendars[entry["id"]])
+            for entry in definition.get("grants", {}).get("forms", []):
+                if forms is not None and entry["id"] in forms:
+                    entry["name"] = forms[entry["id"]]
             return definition
 
         async with self._uow.begin(tenant_id) as conn:
@@ -1958,12 +2094,12 @@ class ControlPlane:
     async def _template_reads(
         self, tenant_id: str, record: AgentVersionRecord
     ) -> dict[str, dict[str, Any]] | None:
-        """Each granted template's ``{{field name}}`` blanks and destination folder's shared
-        drive by template ID, or None when there is nothing to read (no template grant, or
+        """Each granted template's ``{{field name}}`` blanks, its file type when it is a deck
+        and its destination folder's shared drive by template ID, or None when there is nothing to read (no template grant, or
         not a draft).
 
         Refuses when Drive is not set up or connected, a template is not an untrashed Google
-        Doc, its text cannot be read or its blanks do not fit the card and the Edit form
+        Doc or Google Slides deck, its text cannot be read or its blanks do not fit the card and the Edit form
         (D-49). The reads are the template's metadata and text and the folder's metadata
         only, never the whole Drive; duplicate blank names collapse to one. The write fills
         the blanks the definition froze here and refuses a folder whose live shared drive is
@@ -1986,10 +2122,13 @@ class ControlPlane:
                 file = await reader.get_file(grant.id)
             except GoogleError as err:
                 raise ConfigError(f"could not read the template '{grant.name}': {err}") from err
-            if file.mime_type != MIME_DOC or file.trashed:
-                raise ConfigError(f"template '{grant.name}' must be a Google Doc")
+            if file.mime_type not in TEMPLATE_MIMES or file.trashed:
+                raise ConfigError(
+                    f"template '{grant.name}' must be a Google Doc or a Google Slides deck"
+                )
+            file_type = TEMPLATE_MIMES[file.mime_type]
             try:
-                text = await reader.read_template_text(grant.id)
+                text = await reader.read_template_text(grant.id, file_type)
             except GoogleError as err:
                 raise ConfigError(f"could not read the template '{grant.name}': {err}") from err
             names = list(template_blank_names(text))
@@ -2009,6 +2148,8 @@ class ControlPlane:
                     f"could not read the destination folder of template '{grant.name}': {err}"
                 ) from err
             reads[grant.id] = {"blanks": names, "drive_id": folder.drive_id}
+            if file_type:
+                reads[grant.id]["file_type"] = file_type
         return reads
 
     async def _section_reads(
@@ -2336,8 +2477,8 @@ class ControlPlane:
         ``answers`` it only gets the actions; answers that say otherwise are refused.
         ``within`` and ``base_sha256`` are ``edit_draft``'s."""
         lists = self._request_lists()
-        _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        _require_list_actions(actions, await self.catalog.tools(tenant_id, record.agent()))
         await self._require_own_pick(tenant_id, actor, agent_id, database, "database")
         # One form can choose several things: each list is an edit, and an event, of its own.
         nonce = None if request_id is None else ids.list_use_nonce(request_id, database)
@@ -2426,8 +2567,8 @@ class ControlPlane:
         repeat, or a retry after a crash, finds the list already made and finishes with it."""
         lists = self._request_lists()
         title = clean_title(title)
-        _require_list_actions(actions)
         record = await self._draft_to_change(tenant_id, actor, agent_id, version)
+        _require_list_actions(actions, await self.catalog.tools(tenant_id, record.agent()))
         await self._require_own_pick(tenant_id, actor, agent_id, page, "page")
         database = await lists.create(tenant_id, agent_id, normalize_id(page), title)
         async with self._uow.begin(tenant_id) as conn:
@@ -2542,6 +2683,9 @@ class ControlPlane:
             reviewed_sha256 = pending.definition_sha256
         elif pending.definition_sha256 != reviewed_sha256:
             raise version_changed(agent_id, version)
+        _require_no_gone_action(
+            pending.agent(), await self.catalog.tools(tenant_id, pending.agent())
+        )
         await self._check_mapped_channels(tenant_id, pending.agent())
         reports = await self._grant_checker.check(tenant_id, pending.agent())
         if not all(report.ok for report in reports):
@@ -2901,8 +3045,9 @@ class ControlPlane:
         agent = record.agent()
         published = await self._agents.published(tenant_id, agent_id)
         picks = await self._picks.for_agent(tenant_id, agent_id)
+        tools = await self.catalog.tools(tenant_id, agent)
         for_admins, not_chosen = [], []
-        for (kind, object_id), label in grants_beyond(published, agent).items():
+        for (kind, object_id), label in grants_beyond(published, agent, tools).items():
             in_notion = kind in ("database", "page")
             pick = picks.get(object_id)
             if role != ADMIN and not (in_notion and CREATORS_TRY_THEIR_PICKS):
@@ -3209,19 +3354,8 @@ class ControlPlane:
                     raise UnknownConnector(f"no connection of '{connector}' is read here")
                 if not is_connected[connector]:
                     connections.append(ConnectionStatus(connector, NOT_CONNECTED))
-                elif row is not None and row.status == CONNECTOR_BROKEN:
-                    connections.append(
-                        ConnectionStatus(
-                            connector,
-                            row.status,
-                            row.cause,
-                            cause_text(connector, row.cause),
-                            cause_fix(connector, row.cause),
-                            row.since,
-                        )
-                    )
                 else:
-                    connections.append(ConnectionStatus(connector, CONNECTOR_HEALTHY))
+                    connections.append(_connection_status(tenant_id, connector, row))
         stored = None if self._tenant_store is None else await self._tenant_store.load(tenant_id)
         return TenantSettingsView(
             default_agent=config.default_agent,
@@ -3254,6 +3388,7 @@ class ControlPlane:
             calendar_problem=calendar_problem,
             calendar_reconnect=calendar_reconnect,
             connections=connections,
+            systems=None if self._systems is None else await self._system_views(tenant_id),
             weekly_findings=stored is None or stored.weekly_findings,
             content_full=any(
                 r.full_at is not None for r in (await self._reads.all(tenant_id)).values()
@@ -3515,6 +3650,249 @@ class ControlPlane:
         if self._connector_health is not None:
             await self._connector_health.forget(tenant_id, NOTION)
         return True
+
+    # --- systems a tenant connects itself -----------------------------------------------
+
+    def _custom_systems(self) -> CustomSystems:
+        if self._systems is None:
+            raise ConfigError("Connecting other systems is not on here")
+        return self._systems
+
+    async def _system_views(self, tenant_id: str) -> list[SystemView]:
+        rows = {}
+        if self._connector_health is not None:
+            rows = {h.connector: h for h in await self._connector_health.store.list(tenant_id)}
+        return [
+            SystemView(s, _connection_status(tenant_id, s.connector, rows.get(s.connector), s.name))
+            for s in await self._custom_systems().store.all(tenant_id)
+        ]
+
+    async def system(self, tenant_id: str, actor: Actor, connector: str) -> SystemView:
+        """One system the tenant connected itself. Only an admin; ``SystemGone`` when none."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        for view in await self._system_views(tenant_id):
+            if view.system.connector == connector:
+                return view
+        raise SystemGone
+
+    async def find_system(self, tenant_id: str, actor: Actor, address: str) -> Found:
+        """What is at ``address`` and where one signs in. Only an admin; stores nothing."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().find(tenant_id, address)
+
+    async def leave_for_system(
+        self, tenant_id: str, actor: Actor, found: Found, callback: str, document: str
+    ) -> Leaving:
+        """Prepare an admin's trip to the sign-in of the system found."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().leave(tenant_id, found, callback, document)
+
+    async def arrive_from_system(
+        self, tenant_id: str, actor: str, trip: Leaving, code: str
+    ) -> CustomConnector:
+        """Trade the code an admin came back with, and connect the system."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        arrived = await self._custom_systems().arrive(tenant_id, trip, code)
+        return await self._keep_system(tenant_id, actor, arrived, None)
+
+    async def connect_open_system(
+        self, tenant_id: str, actor: str, found: Found, request_id: str | None = None
+    ) -> CustomConnector:
+        """Connect a system that asks for no sign-in."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        if found.sign_in is not None:
+            raise SystemRefused("That system asks for a sign-in. Connect it again.")
+        return await self._keep_system(tenant_id, actor, Arrived(found), request_id)
+
+    async def _keep_system(
+        self, tenant_id: str, actor: str, arrived: Arrived, request_id: str | None
+    ) -> CustomConnector:
+        """The rows, the sign-in and the ``connector`` event commit in one unit of work. A
+        sign-in that is not stored after all is ended at its server."""
+        systems = self._custom_systems()
+        try:
+            async with self._uow.begin(tenant_id) as conn:
+                saved = await systems.save(tenant_id, actor, arrived, conn)
+                system = saved.system
+                await self._record_system("system_connect", system, actor, request_id, conn)
+        except Exception:
+            await systems.end(tenant_id, arrived)
+            raise
+        await systems.tell(system, saved.paused)
+        if self._connector_health is not None:
+            await self._connector_health.mark_healthy(tenant_id, system.connector)
+        return system
+
+    async def system_tools(self, tenant_id: str, actor: Actor, connector: str) -> list[CustomTool]:
+        """The tools of a system as last read from it, for review. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        return await self._custom_systems().store.tools(tenant_id, connector)
+
+    async def look_at_system(self, tenant_id: str, actor: Actor, connector: str) -> None:
+        """Read the system's tools again now. Only an admin; ``SystemRefused`` says why not."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        await self._custom_systems().look_for_admin(tenant_id, connector)
+
+    async def choose_system_tools(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        chosen: ToolChoices,
+        request_id: str | None = None,
+    ) -> None:
+        """Turn tools on and off, and say which run without asking. Only an admin.
+
+        ``chosen.seen`` holds the hash of each tool the admin was shown. One that is to be on
+        must still be that; a tool the admin wasn't shown, or that is paused, stays as it is.
+        """
+        await self._require_role(tenant_id, actor, ADMIN)
+        store = self._custom_systems().store
+        async with self._uow.begin(tenant_id) as conn:
+            system = await store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            for tool in await store.tools(tenant_id, connector, conn=conn):
+                seen = chosen.seen.get(tool.action)
+                if seen is None or tool.paused is not None:
+                    continue
+                is_on = tool.action in chosen.on
+                effect = READ if is_on and tool.action in chosen.unasked else WRITE
+                if (is_on, effect) == (tool.is_on, tool.effect):
+                    continue
+                if is_on:
+                    _require_as_seen(tool.reviewed, tool.sha256, seen)
+                await store.save_tool(replace(tool, is_on=is_on, effect=effect), conn=conn)
+                did = "system_tool_off"
+                if is_on:
+                    did = "system_tool_on" if effect == WRITE else "system_tool_unasked"
+                await self._record_tool(did, system, tool, tool.sha256, actor, request_id, conn)
+
+    async def decide_paused_tool(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        action: str,
+        allow_sha256: str | None,
+        unasked: bool = False,
+        request_id: str | None = None,
+    ) -> None:
+        """Allow the new version of a paused tool, the one with the hash the admin was shown;
+        or, with none, turn the tool off. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        store = self._custom_systems().store
+        async with self._uow.begin(tenant_id) as conn:
+            system = await store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            rows = await store.tools(tenant_id, connector, conn=conn)
+            tool = next((t for t in rows if t.action == action), None)
+            if tool is None or not tool.is_on or tool.paused is None:
+                raise SystemRefused("That was decided already. This is how it is now.")
+            if allow_sha256 is None:
+                new = turned_off(tool)
+                did = "system_tool_off"
+            else:
+                now, live = tool.paused.now, tool.paused.sha256
+                if now is None or live is None:
+                    raise SystemRefused(_CHANGED_MEANWHILE)
+                _require_as_seen(now, live, allow_sha256)
+                effect = READ if unasked else WRITE
+                new = replace(tool, reviewed=now, sha256=live, effect=effect, paused=None)
+                did = "system_tool_allow"
+            if new is None:
+                await store.delete_tool(tool, conn=conn)
+            else:
+                await store.save_tool(new, conn=conn)
+            sha256 = tool.sha256 if new is None else new.sha256
+            await self._record_tool(did, system, tool, sha256, actor, request_id, conn)
+
+    async def _record_tool(
+        self,
+        did: str,
+        system: CustomConnector,
+        tool: CustomTool,
+        sha256: str,
+        actor: str,
+        request_id: str | None,
+        conn: Any,
+    ) -> None:
+        """The event names the tool by our name for it and what was decided about by its hash:
+        the system's own words stay out."""
+        await self._record(
+            "connector",
+            system.tenant_id,
+            actor,
+            tool=did,
+            target=f"{system.connector} {system.host} {tool.action}",
+            request_id=None if request_id is None else f"{request_id}:{tool.action}",
+            conn=conn,
+            input_sha256=sha256,
+        )
+
+    async def rename_system(
+        self,
+        tenant_id: str,
+        actor: str,
+        connector: str,
+        name: str,
+        request_id: str | None = None,
+    ) -> None:
+        """Change what people see a system called. Only an admin."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        name = clean_name(name)
+        if not name:
+            raise SystemRefused("Give the system a name.")
+        if is_reserved(name):
+            raise SystemRefused("That is the name of another kind of connection. Choose another.")
+        systems = self._custom_systems()
+        async with self._uow.begin(tenant_id) as conn:
+            system = await systems.store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                raise SystemGone
+            if system.name == name:
+                return
+            try:
+                await systems.store.save(replace(system, name=name), conn=conn)
+            except NameTaken:
+                raise SystemRefused(
+                    "Another system here has a name that reads the same. Choose another."
+                ) from None
+            await self._record_system("system_rename", system, actor, request_id, conn)
+
+    async def disconnect_system(
+        self, tenant_id: str, actor: str, connector: str, request_id: str | None = None
+    ) -> bool:
+        """Remove a system, its tools and its sign-in, then end that sign-in at its server when
+        it can be. Only an admin. False, and nothing is recorded, when it is not connected."""
+        await self._require_role(tenant_id, actor, ADMIN)
+        systems = self._custom_systems()
+        async with self._uow.begin(tenant_id) as conn:
+            system = await systems.store.get(tenant_id, connector, conn=conn)
+            if system is None:
+                return False
+            ended = await systems.remove(system, conn)
+            await self._record_system("system_disconnect", system, actor, request_id, conn)
+        if self._connector_health is not None:
+            await self._connector_health.forget(tenant_id, connector)
+        if ended is not None:
+            await systems.end(tenant_id, ended)
+        return True
+
+    async def _record_system(
+        self, tool: str, system: CustomConnector, actor: str, request_id: str | None, conn: Any
+    ) -> None:
+        """The event names the host, so it still says which system once that is gone."""
+        await self._record(
+            "connector",
+            system.tenant_id,
+            actor,
+            tool=tool,
+            target=f"{system.connector} {system.host}",
+            request_id=request_id,
+            conn=conn,
+        )
 
     # --- Google connections -------------------------------------------------------------
     # Drive and Calendar connect the same way, each with its own row. The tenant's lock is
@@ -3788,13 +4166,15 @@ class ControlPlane:
     # admin's approval at publish is the check, so there is no per-creator sign-in and no
     # pick gate (the Notion ``_require_picked`` does not apply to Drive grants).
 
-    async def drive_connection_state(self, tenant_id: str, actor: Actor) -> tuple[bool, bool]:
-        """(configured, connected) for the version page's Drive section. Configured means the
-        deployment has a Google client; connected means the tenant has a connection row."""
+    async def drive_connection_state(
+        self, tenant_id: str, actor: Actor
+    ) -> tuple[bool, DriveConnection | None]:
+        """Whether Drive is set up on this deployment (it has a Google client), and the
+        organisation's connection."""
         await self._require(tenant_id, actor, ADMIN, CREATOR)
         configured = self._drive is not None and self._google is not None
         row = None if self._drive is None else await self._drive.get(tenant_id)
-        return configured, row is not None
+        return configured, row
 
     async def drive_connection_kind(self, tenant_id: str, actor: Actor) -> str | None:
         """The tenant's Drive connection kind (``service_account`` or ``user``), or None
@@ -3894,12 +4274,14 @@ class ControlPlane:
         items: list[DriveItem],
         request_id: str | None = None,
         base_sha256: str | None = None,
+        actions: Sequence[str] = (),
     ) -> AgentVersionRecord:
         """Add the picked folders/files/shared drives/sheets/templates to the draft's Drive
         grants. ``items`` come from a listing of the workspace's account (the picker matches
         them), so only what is shared with the address is granted. A sheet carries the tab its
         picker step chose; a template carries the destination folder its picker step chose;
         their columns / blanks are read at submit. An item already granted is not added twice.
+        ``actions`` are added to those the draft has, in the same change.
 
         The grants are added to the draft as it is now, so two people adding different items
         both succeed. ``base_sha256`` is the hash of the draft when the picking began: if it
@@ -3937,11 +4319,15 @@ class ControlPlane:
                     entry["tab"] = item.tab
                 if item.kind == "template":
                     entry["folder_id"] = item.folder_id
+                    if file_type := TEMPLATE_MIMES.get(item.mime_type):
+                        entry["file_type"] = file_type
                 if item.kind == "section":
                     entry["doc_id"] = item.id
                     entry["heading"] = item.heading
                 drive_block.setdefault(keys[item.kind], []).append(entry)
                 existing[item.id] = wanted
+            if actions:
+                definition["actions"] = sorted({*effective_actions(agent), *actions})
             return definition
 
         return await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)
@@ -4074,6 +4460,102 @@ class ControlPlane:
                 await self._read_calendar(tenant_id, g.id, f"the calendar '{g.name}' ({g.id})")
             )
             for g in calendars
+        }
+
+    # --- forms -------------------------------------------------------------------------
+    # A form comes in by its pasted link, like a calendar: a pick from the Drive list gives an
+    # agent what is in a file, and this gives it what people answered. The Drive connection's
+    # account reads it.
+
+    async def _read_form(self, tenant_id: str, form: str, label: str) -> GoogleForm:
+        """One form as the organisation's Drive address sees it. Refused in plain words, with
+        the address to share it with, when Google does not show it."""
+        if self._drive is None or self._google is None:
+            raise ConfigError("Google Drive is not set up on this deployment")
+        row = await self._drive.get(tenant_id)
+        if row is None:
+            raise ConfigError("Google Drive is not connected for this organisation")
+        try:
+            found = await self._google.read_form(row.service_account_email, form)
+        except GoogleError as err:
+            if drive_errors.is_gone(err):
+                raise ConfigError(
+                    f"Google does not show {label} to the agent. In Google Forms, share it with "
+                    f"{row.service_account_email} as Editor, then try again."
+                ) from err
+            raise ConfigError(f"could not read {label}: {err}") from err
+        # A grant needs a name, and Google lets a form go without a title.
+        return found if found.title.strip() else replace(found, title="Form without a title")
+
+    async def add_form(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        ref: str,
+        actions: Sequence[str] = (),
+        request_id: str | None = None,
+    ) -> GoogleForm:
+        """Give the draft the form a pasted link names, with ``actions`` added to those it has.
+        One it already has only gets the actions."""
+        await self._require_editor(tenant_id, actor, agent_id)
+        if is_answer_link(ref):
+            raise ConfigError(
+                "That is the link people answer with. Open the form for editing and copy that "
+                "address."
+            )
+        form = form_id(ref)
+        if form is None:
+            raise ConfigError(
+                "That is not a Google Form's link. Open the form for editing and copy its address."
+            )
+        found = await self._read_form(tenant_id, form, "that form")
+
+        def added(current: AgentVersionRecord) -> dict[str, Any]:
+            agent = current.agent()
+            definition = agent_definition(agent)
+            definition["actions"] = sorted({*effective_actions(agent), *actions})
+            if all(g.id != form for g in agent.grants.forms):
+                forms = definition["grants"].setdefault("forms", [])
+                forms.append({"id": form, "name": found.title})
+            return definition
+
+        await self._change_draft(tenant_id, actor, agent_id, version, added, request_id)
+        return found
+
+    async def remove_form_grant(
+        self,
+        tenant_id: str,
+        actor: str,
+        agent_id: str,
+        version: int,
+        grant_id: str,
+        request_id: str | None = None,
+    ) -> AgentVersionRecord:
+        """Take one form out of the draft as it is now, keeping every other change."""
+        await self._require_editor(tenant_id, actor, agent_id)
+
+        def without(current: AgentVersionRecord) -> dict[str, Any]:
+            definition = agent_definition(current.agent())
+            kept = [g for g in definition["grants"].pop("forms", []) if g["id"] != grant_id]
+            if kept:
+                definition["grants"]["forms"] = kept
+            return definition
+
+        return await self._change_draft(tenant_id, actor, agent_id, version, without, request_id)
+
+    async def _form_reads(
+        self, tenant_id: str, record: AgentVersionRecord
+    ) -> dict[str, str] | None:
+        """Each granted form's real title by its ID, read as the definition is frozen for
+        review, as ``_calendar_reads`` does. None when there is nothing to read."""
+        forms = record.agent().grants.forms
+        if record.status != DRAFT or not forms:
+            return None
+        return {
+            g.id: (await self._read_form(tenant_id, g.id, f"the form '{g.name}' ({g.id})")).title
+            for g in forms
         }
 
     async def notion_connected(self, tenant_id: str, actor: Actor) -> bool:

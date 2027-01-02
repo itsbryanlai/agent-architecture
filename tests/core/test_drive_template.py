@@ -9,7 +9,11 @@ from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
 from agentos.config import TASK_QUEUE
-from agentos.connectors.drive import DOC_APP_PROPERTY_KEY, DOC_SHAPE_CHANGED_TEXT
+from agentos.connectors.drive import (
+    DECK_BLANKS_CHANGED_TEXT,
+    DOC_APP_PROPERTY_KEY,
+    DOC_SHAPE_CHANGED_TEXT,
+)
 from agentos.connectors.google_iam import DriveSection
 from agentos.models import (
     ApprovalDecision,
@@ -17,6 +21,7 @@ from agentos.models import (
     LLMResponse,
     TaskSpec,
     ToolCall,
+    ToolCallRef,
     TurnContext,
 )
 from agentos.workflows.task import TaskWorkflow
@@ -51,19 +56,30 @@ def thread_posts(h, needle: str):
     return [p for p in h.slack.posts() if p["thread_ts"] and needle in p["text"]]
 
 
-async def grant_template(h) -> int:
+DOC_TOOL, DECK_TOOL = "create_doc_from_template", "create_slides_from_template"
+BOTH_TYPES = pytest.mark.parametrize("deck", [False, True], ids=["doc", "deck"])
+
+
+def with_template(d: dict, deck: bool) -> None:
+    d["grants"].setdefault("drive", {}).update(templates=[template_grant_block(deck)])
+    if deck:
+        # An agent has the action for decks only when somebody chose it.
+        d.update(actions=[DOC_TOOL, DECK_TOOL])
+
+
+async def grant_template(h, deck: bool = False) -> int:
     """Publish it-helper with the offer-template grant, and serve the template tree."""
     record = await republish(
         h.agent_store,
         "it-helper",
-        lambda d: d["grants"].setdefault("drive", {}).update(templates=[template_grant_block()]),
+        lambda d: with_template(d, deck),
     )
-    add_template_tree(h.google)
+    add_template_tree(h.google, deck)
     return record.version
 
 
 async def start_create_task(
-    h, values: dict | None = None, blanks: list[str] | None = None
+    h, values: dict | None = None, blanks: list[str] | None = None, deck: bool = False
 ) -> object:
     """A create-from-template task as a turn starts it now: the draft stored, the spec a reference."""
     task_id = ids.task_id(TENANT, str(uuid.uuid4()))
@@ -77,6 +93,7 @@ async def start_create_task(
             "blanks": list(TEMPLATE_BLANKS if blanks is None else blanks),
             "title": TITLE,
             "values": dict(VALUES if values is None else values),
+            **({"file_type": "slides"} if deck else {}),
         },
     )
     spec = TaskSpec(
@@ -84,7 +101,7 @@ async def start_create_task(
         "create_doc",
         {},
         NONCE,
-        tool="create_doc_from_template",
+        tool=DECK_TOOL if deck else DOC_TOOL,
         draft_ref=task_id,
         revision=1,
     )
@@ -100,17 +117,27 @@ async def wait_state(handle, expected: str):
 
 @pytest.mark.parametrize(
     ("grants", "offered"),
-    [("template granted", True), ("drive folder only", False), ("notion only", False)],
+    [
+        ("doc template", DOC_TOOL),
+        ("deck template", DECK_TOOL),
+        ("drive folder only", None),
+        ("notion only", None),
+    ],
 )
 async def test_the_template_tool_is_offered_only_to_an_agent_with_a_granted_template(
     dharness, grants, offered
 ):
-    """Fails if the model is offered create_doc_from_template without a granted template, or
-    an agent granted a template is not offered it with the template's blanks listed."""
+    """Fails if the model is offered to copy a file type no granted template has, or an agent
+    granted a template is not offered its type's action with the template's blanks listed."""
     h = dharness
     version = 1
-    if grants == "template granted":
-        version = await grant_template(h)
+    if offered:
+        version = await grant_template(h, offered == DECK_TOOL)
+        # Both actions are chosen: only the template's type decides.
+        record = await republish(
+            h.agent_store, "it-helper", lambda d: d.update(actions=[DOC_TOOL, DECK_TOOL])
+        )
+        version = record.version
     elif grants == "notion only":
         record = await republish(
             h.agent_store, "it-helper", lambda d: d["grants"].pop("drive", None)
@@ -120,30 +147,28 @@ async def test_the_template_tool_is_offered_only_to_an_agent_with_a_granted_temp
 
     await ActivityEnvironment().run(h.acts.call_llm, ctx(version), f"{TENANT}:conv:C1:1.1")
 
-    tools = {t["name"] for t in h.llm.calls[0]["tools"]}
-    assert ("create_doc_from_template" in tools) is offered
+    tools = {t["name"]: t["description"] for t in h.llm.calls[0]["tools"]}
+    assert tools.keys() & {DOC_TOOL, DECK_TOOL} == ({offered} if offered else set())
     if offered:
-        description = next(
-            t["description"]
-            for t in h.llm.calls[0]["tools"]
-            if t["name"] == "create_doc_from_template"
-        )
+        description = tools[offered]
         assert "Offer template" in description and "name, role" in description
 
 
-async def test_an_approved_create_writes_one_filled_doc_and_the_card_previews_it(dharness):
+@BOTH_TYPES
+async def test_an_approved_create_writes_one_filled_doc_and_the_card_previews_it(dharness, deck):
     """Fails if an approved create copies no Doc, copies it twice, leaves a blank unfilled,
     leaves the copy unmarked, or the card does not preview the title, the folder and every
     filled blank that is written."""
     h = dharness
-    await grant_template(h)
+    await grant_template(h, deck)
+    tool = DECK_TOOL if deck else DOC_TOOL
     h.llm.queue(
         LLMResponse(
             text=None,
             tool_calls=[
                 ToolCall(
                     "tu_1",
-                    "create_doc_from_template",
+                    tool,
                     {"template": DRIVE_TEMPLATE, "title": TITLE, "values": dict(VALUES)},
                 )
             ],
@@ -156,7 +181,8 @@ async def test_an_approved_create_writes_one_filled_doc_and_the_card_previews_it
 
     assert card["channel"] == f"D-{ALICE}"
     text = json.dumps(card["blocks"])
-    assert f"wants to create *{TITLE}* in <{FOLDER_LINK}|Offer letters>" in text
+    what = "the deck " if deck else ""
+    assert f"wants to create {what}*{TITLE}* in <{FOLDER_LINK}|Offer letters>" in text
     assert "*name*" in text and "Bob" in text and "*role*" in text and "engineer" in text
     actions = next(b for b in card["blocks"] if b["type"] == "actions")
     value = json.loads(actions["elements"][0]["value"])
@@ -177,8 +203,8 @@ async def test_an_approved_create_writes_one_filled_doc_and_the_card_previews_it
     assert told["text"] == f"Created {TITLE} ({link})."
     task_events = [e for e in h.audit.events if e.task_id == value["task_id"]]
     assert [(e.kind, e.tool) for e in task_events] == [
-        ("approval", "create_doc_from_template"),
-        ("write", "create_doc_from_template"),
+        ("approval", tool),
+        ("write", tool),
     ]
     assert task_events[0].target == DRIVE_TEMPLATE
     assert task_events[1].target == new_id
@@ -244,32 +270,32 @@ async def test_bad_blanks_refuse_the_draft_so_the_model_can_correct(
 
 
 @pytest.mark.parametrize(
-    "case", ["republished blanks", "republished folder"], ids=["blanks", "folder"]
+    ("deck", "change", "live_text", "reason"),
+    [
+        (False, {"blanks": ["name", "role", "team"]}, None, DOC_SHAPE_CHANGED_TEXT),
+        (False, {"folder_id": TEMPLATE_PLAIN_FOLDER}, None, DOC_SHAPE_CHANGED_TEXT),
+        (True, {"blanks": ["name", "role", "team"]}, None, DOC_SHAPE_CHANGED_TEXT),
+        (True, {}, "Dear {{name}}", DECK_BLANKS_CHANGED_TEXT),
+        (True, {}, "{{name}}, {{role}}, {{team}}", DECK_BLANKS_CHANGED_TEXT),
+    ],
+    ids=["blanks", "folder", "deck blanks", "deck lost a blank", "deck got a blank"],
 )
-async def test_a_republished_grant_refuses_the_create_with_nothing_written(dharness, case):
-    """Fails if a definition republished with other blanks or another folder between draft
-    and approval still copies the Doc, or the refusal does not tell the requester to ask the
-    creator to republish."""
+async def test_a_template_changed_since_the_draft_refuses_the_create_with_nothing_written(
+    dharness, deck, change, live_text, reason
+):
+    """Fails if a grant republished with other blanks or another folder between draft and
+    approval, or a deck whose own blanks changed, is still copied, or the refusal does not tell
+    the requester to ask the creator to republish."""
     h = dharness
-    await grant_template(h)
-    handle = await start_create_task(h)
+    await grant_template(h, deck)
+    handle = await start_create_task(h, deck=deck)
     await wait_state(handle, "awaiting_approval")
-    if case == "republished blanks":
-        await republish(
-            h.agent_store,
-            "it-helper",
-            lambda d: d["grants"]["drive"].update(
-                templates=[{**template_grant_block(), "blanks": ["name", "role", "team"]}]
-            ),
-        )
-    else:
-        await republish(
-            h.agent_store,
-            "it-helper",
-            lambda d: d["grants"]["drive"].update(
-                templates=[{**template_grant_block(), "folder_id": "drive-tmpl-plain-0001"}]
-            ),
-        )
+    block = {**template_grant_block(deck), **change}
+    await republish(
+        h.agent_store, "it-helper", lambda d: d["grants"]["drive"].update(templates=[block])
+    )
+    if live_text is not None:
+        h.google.set_drive_content(DRIVE_TEMPLATE, [DriveSection("", live_text)])
 
     await handle.signal(TaskWorkflow.decision, ApprovalDecision(NONCE, ALICE, True))
 
@@ -277,7 +303,39 @@ async def test_a_republished_grant_refuses_the_create_with_nothing_written(dharn
     assert h.google.drive_children[TEMPLATE_FOLDER] == []
     assert h.google.copy_calls == []
     [told] = thread_posts(h, f"I couldn't create '{TITLE}'")
-    assert DOC_SHAPE_CHANGED_TEXT in told["text"]
+    assert reason in told["text"]
+
+
+@BOTH_TYPES
+async def test_a_template_of_the_other_type_is_neither_found_nor_copied(dharness, deck):
+    """Fails if the action for one file type drafts from a template of the other, or an approved
+    draft is copied after its template was granted again as the other type."""
+    h = dharness
+    version = await grant_template(h, deck)
+    other = DOC_TOOL if deck else DECK_TOOL
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=[DOC_TOOL, DECK_TOOL]))
+    call = ToolCall(
+        "tu_1", other, {"template": DRIVE_TEMPLATE, "title": TITLE, "values": dict(VALUES)}
+    )
+    h.llm.queue(LLMResponse(text=None, tool_calls=[call], stop_reason="tool_use"))
+    turn = ctx(version + 1)
+    conversation = ids.conversation_id(TENANT, CHANNEL, THREAD)
+    await ActivityEnvironment().run(h.acts.call_model, turn, conversation, "tu_1")
+
+    drafted = await ActivityEnvironment().run(
+        h.acts.draft_task, turn, conversation, ToolCallRef("tu_1", other, "create_doc"), "task-1"
+    )
+
+    handle = await start_create_task(h, deck=deck)
+    await wait_state(handle, "awaiting_approval")
+    blocks = [template_grant_block(not deck)]
+    await republish(
+        h.agent_store, "it-helper", lambda d: d["grants"]["drive"].update(templates=blocks)
+    )
+    await handle.signal(TaskWorkflow.decision, ApprovalDecision(NONCE, ALICE, True))
+    assert drafted.error
+    assert await handle.result() == "failed"
+    assert h.google.copy_calls == []
 
 
 @pytest.mark.parametrize(

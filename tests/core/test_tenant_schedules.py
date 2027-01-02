@@ -4,6 +4,8 @@ import logging
 import secrets as token_source
 from datetime import UTC, datetime
 
+import pytest
+
 from agentos import ids
 from agentos.agent_store import seeded_agent_store
 from agentos.config import Settings, agent_definition, parse_agents_config
@@ -88,20 +90,21 @@ class FailingScheduleClient(FakeScheduleClient):
         return await super().create_schedule(schedule_id, schedule)
 
 
-async def test_a_newly_admitted_tenant_gets_every_schedule_kind_once(monkeypatch):
-    """Fails if a tenant the sync admits misses a schedule kind, gets a duplicate, or has
-    its schedules re-applied on an unchanged pass."""
+@pytest.mark.parametrize("systems", [False, True], ids=["ours only", "systems of its own"])
+async def test_a_newly_admitted_tenant_gets_every_schedule_kind_once(monkeypatch, systems):
+    """Fails if a tenant the sync admits misses a schedule kind, gets a duplicate or one for
+    systems it can't connect, or has its schedules re-applied on an unchanged pass."""
     store, clock = InMemoryTenantStore(acme()), Clock()
     registry, sync = await start_worker(monkeypatch, store, clock)
     agents = seeded_agent_store(acme(), globex())
     client = FakeScheduleClient()
     ensured: dict = {}
-    await refresh_schedules_once(client, registry, agents, ensured)
+    await refresh_schedules_once(client, registry, agents, ensured, systems=systems)
 
     await import_tenant(store, globex())
     clock.advance(6)
     assert await sync.sync() == [GLOBEX]
-    await refresh_schedules_once(client, registry, agents, ensured)
+    await refresh_schedules_once(client, registry, agents, ensured, systems=systems)
 
     assert sorted(e for e in client.log if e[1].startswith(f"{GLOBEX}:")) == sorted(
         [
@@ -109,10 +112,11 @@ async def test_a_newly_admitted_tenant_gets_every_schedule_kind_once(monkeypatch
             ("create", ids.creator_access_schedule_id(GLOBEX)),
             ("create", ids.findings_schedule_id(GLOBEX)),
             ("create", ids.index_schedule_id(GLOBEX, ids.knowledge_scope(ROOT_B))),
+            *([("create", ids.system_check_schedule_id(GLOBEX))] if systems else []),
         ]
     )
     before = list(client.log)
-    await refresh_schedules_once(client, registry, agents, ensured)
+    await refresh_schedules_once(client, registry, agents, ensured, systems=systems)
     assert client.log == before
 
 

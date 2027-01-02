@@ -29,10 +29,12 @@ from agentos.audit import InMemoryAuditStore
 from agentos.config import TASK_QUEUE, Settings, parse_agents_config
 from agentos.connector_health import HEALTHY, ConnectorHealth, InMemoryConnectorHealthStore
 from agentos.connectors.google_calendar import CalendarError
-from agentos.connectors.google_iam import FakeGoogleAccounts
+from agentos.connectors.google_forms import GoogleForm
+from agentos.connectors.google_iam import FakeGoogleAccounts, GoogleError
 from agentos.connectors.notion import ConnectorError
 from agentos.connectors.registry import NO_CONNECTIONS, Connections
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
+from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.llm import ScriptedLLMClient
 from agentos.members import InMemoryMemberStore
@@ -265,6 +267,37 @@ async def test_the_check_reads_every_granted_calendar(case, status, reason):
         google.calendar_errors["team@acme.test"] = CalendarError("refused", status=code)
     world = World(
         make_fake_notion(), parse_agents_config(raw), connections=Connections(google, None, rows)
+    )
+    await world.check()
+    row = await world.health.get(TENANT, "it-helper")
+    assert (None if row is None else row.status) == status
+    assert (reason in row.reason) if reason else (row is None or row.reason is None)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "why", "status", "reason"),
+    [
+        (None, None, AVAILABLE, None),
+        (403, None, UNAVAILABLE, "form 'Survey': it is no longer shared"),
+        (404, None, UNAVAILABLE, "form 'Survey': it is no longer shared"),
+        (503, None, None, None),
+        (403, "SERVICE_DISABLED", AVAILABLE, None),
+    ],
+    ids=["shared", "not shared", "deleted", "Google is down", "the API is off"],
+)
+async def test_the_check_reads_every_granted_form(status_code, why, status, reason):
+    """Fails if nobody hears that a form was taken away, or a form is blamed for a check Google
+    could not answer or for the deployment's setup."""
+    raw = agents_dict()
+    raw["agents"]["it-helper"]["grants"]["forms"] = [{"id": "form-survey-0001", "name": "Survey"}]
+    google, rows = FakeGoogleAccounts(), InMemoryDriveConnectionStore()
+    google.add_form(GoogleForm("form-survey-0001", "Survey"))
+    await rows.connect(TENANT, "agent@x.test", NOW)
+    if status_code is not None:
+        error = GoogleError("refused", status=status_code, reason=why)
+        google.form_errors["form-survey-0001"] = error
+    world = World(
+        make_fake_notion(), parse_agents_config(raw), connections=Connections(google, rows, None)
     )
     await world.check()
     row = await world.health.get(TENANT, "it-helper")

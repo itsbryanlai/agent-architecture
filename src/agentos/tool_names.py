@@ -8,9 +8,16 @@ phrase a person knows the action by.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 
-from agentos.connectors.manifest import TOOLS
+from agentos.connectors.manifest import (
+    CUSTOM_ACTION,
+    TOOLS,
+    ToolSpec,
+    is_custom_action,
+    stopped_tools,
+)
 from agentos.models import LLMResponse
 from agentos.setup_assistant import SETUP_TOOLS
 
@@ -20,6 +27,7 @@ HAND_OFF_TOOL = "hand_off"
 _PHRASES = {
     HAND_OFF_TOOL: "Hand over to another agent",
     "read_doc": "Read a Google Doc",
+    "read_slides": "Read a Google Slides deck",
     "read_section": "Read a section of a Doc",
     "search_knowledge": "Search the documents",
     "get_item": "Read a Notion item",
@@ -44,7 +52,9 @@ _SHOWN = {HAND_OFF_TOOL: _PHRASES[HAND_OFF_TOOL]} | {
     if "_" in name
 }
 
-_NAMES = "|".join(name.replace("_", r"\\?_") for name in _SHOWN)
+# An action of a system the tenant connected itself is known by the shape of its name.
+_CUSTOM = "Use a connected system"
+_NAMES = "|".join([*(name.replace("_", r"\\?_") for name in _SHOWN), CUSTOM_ACTION])
 _KIND = r"(?:function|tool|action)s?"
 
 _MENTION = re.compile(
@@ -75,19 +85,23 @@ _MENTION = re.compile(
 
 def action_words(tool: str, unknown: str = "something else") -> str:
     """What a person calls a tool, for one shown by itself; ``unknown`` for no tool of ours."""
-    return _SHOWN.get(tool, unknown)
+    return _CUSTOM if is_custom_action(tool) else _SHOWN.get(tool, unknown)
 
 
 def _named(mention: re.Match[str]) -> str:
     return (mention["name"] or "").replace("\\", "").lower()
 
 
-def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
-    """``resp`` with our function names in its text replaced by what a person calls them.
+def without_tool_names(
+    resp: LLMResponse, asked: str, tools: Mapping[str, ToolSpec] = TOOLS
+) -> LLMResponse:
+    """``resp`` with our function names in its text replaced by what a person calls them; for
+    an action of a system the tenant connected itself that is its label in ``tools``.
 
     A name in ``asked``, the person's own latest message, is their word and stays. Tool calls
     and thinking are never changed.
     """
+    labels = {name.lower(): t.label for name, t in (*stopped_tools(tools).items(), *tools.items())}
     theirs = {_named(m) for m in _MENTION.finditer(asked)}
 
     def shown(mention: re.Match[str]) -> str:
@@ -95,7 +109,7 @@ def without_tool_names(resp: LLMResponse, asked: str) -> LLMResponse:
         if not name or name in theirs:
             return mention[0]
         emphasis = mention["emphasis"] or ""
-        return f"{emphasis}“{_SHOWN[name]}”{emphasis}"
+        return f"{emphasis}“{_SHOWN.get(name) or labels.get(name, _CUSTOM)}”{emphasis}"
 
     return replace(
         resp,

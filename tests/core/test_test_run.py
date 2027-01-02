@@ -68,6 +68,7 @@ from tests.helpers.drive import (
     DRIVE_NESTED_DOC,
     DRIVE_SECTION,
     DRIVE_SHARED,
+    DRIVE_SLIDES,
     DRIVE_SUBFOLDER,
     SECTION_DOC_NAME,
     section_grant_block,
@@ -306,6 +307,27 @@ async def test_a_disabled_tenants_run_closes_its_row_failed(rh):
         ),
         pytest.param(
             WRITE,
+            DRIVE_SLIDES,
+            [
+                tool_turn(
+                    ToolCall(
+                        "tu_w",
+                        "replace_slide_text",
+                        {
+                            "file": DRIVE_SLIDES,
+                            "slide": 1,
+                            "old_text": "Welcome",
+                            "new_text": "Hello",
+                        },
+                    )
+                )
+            ],
+            PASS,
+            "",
+            id="write-a-text-on-a-slide",
+        ),
+        pytest.param(
+            WRITE,
             DRIVE_SECTION,
             [
                 tool_turn(
@@ -395,12 +417,17 @@ async def test_the_verdict_names_why_a_case_failed(rh, expect, target, responses
 
     def drive_grant(definition):
         definition["grants"]["drive"] = {
-            "files": [{"id": DRIVE_DOC, "name": "Guide"}],
+            "files": [{"id": DRIVE_DOC, "name": "Guide"}, {"id": DRIVE_SLIDES, "name": "Deck"}],
             "sections": [section_grant_block()],
         }
-        definition["actions"] = ["comment_on_file", "suggest_doc_edit", "suggest_edit"]
+        definition["actions"] = [
+            "comment_on_file",
+            "suggest_doc_edit",
+            "suggest_edit",
+            "replace_slide_text",
+        ]
 
-    change = drive_grant if target in (DRIVE_DOC, DRIVE_SECTION) else None
+    change = drive_grant if target in (DRIVE_DOC, DRIVE_SECTION, DRIVE_SLIDES) else None
     agent, version = "it-helper", await make_draft(rh, change=change)
     if expect == HAND_OFF:
         block = helper_block()

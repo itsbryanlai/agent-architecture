@@ -13,6 +13,7 @@ from agentos.config import ConfigError
 from agentos.connectors.google_calendar import CalendarError
 from agentos.connectors.google_iam import GoogleError
 from agentos.control import Forbidden
+from agentos.custom_systems import SystemGone, SystemRefused
 from agentos.grant_checker import GrantCheckUnavailable, GrantProblems
 from agentos.grant_picks import GrantNotPicked
 from agentos.members import InvalidMember, MemberError, MemberNotFound
@@ -52,6 +53,8 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
     RequestListRefused: 409,
     TestSetError: 409,
     SetupRefused: 409,
+    SystemRefused: 409,
+    SystemGone: 404,
 }
 
 REFUSALS = tuple(STATUS_BY_ERROR)

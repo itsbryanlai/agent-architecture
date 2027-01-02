@@ -417,6 +417,7 @@ NOT_GATED = {
     "close_approver_cards": "must still run to take the buttons off when the agent is off",
     "close_at_approver": "stores why the approver declined and the audit row of the close",
     "connector_broken": "reads the platform's own connector health row; no model, connector or post",
+    "settle_call": "reads the outcome of a call and closes it, so a late sender can't send; it must still run when the agent is off",
     "thread_agent": "reads which agent owns a thread; the workflow needs it to start a turn",
     "remember_thread_agent": "stores which agent a thread was handed to; no model or connector",
     "ingest_message": "moves the text a person wrote from the inbound event into history",

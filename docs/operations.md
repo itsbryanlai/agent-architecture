@@ -291,7 +291,8 @@ uv run python -m agentos.tenant_store import
   worker no longer runs its activities, and the console refuses its sign-ins
   and sessions. Re-enabling it brings it back the same way.
 - A tenant's nightly schedules are automatic (D-42): the worker ensures every
-  served tenant's index schedules (03:00 UTC, one per wanted scope, D-56:
+  served tenant's look at the systems it connected itself (02:00 UTC plus up to an
+  hour, only with `AGENTOS_CUSTOM_CONNECTORS=1`), index schedules (03:00 UTC, one per wanted scope, D-56:
   published grants and recently changed drafts' chosen content), retention
   schedule (04:00 UTC), creator-access schedule (05:00 UTC), Slack directory
   schedule (06:00 UTC plus up to an hour) and findings schedule (07:00 UTC plus up to
@@ -477,7 +478,8 @@ its Drive connection row (and, for a connection to the agent's own Google
 user, its `google_user` credential, revoked at Google best effort) and the
 stored Slack names (`slack_directory`) and conversations about setting agents up
 (`setup_conversations`, `setup_messages`, `setup_spend`) and the connections of people's own AI
-assistants (`assistant_connections`, with their tokens), and
+assistants (`assistant_connections`, with their tokens) and the systems it connected itself
+(`custom_connectors`, `custom_tools`, their sign-ins, which are ended at their servers best effort), and
 records one `uninstall` audit event (the event
 type in `tool`, the team ID in `target`, never a token). The tenant's Google
 service account is deleted at Google under the same tenant lock, best effort:
@@ -535,9 +537,12 @@ status changes on connect or disconnect.
 
 1. Create a Google Cloud project for the agents (or pick one). Note its
    project ID.
-2. Enable the APIs: **IAM**, **IAM Credentials**, **Drive**, **Sheets** and
-   **Docs** (the last two are for the write tickets; enabling them now costs
-   nothing).
+2. Enable the APIs: **IAM**, **IAM Credentials**, **Drive**, **Sheets**,
+   **Docs**, **Slides** (Google Slides API) and **Forms** (Google Forms API). All of
+   them work with the Drive access the agents already have, so nobody signs in
+   again. While the Slides or the Forms API is off, everything else works, and an
+   agent asked for a deck or a form's answers says that the deployment's Google
+   setup is not working.
 3. Create a **deployment service account** in the project. Grant it, on the
    project: **Service Account Admin** (`roles/iam.serviceAccountAdmin`, to
    create and delete the tenant accounts) and **Service Account Token
@@ -569,7 +574,7 @@ turn the button on for every tenant at once:
 
 Google Cloud setup (once per deployment, in the same project):
 
-1. Enable the **Google Drive API** (and the Sheets and Docs APIs) on the
+1. Enable the **Google Drive API** (and the Sheets, Docs, Slides and Forms APIs) on the
    project, as above.
 2. On the OAuth consent screen choose **Internal** (the hosting company's own
    Google organisation) and add the scopes `openid`, `email` and
@@ -748,7 +753,7 @@ names a shared-drive folder where the new Docs will land. Keep the blanks in
 the Doc's body: the platform reads the exported body text, so blanks written
 only in a header or footer are not read. To grant it, the creator picks the
 template Doc and the destination folder from what the account can see on the
-version page (**Choose a template**) — only Google Docs are offered as
+version page (**Choose a template**) — only Google Docs and Slides files are offered as
 templates and only folders inside a shared drive as destinations (a
 shared drive's top level is not one: open it and pick a folder, or browse into a
 folder and choose **Put new Docs in this folder**); the
@@ -762,8 +767,8 @@ writes into the folder). New Docs can only be created in a shared drive folder
 outside a shared drive refuses the publish with "New Docs can only be created
 in a shared drive folder; pick a folder inside a shared drive." The creator
 names no blanks and no drive: when the version is submitted, the platform
-checks the template is an untrashed Google Doc (anything else refuses with
-"template '<name>' must be a Google Doc"), reads its text once and stores its
+checks the template is an untrashed Google Doc or Slides file (anything else refuses with
+"template '<name>' must be a Google Doc or a Google Slides deck"), reads its text once and stores its
 `{{field name}}` names as the grant's `blanks` (duplicates collapse to one),
 and reads the destination folder's shared drive as the grant's `drive_id`, so
 the admin approves the blanks the agent will fill and the drive they land in,
@@ -887,6 +892,54 @@ the revision the card was drawn from, and the agent's access is checked again ju
 If anything in the Doc changed after the card, nothing is written and the thread says so.
 After a lost response the platform looks for these very edits, pending or already accepted,
 and never suggests them twice.
+
+**Drive writes (create a Slides deck from a template).** A Google Slides file can be a
+template too. It is picked, granted and filled in the same way as a Doc, but it is an
+action of its own, `create_slides_from_template`, with its own tick: an agent that may
+create Docs does not get it. Which of the two a template is for is read from the file when
+the version is submitted, and stored in the grant as `file_type: slides`. A grant without
+it is a Doc. Blanks are read from the slides, their speaker notes, the layouts and the
+masters, and filled in all of them. After a lost response the copy is found and what is
+still blank is filled; the deck counts as created when no blank is left in it. A template
+that no longer has a blank the draft has refuses the create before anything is copied.
+
+**Drive writes (change text on a slide).** An agent whose creator chose "Change text on a
+slide" is offered `replace_slide_text`, and `read_slides` with it, for every deck it can
+read; never a template. The deck has to be shared **as Editor**. The model gives the
+slide's number, the words to change and the new words. The words must be on that slide
+once, inside one text box or table cell and one paragraph; anything else is refused before
+a card, as are characters that Google drops or that do not show. The card links the deck
+and shows the slide's number and the text before and after; Edit offers the new text only.
+The requester always approves. The write is locked to the version of the deck that was read
+just before it, and to that slide. When somebody else edits the deck in between, the text is
+looked up again, a few times. If the text on the slide changed after the card, nothing is
+written and the thread says so. After a lost response the thread says that the change could
+not be confirmed, unless the slide shows it.
+
+**Google Forms.** `read_form_responses` reads the answers of the forms a version was given
+(`grants.forms`, each `{id, name}`). A creator pastes the form's link on the agent's page;
+the form has to be shared with the agents' address as Editor. A form is never reached through
+a Drive folder that holds it.
+
+- **What an admin sees.** The form's title as Google gives it, and "Can read every answer to
+  this form. Answers can hold personal data." It counts as wider access. A version whose form
+  can't be read is not submitted.
+- **What is read.** Answers are read when somebody asks and are never indexed. Nothing is stored,
+  except the answer in the conversation's own history. The newest come first, 50 at most, with how
+  many more there are. Email addresses the form collected are shown. An uploaded file is only
+  named.
+- **More than 5,000 answers.** Google gives them in no order, so the agent stops at 5,000 and says
+  that the list is incomplete. Only the answers from a given date on can then be listed
+  completely.
+- **The nightly check** also reads each form an agent was given. An agent whose form is no longer
+  shared is unavailable until it is shared again or removed.
+- The Drive connector switch stops these reads while it is off.
+
+**Releasing decks and forms.** The release before them can't load a version that has a deck
+template (`file_type`) or a form (`grants.forms`). So give no agent a deck template or a form until
+every process runs the new release. Before going back, publish those agents without them. The two
+new actions and the form read are unknown to the old release as well: take out their ticks too.
+A Doc template's grant is stored as before.
 
 **Drive writes (suggest an edit, D-54).** An agent whose creator chose the action
 "Suggest an edit to a section of a Doc" and that holds a granted section is offered
@@ -1225,7 +1278,7 @@ event, `switch_off` or `switch_on`.
 | `GET /tenants/{t}/switches` | every switch and its state (a creator sees their own agents) |
 | `PUT`, `DELETE /tenants/{t}/switches/agents/{a}` | turn an agent off, on |
 | `PUT`, `DELETE /tenants/{t}/switches/all-agents` | turn every agent off, on |
-| `PUT`, `DELETE /tenants/{t}/switches/connectors/notion` | turn the Notion connector off, on |
+| `PUT`, `DELETE /tenants/{t}/switches/connectors/{c}` | turn a connector off, on (`{c}` is `notion`, `drive`, `calendar`, `custom:<id>`, or `custom:*` for every system the tenant connected itself) |
 | `PUT`, `DELETE /tenants/{t}/switches/writes` | turn all writes off, on |
 
 The same switches work with the console down:
@@ -1233,9 +1286,16 @@ The same switches work with the console down:
 ```bash
 uv run python -m agentos.switches --tenant acme list
 uv run python -m agentos.switches --tenant acme off --agent it-helper
-uv run python -m agentos.switches --tenant acme off --everything   # all agents, writes, Notion
+uv run python -m agentos.switches --tenant acme off --everything   # all agents, writes, every connector
+uv run python -m agentos.switches --tenant acme off --connector custom:ab12cd34ef
 uv run python -m agentos.switches --tenant acme on --writes
 ```
+
+`--connector` takes `notion`, `drive`, `calendar`, or a system the tenant connected itself:
+`custom:<id>` for one, where the ID is ten lowercase letters and digits, or `custom:*` for all
+of them, also those connected later. The command checks only that shape, so it works when
+nothing can be read about the system. `off --everything` turns `custom:*` off, and
+`on --everything` also lifts a switch on a single one.
 
 The command reads no Slack identity. It is audited as `operator:<login of the OS account
 running it>`, which the runtime reads, so it cannot be typed or chosen by the model.
@@ -1413,7 +1473,7 @@ setup for the organisation, because what was spent is then not known: add the pr
 `builtin-setup`.
 
 `AGENTOS_REQUIRE_GRANT_PICKER` has no effect on trying a draft. Only an admin can try a draft with
-Notion, Google Drive or Google Calendar content that the published version does not have, and for a Notion page or
+Notion, Google Drive, Google Forms or Google Calendar content that the published version does not have, and for a Notion page or
 list it must be that admin's own pick. The flag still decides, on the console, whether a version can
 be submitted, or its test cases run, with Notion pages or lists nobody picked.
 
@@ -1422,6 +1482,68 @@ The logs name the tenant, the agent, the turn's workflow and the tool, never wha
 reached; the page offers to try again), `setup paused` (which limit), `turn on failed` (an admin's
 **Turn on** met an unexpected error; the person is told that the agent is not on) and `not a draft
 again` (after that, the version still waits for approval; its page still turns it on).
+
+## Systems a customer connects itself
+
+Off unless `AGENTOS_CUSTOM_CONNECTORS=1` is set for the console and the worker; any value but `1`
+or `0` stops them from starting. Off, none of its routes exists and no page mentions it. So far an admin can connect,
+rename and disconnect a system and decide which of its tools agents get, a creator can tick those,
+an agent reads with the ones marked as only reading, and asks the person before it uses any other. Migration `058_custom_connectors.sql`
+adds its tables; apply it as the owner role before starting the new release. It needs Slack sign-in and
+`AGENTOS_CONSOLE_URL`.
+
+An admin opens **Settings**, **Connect another system**, and pastes the address the system gives for
+AI assistants. A page shows the system's host and the host where they sign in; they go there, sign
+in, and are back on the system's page. A system without a sign-in is connected at once; one that
+shows anybody its tools but describes a sign-in is signed in to. Nobody registers an app or
+copies a key: the system's sign-in reads the console's own description at
+`<console URL>/auth/systems/client.json`, which must be reachable from the internet, or lets the
+console register itself.
+
+- **Refused:** an address that is not public `https` on port 443; one that has moved (the page names
+  the new address); a system that only accepts a key; a sign-in that is described for neither the pasted
+  address nor one above it on the same host, doesn't protect its codes (PKCE with S256), or doesn't
+  let the console in as a client. The console logs the host and a short code, never the address, which can hold a secret.
+- **The sign-in** is one encrypted row of `tenant_credentials`, kind `connector:<id>`. It is renewed
+  when a call needs it, by one process at a time. When the system refuses to renew it, the
+  connection is marked broken, the admins are told once, and **Sign in again** on the system's page repairs it.
+  Connecting the same address again does the same: name and tools stay.
+- **Tools.** Connecting ends on the list of the system's tools, each with all the system says about it.
+  Every tool starts off, and as one that changes something: a person approves each use. An admin turns
+  on the ones agents may be given, and can mark one as running without asking. A tool can't be turned on
+  while its text holds characters nobody can see, or while its input is not a plain set of named fields
+  of at most 32 KB written out. A tool with a name over 128 characters is not listed.
+- **A changed tool.** What an admin allowed is one exact definition, kept with its hash. The system's
+  live list is compared with it before a use and once a night (`<tenant>:system-check-schedule`, between 02:00
+  and 03:00 UTC). A tool that is on and was changed, is gone or is offered twice is paused: agents can't
+  use it, the admins are told once, and the system's page shows the old and the new text with **Allow the
+  new version** and **Turn it off**. It stays paused until an admin decides, also when the system changes it back.
+  A tool that is off just follows the system. A system that doesn't answer pauses nothing: the log has
+  `not looked at tonight` with its ID and the reason.
+- **A read** first compares the live list, then sends one call and waits at most 30 seconds for its
+  answer. It is never sent twice, also when a worker stops halfway: the agent then says it isn't known what
+  the call did, and the person can ask again. A system that refuses the sign-in at the call is marked broken as
+  above. The agent gets at most 30,000 characters of an answer, as text; a picture, recording or file in it is
+  named, not shown. Test runs and **Try** read the same way, so they reach the real system too.
+- **A change** always has a card: the system, its host, the tool and every value, whole. It has no **Edit**
+  button; one with more than 10,000 characters or 40 blocks of values, or with characters nobody can see, is not
+  drafted. No setting takes the card away; a second approver works as for other changes. After the approval the
+  live list, the switches and the agent's published version are looked at again, and the call is sent once, with
+  a 45-second wait. The thread then says one of: it was sent, with what the system answered (1,500 characters
+  at most); the system reported an error; it turned the request down (400, 401, 403, 404, 429); nothing was
+  sent, and why; or it can't be told, please check there. A change that may have been sent is never sent or
+  offered again. When the worker stops halfway, the line comes up to about five minutes later, once no
+  sender can be left. A sign-in lost before sending is offered again after the reconnect, as for other changes.
+  Test runs and **Try** note the change and send nothing.
+- **Did it go out?** The change's row in `external_writes` has the key `<task>:call`. `result_ref` is `done`,
+  `tool_error`, `refused`, `unknown`, or `unsent:<why>`. Never delete the row or set it back: it is what stops a
+  second request.
+- **Disconnect** deletes the row, the sign-in and what was decided about the tools, then asks the system's sign-in
+  server to end the sign-in, once and only if it offers that. `a sign-in was not ended at <host>` in the log means
+  it did not answer; the customer can remove the access in that system.
+- **An uninstall** disconnects all of them, also while the setting is off.
+- A sign-in under way is kept in the console process for ten minutes; after a restart the admin
+  starts again. Run one console process, as for the other sign-ins.
 
 ## A person's own assistant
 
@@ -1581,14 +1703,15 @@ is separate: it is checked first, and turning an agent off is not a health
 transition.
 
 A broken **connection** is tracked separately from a broken grant (D-55): the
-tenant's own Notion token or Drive account, not one agent's access. One
-`connector_health` row per tenant and connector (`notion`, `drive`) is `healthy`
+tenant's own Notion token or Drive or Calendar account, not one agent's access. One
+`connector_health` row per tenant and connector (`notion`, `drive`, `calendar`;
+migration `057` also lets in `custom:<id>`) is `healthy`
 or `broken` with a cause; no row means healthy. A real call that fails with a
 lost sign-in (a revoked Notion token, a Drive sign-in Google cancelled, a deleted
 Drive service account) marks the connector broken; the worker also re-checks
 **broken** connectors only, at most once every five minutes, with one cheap
-authenticated read (Notion's bot user, Drive's first shared-items page), and a
-pass marks it healthy. A healthy connector is never polled. While broken, the
+authenticated read (Notion's bot user, Drive's first shared-items page, one
+free-time question about Calendar's own address), and a pass marks it healthy. A `custom:<id>` is not among those: the nightly look at its tools, **Look for changes now** on its page, a new sign-in, or an agent's read that gets as far as its list marks it healthy. A healthy connector is never polled. While broken, the
 connector's writes are refused in plain words with the cause and the one fix —
 at draft, at Submit and just before the write — and its reads still run, so a
 recovery is noticed. A knowledge search leaves out the documents of a source that
@@ -1599,7 +1722,7 @@ tenant's admins get one Slack DM per transition (to
 broken: the cause and the fix; recovered: one line), and each transition is
 audited as `connector_health`. The settings page's **Connections** section shows
 each connector healthy, or broken with the cause text, the fix and since when.
-An admin reconnects Notion or Drive on Settings to fix a lost sign-in; the
+An admin reconnects Notion, Drive or Calendar on Settings to fix a lost sign-in; the
 reconnect marks the connector healthy at once. An approved write stopped
 by the broken connection is offered again: its card says so, the request waits
 (listed as awaiting approval), and once the connector is healthy a new card is
@@ -1841,6 +1964,7 @@ reference syntax; `POSTGRES_PASSWORD` references the shared
 | `AGENTOS_CONSOLE_URL` | console | `https://${{RAILWAY_PUBLIC_DOMAIN}}`: the exact public base URL; the Host and Origin allowlists are built from it |
 | `AGENTOS_INSTALL_BLOCKED_TEAMS` | console | optional: Slack team IDs that may never install |
 | `AGENTOS_OPEN_INSTALLS`, `AGENTOS_OPEN_INSTALL_CAP_USD`, `AGENTOS_OPEN_INSTALLS_PER_DAY`, `AGENTOS_OPEN_INSTALL_MAX_CHUNKS` | console | optional, off unless the first is `1`; then all four (see [Open installs](#open-installs)) |
+| `AGENTOS_CUSTOM_CONNECTORS` | console, worker | optional, off unless `1`; the same value for both (see [Systems a customer connects itself](#systems-a-customer-connects-itself)) |
 | `AGENTOS_OWN_ASSISTANT`, `AGENTOS_OWN_ASSISTANT_CALLBACKS` | console | optional, off unless the first is `1` (see [A person's own assistant](#a-persons-own-assistant)) |
 | `NOTION_OAUTH_CLIENT_ID`, `NOTION_OAUTH_CLIENT_SECRET` | console | secrets, optional (the grant picker) |
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | console, worker | secrets, optional, both or neither (sign in as the agent's Google account, D-53; the worker trades the stored sign-in with them) |
@@ -2232,7 +2356,7 @@ version, adding an existing member), 422 for an invalid definition or request.
 | `POST .../versions/{v}/check-grants` | check the version's Notion database grants against Notion |
 | `GET`, `POST /tenants/{t}/members`; `PATCH`, `DELETE .../members/{user}` | members |
 | `GET /tenants/{t}/budgets` | budgets against this month's spend: the organisation line (admins) and the agents (a creator sees their own); `platform` (admins) only when the workspace has a platform limit |
-| `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/notion, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
+| `GET /tenants/{t}/switches`, `PUT`, `DELETE /tenants/{t}/switches/{agents/a, all-agents, connectors/{c}, writes}` | kill switches; see [Kill switches](#kill-switches); changes are admins only |
 | `PUT`, `DELETE /tenants/{t}/budget`; `PUT`, `DELETE /tenants/{t}/agents/{a}/budget` | set or raise (`{amount}` in dollars, at most two decimals) or remove the organisation or an agent budget; admins only |
 | `GET /tenants/{t}/usage?month=YYYY-MM` | usage and cost by agent, team and model for a UTC month (default the current one); a creator sees only their agents |
 | `GET /tenants/{t}/audit?limit=&before=` | audit log, newest first |
@@ -2370,7 +2494,7 @@ app role).
 
 Every write asks the requester to approve before it runs, unless an admin turned
 approval off for that low-risk action (D-43). The manifest's `low_risk` flag marks
-which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit`, which always asks);
+which actions may be relaxed — today Notion's `add_comment` and Drive's `suggest_edit` (not `suggest_doc_edit` or `replace_slide_text`, which always ask);
 loading refuses the flag on any create, append or replace. The policy is one row per tenant and
 action in `approval_policies` (migration 040): `requester_approval` (the default,
 also for an action with no row) or `none`. An admin changes it in the **Approvals**

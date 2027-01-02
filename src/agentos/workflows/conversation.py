@@ -90,12 +90,12 @@ with workflow.unsafe.imports_passed_through():
         decision_text,
     )
     from agentos.config import AgentVersion
-    from agentos.connectors.manifest import TOOLS
     from agentos.knowledge.search import SEARCH_RESULTS
     from agentos.models import (
         APPROVAL_CARD,
         APPROVAL_NO_CARD,
         APPROVAL_UNKNOWN,
+        CALL_TOOL,
         CUT_SHORT,
         EDITABLE_FIELDS,
         EVENT_KINDS,
@@ -104,6 +104,7 @@ with workflow.unsafe.imports_passed_through():
         NO_ANSWER,
         OUT_OF_STEPS,
         READ_KIND,
+        REPLACE_SLIDE_TEXT,
         TURN_FAILED,
         Citation,
         ConversationRef,
@@ -119,6 +120,7 @@ with workflow.unsafe.imports_passed_through():
         TurnContext,
         check_field,
     )
+    from agentos.recorded_tools import RECORDED_TOOLS
     from agentos.slack_format import escape_slack
     from agentos.tasks import REFRESH_WAIT, TaskRecord
     from agentos.workflows import (
@@ -130,6 +132,7 @@ with workflow.unsafe.imports_passed_through():
         RETRY,
         TENANT_DISABLED_PATCH,
         is_tenant_disabled,
+        look_timeout,
     )
     from agentos.workflows.task import TaskWorkflow
 
@@ -187,6 +190,9 @@ PATCH_MY_TASKS_ONCE = "my-tasks-once-per-turn"
 PATCH_CITATION_RETRY = "citation-retry"
 # A read's placeholder names the tool's connector service; before, every read said Notion.
 PATCH_READ_LABEL = "read-label-connector"
+# The service comes with the call (``ToolCallRef.service``), so a tool no release names in its
+# code has its words too. A call recorded before that is read with ``RECORDED_TOOLS``.
+PATCH_READ_LABEL_CARRIED = "read-label-carried"
 EMPTY_MESSAGE_REPLY = "What would you like to ask?"
 
 _T = TypeVar("_T")
@@ -1242,8 +1248,11 @@ class ConversationWorkflow:
         kind = self._kind(call)
         service = None
         if kind == READ_KIND and workflow.patched(PATCH_READ_LABEL):
-            spec = TOOLS.get(call.name)
-            service = spec.service if spec is not None else ""
+            carried = call.service if isinstance(call, ToolCallRef) else None
+            if carried is not None and workflow.patched(PATCH_READ_LABEL_CARRIED):
+                service = carried
+            else:
+                service = RECORDED_TOOLS.get(call.name, ("", ""))[1]
         label = progress_label(
             call.name,
             kind,
@@ -1272,7 +1281,7 @@ class ConversationWorkflow:
                 if isinstance(call, ToolCallRef)
                 else AgentActivities.run_read_tool,
                 args=[ctx, conv_id, call, first_marker],
-                start_to_close_timeout=ACTIVITY_TIMEOUT,
+                start_to_close_timeout=look_timeout(call.name),
                 retry_policy=RETRY,
             )
         if kind in EDITABLE_FIELDS:
@@ -1459,7 +1468,7 @@ class ConversationWorkflow:
         outcome: DraftOutcome = await workflow.execute_activity_method(
             AgentActivities.draft_task,
             args=[ctx, conv_id, call, task_id],
-            start_to_close_timeout=ACTIVITY_TIMEOUT,
+            start_to_close_timeout=look_timeout(call.name),
             retry_policy=RETRY,
         )
         if outcome.error:
@@ -1473,6 +1482,7 @@ class ConversationWorkflow:
             draft_ref=task_id,
             revision=outcome.revision,
             database_id=outcome.database_id,
+            connector=outcome.connector,
         )
         await workflow.start_child_workflow(
             TaskWorkflow.run,
@@ -1516,7 +1526,10 @@ def _drafted_text(
     elif kind == "append_row":
         drafted, pending = "the row", "appended"
     elif kind == "create_doc":
-        drafted, pending = "the new Doc", "created"
+        deck = tool == "create_slides_from_template"
+        drafted, pending = "the new deck" if deck else "the new Doc", "created"
+    elif kind == REPLACE_SLIDE_TEXT:
+        drafted, pending = "the change to the slide", "changed"
     elif kind == "suggest_doc_edit":
         drafted, pending = "the suggested edits", "suggested"
     elif kind == "replace_section":
@@ -1525,6 +1538,8 @@ def _drafted_text(
         drafted, pending = "the event's new time", "moved"
     elif kind in EVENT_KINDS:
         drafted, pending = "the event", "created"
+    elif kind == CALL_TOOL:
+        drafted, pending = "the change", "sent"
     else:
         drafted, pending = "the request", "filed"
     return (

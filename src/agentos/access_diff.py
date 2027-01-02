@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import cached_property
@@ -39,7 +40,13 @@ from agentos.config import (
     effective_actions,
 )
 from agentos.connectors.base import UnknownConnector
-from agentos.connectors.manifest import action_label, selectable_actions
+from agentos.connectors.manifest import (
+    ToolSpec,
+    access_words,
+    is_custom_action,
+    selectable_actions,
+    tool_label,
+)
 from agentos.connectors.notion import normalize_id
 
 
@@ -141,6 +148,7 @@ _DRIVE_KIND_LABELS = {
     "shared_drive": "drive shared drive",
     "sheet": "drive sheet",
     "template": "drive template",
+    "slides_template": "drive slides template",
     "section": "drive section",
 }
 
@@ -153,8 +161,10 @@ _SAID = {
     "drive shared drive": "Google shared drive and all in it",
     "drive sheet": "Google Sheet",
     "drive template": "Google Doc template",
+    "drive slides template": "Google Slides template",
     "drive section": "section of a Google Doc",
     "calendar": "Google calendar",
+    "form": "Google Form",
 }
 
 
@@ -166,8 +176,10 @@ _NOUNS = {
     "drive shared drive": "shared drive",
     "drive sheet": "Sheet",
     "drive template": "template",
+    "drive slides template": "template",
     "drive section": "section",
     "calendar": "calendar",
+    "form": "form",
 }
 
 
@@ -176,7 +188,11 @@ _SYSTEMS = {
     "page": "notion",
     **dict.fromkeys(_DRIVE_KIND_LABELS.values(), "drive"),
     "calendar": "calendar",
+    "form": "drive",
 }
+
+# What an approver is told of every form an agent gets.
+FORM_WARNING = "Can read every answer to this form. Answers can hold personal data."
 
 
 def _system(kind: str) -> str:
@@ -207,7 +223,8 @@ def read_as(label: str) -> str:
 
 
 def drive_key(grant: DriveGrant) -> GrantKey:
-    return _DRIVE_KIND_LABELS[grant.kind], grant.id
+    kind = f"{grant.file_type}_{grant.kind}" if grant.file_type else grant.kind
+    return _DRIVE_KIND_LABELS[kind], grant.id
 
 
 def same_name(*agents: AgentVersion) -> dict[GrantKey, str]:
@@ -281,18 +298,28 @@ def _grants(agent: AgentVersion) -> dict[GrantKey, tuple[str, _Mapping]]:
         found[drive_key(grant)] = (grant.name, mapping)
     for calendar in agent.grants.calendars:
         found["calendar", calendar.id] = (calendar.name, {})
+    for form in agent.grants.forms:
+        found["form", form.id] = (form.name, {})
     return found
 
 
-def grants_beyond(old: AgentVersion | None, new: AgentVersion) -> dict[tuple[str, str], str]:
+def grants_beyond(
+    old: AgentVersion | None, new: AgentVersion, tools: Mapping[str, ToolSpec]
+) -> dict[tuple[str, str], str]:
     """(kind, normalised ID) -> label of every grant ``new`` has and ``old`` has not, or has
-    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``;
-    the others are Drive's."""
+    pointed elsewhere. A Notion kind is ``database`` or ``page``, Calendar's is ``calendar``,
+    a Google Form's ``form``; the others are Drive's. An action of a system the tenant
+    connected itself is one too, of kind ``action``: it works on no grant of ours."""
     before = {} if old is None else _grants(old)
+    had = frozenset() if old is None else effective_actions(old)
     return {
         key: label
         for key, (label, mapping) in _grants(new).items()
         if key not in before or _moved(before[key][1], mapping)
+    } | {
+        ("action", name): tool_label(tools, name)
+        for name in sorted(effective_actions(new) - had)
+        if is_custom_action(name)
     }
 
 
@@ -339,16 +366,17 @@ def _pointed_words(
     """``_mapping_changes`` as a person says it. ``grant`` is the quoted name of the grant and
     ``names`` the granted folders and shared drives."""
     said = []
+    files = "decks" if kind == "drive slides template" else "Docs"
     for part, (old_key, old_name), (key, name) in moved:
         if part == "folder":
             now, was = _place("folder", key, names), _place("folder", old_key, names)
-            said.append(f"New Docs from {grant} go in {now}, before in {was}")
+            said.append(f"New {files} from {grant} go in {now}, before in {was}")
         elif part == "shared drive":
             now, was = (
                 _place("shared drive", nid, names) if nid else "a shared drive not read yet"
                 for nid in (key, old_key)
             )
-            said.append(f"New Docs from {grant} are in {now}, before in {was}")
+            said.append(f"New {files} from {grant} are in {now}, before in {was}")
         elif part == "blanks":
             said.append(f"In {grant} it fills in {_value(name)}, before {_value(old_name)}")
         elif part == "tab":
@@ -537,7 +565,9 @@ def handover_reach(
     return changes
 
 
-def approver_changes(old: dict[str, str], new: dict[str, str]) -> list[AccessChange]:
+def approver_changes(
+    old: dict[str, str], new: dict[str, str], tools: Mapping[str, ToolSpec]
+) -> list[AccessChange]:
     """Who else must approve what the agent changes. One who no longer must, or another one,
     counts as more access: the change can be made without the person who had to agree."""
     changes = []
@@ -546,7 +576,7 @@ def approver_changes(old: dict[str, str], new: dict[str, str]) -> list[AccessCha
         now = new.get(action) or new.get(EVERY_CHANGE, "")
         if was == now:
             continue
-        what = "every change" if action == EVERY_CHANGE else f"'{action_label(action)}'"
+        what = "every change" if action == EVERY_CHANGE else f"'{tool_label(tools, action)}'"
         if not was:
             changes.append(
                 AccessChange("added", f"{now} must approve {what}", False, people=(now,))
@@ -566,6 +596,7 @@ def diff_access(
     new: AgentVersion,
     old_audience: EffectiveAudience | None,
     new_audience: EffectiveAudience,
+    tools: Mapping[str, ToolSpec],
 ) -> AccessDiff:
     baseline = old is not None and old_audience is not None
     if old is None or old_audience is None:
@@ -589,6 +620,8 @@ def diff_access(
         kind, nid = key
         if key not in before:
             plain = _said(key, label, twins, swapped)
+            if kind == "form":
+                plain = f"{plain}. {FORM_WARNING}"
             changes.append(
                 AccessChange("added", f"{kind} grant '{label}' ({nid})", True, plain=plain)
             )
@@ -621,7 +654,8 @@ def diff_access(
     # Compared as effective actions, so a legacy version and an explicit list equal to what
     # it offered show no change (D-52).
     old_actions, new_actions = effective_actions(old), effective_actions(new)
-    for service, specs in selectable_actions().items():
+    described = selectable_actions(tools)
+    for service, specs in described.items():
         for spec in specs:
             if spec.name in new_actions and spec.name not in old_actions:
                 changes.append(
@@ -629,7 +663,7 @@ def diff_access(
                         "added",
                         f"action {service}: {spec.label}",
                         True,
-                        plain=f"action '{spec.label}'",
+                        plain=access_words(spec),
                     )
                 )
             elif spec.name in old_actions and spec.name not in new_actions:
@@ -638,9 +672,18 @@ def diff_access(
                         "removed",
                         f"action {service}: {spec.label}",
                         False,
-                        plain=f"action '{spec.label}'",
+                        plain=access_words(spec),
                     )
                 )
+
+    # An action nothing describes, such as one whose system was disconnected, is never left
+    # out: a new one counts as wider access.
+    nameless = (old_actions ^ new_actions) - {s.name for specs in described.values() for s in specs}
+    for name in sorted(nameless):
+        is_new = name in new_actions
+        what = f"action {name}"
+        plain = f"'{tool_label(tools, name)}'"
+        changes.append(AccessChange("added" if is_new else "removed", what, is_new, plain=plain))
 
     for channel in sorted(set(new_audience.channels) - set(old_audience.channels)):
         changes.append(AccessChange("added", f"channel {channel}", True, channel))
@@ -689,7 +732,9 @@ def diff_access(
                 new_audience.guests,
             )
         )
-    changes += approver_changes(old.approval.approvers if baseline else {}, new.approval.approvers)
+    changes += approver_changes(
+        old.approval.approvers if baseline else {}, new.approval.approvers, tools
+    )
     changes += _setting_changes(old if baseline else None, new, twins)
     return AccessDiff(
         baseline=baseline,

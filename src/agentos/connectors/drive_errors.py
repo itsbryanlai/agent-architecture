@@ -15,6 +15,9 @@ comes back on retry. Activities, the search re-check and the indexer all ask her
   failing the turn.
 * A ``GoogleError`` with no status (an IAM or settings error) is not a Drive read error:
   ``entry_for`` answers None and its own caller handles it.
+* ``api_off`` (the Slides or the Forms API is not switched on in the deployment's Google Cloud
+  project) is final and says so. It fails only what needs that API: a broken connection would
+  refuse every Drive write, and the next check of Drive itself would call it healthy again.
 * ``view_only`` (a Doc that can be read but not written) is final, is not gone, and its own
   text says whom to share the Doc with.
 """
@@ -27,6 +30,7 @@ from temporalio.exceptions import ApplicationError
 
 from agentos.connectors.base import DEPLOYMENT_SETUP, ITEM, SIGN_IN_LOST, TRANSIENT, Entry
 from agentos.connectors.google_iam import (
+    API_OFF,
     DRIVE_DISABLED_REASONS,
     DRIVE_QUOTA_REASONS,
     MAX_RETRY_AFTER_SECONDS,
@@ -62,6 +66,8 @@ def entry_for(err: BaseException) -> Entry | None:
     """The table row for a Drive read error, or None when ``err`` is not one."""
     if isinstance(err, GoogleError) and err.code == "view_only":
         # A working read that may not write: the error says what to do, and no retry helps.
+        return Entry(False, str(err))
+    if isinstance(err, GoogleError) and err.code == API_OFF:
         return Entry(False, str(err))
     if not is_drive_error(err):
         return None
@@ -123,6 +129,8 @@ def google_cause(err: GoogleError, entry: Entry | None) -> str:
         return SIGN_IN_LOST
     if err.code in ("invalid_key", "not_configured", "oauth_client_rejected"):
         return DEPLOYMENT_SETUP
+    if err.code == API_OFF:
+        return ITEM
     if err.status is None:
         # An IAM or settings error (no read status): a refused mint means the deployment's
         # service account lacks a role; not_found means Google could not find the account or

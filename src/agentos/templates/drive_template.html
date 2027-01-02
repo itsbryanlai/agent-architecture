@@ -4,12 +4,14 @@
 {% from "_drive_nav.html" import browse, crumb, kind, links, more, where %}
 {% block title %}Choose a template and a destination folder{% endblock %}
 {% block body %}
+{% macro action_box() %}{% if deck_action %}<label class="opt"><input type="checkbox" name="action" value="{{ deck_action.name }}" checked><span>{{ deck_action.label }}</span></label>{% endif %}{% endmacro %}
+{% set files = "decks" if chosen_template and chosen_template.mime_type == mime_slides else "Docs" %}
 {{ crumb(ctx, base, version_url, agent_id, version, "Choose a template") }}
 <div class="head"><h1>Choose a template and a destination folder</h1>
 {% if not chosen_template %}
-<p>Step 1 of 2: find the Doc to use as the template. Its <code>{{ '{{field name}}' }}</code> blanks are read when the version is submitted, and an admin approves them before the agent writes.</p>
+<p>Step 1 of 2: find the Doc or the Google Slides deck to use as the template. Its <code>{{ '{{field name}}' }}</code> blanks are read when the version is submitted, and an admin approves them before the agent writes.</p>
 {% else %}
-<p>Step 2 of 2: template <strong>{{ chosen_template.name }}</strong>. Pick where the new Docs are created: a folder inside a shared drive, not a shared drive's top level or My Drive. An admin approves them before the agent writes.</p>
+<p>Step 2 of 2: template <strong>{{ chosen_template.name }}</strong>. Pick where the new {{ files }} are created: a folder inside a shared drive, not a shared drive's top level or My Drive. An admin approves them before the agent writes.</p>
 {% endif %}</div>
 {% macro fields(more={}) %}{{ hidden(ctx.csrf, {"request_id": new_token(), "folder": folder, "base_sha256": base_sha256} | merge(more)) }}{% endmacro %}
 <section class="card">
@@ -18,15 +20,16 @@
 {% if not chosen_template and templates %}
 <form method="post" action="{{ version_url }}/drive/pick/template">
   {{ fields() }}
-  <div class="field"><label for="template">Template Doc here</label>
-    <select name="template" id="template">{% for t in templates %}<option value="{{ t.id }}">{{ t.name }}</option>{% endfor %}</select></div>
+  <div class="field"><label for="template">Template here</label>
+    <select name="template" id="template">{% for t in templates %}<option value="{{ t.id }}">{{ t.name }}{% if t.mime_type == mime_slides %} (deck){% endif %}</option>{% endfor %}</select></div>
   <div class="actions gap">{{ button("Use this template", "primary") }}</div>
 </form>
 {% elif chosen_template and (folders or can_use_here) %}
 {% if can_use_here %}
 <form method="post" action="{{ version_url }}/drive/pick/template" class="gap">
   {{ fields({"template": chosen_template.id}) }}
-  <button type="submit" class="btn primary" name="here" value="yes">Put new Docs in this folder</button>
+  {{ action_box() }}
+  <button type="submit" class="btn primary" name="here" value="yes">Put new {{ files }} in this folder</button>
 </form>
 {% endif %}
 {% if folders %}
@@ -34,11 +37,12 @@
   {{ fields({"template": chosen_template.id}) }}
   <div class="field"><label for="dest">Destination folder here (in a shared drive)</label>
     <select name="dest" id="dest">{% for f in folders %}<option value="{{ f.id }}">{{ f.name }}</option>{% endfor %}</select></div>
+  {{ action_box() }}
   <div class="actions gap">{{ button("Add to this agent", "" if can_use_here else "primary") }}</div>
 </form>
 {% endif %}
 {% else %}
-<p class="muted gap">{% if chosen_template %}No shared-drive folder here. Open a shared drive or a folder inside one.{% else %}No Doc here. Open a folder or shared drive to find one.{% endif %}</p>
+<p class="muted gap">{% if chosen_template %}No shared-drive folder here. Open a shared drive or a folder inside one.{% else %}No Doc or deck here. Open a folder or shared drive to find one.{% endif %}</p>
 {% endif %}
 </section>
 {% endblock %}

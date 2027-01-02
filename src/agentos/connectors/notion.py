@@ -49,11 +49,31 @@ from agentos.connectors.base import ConnectorError, GrantDenied, UnknownItem, Un
 from agentos.connectors.manifest import MANIFEST_DIR, Manifest, load_manifest
 from agentos.connectors.notion_limiter import NotionLimiter, bulk_priority
 from agentos.models import NOTION_TEXT_MAX, SIGNATURE_NAME_MAX, NotionItem
+from agentos.untrusted import escape_attribute
 
 if TYPE_CHECKING:
     import httpx
 
 LLM_TOOLS = ("search_items", "my_items", "create_item", "add_comment")
+
+
+# Items a read tool returns to the model, at most.
+MAX_LISTED_ITEMS = 20
+
+
+def _format_items(items: list[NotionItem]) -> str:
+    if not items:
+        return "No matching items."
+    # Titles and statuses are text people wrote in Notion: untrusted data, wrapped and
+    # escaped the way knowledge passages are, one line per item.
+    lines = [
+        f'<item url="{escape_attribute(i.url)}" status="{escape_attribute(i.status or "none")}">'
+        f"{escape_attribute(i.title)}</item>"
+        for i in items[:MAX_LISTED_ITEMS]
+    ]
+    if len(items) > MAX_LISTED_ITEMS:
+        lines.append(f"... and {len(items) - MAX_LISTED_ITEMS} more")
+    return "<items>\n" + "\n".join(lines) + "\n</items>"
 
 
 def grant_kinds(grants: Grants) -> set[str]:
@@ -1434,6 +1454,11 @@ class NotionConnector:
         if tool == "get_item":
             return [await self.get_item(tool_input["page_id"])]
         raise ConnectorError(f"Unknown tool '{tool}'.")
+
+    async def read_text(
+        self, tool: str, tool_input: dict, requester_email: str | None = None
+    ) -> str:
+        return _format_items(await self.read(tool, tool_input, requester_email))
 
     async def search_items(self, query: str) -> list[NotionItem]:
         items: list[NotionItem] = []

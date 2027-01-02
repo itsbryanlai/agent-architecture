@@ -1407,6 +1407,10 @@ FORM_ROUTES = [
     ("settings/notion/disconnect", {}),
     ("settings/drive/connect", {}),
     ("settings/drive/disconnect", {}),
+    ("settings/drive/google/start", {}),
+    ("settings/calendar/connect", {}),
+    ("settings/calendar/google/start", {}),
+    ("settings/calendar/disconnect", {}),
     ("settings/webhook/reveal", {}),
     ("settings/webhook/confirm", {}),
     ("settings/webhook/clear", {}),
@@ -1422,6 +1426,8 @@ FORM_ROUTES = [
     ("agents/it-helper/versions/1/actions", {"action": "create_item"}),
     ("agents/it-helper/versions/1/drive/pick/choose", {"pick_0": "yes"}),
     ("agents/it-helper/versions/1/drive/remove", {"grant_id": "drive-folder-0001"}),
+    ("agents/it-helper/versions/1/calendar/add", {"calendar": "team@acme.test"}),
+    ("agents/it-helper/versions/1/calendar/remove", {"grant_id": "team@acme.test"}),
     ("agents/it-helper/test-cases", {"conversation_id": "c1", "question_seq": "1"}),
 ]
 

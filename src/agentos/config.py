@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from agentos.connectors.google_calendar import CALENDAR_ID
 from agentos.connectors.manifest import TOOLS, selectable_action_names
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -550,11 +551,23 @@ class DriveGrant:
     marker: str = ""
 
 
+@dataclass(frozen=True)
+class CalendarGrant:
+    """A Google calendar shared with the agent's address. ``id`` is the calendar's own address.
+    ``name`` and ``time_zone`` were read from Google when it was added; a definition written by
+    hand may leave the zone out."""
+
+    id: str
+    name: str
+    time_zone: str = ""
+
+
 @dataclass
 class Grants:
     notion_databases: list[NotionDatabaseGrant] = field(default_factory=list)
     notion_pages: list[NotionPageGrant] = field(default_factory=list)
     drive: list[DriveGrant] = field(default_factory=list)
+    calendars: list[CalendarGrant] = field(default_factory=list)
 
 
 # The most an agent definition may ask for. A task lives at most one approval window plus one
@@ -780,7 +793,7 @@ _AGENT_KEYS = frozenset(
         "actions",
     }
 )
-_GRANT_KEYS = frozenset({"notion", "drive"})
+_GRANT_KEYS = frozenset({"notion", "drive", "calendar"})
 _NOTION_KEYS = frozenset({"databases", "pages"})
 _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
 _PAGE_KEYS = frozenset({"id", "name"})
@@ -795,6 +808,11 @@ _DRIVE_SECTION_KEYS = frozenset({"id", "name", "doc_id", "heading", "marker"})
 _MARKER_SIGNATURE = re.compile(
     r"TITLE|SUBTITLE|HEADING_[1-6]|NORMAL_TEXT:(bold|underline|caps)(\+(bold|underline|caps)){0,2}"
 )
+_CALENDAR_KEYS = frozenset({"calendars"})
+_CALENDAR_ITEM_KEYS = frozenset({"id", "name", "time_zone"})
+_TIME_ZONE = re.compile(r"[A-Za-z0-9_+/-]{1,64}")
+# Google answers a free/busy question about at most this many calendars.
+MAX_CALENDARS = 50
 DRIVE_GRANT_KINDS = ("folder", "file", "shared_drive", "sheet", "template", "section")
 # A Drive file, folder or shared-drive ID: letters, digits, - and _, 10 to 128 of them (real
 # ones are under 50; the bound keeps the workflow and schedule IDs built from one short).
@@ -1078,6 +1096,28 @@ def _parse_drive_grants(agent_id: str, raw: Any) -> list[DriveGrant]:
     return grants
 
 
+def _parse_calendar_grants(agent_id: str, raw: Any) -> list[CalendarGrant]:
+    where = f"agent '{agent_id}' grants.calendar"
+    items = _list_of(f"{where}.calendars", _mapping(where, raw, _CALENDAR_KEYS).get("calendars"))
+    if len(items) > MAX_CALENDARS:
+        raise ConfigError(f"{where}: at most {MAX_CALENDARS} calendars")
+    grants: dict[str, CalendarGrant] = {}
+    for i, item in enumerate(items):
+        at = f"{where}.calendars[{i}]"
+        _mapping(at, item, _CALENDAR_ITEM_KEYS)
+        address = _text(at, "id", _require(item, "id", at))
+        if not CALENDAR_ID.fullmatch(address):
+            raise ConfigError(f"{at}: 'id' must be the calendar's address, in small letters")
+        zone = item.get("time_zone", "")
+        if zone != "" and not (isinstance(zone, str) and _TIME_ZONE.fullmatch(zone)):
+            raise ConfigError(f"{at}: 'time_zone' must be a time zone's name, like Europe/Berlin")
+        if address in grants:
+            raise ConfigError(f"{where}: '{address}' is granted more than once")
+        name = _text(at, "name", _require(item, "name", at))
+        grants[address] = CalendarGrant(address, name, zone)
+    return list(grants.values())
+
+
 def _parse_policy(
     where: str,
     raw: Any,
@@ -1174,7 +1214,12 @@ def parse_agent(
         name=_text(where, "name", _require(raw, "name", where)),
         system_prompt=_text(where, "system_prompt", _require(raw, "system_prompt", where)),
         max_steps=_whole(where, "max_steps", _require(raw, "max_steps", where), *MAX_STEPS_RANGE),
-        grants=Grants(notion_databases=databases, notion_pages=pages, drive=drive),
+        grants=Grants(
+            notion_databases=databases,
+            notion_pages=pages,
+            drive=drive,
+            calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
+        ),
         follow_up=_parse_policy(
             f"{where} follow_up",
             raw.get("follow_up"),
@@ -1247,6 +1292,13 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
             for kind in DRIVE_GRANT_KINDS
+        }
+    if agent.grants.calendars:
+        definition["grants"]["calendar"] = {
+            "calendars": [
+                {"id": g.id, "name": g.name, **({"time_zone": g.time_zone} if g.time_zone else {})}
+                for g in agent.grants.calendars
+            ]
         }
     return definition
 

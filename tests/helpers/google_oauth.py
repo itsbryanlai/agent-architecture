@@ -29,13 +29,15 @@ def id_token(claims: dict) -> str:
 
 def google_transport(seen: dict, **overrides) -> httpx.MockTransport:
     """The token endpoint's answer to a code. ``overrides`` change the ID token's claims;
-    a claim set to None is left out."""
+    a claim set to None is left out, and ``scope`` is what the user granted."""
+    granted = overrides.pop(
+        "scope",
+        "openid https://www.googleapis.com/auth/userinfo.email "
+        "https://www.googleapis.com/auth/drive",
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
-        if request.url.path == "/revoke":
-            seen.setdefault("revoked", []).append(form["token"])
-            return httpx.Response(200, json={})
         seen["form"] = form
         claims = {
             "iss": "https://accounts.google.com",
@@ -53,6 +55,7 @@ def google_transport(seen: dict, **overrides) -> httpx.MockTransport:
                 "access_token": "ya29.access",
                 "expires_in": 3599,
                 "refresh_token": f"{REFRESH_TOKEN}:{form['code']}",
+                "scope": granted,
                 "id_token": id_token(claims),
             },
         )

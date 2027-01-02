@@ -944,6 +944,7 @@ def test_the_command_names_one_scope_per_switch_and_everything_names_them_all():
         (WRITES, None),
         (CONNECTOR, "notion"),
         (CONNECTOR, "drive"),
+        (CONNECTOR, "calendar"),
     ]
     with pytest.raises(SystemExit):
         parse(["--tenant", "t", "off"])
@@ -1001,7 +1002,7 @@ async def test_a_retried_command_invocation_records_one_event_per_switch_and_a_n
     assert await cli_execute(off_args, hs.switches, hs.audit, hs.agents, request_id="inv-2") == 0
 
     kinds = [e.kind for e in hs.audit.events]
-    assert (kinds.count("switch_off"), kinds.count("switch_on")) == (8, 8)
+    assert (kinds.count("switch_off"), kinds.count("switch_on")) == (10, 10)
 
 
 def test_the_operator_is_the_account_not_a_login_variable(monkeypatch):

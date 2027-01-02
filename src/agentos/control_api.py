@@ -801,7 +801,13 @@ async def _real_lifespan(app: FastAPI):
         start_key_refresh,
         tenant_key_material,
     )
-    from agentos.drive_connections import PostgresDriveConnectionStore, user_refresh_tokens
+    from agentos.drive_connections import PostgresDriveConnectionStore
+    from agentos.google_connections import (
+        PostgresCalendarConnectionStore,
+        PostgresGoogleAddressStore,
+        google_services,
+        user_refresh_tokens,
+    )
     from agentos.plane_factory import build_plane
     from agentos.schema_version import wait_for_current_schema
     from agentos.sessions import PostgresSessionStore
@@ -840,9 +846,13 @@ async def _real_lifespan(app: FastAPI):
             )
         except GoogleError as err:
             raise SystemExit(str(err)) from err
-        drive = None if google is None else PostgresDriveConnectionStore(pool)
         if google is not None:
-            google.use_user_tokens(user_refresh_tokens(drive, credentials))
+            services = google_services(
+                PostgresDriveConnectionStore(pool), PostgresCalendarConnectionStore(pool)
+            )
+            google.use_user_tokens(
+                user_refresh_tokens(PostgresGoogleAddressStore(pool), services, credentials)
+            )
         # Workflows are started on the first use, so the console starts and serves every other
         # page with Temporal down; what is started then fails with a message.
         test_client = None

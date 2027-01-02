@@ -322,6 +322,27 @@ def test_migrate_applies_047_over_existing_versions(databases: Databases):
     assert sorted(rows) == [("aa", None), ("bb", None)]
 
 
+def test_migrate_applies_056_over_connected_users(databases: Databases):
+    """Fails if an agent user connected before 056 has no address row, so ending another sign-in
+    of theirs would end it, or a built-in account gets one, or row security stays lifted."""
+    migrate = load_migrate()
+    database, files = database_at(databases, "055")
+    with database.owner() as conn:
+        conn.execute(
+            "INSERT INTO drive_connections (tenant_id, service_account_email, kind, status) "
+            "VALUES ('t', 'It-Helper@acme.test', 'user', 'connected'), "
+            "('u', 'ao@p.iam.gserviceaccount.com', 'service_account', 'connected')"
+        )
+        migrate.migrate(conn, files, log=lambda _line: None)
+        rows = conn.execute("SELECT address, tenant_id FROM google_user_addresses").fetchall()
+        forced = conn.execute(
+            "SELECT relforcerowsecurity FROM pg_class "
+            "WHERE relname IN ('drive_connections', 'google_user_addresses')"
+        ).fetchall()
+    assert rows == [("it-helper@acme.test", "t")]
+    assert forced == [(True,), (True,)]
+
+
 async def test_two_people_opening_a_draft_at_once_get_the_same_one(pool, tenant: str):
     """Fails if the second request does not wait for the first to commit, so it makes a
     second draft or fails on the version number."""

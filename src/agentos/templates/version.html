@@ -141,6 +141,35 @@
   {% if is_draft %}<div class="actions gap"><a class="btn" href="{{ version_url }}/drive/pick">Choose from Google Drive</a> <a class="btn" href="{{ version_url }}/drive/pick/template">Choose a template</a> <a class="btn" href="{{ version_url }}/drive/pick/section">Choose a section</a></div>{% endif %}
   {% endif %}
   {% endif %}
+
+  {% if calendar_configured or calendar_grants %}
+  <h3 class="sech" id="calendars">Google Calendar</h3>
+  <ul class="rows">
+  {% for g, twin in calendar_grants %}
+  <li data-grant="{{ g.id }}"><div class="line"><div class="grow">{{ g.name | reveal }} <span class="small muted">calendar</span>
+    <p class="small muted">{{ g.id }}{% if g.time_zone %}, time zone {{ g.time_zone }}{% endif %}</p>
+    {% if twin %}<p class="small">Another calendar has the same name.</p>{% endif %}</div>
+    {% if editing %}{{ post_button(version_url ~ "/calendar/remove", ctx.csrf, "Remove", {"grant_id": g.id, "request_id": new_token()} | merge(along), "quiet", g.name) }}{% endif %}</div></li>
+  {% else %}<li class="muted">Nothing from Google Calendar.</li>{% endfor %}
+  </ul>
+  {% if editor and calendar_configured %}
+  {% if not calendar_address %}<p class="small muted">Google Calendar is not connected. {% if ctx.is_admin %}<a href="{{ base }}/settings#calendar">Connect it in Settings</a>{% else %}An admin connects it in Settings{% endif %}, then a calendar can be added here.</p>
+  {% elif is_draft %}
+  <form method="post" action="{{ version_url }}/calendar/add" class="gap">
+    {{ hidden(ctx.csrf, {"request_id": new_token()} | merge(along)) }}
+    <p class="small">First share the calendar in Google Calendar with this address, and choose “See all event details”, or “Make changes to events” if it should also create and move them:</p>
+    <div class="copy"><code id="calendar-address">{{ calendar_address }}</code><button type="button" class="btn" data-copy="calendar-address">Copy address</button></div>
+    <div class="field gap"><label for="calendar">Address or link of the calendar</label>
+    <input type="text" id="calendar" name="calendar" value="{{ pasted_calendar }}" autocomplete="off" required>
+    <p class="small muted">In the calendar's settings in Google Calendar, under “Integrate calendar”.</p></div>
+    {% if calendar_actions %}<fieldset class="gap"><legend>What it may do there</legend>
+      {% for name, label, reads in calendar_actions %}<label class="opt"><input type="checkbox" name="action" value="{{ name }}"{% if reads %} checked{% endif %}><span>{{ label }}</span></label>{% endfor %}
+    </fieldset>{% endif %}
+    <div class="actions gap">{{ button("Add calendar") }}</div>
+  </form>
+  {% endif %}
+  {% endif %}
+  {% endif %}
   {% if reading %}
   <details class="gap"{% if reading | length <= 10 %} open{% endif %}><summary class="small muted">How far it has been read</summary><dl class="facts">{% for label, line in reading %}<dt>{{ label | reveal }}</dt><dd>{{ line }}</dd>{% endfor %}</dl></details>
   {% endif %}

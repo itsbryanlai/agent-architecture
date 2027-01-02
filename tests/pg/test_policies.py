@@ -140,6 +140,10 @@ SEEDS = {
     "drive_connections": "INSERT INTO drive_connections "
     "(tenant_id, service_account_email, status, connected_at) "
     "VALUES (%(t)s, 'ag-x@test-project.iam.gserviceaccount.com', 'connected', now())",
+    "calendar_connections": "INSERT INTO calendar_connections "
+    "(tenant_id, email, kind, status) VALUES (%(t)s, 'a@acme.test', 'service_account', 'connected')",
+    "google_user_addresses": "INSERT INTO google_user_addresses (address, tenant_id) "
+    "VALUES (%(t)s || '@acme.test', %(t)s)",
 }
 
 # Tables only the owner writes (the app role has SELECT): seeded through the owner connection.
@@ -203,6 +207,8 @@ PRIVILEGES = {
     "answer_feedback": "SELECT INSERT UPDATE DELETE",
     "approval_policies": "SELECT INSERT UPDATE",
     "drive_connections": "SELECT INSERT UPDATE DELETE",
+    "calendar_connections": "SELECT INSERT UPDATE DELETE",
+    "google_user_addresses": "SELECT INSERT DELETE",
     "audit_kinds": "",
     "schema_migrations": "SELECT",
 }

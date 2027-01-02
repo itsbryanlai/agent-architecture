@@ -17,6 +17,7 @@ from agentos.audit import InMemoryAuditStore
 from agentos.config import ASSISTANT_ID, TASK_QUEUE, Settings, TenantsConfig
 from agentos.connectors.google_iam import FakeGoogleAccounts, GoogleError
 from agentos.credentials import (
+    GOOGLE_CALENDAR_USER,
     GOOGLE_USER,
     NOTION,
     SLACK_BOT,
@@ -25,6 +26,10 @@ from agentos.credentials import (
 )
 from agentos.drive_connections import USER, InMemoryDriveConnectionStore
 from agentos.gateway.app import MAX_WEBHOOK_BODY, DatabaseProbe, create_app
+from agentos.google_connections import (
+    InMemoryCalendarConnectionStore,
+    InMemoryGoogleAddressStore,
+)
 from agentos.models import ApprovalDecision, ConversationRef, InboundMessage
 from agentos.own_assistant_store import CODE, CodeGrant, InMemoryAssistantStore, challenge_of
 from agentos.setup_store import InMemorySetupStore, SetupThread
@@ -322,7 +327,8 @@ async def uninstall_gateway(agents, temporal, secret):
     credentials = TenantCredentials(credential_store, keys)
     await credentials.store_secret(TENANT, SLACK_BOT, UNINSTALL_TOKEN, 1, key)
     await credentials.store_secret(TENANT, NOTION, NOTION_TOKEN, 1, key)
-    drive = InMemoryDriveConnectionStore()
+    drive, calendar = InMemoryDriveConnectionStore(), InMemoryCalendarConnectionStore()
+    addresses = InMemoryGoogleAddressStore()
     google = FakeGoogleAccounts()
     account_id = ids.drive_account_id(TENANT)
     await google.ensure_account(account_id)
@@ -347,11 +353,15 @@ async def uninstall_gateway(agents, temporal, secret):
         tenant_store=store,
         credentials=credentials,
         audit=audit,
-        uow=InMemoryUnitOfWork(store, credential_store, audit, drive, directory, setup, assistants),
+        uow=InMemoryUnitOfWork(
+            store, credential_store, audit, drive, calendar, addresses, directory, setup, assistants
+        ),
         setup=setup,
         assistants=assistants,
         drive=drive,
         google=google,
+        calendar=calendar,
+        google_addresses=addresses,
         slack_directory=directory,
     )
     return TestClient(app), store, credential_store, audit, credentials, drive, google
@@ -411,8 +421,8 @@ async def test_uninstall_events(uninstall_gateway, secret, temporal, case):
     audits again, a late retry of a processed event disables a reinstalled tenant or deletes
     its fresh token, an unknown team or a user-token-only revocation is acted on, a
     refused Google delete blocks the uninstall, an account with no Drive row is kept, or an
-    agent user connection leaves its stored sign-in, skips its revoke or deletes its address
-    as a service account."""
+    agent user connection of Drive or Calendar leaves its stored sign-in or its address, skips
+    its revoke or deletes its address as a service account."""
     client, store, credential_store, audit, credentials, drive, google = uninstall_gateway
     uninstall = {"type": "app_uninstalled"}
     revoked_bot = {"type": "tokens_revoked", "tokens": {"oauth": [], "bot": [UNINSTALL_TOKEN]}}
@@ -439,11 +449,21 @@ async def test_uninstall_events(uninstall_gateway, secret, temporal, case):
         await drive.delete(TENANT)
     if case == "user connection":
         # The agent signed in as its own Google user: the row names that address, and the
-        # service account kept from before is still at Google.
-        await drive.connect(
-            TENANT, "it-helper@acme.test", datetime(2026, 1, 2, tzinfo=UTC), kind=USER
+        # service account kept from before is still at Google. Its calendar is a sign-in of its
+        # own as the same user.
+        deps, user, at = (
+            client.app.state.deps,
+            "it-helper@acme.test",
+            datetime(2026, 1, 2, tzinfo=UTC),
         )
-        await credentials.store_with_current_key(TENANT, GOOGLE_USER, "1//agent-user-refresh")
+        await deps.google_addresses.keep(TENANT, [user])
+        for connections, kind in (
+            (deps.drive, GOOGLE_USER),
+            (deps.calendar, GOOGLE_CALENDAR_USER),
+        ):
+            await connections.connect(TENANT, user, at, kind=USER)
+            google.issue_sign_in(user, f"1//{kind}")
+            await credentials.store_with_current_key(TENANT, kind, f"1//{kind}")
     for team, event_id, event in payloads:
         payload = {"type": "event_callback", "team_id": team, "event_id": event_id, "event": event}
         assert post_event(client, secret, payload).status_code == 200
@@ -505,6 +525,9 @@ async def test_uninstall_events(uninstall_gateway, secret, temporal, case):
     assert recorded.agent_id is None
     assert UNINSTALL_TOKEN not in repr(recorded)
     if case == "user connection":
-        assert await credential_store.get(TENANT, GOOGLE_USER) is None
-        assert google.revoke_calls == [("it-helper@acme.test", "1//agent-user-refresh")]
+        for kind in (GOOGLE_USER, GOOGLE_CALENDAR_USER):
+            assert await credential_store.get(TENANT, kind) is None
+            assert not google.sign_in_works(f"1//{kind}")
+        assert await client.app.state.deps.calendar.get(TENANT) is None
+        assert await client.app.state.deps.google_addresses.tenant_for(user) is None
         assert google.delete_calls == [google.account_email(ids.drive_account_id(TENANT))]

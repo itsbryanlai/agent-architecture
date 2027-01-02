@@ -1,0 +1,137 @@
+# Google Calendar connector manifest. The runtime reads it (see agentos.connectors.manifest).
+#
+# An agent's creator chooses each tool like every action (D-52). Where a calendar is added, the
+# console offers them all and ticks the two that read. Every change shows the requester a card:
+# none is low_risk, because others see it at once.
+connector: calendar
+service: Google Calendar
+tools:
+  find_free_times:
+    label: Find free times in calendars
+    needs: calendar
+    needs_text: a calendar
+    risk: read
+    description: >-
+      Find when the granted calendars are free, for example for a meeting. Returns the
+      stretches in which every asked calendar is free, never what is on them. Times are
+      local to the calendar.
+    input_schema:
+      type: object
+      properties:
+        from:
+          type: string
+          description: Start of the time to look at, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        to:
+          type: string
+          description: End of the time to look at, written the same way, at most 31 days later.
+        minutes:
+          type: integer
+          description: The shortest free time to list, in minutes. 30 when left out.
+        calendar:
+          type: string
+          description: Name or address of one granted calendar. Left out, all of them are asked.
+      required: [from, to]
+
+  list_events:
+    label: List calendar events
+    needs: calendar
+    needs_text: a calendar
+    risk: read
+    description: >-
+      List the events on one granted calendar, by start, with title, start, end and link.
+      Gives at most 50 events and says when there are more.
+    input_schema:
+      type: object
+      properties:
+        from:
+          type: string
+          description: Start of the time to look at, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        to:
+          type: string
+          description: End of the time to look at, written the same way, at most 31 days later.
+        calendar:
+          type: string
+          description: Name or address of the calendar. Needed when more than one is granted.
+      required: [from, to]
+
+  create_event:
+    label: Create calendar events
+    needs: calendar
+    needs_text: a calendar
+    risk: write_irreversible
+    idempotency: event_id
+    description: >-
+      Create one event on a granted calendar, without guests. The requester gets an approval
+      card and nothing is created until they approve. Times are local to the calendar. No
+      all-day and no repeated events.
+    input_schema: &new_event
+      type: object
+      properties: &new_event_fields
+        title:
+          type: string
+          description: Title of the event, one line, at most 150 characters.
+        start:
+          type: string
+          description: Start, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        end:
+          type: string
+          description: End, written the same way.
+        place:
+          type: string
+          description: Where it is, one line. Leave out when nobody said.
+        description:
+          type: string
+          description: What it is about, at most 2000 characters. Leave out when nobody said.
+        calendar:
+          type: string
+          description: Name or address of the calendar. Needed when more than one is granted.
+      required: [title, start, end]
+
+  invite_to_event:
+    label: Create calendar events with guests, whom Google emails
+    needs: calendar
+    needs_text: a calendar
+    own_user: true
+    risk: write_irreversible
+    idempotency: event_id_guests
+    description: >-
+      Create one event on a granted calendar and invite guests. Google emails every guest. Use
+      it only when the requester named the guests and gave their email addresses; never guess an
+      address. The requester gets an approval card and nothing is sent until they approve.
+      Times are local to the calendar. No all-day and no repeated events.
+    input_schema:
+      <<: *new_event
+      properties:
+        <<: *new_event_fields
+        guests:
+          type: array
+          items: {type: string}
+          description: Email addresses of the guests, at most 20.
+      required: [title, start, end, guests]
+
+  move_event:
+    label: Move calendar events
+    needs: calendar
+    needs_text: a calendar
+    risk: write_irreversible
+    idempotency: event_etag
+    description: >-
+      Give one event on a granted calendar a new start and end. Get its ID from list_events.
+      One date of a repeated event can be moved, never all of them. Google emails the guests, if
+      it has any. The requester gets an approval card and nothing is moved until they approve.
+    input_schema:
+      type: object
+      properties:
+        event:
+          type: string
+          description: ID of the event from list_events, or its link.
+        start:
+          type: string
+          description: New start, as YYYY-MM-DDTHH:MM in the calendar's time zone.
+        end:
+          type: string
+          description: New end, written the same way.
+        calendar:
+          type: string
+          description: Name or address of the calendar. Needed when more than one is granted.
+      required: [event, start, end]

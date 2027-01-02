@@ -98,7 +98,9 @@ with workflow.unsafe.imports_passed_through():
         APPROVAL_UNKNOWN,
         CUT_SHORT,
         EDITABLE_FIELDS,
+        EVENT_KINDS,
         HAND_OFF_ANNOUNCEMENT,
+        MOVE_EVENT,
         NO_ANSWER,
         OUT_OF_STEPS,
         READ_KIND,
@@ -1519,6 +1521,10 @@ def _drafted_text(
         drafted, pending = "the suggested edits", "suggested"
     elif kind == "replace_section":
         drafted, pending = "the section replacement", "written"
+    elif kind == MOVE_EVENT:
+        drafted, pending = "the event's new time", "moved"
+    elif kind in EVENT_KINDS:
+        drafted, pending = "the event", "created"
     else:
         drafted, pending = "the request", "filed"
     return (

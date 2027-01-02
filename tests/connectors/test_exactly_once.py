@@ -35,6 +35,7 @@ from tests.conftest import (
     title_prop,
 )
 from tests.helpers.agents import republish
+from tests.helpers.calendar import INPUTS, OWN_USER, TEAM_CALENDAR, give_calendar
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_SECTION,
@@ -1120,6 +1121,24 @@ WRITES_OFF_LINE = "Writes are turned off by your admin; nothing was changed."
 ROSTER = f"Roster (https://drive.google.com/file/d/{DRIVE_SHEET})"
 VPN_GUIDE = f"VPN guide (https://drive.google.com/file/d/{DRIVE_SECTION})"
 OFFER = f"Offer for Bob (https://drive.google.com/drive/folders/{TEMPLATE_FOLDER})"
+
+
+def create_event_spec() -> TaskSpec:
+    """An event to create, drafted for the calendar ``give_calendar`` shares."""
+    asked = INPUTS["create_event"]
+    draft = {
+        "calendar_id": TEAM_CALENDAR,
+        "account": OWN_USER,
+        "time_zone": "Europe/Berlin",
+        "event_id": "abc123",
+        "guests": [],
+        "start": f"{asked['start']}+01:00",
+        "end": f"{asked['end']}+01:00",
+    }
+    draft |= {name: asked[name] for name in ("title", "place", "description")}
+    return dataclasses.replace(create_spec(), tool_name="create_event", payload=draft)
+
+
 APPROVED_WRITES = {
     "item": Write(
         lambda page_id: create_spec(),
@@ -1160,6 +1179,14 @@ APPROVED_WRITES = {
         f"Replaced a section of {VPN_GUIDE}.",
         f"I couldn't replace the section in 'VPN guide': {WRITES_OFF_LINE}",
         ("replace_section",),
+    ),
+    "event": Write(
+        lambda page_id: create_event_spec(),
+        ":event",
+        lambda h, page_id: len(h.google.new_events),
+        "Created the event 'Zebra merger talks'",
+        f"I couldn't create the event 'Zebra merger talks': {WRITES_OFF_LINE}",
+        ("create_event",),
     ),
     "nudge comment": Write(
         lambda page_id: nudge_spec(page_id),
@@ -1212,11 +1239,13 @@ async def run_stopped_write(h, write: Write, stop: str, sent: bool) -> str:
     await grant_append_sheet(h)
     await grant_create_template(h)
     await grant_section_doc(h)
+    await give_calendar(h)
     await republish(
         h.agent_store,
         "it-helper",
         lambda d: d.update(
             actions=[
+                "create_event",
                 "create_item",
                 "add_comment",
                 "append_row",

@@ -29,6 +29,7 @@ from agentos.knowledge.store import ChunkHit
 from agentos.models import Citation
 from agentos.slack_format import escape_slack
 from agentos.switches import DRIVE, NOTION
+from agentos.untrusted import escape_attribute, escape_untrusted
 
 SEARCH_CANDIDATES = 16
 SEARCH_RESULTS = 6
@@ -185,18 +186,6 @@ async def select_passages(
         if len(chosen) >= SEARCH_RESULTS:
             break
     return chosen
-
-
-def escape_untrusted(text: str) -> str:
-    """Make text safe to put between tags the model is told are data: ``&``, ``<`` and ``>``
-    are escaped, so no marker inside it can close or open a tag."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def escape_attribute(value: str) -> str:
-    """Make a one-line value safe to put in a tag attribute: escaped as text, quotes
-    escaped, and newlines folded to spaces so it cannot start a line of its own."""
-    return escape_untrusted(" ".join(value.split())).replace('"', "&quot;")
 
 
 _escape_title = escape_attribute

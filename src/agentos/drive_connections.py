@@ -18,19 +18,13 @@ a later background check of the connection. Disconnect and uninstall delete the 
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
-from agentos.config import ConfigError
-from agentos.connectors.google_iam import GoogleError
 from agentos.stores import joined_transaction
-
-if TYPE_CHECKING:
-    from agentos.credentials import TenantCredentials
 
 CONNECTED = "connected"
 ERROR = "error"
@@ -73,12 +67,6 @@ class DriveConnectionStore(Protocol):
         ``conn`` (a unit of work's connection) the row commits with that transaction,
         alongside its audit event.
         """
-        ...
-
-    async def tenant_for_user_email(self, email: str) -> str | None:
-        """The tenant whose ``user`` connection names this address, or None. The one read
-        across tenants: a Drive call knows only the account's email, and the lookup
-        returns the tenant ID and nothing else."""
         ...
 
     async def record_check(
@@ -125,13 +113,6 @@ class InMemoryDriveConnectionStore:
             kind=kind,
         )
 
-    async def tenant_for_user_email(self, email: str) -> str | None:
-        wanted = email.lower()
-        for row in self._rows.values():
-            if row.kind == USER and row.service_account_email.lower() == wanted:
-                return row.tenant_id
-        return None
-
     async def record_check(
         self, tenant_id: str, status: str, last_error: str | None, at: datetime, conn: Any = None
     ) -> None:
@@ -145,17 +126,20 @@ class InMemoryDriveConnectionStore:
         return self._rows.pop(tenant_id, None) is not None
 
 
-_COLUMNS = "tenant_id, service_account_email, status, last_error, connected_at, checked_at, kind"
-
-
 class PostgresDriveConnectionStore:
+    # The table and the name of its address column. Google Calendar's rows are the same
+    # (``google_connections``).
+    _table = "drive_connections"
+    _email = "service_account_email"
+
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
 
     async def get(self, tenant_id: str, conn: Any = None) -> DriveConnection | None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             cur = await db.execute(
-                f"SELECT {_COLUMNS} FROM drive_connections WHERE tenant_id = %s",
+                f"SELECT tenant_id, {self._email}, status, last_error, connected_at, checked_at, "
+                f"kind FROM {self._table} WHERE tenant_id = %s",
                 (tenant_id,),
             )
             row = await cur.fetchone()
@@ -171,32 +155,24 @@ class PostgresDriveConnectionStore:
     ) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await db.execute(
-                """
-                INSERT INTO drive_connections
-                  (tenant_id, service_account_email, status, last_error, connected_at, kind)
+                f"""
+                INSERT INTO {self._table}
+                  (tenant_id, {self._email}, status, last_error, connected_at, kind)
                 VALUES (%s, %s, 'connected', NULL, %s, %s)
                 ON CONFLICT (tenant_id) DO UPDATE SET
-                  service_account_email = EXCLUDED.service_account_email,
+                  {self._email} = EXCLUDED.{self._email},
                   status = 'connected', last_error = NULL, checked_at = NULL,
                   kind = EXCLUDED.kind
                 """,
                 (tenant_id, email, at, kind),
             )
 
-    async def tenant_for_user_email(self, email: str) -> str | None:
-        # The directory function reads across tenants (row-level security would hide the
-        # row without a tenant) and returns the tenant ID only; no tenant is set here.
-        async with self._pool.connection() as db:
-            cur = await db.execute("SELECT drive_user_tenant(%s)", (email,))
-            row = await cur.fetchone()
-        return None if row is None else row[0]
-
     async def record_check(
         self, tenant_id: str, status: str, last_error: str | None, at: datetime, conn: Any = None
     ) -> None:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             await db.execute(
-                "UPDATE drive_connections SET status = %s, last_error = %s, checked_at = %s "
+                f"UPDATE {self._table} SET status = %s, last_error = %s, checked_at = %s "
                 "WHERE tenant_id = %s",
                 (status, last_error, at, tenant_id),
             )
@@ -204,29 +180,7 @@ class PostgresDriveConnectionStore:
     async def delete(self, tenant_id: str, conn: Any = None) -> bool:
         async with joined_transaction(self._pool, tenant_id, conn) as db:
             cur = await db.execute(
-                "DELETE FROM drive_connections WHERE tenant_id = %s RETURNING tenant_id",
+                f"DELETE FROM {self._table} WHERE tenant_id = %s RETURNING tenant_id",
                 (tenant_id,),
             )
             return await cur.fetchone() is not None
-
-
-def user_refresh_tokens(
-    drive: DriveConnectionStore, credentials: TenantCredentials
-) -> Callable[[str], Awaitable[str | None]]:
-    """The lookup ``RealGoogleAccounts.use_user_tokens`` takes: an agent user's address to
-    the refresh token its tenant stored, or None for an address with no user connection or
-    a connection with no stored token (the caller refuses both). The tenant comes from the
-    address, never from the caller."""
-
-    async def refresh_token_for(email: str) -> str | None:
-        tenant_id = await drive.tenant_for_user_email(email)
-        if tenant_id is None:
-            return None
-        try:
-            return await credentials.google_user_token(tenant_id)
-        except ConfigError as err:
-            # The stored sign-in cannot be decrypted now (a key not loaded yet): not a
-            # lost sign-in, so not a request to sign in again.
-            raise GoogleError("unavailable") from err
-
-    return refresh_token_for

@@ -14,12 +14,14 @@ from datetime import UTC, date, datetime, timedelta
 
 from agentos.agent_feedback import NO_ANSWER_SHA256
 from agentos.connectors.manifest import TOOLS
+from agentos.connectors.registry import CONNECTORS
+from agentos.connectors.registry import entry as connector_entry
 from agentos.findings import FIXED
 from agentos.models import OWN_ASSISTANT, AuditEvent
 from agentos.slack_names import CHANNEL_ID, USER_ID
 from agentos.tool_names import action_words
 
-CONNECTOR_NAMES = {"notion": "Notion", "drive": "Google Drive"}
+CONNECTOR_NAMES = {name: connector_entry(name).label for name in CONNECTORS}
 _TOOLS = {
     "search_knowledge": "Search its documents",
     "my_tasks": "List the asker's tasks",
@@ -40,6 +42,8 @@ _CONNECTOR_DID = {
     "disconnect": "disconnected Notion",
     "drive_connect": "connected Google Drive",
     "drive_disconnect": "disconnected Google Drive",
+    "calendar_connect": "connected Google Calendar",
+    "calendar_disconnect": "disconnected Google Calendar",
     "assistant_connect": "connected their own AI assistant",
     "assistant_disconnect": "disconnected their own AI assistant",
     "creator_consent": "let the nightly check use their Notion sign-in",

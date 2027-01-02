@@ -293,11 +293,24 @@ _CARDS = {
     "replace_section": "section replacements",
     "suggest_edit": "suggested section changes",
     "suggest_doc_edit": "suggested document changes",
+    "create_event": "new events",
+    "invite_to_event": "new events with guests",
+    "move_event": "moved events",
     SECTION_CHANGE: "section changes",
     NUDGE: "reminders",
 }
 # The fields every card of a kind has. A column or a blank is named by its own name.
-_FIELDS = {"title": "Title", "details": "Details", "comment": "Comment", "text": "New text"}
+_FIELDS = {
+    "title": "Title",
+    "details": "Details",
+    "comment": "Comment",
+    "text": "New text",
+    "start": "Start",
+    "end": "End",
+    "place": "Where",
+    "description": "Description",
+    "guests": "Guests",
+}
 FIELD_NAME_MAX = 80
 
 
@@ -451,6 +464,10 @@ def _drafted_action(payload: Mapping[str, Any]) -> str:
         return "suggest_doc_edit"
     if "section_id" in payload:
         return SECTION_CHANGE
+    if "event_id" in payload:
+        if "etag" in payload:
+            return "move_event"
+        return "invite_to_event" if payload.get("guests") else "create_event"
     if "comment" in payload:
         host = urlsplit(str(payload.get("item_url") or "")).hostname or ""
         return "comment_on_file" if host.endswith(".google.com") else "add_comment"

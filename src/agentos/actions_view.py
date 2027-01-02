@@ -90,8 +90,16 @@ def list_action_rows(agent: AgentVersion, chosen: list[str] | None = None) -> li
     )
 
 
-def action_hints(agent: AgentVersion) -> list[ActionHint]:
-    """Plain-words notes on a mismatch between the chosen actions and the grants."""
+OWN_USER_HINT = (
+    "the agent can't do this yet. Google lets only an account in your own Google Workspace email "
+    "guests. An admin signs in with one on Settings, under Google Calendar."
+)
+
+
+def action_hints(agent: AgentVersion, own_user: bool | None = None) -> list[ActionHint]:
+    """Plain-words notes on a chosen action that can't work, and on a grant nothing uses.
+    ``own_user`` says whether Google Calendar is connected as the agent's own Google user; None
+    when it is not connected, or the reader may not know."""
     chosen, held = effective_actions(agent), held_grant_kinds(agent.grants)
     hints: list[ActionHint] = []
     for service, specs in selectable_actions().items():
@@ -99,6 +107,11 @@ def action_hints(agent: AgentVersion) -> list[ActionHint]:
             ActionHint(s.name, f"{s.label} needs {s.needs_text} and has none yet.")
             for s in specs
             if s.name in chosen and s.needs and s.needs not in held
+        ]
+        hints += [
+            ActionHint(s.name, f"{s.label}: {OWN_USER_HINT}")
+            for s in specs
+            if s.name in chosen and s.own_user and own_user is False
         ]
         if not any(s.name in chosen for s in specs):
             granted = [s.needs_text for s in specs if s.needs and s.needs in held]

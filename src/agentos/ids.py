@@ -376,6 +376,17 @@ def request_list_marker(tenant: str, write_key: str) -> str:
     return hashlib.sha256(f"{tenant}:{write_key}".encode()).hexdigest()[:32]
 
 
+def calendar_event_id(tenant: str, task: str) -> str:
+    """The ID Google Calendar creates a task's event under, so a second create of the same task
+    is refused. Google takes the digits and the letters a to v."""
+    return hashlib.sha256(f"{tenant}:{task}:event".encode()).hexdigest()
+
+
+def calendar_task_key(tenant: str, task: str) -> str:
+    """The opaque key a task leaves on the event it created or moved."""
+    return hashlib.sha256(f"{tenant}:{task}:event-key".encode()).hexdigest()
+
+
 def list_columns_key(tenant: str, database_id: str) -> str:
     """The ``external_writes`` key that lets one request at a time add columns to a list."""
     return f"{tenant}:list-columns:{database_id}"

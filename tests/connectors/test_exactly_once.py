@@ -645,17 +645,22 @@ async def test_a_drive_append_whose_marker_lags_is_found_by_the_retry_looking_ag
 # --- a Drive create-from-template (D-49) -----------------------------------------------
 
 
-async def grant_create_template(h):
+BOTH_TYPES = pytest.mark.parametrize("deck", [False, True], ids=["doc", "deck"])
+
+
+async def grant_create_template(h, deck: bool = False):
     """Publish it-helper with the offer-template grant and serve the template tree."""
     await republish(
         h.agent_store,
         "it-helper",
-        lambda d: d["grants"].setdefault("drive", {}).update(templates=[template_grant_block()]),
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(templates=[template_grant_block(deck)])
+        ),
     )
-    add_template_tree(h.google)
+    add_template_tree(h.google, deck)
 
 
-def create_doc_spec() -> TaskSpec:
+def create_doc_spec(deck: bool = False) -> TaskSpec:
     ctx = TurnContext(TENANT, "it-helper", 1, ALICE, "C_GENERAL", "1700000000.000100", "channel")
     payload = {
         "page_id": DRIVE_TEMPLATE,
@@ -667,64 +672,73 @@ def create_doc_spec() -> TaskSpec:
         "item_title": "Offer for Bob",
         "item_url": f"https://drive.google.com/drive/folders/{TEMPLATE_FOLDER}",
     }
-    return TaskSpec(ctx, "create_doc", payload, NONCE, tool="create_doc_from_template")
+    if deck:
+        payload["file_type"] = "slides"
+    tool = "create_slides_from_template" if deck else "create_doc_from_template"
+    return TaskSpec(ctx, "create_doc", payload, NONCE, tool=tool)
 
 
-async def test_a_drive_create_whose_copy_response_was_lost_fills_the_found_copy(dharness):
+@BOTH_TYPES
+async def test_a_drive_create_whose_copy_response_was_lost_fills_the_found_copy(dharness, deck):
     """Fails if the retry of a create whose copy response was lost copies a second Doc, or
     leaves the copy an earlier attempt made unfilled."""
     h = dharness
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     task_id = ids.task_id(TENANT, "drive-create-lost")
     h.google.fail_after_write("copy")
     with pytest.raises(GoogleError):
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
-    await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+    await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
     [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
     assert h.google.drive_content[new_id][0].text == "Dear Bob,\nYou are hired as engineer."
     assert len(h.google.copy_calls) == 1
 
 
-async def test_a_second_drive_create_attempt_beside_a_running_one_writes_nothing(dharness):
+@BOTH_TYPES
+async def test_a_second_drive_create_attempt_beside_a_running_one_writes_nothing(dharness, deck):
     """Fails if a create attempt starting while another is mid-copy copies a second Doc."""
     h = dharness
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     task_id = ids.task_id(TENANT, "drive-create-overlap")
     hang = h.google.hang_after_write("copy")
-    first = asyncio.create_task(run(h.acts.create_drive_doc, create_doc_spec(), task_id))
+    first = asyncio.create_task(run(h.acts.create_drive_doc, create_doc_spec(deck), task_id))
     await hang.reached.wait()
 
     with pytest.raises(ApplicationError) as busy:
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
     assert busy.value.type == "WriteInProgress" and not busy.value.non_retryable
     hang.release()
     item = await first
 
-    assert (await run(h.acts.create_drive_doc, create_doc_spec(), task_id)).page_id == item.page_id
+    assert (
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
+    ).page_id == item.page_id
     assert len(h.google.drive_children[TEMPLATE_FOLDER]) == 1
 
 
-async def test_a_drive_create_whose_marker_lags_is_found_by_the_retry_looking_again(dharness):
+@BOTH_TYPES
+async def test_a_drive_create_whose_marker_lags_is_found_by_the_retry_looking_again(dharness, deck):
     """Fails if a retry whose appProperty search lags the copy copies a second Doc, instead
     of looking again until the marker is visible."""
     h = dharness
     h.acts.visibility_interval = 0
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     task_id = ids.task_id(TENANT, "drive-create-lag")
     h.google.delay_visibility(2)
     h.google.fail_after_write("copy")
     with pytest.raises(GoogleError):
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
-    await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+    await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
     [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
     assert h.google.drive_content[new_id][0].text == "Dear Bob,\nYou are hired as engineer."
     assert len(h.google.copy_calls) == 1
 
 
+@BOTH_TYPES
 @pytest.mark.parametrize(
     "template_text",
     [
@@ -734,20 +748,20 @@ async def test_a_drive_create_whose_marker_lags_is_found_by_the_retry_looking_ag
     ids=["canonical", "spaced"],
 )
 async def test_a_drive_create_whose_fill_response_was_lost_is_found_filled_by_the_retry(
-    dharness, template_text
+    dharness, template_text, deck
 ):
     """Fails if the retry of a create whose fill response was lost fills the copy a second
     time or copies a second Doc, or a spaced blank is left unfilled so the filled copy
     reads as not done."""
     h = dharness
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     h.google.set_drive_content(DRIVE_TEMPLATE, [DriveSection("", template_text)])
     task_id = ids.task_id(TENANT, "drive-create-fill-lost")
     h.google.fail_after_write("fill")
     with pytest.raises(GoogleError):
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
-    await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+    await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
     [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
     assert h.google.drive_content[new_id][0].text == "Dear Bob,\nYou are hired as engineer."
@@ -755,20 +769,21 @@ async def test_a_drive_create_whose_fill_response_was_lost_is_found_filled_by_th
     assert len(h.google.fill_calls) == 1
 
 
+@BOTH_TYPES
 async def test_a_blank_in_a_header_is_filled_and_a_lost_fill_response_still_makes_one_doc(
-    dharness,
+    dharness, deck
 ):
     """Fails if a header blank is left in the new Doc, or the retry of a create whose fill
     response was lost copies a second Doc or fills again."""
     h = dharness
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     h.google.set_drive_segments(DRIVE_TEMPLATE, ["Offer for {{name}}"])
     task_id = ids.task_id(TENANT, "drive-create-header")
     h.google.fail_after_write("fill")
     with pytest.raises(GoogleError):
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
-    await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+    await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
     [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
     assert h.google.drive_segments[new_id] == ["Offer for Bob"]
@@ -776,16 +791,17 @@ async def test_a_blank_in_a_header_is_filled_and_a_lost_fill_response_still_make
     assert len(h.google.fill_calls) == 1
 
 
-async def test_a_create_whose_fill_leaves_a_header_blank_is_not_reported_done(dharness):
+@BOTH_TYPES
+async def test_a_create_whose_fill_leaves_a_header_blank_is_not_reported_done(dharness, deck):
     """Fails if a create whose fill did not reach a header blank returns the Doc as done."""
     h = dharness
-    await grant_create_template(h)
+    await grant_create_template(h, deck)
     h.google.set_drive_segments(DRIVE_TEMPLATE, ["Offer for {{name}}"])
     h.google.fill_reaches_segments = False
     task_id = ids.task_id(TENANT, "drive-create-header-left")
 
     with pytest.raises(ApplicationError, match="still has a blank"):
-        await run(h.acts.create_drive_doc, create_doc_spec(), task_id)
+        await run(h.acts.create_drive_doc, create_doc_spec(deck), task_id)
 
     [new_id] = h.google.drive_children[TEMPLATE_FOLDER]
     assert h.google.drive_segments[new_id] == ["Offer for {{name}}"]

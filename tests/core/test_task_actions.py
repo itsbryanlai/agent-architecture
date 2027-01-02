@@ -414,6 +414,41 @@ async def test_an_invalid_suggested_change_is_refused_under_its_own_field(agents
     assert temporal.signals == []
 
 
+@pytest.mark.parametrize(
+    ("new", "error"),
+    [
+        (" 8 May ", None),
+        ("8\u202e May", "a character that does not show"),
+        ("1 May", "The new text is the same as the old text."),
+    ],
+    ids=["spaces kept", "hidden character", "nothing changed"],
+)
+async def test_a_new_text_for_a_slide_is_checked_when_it_is_saved(agents, new, error):
+    """Fails if saving trims the new text, or keeps one the slide would not get as it is without
+    saying so under the field."""
+    draft = DraftView(
+        tool_name="replace_slide_text",
+        fields={},
+        nonce="n-current",
+        requester_user_id=ALICE,
+        editable=True,
+        revision=1,
+    )
+    client, sec, temporal, _ = gateway(agents, draft)
+    content = client.app.state.deps.content
+    await content.put_draft(TENANT, TASK_ID, 1, {"old_text": "1 May", "text": "7 May"})
+
+    resp = post_interaction(client, sec, submission({"text": new}))
+
+    if error is None:
+        [(_, _, request)] = temporal.signals
+        kept = await content.get_inbound(TENANT, request.edit_id)
+        assert kept["fields"] == {"text": new}
+    else:
+        assert error in resp.json()["errors"]["text"]
+        assert temporal.signals == []
+
+
 def test_valid_edit_submission_signals_and_closes_modal(agents):
     client, sec, temporal, _ = gateway(agents, an_edit_draft())
 

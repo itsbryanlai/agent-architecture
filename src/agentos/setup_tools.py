@@ -24,7 +24,7 @@ from agentos.grant_picks import PickedObject
 from agentos.request_lists import Answers, ListPlan
 from agentos.test_sets import TestRun
 
-System = Literal["notion", "drive", "calendar"]
+System = Literal["notion", "drive", "calendar", "form"]
 
 
 class SetupTools:
@@ -65,6 +65,7 @@ class SetupTools:
             "notion": plane.remove_notion_grant,
             "drive": plane.remove_drive_grant,
             "calendar": plane.remove_calendar_grant,
+            "form": plane.remove_form_grant,
         }
         if system not in removers:
             raise UnknownConnector(f"nothing to remove content of '{system}' with")

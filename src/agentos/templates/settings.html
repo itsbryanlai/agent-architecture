@@ -169,6 +169,19 @@
     <div class="gap">{% call confirm_step("Disconnect", base ~ "/settings/calendar/disconnect", ctx.csrf, "Yes, disconnect", {"request_id": new_token()}, about="Google Calendar") %}Disconnect Google Calendar? {{ letting_go(view.calendar, view.drive, "Google Drive") }} and agents stop reading and changing calendars.{% endcall %}</div>
     {% endif %}
   </li>
+  {% for v in view.systems or [] %}
+  <li><div class="line"><h3><a class="go" href="{{ base }}/systems/{{ v.system.connector.removeprefix("custom:") }}">{{ v.system.name | reveal }}</a></h3>{% if v.connection.status == "broken" %}{{ state("Not working", "bad") }}{% else %}{{ state("Connected", "ok") }}{% endif %}</div>
+    <p class="small muted">{{ v.system.host }}</p></li>
+  {% endfor %}
+  {% if view.systems is not none %}
+  <li id="systems"><details class="fold"><summary class="line"><b class="grow">Connect another system</b></summary><div>
+    <form method="post" action="{{ base }}/systems">
+      {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+      <div class="field"><label for="address">The address the system gives for AI assistants (MCP)</label>
+        <span class="join"><input type="text" name="address" id="address" placeholder="https://" maxlength="2048" autocomplete="off" spellcheck="false" required>{{ button("Continue") }}</span></div>
+    </form>
+  </div></details></li>
+  {% endif %}
 </ul>
 
 <h2 class="part">Everything else</h2>

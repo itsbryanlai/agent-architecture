@@ -32,6 +32,7 @@ from tests.helpers.conversation import (
     THREAD,
     inbound,
     start_conversation,
+    start_stored_conversation,
     stored_history,
 )
 from tests.helpers.fake_openai import FakeOpenAI, _response, _tool_call
@@ -219,12 +220,14 @@ async def test_a_write_the_manifest_declares_needs_approval_whatever_it_is_calle
         input_schema=create_spec.input_schema,
         idempotency=create_spec.idempotency,
         connector=create_spec.connector,
+        label="File tickets",
     )
     monkeypatch.setitem(manifest.TOOLS, "file_ticket", ticket)
+    await republish(h.agent_store, "it-helper", lambda d: d.update(actions=["file_ticket"]))
     call = ToolCall("tu_t", "file_ticket", {"title": "Printer", "details": "Jams."})
     h.llm.queue(tool_turn(call), answer("Drafted."))
 
-    await start_conversation(h, inbound("Ev1", "file a ticket"))
+    await start_stored_conversation(h, "Ev1", "file a ticket")
     await eventually(lambda: h.slack.updates())
 
     (card,) = await eventually(lambda: cards(h))

@@ -22,8 +22,22 @@ def store(store_pool):
 
 @pytest.mark.parametrize(
     "kind",
-    [SLACK_BOT, NOTION, GOOGLE_USER, GOOGLE_CALENDAR_USER, ids.notion_creator_kind("U_CREATOR")],
-    ids=["slack_bot", "notion", "google_user", "google_calendar_user", "notion_creator"],
+    [
+        SLACK_BOT,
+        NOTION,
+        GOOGLE_USER,
+        GOOGLE_CALENDAR_USER,
+        ids.notion_creator_kind("U_CREATOR"),
+        ids.connector_credential_kind("custom:ab12cd34ef"),
+    ],
+    ids=[
+        "slack_bot",
+        "notion",
+        "google_user",
+        "google_calendar_user",
+        "notion_creator",
+        "connector",
+    ],
 )
 async def test_a_credential_round_trips_and_a_reinstall_replaces_it(store, tenant: str, kind: str):
     """Fails if a stored credential does not read back, a second put keeps the old value, or
@@ -62,3 +76,25 @@ async def test_delete_removes_only_the_named_credential(store, tenant: str):
     assert await store.get(tenant, NOTION) is None
     assert (await store.get(tenant, SLACK_BOT)).ciphertext == b"\x01slack"
     assert await store.delete(tenant, NOTION) is False
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "replaced", "deleted"])
+async def test_a_replacement_lands_only_over_the_credential_it_is_for(
+    store, tenant: str, meanwhile: str
+):
+    """Fails if a renewed sign-in overwrites a newer one, or brings back a deleted one."""
+    await store.put(tenant, NOTION, b"\x01used", 1)
+    if meanwhile == "replaced":
+        await store.put(tenant, NOTION, b"\x02newer", 1)
+    if meanwhile == "deleted":
+        await store.delete(tenant, NOTION)
+
+    landed = await store.replace(tenant, NOTION, b"\x01used", b"\x03renewed", 2)
+
+    taken = await store.take(tenant, NOTION)
+    assert (landed, taken and (taken.ciphertext, taken.key_version)) == {
+        "nothing": (True, (b"\x03renewed", 2)),
+        "replaced": (False, (b"\x02newer", 1)),
+        "deleted": (False, None),
+    }[meanwhile]
+    assert await store.get(tenant, NOTION) is None

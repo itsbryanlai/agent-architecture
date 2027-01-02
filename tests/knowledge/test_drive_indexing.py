@@ -307,7 +307,7 @@ async def test_the_drive_switch_stops_indexing_without_pruning_and_refuses_drive
 
     text, result = await search(h, "it-helper", "reset your vpn password")
     assert result.is_error and result.citations == []
-    assert text == connector_off_text(DRIVE)
+    assert text == connector_off_text(TENANT, DRIVE)
 
 
 @pytest.mark.parametrize(

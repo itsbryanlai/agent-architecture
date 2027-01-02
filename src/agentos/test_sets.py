@@ -219,7 +219,7 @@ def case_set_sha256(cases: list[TestCase] | list[CaseRef]) -> str:
 # What submit reads from Google and writes into the definition, by Drive grant list.
 _READ_AT_SUBMIT = {
     "sheets": ("columns", "header_row", "first_column"),
-    "templates": ("blanks", "drive_id"),
+    "templates": ("blanks", "drive_id", "file_type"),
     "sections": ("marker",),
 }
 
@@ -238,6 +238,8 @@ def run_definition_sha256(agent: AgentVersion) -> str:
     for entry in definition["grants"].get("calendar", {}).get("calendars", []):
         entry.pop("name")
         entry.pop("time_zone", None)
+    for entry in definition["grants"].get("forms", []):
+        entry.pop("name")
     return canonical_sha256(definition)
 
 

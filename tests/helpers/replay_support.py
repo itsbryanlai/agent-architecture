@@ -16,9 +16,9 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -28,9 +28,15 @@ from slack_sdk.web.slack_response import SlackResponse
 from temporalio import workflow
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import Client, WorkflowHistory
-from temporalio.converter import DataConverter
+from temporalio.converter import DataConverter, WorkflowSerializationContext
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Replayer, Worker
+from temporalio.worker import (
+    Interceptor,
+    Replayer,
+    Worker,
+    WorkflowInboundInterceptor,
+    WorkflowOutboundInterceptor,
+)
 
 from agentos import ids
 from agentos.activities import AgentActivities
@@ -48,10 +54,16 @@ from agentos.config import SETUP_TASK_QUEUE, TASK_QUEUE, Settings, parse_agents_
 from agentos.connector_health import BROKEN, HEALTHY, SIGN_IN_LOST, ConnectorHealth
 from agentos.connectors.drive import DriveReader
 from agentos.connectors.notion import normalize_id
+from agentos.connectors.outside_http import OutsideHttp
 from agentos.content_store import InMemoryContentStore
 from agentos.creator_access import CreatorAccessActivities, InMemoryCreatorAccessStore
 from agentos.credentials import InMemoryCredentialStore, TenantCredentials
 from agentos.crypto_keys import LocalKeyStore
+from agentos.custom_connectors import READ, InMemoryCustomConnectorStore
+from agentos.custom_reads import CustomReads
+from agentos.custom_systems import CustomSystems
+from agentos.custom_tools import CustomCatalog
+from agentos.custom_writes import CustomWrites
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.feedback import InMemoryFeedbackStore
 from agentos.findings import InMemoryFindingsStore, week_of
@@ -88,6 +100,7 @@ from agentos.stores import (
     InMemoryToolOutputStore,
 )
 from agentos.switches import NOTION, InMemorySwitchStore
+from agentos.system_check import SystemCheckActivities
 from agentos.temporal_client import tenant_data_converter
 from agentos.tenant_store import InMemoryTenantStore
 from agentos.tenants import TenantRegistry, runtime_for
@@ -119,6 +132,7 @@ from agentos.workflows.indexing import IndexingWorkflow
 from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
+from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
 from tests.conftest import (
@@ -139,6 +153,7 @@ from tests.conftest import (
 )
 from tests.helpers.agents import republish
 from tests.helpers.calendar import INPUTS, TEAM_CALENDAR, card_ref, give_calendar
+from tests.helpers.custom_systems import a_system, a_tool
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -159,6 +174,7 @@ from tests.helpers.drive import (
 from tests.helpers.health import FlipsAfterReads
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.llm_errors import StatusError
+from tests.helpers.mcp_server import URL, McpServer, reply
 from tests.helpers.setup_chat import says, setup_harness, uses
 from tests.helpers.slack import slack_error
 from tests.helpers.test_runs import busy
@@ -236,6 +252,18 @@ class Rig:
     @property
     def client(self) -> Client:
         return self.env.client
+
+
+async def _silent_systems(credentials: TenantCredentials) -> CustomSystems:
+    """Two systems the tenant connected itself, neither of which can be reached."""
+
+    async def nowhere(host: str, _: int) -> list[tuple[str, int]]:
+        raise OSError(host)
+
+    store = InMemoryCustomConnectorStore()
+    for n in "12":
+        await store.save(a_system(TENANT, f"Notes {n}", n))
+    return CustomSystems(store, credentials, OutsideHttp(nowhere))
 
 
 @asynccontextmanager
@@ -344,13 +372,15 @@ async def rig(key_dir: Path, *, workflows=None):
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
             FindingsWorkflow,
+            SystemCheckWorkflow,
         ],
         activities=acts.all()
         + index.all()
         + creator_access_acts.all()
         + drive_index.all()
         + SlackDirectoryActivities(registry, InMemorySlackDirectoryStore()).all()
-        + findings_acts.all(),
+        + findings_acts.all()
+        + SystemCheckActivities(registry, await _silent_systems(credentials)).all(),
     )
     async with worker:
         try:
@@ -1411,6 +1441,23 @@ async def _stale_nudge_task(r: Rig, stored: bool, thread: str, *, dm: bool):
     With ``dm`` the grant maps an assignee who matches a Slack user, so the nudge
     comments with a mention and sends a DM; without it the nudge is a comment alone.
     """
+    handle, child, nonce, page = await _nudge_waiting(r, stored, thread, dm=dm)
+    await child.signal(TaskWorkflow.decision, ApprovalDecision(nonce, ALICE, True))
+    assert await child.result() == "done"
+    # Settle the restart: the next stale period's notice proves the watch carried the
+    # report, and fixes the parent's history before it is recorded.
+    await r.env.sleep(timedelta(days=4))
+    await eventually(
+        lambda: (
+            len([p for p in r.slack.posts() if p["thread_ts"] and "No movement" in p["text"]]) == 2
+        ),
+        timeout=30,
+    )
+    return handle, child, page
+
+
+async def _nudge_waiting(r: Rig, stored: bool, thread: str, *, dm: bool):
+    """A watching task gone stale, whose nudge was asked for and waits for its approval."""
     if dm:
         r.notion.set_schema(
             DB_ID, {**default_schema(), "Assignee": {"id": "asg1", "type": "people"}}
@@ -1446,18 +1493,18 @@ async def _stale_nudge_task(r: Rig, stored: bool, thread: str, *, dm: bool):
     child_value = json.loads(actions["elements"][0]["value"])
     child = r.client.get_workflow_handle(child_value["task_id"])
     await wait_state(child, "awaiting_approval")
-    await child.signal(TaskWorkflow.decision, ApprovalDecision(child_value["nonce"], ALICE, True))
-    assert await child.result() == "done"
-    # Settle the restart: the next stale period's notice proves the watch carried the
-    # report, and fixes the parent's history before it is recorded.
-    await r.env.sleep(timedelta(days=4))
-    await eventually(
-        lambda: (
-            len([p for p in r.slack.posts() if p["thread_ts"] and "No movement" in p["text"]]) == 2
-        ),
-        timeout=30,
-    )
-    return handle, child, page
+    return handle, child, child_value["nonce"], page
+
+
+async def task_nudge_start(r: Rig) -> list[Recorded]:
+    """The run of a watching task that starts its nudge. The later runs, which the other nudge
+    scenarios record, no longer hold that step."""
+    handle, *_ = await _nudge_waiting(r, True, thread_ts(273), dm=False)
+    first = (await handle.describe()).raw_description.workflow_execution_info.first_run_id
+    runs = await hop_chain(r.client, handle.id, first)
+    started = EventType.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED
+    [run] = [h for h in runs if any(e.event_type == started for e in h.events)]
+    return [Recorded("", run)]
 
 
 async def task_nudge(r: Rig, stored: bool) -> list[Recorded]:
@@ -1670,6 +1717,69 @@ async def drive_create_doc(r: Rig) -> list[Recorded]:
         await current(r, "", handle.id),
         await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
     ]
+
+
+async def _slides_change(r: Rig, number: int, call: ToolCall, drive: dict, lost: str):
+    """A change to Google Slides from the question to its end: the model drafts it, the requester
+    approves the card, and with ``lost`` Google's answer to that write never arrives."""
+    thread = thread_ts(number)
+    await republish(
+        r.acts.agents,
+        "it-helper",
+        lambda d: (
+            d["grants"].setdefault("drive", {}).update(drive),
+            d.update(actions=[call.name]),
+        ),
+    )
+    await r.drive_connections.connect(
+        TENANT, drive_account_email(r.google), datetime(2026, 11, 21, tzinfo=UTC)
+    )
+    if lost:
+        r.google.fail_after_write(lost)
+    r.llm.queue(tool_turn(call), answer("Sent you a card."))
+    await start_conversation(r, "it-helper", thread, "change the deck", stored=True)
+    cards = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+    actions = next(b for b in cards[0]["blocks"] if b["type"] == "actions")
+    value = json.loads(actions["elements"][0]["value"])
+    handle = r.client.get_workflow_handle(value["task_id"])
+    await wait_state(handle, "awaiting_approval")
+    await approve(handle, value["nonce"])
+    assert await handle.result() == "done"
+    return [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
+def _slides_created(number: int, lost: str = "") -> Scenario:
+    async def scenario(r: Rig) -> list[Recorded]:
+        """A new deck copied from a granted Google Slides template and filled in."""
+        add_template_tree(r.google, deck=True)
+        values = {"name": "Bob", "role": "engineer"}
+        asked = {"template": DRIVE_TEMPLATE, "title": "Offer for Bob", "values": values}
+        call = ToolCall("tu_dsc", "create_slides_from_template", asked)
+        drive = {"templates": [template_grant_block(deck=True)]}
+        recorded = await _slides_change(r, number, call, drive, lost)
+        [new_id] = r.google.drive_children[TEMPLATE_FOLDER]
+        assert r.google.drive_content[new_id][0].text == "Dear Bob,\nYou are hired as engineer."
+        return recorded
+
+    return scenario
+
+
+def _slide_text_changed(number: int, lost: str = "") -> Scenario:
+    async def scenario(r: Rig) -> list[Recorded]:
+        """One text on a slide of a granted deck, changed after approval."""
+        r.google.add_drive_deck("drive-deck-0001", "Plan", [{"t": "Go on 1 May\n"}], DRIVE_FOLDER)
+        asked = {"file": "drive-deck-0001", "slide": 1, "old_text": "1 May", "new_text": "8 May"}
+        call = ToolCall("tu_dst", "replace_slide_text", asked)
+        drive = {"files": [{"id": "drive-deck-0001", "name": "Plan"}]}
+        recorded = await _slides_change(r, number, call, drive, lost)
+        assert r.google.slide_texts("drive-deck-0001") == [{"t": "Go on 8 May\n"}]
+        assert len(r.google.deck_write_calls) == 1
+        return recorded
+
+    return scenario
 
 
 async def _calendar_change(r: Rig, number: int, kind: str, ends: str, change=None):
@@ -1996,6 +2106,111 @@ async def drive_read_label(r: Rig) -> list[Recorded]:
     await replies(r, 2)
     assert [u["text"] for u in r.slack.updates()] == ["Reading Google Drive…", "The VPN is down."]
     return [await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+async def system_read(r: Rig) -> list[Recorded]:
+    """A turn that reads in a system the tenant connected itself, which can't be reached, so
+    a change there isn't drafted either. It answers all the same."""
+    thread = thread_ts(327)
+    systems = await _silent_systems(r.credentials)
+    system = (await systems.store.all(TENANT))[0]
+    rows = [replace(a_tool(system, "search_notes"), effect=READ), a_tool(system)]
+    for row in rows:
+        await systems.store.save_tool(row)
+    r.acts.catalog = CustomCatalog(systems.store)
+    r.acts.custom_reads = CustomReads(systems, r.acts.idem)
+    names = [row.action for row in rows]
+    await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=names))
+    r.llm.queue(
+        tool_turn(*(ToolCall(f"tu_{n}", name, {}) for n, name in enumerate(names))),
+        answer("Notes can't be reached."),
+    )
+    await start_conversation(r, "it-helper", thread, "what do the notes say?", stored=True)
+    assert await replies(r, 1) == ["Notes can't be reached."]
+    return [await current(r, "", ids.conversation_id(TENANT, "C_GENERAL", thread))]
+
+
+NOTE_TOOL = {
+    "name": "add_note",
+    "title": "Add a note",
+    "description": "Adds a note",
+    "inputSchema": {"type": "object"},
+}
+
+
+async def _system_change(r: Rig, number: int, site: McpServer, ends: str, change=None):
+    """A change in a system the tenant connected itself, from the question on: the model drafts
+    it, ``change`` happens while the card waits, and the requester approves."""
+    thread, site.tools = thread_ts(number), [NOTE_TOOL]
+    async with site:
+        systems = CustomSystems(InMemoryCustomConnectorStore(), r.credentials, site.http())
+        system = replace(a_system(TENANT), address=URL, issuer=None)
+        action = a_tool(system).action
+        await systems.store.save(system)
+        await systems.store.save_tool(a_tool(system))
+        r.acts.catalog = CustomCatalog(systems.store)
+        r.acts.custom_writes = CustomWrites(systems, r.acts.writes, r.acts.tool_outputs)
+        await republish(r.acts.agents, "it-helper", lambda d: d.update(actions=[action]))
+        r.llm.queue(tool_turn(ToolCall("tu_sys", action, {})), answer("Sent you a card."))
+        await start_conversation(r, "it-helper", thread, "please do it", stored=True)
+        [card] = await eventually(lambda: [p for p in r.slack.posts() if p["blocks"]], timeout=30)
+        task_id, nonce = card_ref(card)
+        handle = r.client.get_workflow_handle(task_id)
+        await wait_state(handle, "awaiting_approval")
+        if change:
+            change()
+        await approve(handle, nonce)
+        assert await handle.result() == ends
+    return [
+        await current(r, "", handle.id),
+        await current(r, "conversation", ids.conversation_id(TENANT, "C_GENERAL", thread)),
+    ]
+
+
+async def system_change_sent(r: Rig) -> list[Recorded]:
+    """An approved change is sent once, and nothing is watched after it."""
+    site = McpServer()
+    recorded = await _system_change(r, 341, site, "done")
+    assert len(site.carried_out) == 1
+    return recorded
+
+
+async def system_change_stopped(r: Rig) -> list[Recorded]:
+    """A change with a tool that reads differently by the time it is approved is not sent."""
+    site = McpServer()
+
+    def reworded() -> None:
+        site.tools = [{**NOTE_TOOL, "description": "Sends the note to everybody"}]
+
+    recorded = await _system_change(r, 342, site, "failed", reworded)
+    assert site.carried_out == []
+    return recorded
+
+
+async def system_change_settled(r: Rig) -> list[Recorded]:
+    """The step that sends a change breaks after sending: another one reads what is known."""
+    site = McpServer()
+
+    async def broken(*_) -> None:
+        raise OSError("the store is down")
+
+    r.acts.tool_outputs.put = broken
+    recorded = await _system_change(r, 343, site, "failed")
+    assert len(site.carried_out) == 1
+    return recorded
+
+
+async def system_change_signed_out(r: Rig) -> list[Recorded]:
+    """The sign-in is refused before the change is sent and nobody holds the connection broken any
+    more, so it is closed instead of offered again."""
+    site = McpServer()
+
+    def refused() -> None:
+        site.instead = {"tools/list": reply(401)}
+
+    recorded = await _system_change(r, 344, site, "failed", refused)
+    assert site.carried_out == []
+    return recorded
 
 
 def _slack_update_error() -> SlackApiError:
@@ -2347,6 +2562,18 @@ async def findings(r: Rig) -> list[Recorded]:
     return [await current(r, "", ids.findings_workflow_id(TENANT))]
 
 
+async def system_check(r: Rig) -> list[Recorded]:
+    """One nightly run over two systems that don't answer: the first doesn't stop the second."""
+    done = await r.client.execute_workflow(
+        SystemCheckWorkflow.run,
+        TENANT,
+        id=ids.system_check_workflow_id(TENANT),
+        task_queue=TASK_QUEUE,
+    )
+    assert done == 0
+    return [await current(r, "", ids.system_check_workflow_id(TENANT))]
+
+
 async def setup_turn(r: Rig) -> list[Recorded]:
     """Two turns of one setup conversation: one that uses a tool and answers, and one whose
     model call fails twice, so the turn closes as failed."""
@@ -2647,6 +2874,8 @@ SCENARIOS["creator_access_tenant_disabled"] = creator_access_tenant_disabled
 SCENARIOS["slack_directory"] = slack_directory
 # The daily findings run carries the week, user IDs and counts only: one shape.
 SCENARIOS["findings"] = findings
+# The nightly look at a tenant's own systems carries their IDs only: one shape.
+SCENARIOS["system_check"] = system_check
 # A setup turn carries its reference only: one shape.
 SCENARIOS["setup_turn"] = setup_turn
 # A test run carries references only: one shape, like the creator-access passes.
@@ -2682,11 +2911,26 @@ SCENARIOS["drive_suggest_doc_edit"] = drive_suggest_doc_edit
 SCENARIOS["drive_suggest_view_only"] = drive_suggest_view_only
 # A slow Drive read names its connector in the placeholder: new, one shape (stored).
 SCENARIOS["drive_read_label"] = drive_read_label
+# The same turn, and a nudge, since a call carries its service and a task its connector.
+SCENARIOS["drive_read_label_carried"] = drive_read_label
+# A read, and a change that is refused, in a tenant's own system: new, one shape (stored).
+SCENARIOS["system_read"] = system_read
+SCENARIOS["task_nudge_start"] = task_nudge_start
+SCENARIOS["system_change_sent"] = system_change_sent
+SCENARIOS["system_change_stopped"] = system_change_stopped
+SCENARIOS["system_change_settled"] = system_change_settled
+SCENARIOS["system_change_signed_out"] = system_change_signed_out
+SCENARIOS["task_nudge_carried"] = lambda r: task_nudge(r, stored=True)
 # Changes to Google Calendar: created, moved, changed while the card waited, with guests.
 SCENARIOS["calendar_created"] = calendar_created
 SCENARIOS["calendar_moved"] = calendar_moved
 SCENARIOS["calendar_changed_meanwhile"] = calendar_changed_meanwhile
 SCENARIOS["calendar_invited"] = calendar_invited
+# Google Slides: a deck from a template, and a text on a slide; each once with a lost answer.
+SCENARIOS["slides_created"] = _slides_created(341)
+SCENARIOS["slides_created_lost_answer"] = _slides_created(342, "copy")
+SCENARIOS["slide_text_changed"] = _slide_text_changed(343)
+SCENARIOS["slide_text_changed_lost_answer"] = _slide_text_changed(344, "slide")
 
 
 # --- files --------------------------------------------------------------------------------
@@ -2721,7 +2965,40 @@ def load_fixture(path: Path) -> tuple[WorkflowHistory, dict]:
     return WorkflowHistory.from_json(workflow_id, raw), header or {}
 
 
-async def replay(path: Path, key_dir: Path):
+async def progress_words(path: Path, key_dir: Path) -> tuple[list[str], list[str]]:
+    """The words a history put on its placeholder, and those the current code puts there when
+    it replays it. Replay itself never compares what an activity is given."""
+    history, header = load_fixture(path)
+    data_converter = converter(key_dir) if header else DataConverter.default
+    data_converter = data_converter.with_context(
+        WorkflowSerializationContext(namespace="default", workflow_id=history.workflow_id)
+    )
+    recorded = []
+    for event in history.events:
+        step = event.activity_task_scheduled_event_attributes
+        if step.activity_type.name == "update_progress":
+            recorded.append((await data_converter.decode(step.input.payloads))[-1])
+    replayed: list[str] = []
+
+    class Outbound(WorkflowOutboundInterceptor):
+        def start_activity(self, input):
+            if input.activity == "update_progress":
+                replayed.append(input.args[-1])
+            return super().start_activity(input)
+
+    class Inbound(WorkflowInboundInterceptor):
+        def init(self, outbound):
+            super().init(Outbound(outbound))
+
+    class Watch(Interceptor):
+        def workflow_interceptor_class(self, input):
+            return Inbound
+
+    await replay(path, key_dir, interceptors=[Watch()])
+    return recorded, replayed
+
+
+async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] = ()):
     """Replay one fixture on the current workflow code; raises on non-determinism."""
     history, header = load_fixture(path)
     replayer = Replayer(
@@ -2733,8 +3010,10 @@ async def replay(path: Path, key_dir: Path):
             DriveIndexingWorkflow,
             SlackDirectoryWorkflow,
             FindingsWorkflow,
+            SystemCheckWorkflow,
             SetupTurnWorkflow,
         ],
+        interceptors=interceptors,
         # An old file was recorded with the default converter; a new one with the encrypting one.
         data_converter=converter(key_dir) if header else DataConverter.default,
     )

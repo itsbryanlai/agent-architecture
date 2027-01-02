@@ -227,7 +227,7 @@ class IndexActivities:
         """Fail a step of a full run for good while Notion is turned off for the tenant."""
         if await self._notion_off(tenant_id):
             log.info("indexing stopped tenant_id=%s scope=%s connector=notion", tenant_id, scope)
-            raise _non_retryable(ConnectorOff(connector_off_text("notion")))
+            raise _non_retryable(ConnectorOff(connector_off_text(tenant_id, "notion")))
 
     async def _granted(self, runtime: TenantRuntime) -> dict[str, str]:
         """Scope to root page for the tenant's wanted Notion pages (``knowledge.wanted``)."""

@@ -14,6 +14,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from functools import partial
 from urllib.parse import urlparse
 
 from psycopg_pool import AsyncConnectionPool
@@ -81,6 +82,8 @@ from agentos.crypto_keys import (
     start_key_refresh,
     startup_key_failure,
 )
+from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
+from agentos.custom_systems import CustomSystems, custom_systems_on
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -113,6 +116,7 @@ from agentos.stores import (
     PostgresToolOutputStore,
 )
 from agentos.switches import PostgresSwitchStore
+from agentos.system_check import SystemCheckActivities
 from agentos.tasks import PostgresTaskStore
 from agentos.temporal_client import build_temporal_client
 from agentos.tenant_store import PostgresTenantStore, TenantDirectory, TenantSource, startup_tenants
@@ -132,6 +136,7 @@ from agentos.workflows.page_refresh import PageRefreshWorkflow
 from agentos.workflows.retention import RetentionWorkflow
 from agentos.workflows.setup_turn import SetupTurnWorkflow
 from agentos.workflows.slack_directory import SlackDirectoryWorkflow
+from agentos.workflows.system_check import SystemCheckWorkflow
 from agentos.workflows.task import TaskWorkflow
 from agentos.workflows.test_run import TestRunWorkflow
 
@@ -305,6 +310,7 @@ async def main() -> None:
     settings = load_settings()
     try:
         validate_worker_capacity(settings)
+        systems_on = custom_systems_on(settings)
     except ConfigError as err:
         raise SystemExit(str(err)) from err
     llm = build_llm(settings)
@@ -399,6 +405,7 @@ async def main() -> None:
         async def connector_admins_for(tenant_id: str):
             return registry.get(tenant_id).config.admins
 
+        custom_connectors = PostgresCustomConnectorStore(pool)
         connector_checker = ConnectorHealthChecker(
             connector_health,
             audit_store,
@@ -407,7 +414,18 @@ async def main() -> None:
             slack_for=connector_slack_for,
             admins_for=connector_admins_for,
             uow=PostgresUnitOfWork(pool),
+            name_of=partial(name_of, custom_connectors),
         )
+        # Off, no agent has a tool of such a system and nothing is asked of one.
+        systems = None
+        if systems_on:
+            systems = CustomSystems(
+                custom_connectors,
+                credentials,
+                health=connector_checker,
+                audit=audit_store,
+                uow=PostgresUnitOfWork(pool),
+            )
         # A broken grant disables its agent with the reason; the worker starts and
         # serves every other agent and tenant. Platform-wide problems above still exit.
         # One tenant's check failing never skips the rest: it is logged, and the worker
@@ -472,6 +490,7 @@ async def main() -> None:
             connector_health=connector_health,
             connector_checker=connector_checker,
             members=members,
+            systems=systems,
         )
         watch = AudienceWatchActivities(
             registry,
@@ -488,6 +507,7 @@ async def main() -> None:
             RetentionWorkflow,
             CreatorAccessWorkflow,
             FindingsWorkflow,
+            SystemCheckWorkflow,
         ]
         all_activities = (
             activities.all()
@@ -511,6 +531,7 @@ async def main() -> None:
                 creator_access,
                 health_checker,
             ).all()
+            + SystemCheckActivities(registry, systems).all()
         )
         if embedder is not None:
             # Indexing runs only where some published agent has a knowledge grant.
@@ -550,7 +571,14 @@ async def main() -> None:
         # Content is read where it can be embedded; without an embedder no run would end.
         reading = None if embedder is None else ScopeReading(knowledge, reads)
         await refresh_schedules_once(
-            client, registry, agent_store, ensured_schedules, picks, reading, slack_directory
+            client,
+            registry,
+            agent_store,
+            ensured_schedules,
+            picks,
+            reading,
+            slack_directory,
+            systems_on,
         )
         worker = Worker(
             client,
@@ -655,6 +683,7 @@ async def main() -> None:
                 picks,
                 reading,
                 slack_directory,
+                systems_on,
             )
         )
         # What only the worker can see is looked at here; the gateway posts it (``alerts``).

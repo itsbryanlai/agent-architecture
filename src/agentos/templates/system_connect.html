@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% set section, look = "settings", "narrow" %}
+{% from "macros.html" import button, error_box, hidden %}
+{% block title %}Connect another system{% endblock %}
+{% block body %}
+<p class="crumb"><a href="{{ base }}/settings">Settings</a> · Connect another system</p>
+{% if found %}
+<div class="head"><h1>Sign in to connect it</h1><p>Check that you know both of these before you go on.</p></div>
+<div class="card">
+  <p>The system: <strong>{{ found.address.host }}</strong></p>
+  <p class="gap">Where you sign in: <strong>{{ found.sign_in.authorize.host }}</strong></p>
+  <p class="gap">Agents act as the account you sign in with. Use one made for agents.</p>
+  <form method="post" action="{{ base }}/systems/sign-in" class="actions gap">
+    {{ hidden(ctx.csrf, {"found": pending}) }}
+    {{ button("Go to the sign-in", "primary") }} <a class="btn quiet" href="{{ base }}/settings">Cancel</a>
+  </form>
+</div>
+{% else %}
+<div class="head"><h1>Connect another system</h1></div>
+{{ error_box(error) }}
+<form method="post" action="{{ base }}/systems">
+  {{ hidden(ctx.csrf, {"request_id": new_token()}) }}
+  <div class="field"><label for="address">The address the system gives for AI assistants (MCP)</label>
+    <input type="text" name="address" id="address" value="{{ address }}" placeholder="https://" maxlength="2048" autocomplete="off" spellcheck="false" required></div>
+  <div class="actions gap">{{ button("Continue", "primary") }}</div>
+</form>
+{% endif %}
+{% endblock %}

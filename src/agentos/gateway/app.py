@@ -84,12 +84,13 @@ from agentos.connectors.calendar_drafts import (
     edited_event,
     event_fields,
 )
-from agentos.connectors.drive import doc_edits_form_error, fill_markup_error
+from agentos.connectors.drive import doc_edits_form_error, fill_markup_error, slide_text_error
 from agentos.connectors.google_iam import GoogleAccounts
 from agentos.connectors.notion import normalize_id
 from agentos.content_store import ContentStore, InMemoryContentStore
 from agentos.credentials import SLACK_BOT, TenantCredentials
 from agentos.crypto_keys import TenantKeyError
+from agentos.custom_systems import CustomSystems, Ended
 from agentos.drive_connections import USER, DriveConnectionStore
 from agentos.feedback import (
     FEEDBACK_ACTIONS,
@@ -112,6 +113,7 @@ from agentos.models import (
     DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
     EVENT_KINDS,
+    REPLACE_SLIDE_TEXT,
     ApprovalDecision,
     ApproverDecision,
     AudienceEvent,
@@ -241,6 +243,8 @@ class GatewayDeps:
     setup: SetupStore | None = None
     # People's own AI assistants, disconnected with the disable.
     assistants: AssistantStore | None = None
+    # The systems tenants connected themselves, disconnected with the disable.
+    systems: CustomSystems | None = None
     # Whether the database answers, for ``/readyz``. None: there is no database to ask.
     database_answers: Callable[[], Awaitable[bool]] | None = None
 
@@ -301,6 +305,7 @@ def create_app(
     slack_directory: SlackDirectoryStore | None = None,
     setup: SetupStore | None = None,
     assistants: AssistantStore | None = None,
+    systems: CustomSystems | None = None,
     database_answers: Callable[[], Awaitable[bool]] | None = None,
 ) -> FastAPI:
     """Build the gateway. Tests pass fakes; production fills deps on startup."""
@@ -336,6 +341,7 @@ def create_app(
             slack_directory=slack_directory,
             setup=setup,
             assistants=assistants,
+            systems=systems,
             database_answers=database_answers,
         )
 
@@ -618,7 +624,8 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
 
     In one unit of work: the tenant row disabled, its ``slack_bot`` credential deleted,
     its Google connections (Drive, D-45, and Calendar) with their stored sign-ins and
-    addresses deleted, the workspace's names and its
+    addresses deleted, the systems it connected itself with their sign-ins deleted (and ended at
+    their servers after the commit), the workspace's names and its
     conversations about setting agents up deleted and one ``uninstall`` audit event (the event
     type in ``tool``, the team ID in ``target``, never a token). The Notion credential is
     kept: a reinstall resumes the tenant with its data. A Google sign-in is revoked after the
@@ -678,6 +685,11 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
             await d.setup.delete_tenant(tenant, conn=conn)
         if d.assistants is not None:
             await d.assistants.delete_tenant(tenant, conn=conn)
+        ended: list[Ended] = []
+        if d.systems is not None:
+            for system in await d.systems.store.all(tenant, conn=conn):
+                if (one := await d.systems.remove(system, conn)) is not None:
+                    ended.append(one)
         accounts: set[str] = set()
         sign_ins: list[tuple[str, str]] = []
         for service in google_services(d.drive, d.calendar).values():
@@ -727,6 +739,8 @@ async def _uninstall(d: GatewayDeps, team_id: str | None, payload: dict, event: 
         # After the commit, so that the look sees that this tenant let go of the address.
         for address, token in sign_ins:
             await revoke_unless_held(d.google_addresses, d.google, address, token)
+    if d.systems is not None:
+        await d.systems.end_all(tenant, ended)
     log.info("tenant_id=%s team_id=%s uninstalled event=%s", tenant, team_id, kind)
 
 
@@ -1220,7 +1234,7 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
     values = (view.get("state") or {}).get("values") or {}
     draft = await _query_draft(d, tenant, task_id)
     # Spaces and line breaks at the ends of a suggested change are part of it.
-    exact = draft is not None and draft.tool_name == "suggest_doc_edit"
+    exact = draft is not None and draft.tool_name in ("suggest_doc_edit", REPLACE_SLIDE_TEXT)
     fields: dict[str, str] = {}
     for block_id, actions in values.items():
         raw = (actions.get("value") or {}).get("value")
@@ -1262,8 +1276,12 @@ async def _edit_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Respons
                 errors[name] = message
         if exact and not errors and draft.revision and d.content is not None:
             stored = await d.content.get_draft(tenant, task_id, draft.revision) or {}
-            edits = with_doc_edit_fields(stored.get("edits", []), fields)
-            if problem := doc_edits_form_error(edits):
+            if draft.tool_name == REPLACE_SLIDE_TEXT:
+                if message := slide_text_error(stored.get("old_text"), fields.get("text")):
+                    errors = {"text": message}
+            elif problem := doc_edits_form_error(
+                with_doc_edit_fields(stored.get("edits", []), fields)
+            ):
                 errors = {problem[0]: problem[1]}
     if errors:
         return _form_errors(errors)
@@ -1578,6 +1596,7 @@ async def _real_lifespan(app: FastAPI):
         start_key_refresh,
         startup_key_failure,
     )
+    from agentos.custom_connectors import PostgresCustomConnectorStore
     from agentos.drive_connections import PostgresDriveConnectionStore
     from agentos.feedback import PostgresFeedbackStore
     from agentos.gateway.relay import InboundRelay
@@ -1681,6 +1700,12 @@ async def _real_lifespan(app: FastAPI):
             slack_directory=PostgresSlackDirectoryStore(pool),
             setup=PostgresSetupStore(pool, keys),
             assistants=PostgresAssistantStore(pool),
+            systems=CustomSystems(
+                PostgresCustomConnectorStore(pool),
+                credentials,
+                audit=PostgresAuditStore(pool),
+                uow=PostgresUnitOfWork(pool),
+            ),
             database_answers=DatabaseProbe(pool).answers,
         )
         # Events stored while the gateway was down, or while Temporal was, are delivered now.

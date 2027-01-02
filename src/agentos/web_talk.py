@@ -654,7 +654,9 @@ class TalkPages:
             "agent": agent,
             "unnamed": agent.name == PLACEHOLDER_NAME,
             "held": _held(agent),
-            "action_sections": action_sections(agent),
+            "action_sections": action_sections(
+                agent, await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+            ),
             "audience": audience.effective,
             "reading": reading,
             "changed": changed,

@@ -19,7 +19,7 @@ from temporalio.common import RetryPolicy
 with workflow.unsafe.imports_passed_through():
     from agentos.setup_activities import MAX_STEPS, SetupActivities, SetupStep
     from agentos.setup_store import FAILED, WAITING, SetupTurnRef
-    from agentos.workflows import ACTIVITY_TIMEOUT, RETRY
+    from agentos.workflows import ACTIVITY_TIMEOUT, RETRY, look_timeout
 
 # A person is waiting: one retry, and each attempt well inside the turn's own limit.
 SETUP_ACTIVITY_TIMEOUT = timedelta(seconds=60)
@@ -64,7 +64,7 @@ class SetupTurnWorkflow:
                 await workflow.execute_activity_method(
                     SetupActivities.setup_tool,
                     args=[turn, step, call.id],
-                    start_to_close_timeout=SETUP_ACTIVITY_TIMEOUT,
+                    start_to_close_timeout=max(SETUP_ACTIVITY_TIMEOUT, look_timeout(call.name)),
                     retry_policy=SETUP_RETRY,
                 )
 

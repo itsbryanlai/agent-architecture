@@ -146,10 +146,12 @@ class ConsoleHarness:
         start_test_run=None,
         name_lookup_seconds: float = 2.0,
         own_assistant=None,
+        systems=None,
+        audit=None,
     ):
         self.agents = InMemoryAgentStore()
         self.members = InMemoryMemberStore()
-        self.audit = InMemoryAuditStore()
+        self.audit = audit or InMemoryAuditStore()
         self.feedback = InMemoryFeedbackStore()
         self.history = InMemoryHistoryStore()
         self.feedback_reads = InMemoryAgentFeedbackStore(self.audit, self.feedback, self.history)
@@ -226,6 +228,7 @@ class ConsoleHarness:
             console_url=console_url,
             assistants=self.assistants,
             findings=self.findings,
+            systems=systems,
         )
         self.sign_in = SignInConfig(CLIENT_ID, "made-up-client-secret", console_url)
         self.console = Console(self.sign_in, self.slack, self.clock)
@@ -238,6 +241,7 @@ class ConsoleHarness:
             picker=picker,
             google_signin=google_signin,
             own_assistant=own_assistant,
+            custom_systems=systems is not None,
         )
         self.base_url = console_url
         self._picker = picker

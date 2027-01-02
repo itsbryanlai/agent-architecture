@@ -23,7 +23,7 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -41,6 +41,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from agentos import ids
 from agentos.access_diff import (
+    FORM_WARNING,
     AccessChanged,
     WideningNotAcknowledged,
     drive_key,
@@ -56,7 +57,6 @@ from agentos.actions_view import (
     list_action_rows,
 )
 from agentos.activity_view import (
-    CONNECTOR_NAMES,
     Namer,
     by_day,
     channels_in,
@@ -98,9 +98,17 @@ from agentos.config import (
     ConfigError,
     effective_actions,
 )
-from agentos.connectors.google_iam import MIME_DOC, MIME_FOLDER, DriveItem, GoogleError
-from agentos.connectors.manifest import TOOLS, selectable_actions
+from agentos.connectors.google_iam import (
+    MIME_DOC,
+    MIME_FOLDER,
+    MIME_SLIDES,
+    TEMPLATE_MIMES,
+    DriveItem,
+    GoogleError,
+)
+from agentos.connectors.manifest import ToolSpec, selectable_actions
 from agentos.connectors.notion import normalize_id
+from agentos.connectors.registry import connector_words
 from agentos.control import (
     ControlPlane,
     DriveLocation,
@@ -281,10 +289,19 @@ NOTICES = {
     "calendar-user-connected": "Google Calendar connected as the agent's Google account. Share "
     "calendars with the address on this page; calendars shared with the built-in address need "
     "sharing again with this one.",
+    "system-connected": "Connected. Choose what agents may use there.",
+    "system-tools-saved": "Saved.",
+    "system-tool-allowed": "Allowed. Agents can use it again.",
+    "system-tool-off": "Turned off.",
+    "system-looked": "This is what the system offers now.",
+    "system-renamed": "Saved.",
+    "system-disconnected": "Disconnected. Agents can't use that system any more.",
     "calendar-disconnected": "Google Calendar disconnected. Agents can't read or change calendars "
     "any more.",
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
+    "form-added": "Form added.",
+    "form-removed": "Form removed from the draft.",
     "calendar-added": "Calendar added.",
     "calendar-busy-only": "Calendar added. It is shared with the agent for free and busy times only: "
     "the agent sees when it is free, and no titles.",
@@ -361,9 +378,9 @@ def _ago(then: datetime, now: datetime) -> str:
 _env.filters["stamp"] = _stamp
 
 
-def _reveal(value: Any) -> Markup:
+def _reveal(value: Any, strict: bool = False) -> Markup:
     """Text someone else wrote, escaped, with hidden characters set apart as their codes."""
-    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1")
+    text = mark_hidden(str(value), lambda codes: f"\0{codes}\1", strict)
     # No NUL or SOH is left in the text itself: both are hidden characters.
     marked = str(escape(text)).replace("\0", '<mark title="hidden characters">')
     return Markup(marked.replace("\1", "</mark>"))
@@ -380,7 +397,7 @@ _env.globals["new_token"] = lambda: uuid.uuid4().hex
 _env.globals["content_full_text"] = CONTENT_FULL_TEXT
 _env.globals["pause_reason"] = lambda code: REASON_TEXT.get(code, code)
 _env.globals["asset_version"] = ASSET_VERSION
-_env.globals["connector_name"] = lambda name: CONNECTOR_NAMES.get(name, name)
+_env.globals["connector_name"] = lambda tenant_id, name: connector_words(tenant_id, name).label
 _env.globals["page_size"] = LIST_PAGE
 _env.filters["merge"] = lambda fields, more: {**fields, **more}
 _env.filters["day"] = lambda value: _day(value)
@@ -704,10 +721,10 @@ def case_names(agent: AgentVersion, specialists: dict[str, str]) -> dict[str, di
 
 
 def case_choices(
-    agent: AgentVersion, named: dict[str, dict[str, str]]
+    agent: AgentVersion, named: dict[str, dict[str, str]], tools: Mapping[str, ToolSpec]
 ) -> list[tuple[str, dict[str, str]]]:
     """What a question's one select offers beside "Refuse": groups of form value to name."""
-    drafts = any(name in TOOLS and TOOLS[name].is_write for name in effective_actions(agent))
+    drafts = any(name in tools and tools[name].is_write for name in effective_actions(agent))
     return [
         (EXPECT_LABELS[expect], {f"{expect}:{target}": name for target, name in names.items()})
         for expect, names in named.items()
@@ -745,8 +762,10 @@ class Form(dict):
     lists: dict[str, list[str]]
 
 
+_DECK_ACTION = "create_slides_from_template"
 _TEMPLATE_GONE = (
-    "That template is not an untrashed Google Doc the workspace's Drive account can see."
+    "That template is not an untrashed Google Doc or Google Slides deck the workspace's Drive "
+    "account can see."
 )
 
 
@@ -883,6 +902,8 @@ class WebUI:
         self.route("GET", version + "/drive/pick/section", self.drive_section_page)
         self.route("POST", version + "/drive/pick/section", self.drive_section_choose)
         self.route("POST", version + "/drive/remove", self.drive_remove)
+        self.route("POST", version + "/form/add", self.form_add)
+        self.route("POST", version + "/form/remove", self.form_remove)
         self.route("POST", version + "/calendar/add", self.calendar_add)
         self.route("POST", version + "/calendar/remove", self.calendar_remove)
         self.route("POST", version + "/test-cases", self.add_test_case)
@@ -1106,7 +1127,11 @@ class WebUI:
         return again
 
     def base(self, ctx: Ctx) -> str:
-        return f"/ui/{quote(ctx.tenant_id, safe='')}"
+        return self.base_of(ctx.tenant_id)
+
+    @staticmethod
+    def base_of(tenant_id: str) -> str:
+        return f"/ui/{quote(tenant_id, safe='')}"
 
     def notice(self, request: Request) -> str | None:
         return NOTICES.get(request.query_params.get("done", ""))
@@ -1493,6 +1518,7 @@ class WebUI:
         content_full = can_edit and await ctx.plane.content_left_out(
             ctx.tenant_id, ctx.principal, agent_id
         )
+        tools = await ctx.plane.catalog.tools(ctx.tenant_id, definition)
         row = health.get(agent_id)
         broken = live is not None and row is not None and row.status == UNAVAILABLE
         return _page(
@@ -1521,8 +1547,8 @@ class WebUI:
             change=change,
             shown=shown,
             audience=audience,
-            action_sections=action_sections(definition),
-            approver_rows=approver_rows(definition),
+            action_sections=action_sections(definition, tools),
+            approver_rows=approver_rows(definition, tools),
             cases=cases,
             listing=listing,
             versions_open=bool(_asked(request, ctx, "page")),
@@ -1747,13 +1773,13 @@ class WebUI:
         run_review = await ctx.plane.test_run_review(
             ctx.tenant_id, ctx.principal, agent_id, version
         )
-        drive_configured = drive_connected = calendar_configured = False
-        calendar = None
+        drive_configured = calendar_configured = False
+        calendar = drive = None
         if editor or ctx.is_admin:
             calendar_configured, calendar = await ctx.plane.calendar_connection(
                 ctx.tenant_id, ctx.principal
             )
-            drive_configured, drive_connected = await ctx.plane.drive_connection_state(
+            drive_configured, drive = await ctx.plane.drive_connection_state(
                 ctx.tenant_id, ctx.principal
             )
         paused = await self.paused_of(ctx, agent_id) if editor or ctx.is_admin else []
@@ -1766,6 +1792,8 @@ class WebUI:
         )
         run = run_review.run if run_review else None
         agent = record.agent()
+        tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+        form_read = tools["read_form_responses"]
         diff = review.diff if review else None
         approvers = [
             *agent.approval.approvers.values(),
@@ -1811,7 +1839,7 @@ class WebUI:
             shown = {"", RUN_REFUSED, *(row.case.case_id for row in listing.rows if row.case)}
             if not (editor and record.status == DRAFT and case_refusal.case_id in shown):
                 error, case_refusal = case_refusal.text, None
-        sections = action_sections(agent)
+        sections = action_sections(agent, tools)
         ticked = None
         if actions is not None and record.status != DRAFT:
             # The page shows the version's own list; what was ticked is given back beside it.
@@ -1839,8 +1867,8 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
-            approver_rows=approver_rows(agent),
-            approver_choices=approver_choices(agent),
+            approver_rows=approver_rows(agent, tools),
+            approver_choices=approver_choices(agent, tools),
             find_approver=find_approver,
             found_approvers=found_approvers,
             agent=record.agent(),
@@ -1855,16 +1883,21 @@ class WebUI:
             can_submit=text is None and actions is None and not stale,
             actions_base=record.base_sha256 if actions is None else typed_base,
             action_hints=action_hints(
-                record.agent(), own_user=None if calendar is None else calendar.kind == USER
+                agent, tools, own_user=None if calendar is None else calendar.kind == USER
             ),
             drive_configured=drive_configured,
-            drive_connected=drive_connected,
+            drive_connected=drive is not None,
+            drive_address=None if drive is None else drive.service_account_email,
+            form_grants=[(g, twins.get(("form", g.id))) for g in agent.grants.forms],
+            form_action=None if form_read.name in effective_actions(agent) else form_read,
+            form_warning=FORM_WARNING,
+            pasted_form=ctx.get("form"),
             calendar_grants=[(g, twins.get(("calendar", g.id))) for g in agent.grants.calendars],
             calendar_configured=calendar_configured,
             calendar_address=None if calendar is None else calendar.service_account_email,
             calendar_actions=[
                 (a.name, a.label, not a.is_write)
-                for a in selectable_actions()[TOOLS["list_events"].service]
+                for a in selectable_actions(tools)[tools["list_events"].service]
                 if a.name not in effective_actions(agent)
             ],
             pasted_calendar=ctx.get("calendar"),
@@ -1895,7 +1928,7 @@ class WebUI:
             run_doubts=run_doubts(run_review),
             expect_labels=EXPECT_LABELS,
             case_names=named,
-            case_choices=case_choices(agent, named),
+            case_choices=case_choices(agent, named, tools),
             case_reason=CASE_REASON_TEXT,
             case_refusal=case_refusal,
             run_refused=RUN_REFUSED,
@@ -2308,6 +2341,11 @@ class WebUI:
     ) -> Response:
         draft = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
         ticked = _list_actions(request, ctx)
+        rows = []
+        if draft is not None:
+            agent = draft.agent()
+            tools = await ctx.plane.catalog.tools(ctx.tenant_id, agent)
+            rows = list_action_rows(agent, tools, ticked)
         shown = {"error": None, "objects": None, "setups": None, "waiting": []} | values
         ref = self.card_ref(request, ctx)
         card = await self.talk.find_card(ctx.tenant_id, ctx.user_id, agent_id, ref)
@@ -2317,7 +2355,7 @@ class WebUI:
             status,
             ctx=ctx,
             title_max=TITLE_MAX,
-            list_actions=[] if draft is None else list_action_rows(draft.agent(), ticked),
+            list_actions=rows,
             agent_id=agent_id,
             version=version,
             base=self.base(ctx),
@@ -2752,7 +2790,7 @@ class WebUI:
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
     async def drive_template_page(self, request: Request, ctx: Ctx, agent_id: str, version: int):
-        """The template picker, in two steps (D-49): browse to the template Doc, then browse
+        """The template picker, in two steps (D-49): browse to the template, then browse
         to its destination folder. A destination is a folder inside a shared drive, picked
         from a folder list or as the folder being browsed; a shared drive's root is not one
         and a folder outside a shared drive cannot hold a new Doc."""
@@ -2774,16 +2812,24 @@ class WebUI:
             )
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
-        if template is not None and (template.mime_type != MIME_DOC or template.trashed):
+        if template is not None and (template.mime_type not in TEMPLATE_MIMES or template.trashed):
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
+        deck_action = None
+        if template is not None and template.mime_type == MIME_SLIDES:
+            record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if record is not None and _DECK_ACTION not in effective_actions(record.agent()):
+                tools = await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
+                deck_action = tools[_DECK_ACTION]
         await ctx.name_agents()
         return _page(
             "drive_template.html",
             ctx=ctx,
             listing=listing,
-            templates=[item for item in listing.items if item.mime_type == MIME_DOC],
+            templates=[item for item in listing.items if item.mime_type in TEMPLATE_MIMES],
+            mime_slides=MIME_SLIDES,
             folders=[item for item in listing.items if _is_destination(item)],
             chosen_template=template,
+            deck_action=deck_action,
             can_use_here=location is not None and _is_destination_folder(location),
             folder=folder,
             location=location,
@@ -2813,12 +2859,12 @@ class WebUI:
             except GoogleError as err:
                 return self._drive_unavailable(ctx, err, back)
             template = next(
-                (i for i in listing.items if i.id == template_id and i.mime_type == MIME_DOC),
+                (i for i in listing.items if i.id == template_id and i.mime_type in TEMPLATE_MIMES),
                 None,
             )
             if template is None:
                 return _message(
-                    "Choose again", "Pick a template Doc from the Drive list.", 409, ctx, back=back
+                    "Choose again", "Pick a template from the Drive list.", 409, ctx, back=back
                 )
             query = urlencode({"template": template.id, "base_sha256": base})
             return _redirect(f"{back}/drive/pick/template?{query}")
@@ -2846,7 +2892,7 @@ class WebUI:
             ).file
         except GoogleError as err:
             return self._drive_unavailable(ctx, err, back)
-        if template.mime_type != MIME_DOC or template.trashed:
+        if template.mime_type not in TEMPLATE_MIMES or template.trashed:
             return _message("Choose again", _TEMPLATE_GONE, 409, ctx, back=back)
         chosen = [
             DriveItem(
@@ -2854,11 +2900,21 @@ class WebUI:
                 name=template.name,
                 link=template.web_view_link,
                 kind="template",
+                mime_type=template.mime_type,
                 folder_id=dest_id,
             )
         ]
+        # The only action picking a template can bring with it, and only for a deck.
+        ticked = template.mime_type == MIME_SLIDES and _DECK_ACTION in ctx.getlist("action")
         await ctx.plane.add_drive_grants(
-            ctx.tenant_id, ctx.user_id, agent_id, version, chosen, _form_request_id(ctx), base
+            ctx.tenant_id,
+            ctx.user_id,
+            agent_id,
+            version,
+            chosen,
+            _form_request_id(ctx),
+            base,
+            actions=[_DECK_ACTION] if ticked else [],
         )
         return _redirect(self.version_url(ctx, agent_id, version, "drive-picked"))
 
@@ -2995,13 +3051,55 @@ class WebUI:
                 )
 
             return await self.failure(request, ctx, err, rerender=again)
-        ticked = [TOOLS[name] for name in ctx.getlist("action") if name in TOOLS]
+        ticked = ctx.getlist("action")
+        record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+        tools = (
+            {} if record is None else await ctx.plane.catalog.tools(ctx.tenant_id, record.agent())
+        )
         done = "calendar-added"
         if info.role == "freeBusyReader":
             done = "calendar-busy-only"
-        elif info.role == "reader" and any(spec.is_write for spec in ticked):
+        elif info.role == "reader" and any(
+            name in tools and tools[name].is_write for name in ticked
+        ):
             done = "calendar-look-only"
         return _redirect(self.version_url(ctx, agent_id, version, done))
+
+    async def form_add(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Give the draft the form whose link was pasted, and the read when it was ticked."""
+        try:
+            await ctx.plane.add_form(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("form"),
+                ctx.getlist("action"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+
+            async def again(status: int, message: str) -> Response:
+                return await self.version_page(
+                    request, ctx, agent_id, version, status=status, error=message
+                )
+
+            return await self.failure(request, ctx, err, rerender=again)
+        return _redirect(self.version_url(ctx, agent_id, version, "form-added"))
+
+    async def form_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        try:
+            await ctx.plane.remove_form_grant(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                ctx.get("grant_id"),
+                _form_request_id(ctx),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "form-removed"))
 
     async def calendar_remove(self, request: Request, ctx: Ctx, agent_id: str, version: int):
         try:
@@ -3231,7 +3329,13 @@ class WebUI:
             channels=[c for e in events for c in channels_in(e)],
         )
         channels = ctx.names.channels
-        names = Namer(ctx.person, lambda c: f"#{channels[c]}" if c in channels else c, ctx.agent)
+        systems = await ctx.plane.catalog.system_names(ctx.tenant_id)
+        names = Namer(
+            ctx.person,
+            lambda c: f"#{channels[c]}" if c in channels else c,
+            ctx.agent,
+            lambda c: systems.get(c, ""),
+        )
         agents = {a.agent_id for a in await ctx.plane.list_agents(ctx.tenant_id, ctx.principal)}
         choices = sorted(agents | {ASSISTANT_ID} | ({agent_id} if agent_id else set()))
         return _page(
@@ -3928,6 +4032,7 @@ def _held(agent) -> list[tuple[str, str, str]]:
         *((g.name, "Notion list", g.id) for g in grants.notion_databases),
         *((g.name, "Notion", g.id) for g in grants.notion_pages),
         *((g.name, "Google Drive", g.id) for g in grants.drive),
+        *((g.name, "Google Form", g.id) for g in grants.forms),
         *((g.name, "Google Calendar", g.id) for g in grants.calendars),
     ]
     lines = Counter((read_as(name), source) for name, source, _ in rows)
@@ -3983,9 +4088,17 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode(), b.encode())
 
 
-def install_web_ui(app: FastAPI, own_assistant: OwnAssistantConfig | None = None) -> None:
+def install_web_ui(
+    app: FastAPI,
+    own_assistant: OwnAssistantConfig | None = None,
+    custom_systems: bool = False,
+) -> None:
     ui = WebUI(app, own_assistant is not None)
     if own_assistant is not None:
         from agentos.own_assistant_web import install_own_assistant
 
         install_own_assistant(ui, own_assistant)
+    if custom_systems:
+        from agentos.custom_web import install_custom_systems
+
+        install_custom_systems(ui)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 
 from psycopg_pool import AsyncConnectionPool
 from temporalio.client import Client
@@ -31,6 +32,8 @@ from agentos.control import ControlPlane
 from agentos.creator_access import PostgresCreatorAccessStore
 from agentos.credentials import TenantCredentials
 from agentos.crypto_keys import KeyStore
+from agentos.custom_connectors import PostgresCustomConnectorStore, name_of
+from agentos.custom_systems import CustomSystems, custom_systems_on
 from agentos.drive_connections import PostgresDriveConnectionStore
 from agentos.findings import PostgresFindingsStore
 from agentos.google_connections import (
@@ -135,6 +138,7 @@ def build_plane(
 
     # Connector health (D-55): the settings page reads it; a reconnect marks a broken
     # connector healthy and tells the admins once, like the worker's checks.
+    custom_connectors = PostgresCustomConnectorStore(pool)
     connector_checker = ConnectorHealthChecker(
         PostgresConnectorHealthStore(pool),
         PostgresAuditStore(pool),
@@ -143,6 +147,7 @@ def build_plane(
         slack_for=slack_for,
         admins_for=connector_admins_for,
         uow=PostgresUnitOfWork(pool),
+        name_of=partial(name_of, custom_connectors),
     )
 
     async def start_test_run(tenant_id: str, run_id: str, page_url: str) -> None:
@@ -206,6 +211,17 @@ def build_plane(
         console_url=console_url,
         assistants=assistants,
         findings=PostgresFindingsStore(pool),
+        systems=(
+            CustomSystems(
+                custom_connectors,
+                credentials,
+                health=connector_checker,
+                audit=PostgresAuditStore(pool),
+                uow=PostgresUnitOfWork(pool),
+            )
+            if custom_systems_on(settings)
+            else None
+        ),
     )
     store = PostgresSetupStore(pool, keys)
     access = SetupAccess(plane, switches)

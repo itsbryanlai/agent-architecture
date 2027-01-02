@@ -63,9 +63,7 @@ def make_drive_google() -> FakeGoogleAccounts:
             DriveSection("Q2", "name,role\nbob,people\n"),
         ],
     )
-    google.add_drive_file(
-        DRIVE_SLIDES, "Deck", MIME_SLIDES, DRIVE_FOLDER, [DriveSection("", "Welcome to the team.")]
-    )
+    google.add_drive_deck(DRIVE_SLIDES, "Deck", [{"title": "Welcome to the team."}], DRIVE_FOLDER)
     google.add_drive_file(DRIVE_PDF, "Scan", "application/pdf", DRIVE_FOLDER, [])
     google.add_drive_folder(DRIVE_SUBFOLDER, "Policies", parent=DRIVE_FOLDER)
     google.add_drive_file(
@@ -133,10 +131,11 @@ TEMPLATE_BLANKS = ["name", "role"]
 TEMPLATE_TEXT = "Dear {{name}},\nYou are hired as {{role}}."
 
 
-def template_grant_block() -> dict:
+def template_grant_block(deck: bool = False) -> dict:
     """A Drive template grant naming the offer template, its folder, its published blanks
-    and the shared drive the submit read for the folder."""
+    and the shared drive the submit read for the folder. ``deck``: it is a Slides deck."""
     return {
+        **({"file_type": "slides"} if deck else {}),
         "id": DRIVE_TEMPLATE,
         "name": "Offer template",
         "folder_id": TEMPLATE_FOLDER,
@@ -145,7 +144,7 @@ def template_grant_block() -> dict:
     }
 
 
-def add_template_tree(google: FakeGoogleAccounts) -> None:
+def add_template_tree(google: FakeGoogleAccounts, deck: bool = False) -> None:
     """A shared drive holding the destination folder and the template Doc with its blanks.
     The folder inherits the drive's driveId, as Google reports it; the plain folder sits in
     My Drive (no driveId) for the publish refusal."""
@@ -154,7 +153,7 @@ def add_template_tree(google: FakeGoogleAccounts) -> None:
     google.add_drive_file(
         DRIVE_TEMPLATE,
         "Offer template",
-        MIME_DOC,
+        MIME_SLIDES if deck else MIME_DOC,
         TEMPLATE_DRIVE,
         [DriveSection("", TEMPLATE_TEXT)],
     )

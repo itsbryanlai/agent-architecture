@@ -92,6 +92,13 @@ def _is_ordinary(text: str, start: int, end: int) -> bool:
     return _fits(before, run, after)
 
 
+def _may_stay(text: str, start: int, end: int, strict: bool) -> bool:
+    """``_is_ordinary``; of that, ``strict`` lets only an emoji keep its colour selector."""
+    if strict and text[start:end] != _EMOJI_STYLE:
+        return False
+    return _is_ordinary(text, start, end)
+
+
 def _fits(before: str, char: str, after: str) -> bool:
     """Whether the script, or the word, around ``char`` uses it."""
     if char in (_ZWJ, _ZWNJ):
@@ -133,12 +140,15 @@ def _spelled_out(text: str, at: int) -> bool:
     return 1 + beside(-2) + beside(2) >= _SPELLED_OUT
 
 
-def mark_hidden(text: str, wrap: Callable[[str], str] = str) -> str:
+def mark_hidden(text: str, wrap: Callable[[str], str] = str, strict: bool = False) -> str:
     """``text`` with each run of hidden characters written as ``[U+200B]`` codes. ``wrap``
-    is given the codes of one run, for a page that sets them apart."""
+    is given the codes of one run, for a page that sets them apart. ``strict`` shows what
+    ``holds_hidden`` counts."""
+    if strict:
+        text = text.replace("\r\n", "\n")
 
     def codes(match: re.Match[str]) -> str:
-        if _is_ordinary(text, match.start(), match.end()):
+        if _may_stay(text, match.start(), match.end(), strict):
             return match.group()
         return wrap("".join(f"[U+{ord(c):04X}]" for c in match.group()))
 
@@ -153,4 +163,23 @@ def has_hidden(value: Any) -> bool:
         return any(has_hidden(v) for v in value.values())
     if isinstance(value, list | tuple):
         return any(has_hidden(v) for v in value)
+    return False
+
+
+def without_hidden(text: str) -> str:
+    """``text`` with every such character taken out, the ones ordinary writing needs too."""
+    return _SUSPECT.sub("", text)
+
+
+def holds_hidden(value: Any) -> bool:
+    """The strict form of ``has_hidden``, for text only a machine wrote and nobody needs: such
+    a character counts wherever it stands, in the names of a mapping too. Only a line may end
+    in CR LF, and an emoji have its colour selector."""
+    if isinstance(value, str):
+        text = value.replace("\r\n", "\n")
+        return any(not _may_stay(text, *m.span(), True) for m in _SUSPECT.finditer(text))
+    if isinstance(value, dict):
+        return any(holds_hidden(k) or holds_hidden(v) for k, v in value.items())
+    if isinstance(value, list | tuple):
+        return any(holds_hidden(v) for v in value)
     return False

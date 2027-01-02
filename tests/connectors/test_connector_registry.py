@@ -1,4 +1,5 @@
-"""Every lookup by connector name: a registered name gets its own answer, an unknown one raises."""
+"""Every lookup by connector name: a registered name gets its own answer. An unknown one gets
+neutral words, and is never built."""
 
 from dataclasses import replace
 
@@ -9,6 +10,7 @@ from agentos.activities import approval_card_blocks
 from agentos.config import DriveGrant
 from agentos.connector_health import SIGN_IN_LOST, cause_fix, cause_text, recovered_notice_text
 from agentos.connectors.base import UnknownConnector
+from agentos.connectors.manifest import TOOLS
 from agentos.connectors.registry import connector_for
 from agentos.models import ToolCall
 from agentos.setup_tools import SetupTools
@@ -19,44 +21,49 @@ from tests.helpers.tasks import spec
 
 
 @pytest.mark.parametrize(
-    ("look_up", "notion", "drive", "calendar"),
+    ("look_up", "notion", "drive", "calendar", "other"),
     [
         (
             connector_off_text,
             "Notion is turned off",
             "Drive is turned off",
             "Calendar is turned off",
+            "A connected system is turned off",
         ),
         (
             recovered_notice_text,
             "Notion is connected again",
             "Drive is connected again",
             "Calendar is connected again",
+            "A connected system is connected again",
         ),
         (
-            lambda name: cause_text(name, SIGN_IN_LOST),
+            lambda tenant, name: cause_text(tenant, name, SIGN_IN_LOST),
             "Notion no longer accepts",
             "Google no longer accepts",
             "Google no longer accepts",
+            "A connected system no longer accepts",
         ),
         (
-            lambda name: cause_fix(name, SIGN_IN_LOST),
+            lambda tenant, name: cause_fix(tenant, name, SIGN_IN_LOST),
             "An admin can reconnect Notion",
             "An admin can reconnect Drive",
             "An admin can reconnect Calendar",
+            "An admin can reconnect it",
         ),
     ],
     ids=["switch", "recovered", "cause", "fix"],
 )
-def test_words_about_a_connector_are_its_own_and_an_unknown_one_raises(
-    look_up, notion, drive, calendar
+def test_words_about_a_connector_are_its_own_and_an_unknown_one_gets_neutral_ones(
+    look_up, notion, drive, calendar, other
 ):
-    """Fails if a connector is described in another one's words, or an unknown name gets any."""
-    assert look_up("notion").startswith(notion)
-    assert look_up("drive").startswith(drive)
-    assert look_up("calendar").startswith(calendar)
-    with pytest.raises(UnknownConnector):
-        look_up("made-up")
+    """Fails if a connector is described in another one's words, or the words about a system
+    the tenant connected itself, or one that is gone, raise."""
+    assert look_up("acme", "notion").startswith(notion)
+    assert look_up("acme", "drive").startswith(drive)
+    assert look_up("acme", "calendar").startswith(calendar)
+    assert look_up("acme", "custom:ab12cd34ef").startswith(other)
+    assert look_up("acme", "made-up").startswith(other)
 
 
 def test_an_unknown_connector_is_never_built(agents):
@@ -100,6 +107,9 @@ async def test_removing_content_of_an_unknown_system_removes_nothing():
         async def remove_calendar_grant(self, *args):
             self.removed.append(args)
 
+        async def remove_form_grant(self, *args):
+            self.removed.append(args)
+
     plane = Plane()
     with pytest.raises(UnknownConnector):
         await SetupTools(plane, "acme", "U1").remove_content("it-helper", 1, "made-up", "id")
@@ -112,5 +122,5 @@ def test_grants_of_different_connectors_with_one_name_are_not_mixed_up(agents):
     name = agent.grants.notion_databases[0].name
     folder = DriveGrant(kind="folder", id="1FolderFolderFolderFolder", name=name)
     both = replace(agent, grants=replace(agent.grants, drive=(folder,)))
-    assert ("drive folder", folder.id) in grants_beyond(agent, both)
+    assert ("drive folder", folder.id) in grants_beyond(agent, both, TOOLS)
     assert same_name(both) == same_name(agent)

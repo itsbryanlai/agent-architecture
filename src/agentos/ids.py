@@ -5,8 +5,10 @@ never collide and every ID says whose data it belongs to.
 """
 
 import hashlib
+import re
 from datetime import datetime
 
+from agentos.connectors.base import is_custom_connector
 from agentos.connectors.notion import normalize_id
 
 
@@ -101,6 +103,40 @@ def findings_schedule_id(tenant: str) -> str:
     return f"{tenant}:findings-schedule"
 
 
+def system_check_workflow_id(tenant: str) -> str:
+    return f"{tenant}:system-check"
+
+
+def system_check_schedule_id(tenant: str) -> str:
+    return f"{tenant}:system-check-schedule"
+
+
+def custom_connector(uuid: str) -> str:
+    """The name of a system a tenant connects itself, from a new random UUID's hex digits."""
+    return f"custom:{uuid[:10]}"
+
+
+def connector_credential_kind(connector: str) -> str:
+    """The credential kind of the sign-in to a tenant's own system; the row carries the tenant."""
+    if not is_custom_connector(connector):
+        raise ValueError("not a connector of a tenant's own system")
+    return f"connector:{connector.removeprefix('custom:')}"
+
+
+def custom_action_name(connector: str, tool: str) -> str:
+    """The name the model and a definition know a tool of a tenant's own system by.
+
+    ``connector`` is its ``custom:<id>``. The tool's name is the server's: cleaned to what a
+    model service accepts and shortened, so the hash of the raw one tells two apart that read
+    alike. At most 64 characters, and never taken apart again.
+    """
+    if not is_custom_connector(connector):
+        raise ValueError("not a connector of a tenant's own system")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", tool)[:44].strip("_") or "tool"
+    digest = hashlib.sha256(tool.encode("utf-8", "surrogatepass")).hexdigest()[:6]
+    return f"x_{connector.removeprefix('custom:')}_{cleaned}_{digest}"
+
+
 def findings_message_key(tenant: str, week: str, person: str) -> str:
     """The idempotency key of one person's message about a week."""
     return f"{tenant}:findings:{week}:{person}"
@@ -151,6 +187,17 @@ def test_conversation_id(run_id: str, case_id: str) -> str:
 
 def audit_tool_call_key(conversation_id: str, tool_use_id: str) -> str:
     return f"{conversation_id}:audit:tool:{tool_use_id}"
+
+
+def sent_once_key(call_key: str) -> str:
+    """The record that a call to a tenant's own system was sent. ``call_key`` names the call."""
+    return f"{call_key}:sent"
+
+
+def call_write_key(task: str) -> str:
+    """The one call a task makes in a system of the tenant's own: sent once for the task, not
+    once for each approval. The answer is kept under it too."""
+    return f"{task}:call"
 
 
 def audit_answer_key(conversation_id: str, placeholder_ts: str) -> str:
@@ -293,6 +340,11 @@ def audit_connector_health_key(tenant: str, connector: str, status: str, broke_a
     began (the row's ``since``), so two checks that race to the same transition name it
     alike."""
     return f"{tenant}:audit:connector-health:{connector}:{status}:{broke_at}"
+
+
+def audit_tool_paused_key(tenant: str, action: str, since: str) -> str:
+    """The audit event of one pause of a tool of a tenant's own system."""
+    return f"{tenant}:audit:tool-paused:{action}:{since}"
 
 
 def connector_health_notice_key(

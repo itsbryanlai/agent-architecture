@@ -33,7 +33,7 @@
 {{ hidden(ctx.csrf, {"request_id": new_token(), "card": line.card_ref}) }}
 {% if c.kind == "connect" %}
   <p>Connect what it should read. You sign in once, for the whole organisation.</p>
-  <div class="actions gap">{% for system in c.systems %}{{ press(system, "Connect " ~ connector_name(system), "primary" if loop.first else "") }}{% endfor %}
+  <div class="actions gap">{% for system in c.systems %}{{ press(system, "Connect " ~ connector_name(ctx.tenant_id, system), "primary" if loop.first else "") }}{% endfor %}
 {% elif c.kind == "share_files" %}
   <p>Share the folders and files it should read with this address, as you would with a colleague.</p>
   <div class="copy"><code id="share-{{ line.seq }}">{{ c.address }}</code><button type="button" class="btn" data-copy="share-{{ line.seq }}">Copy address</button></div>

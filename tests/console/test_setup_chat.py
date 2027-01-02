@@ -661,6 +661,10 @@ def with_a_folder(block: dict) -> None:
     block["grants"]["drive"] = {"folders": [{"id": "folder-0001", "name": "Payroll"}]}
 
 
+def with_a_form(block: dict) -> None:
+    block["grants"]["forms"] = [{"id": "form-survey-0001", "name": "Survey"}]
+
+
 def as_it_is(block: dict) -> None:
     pass
 
@@ -683,6 +687,7 @@ ONLY_ADMINS = "that no admin has approved: .* ask an admin with the button you g
         pytest.param([as_it_is], pointed_elsewhere, {}, OWNER, ONLY_ADMINS, id="other-column"),
         pytest.param([as_it_is], with_a_folder, {}, OWNER, ONLY_ADMINS, id="drive-creator"),
         pytest.param([as_it_is], with_a_folder, {}, ADMIN2, None, id="drive-admin"),
+        pytest.param([as_it_is], with_a_form, {}, OWNER, ONLY_ADMINS, id="form-creator"),
         pytest.param([with_a_folder], with_a_folder, {}, OWNER, None, id="drive-approved"),
         pytest.param(
             [with_a_folder, as_it_is], with_a_folder, {}, OWNER, ONLY_ADMINS, id="approved-before"
@@ -811,6 +816,10 @@ async def test_a_try_answers_from_the_drafts_documents_with_its_sources(h, tempo
 async def test_a_try_files_and_posts_nothing(h):
     """Fails if a try writes to Notion or Slack, or its answer lands in the conversation."""
     agent = await h.draft(member=ADMIN2)
+    record = await h.chat.current(TENANT, ADMIN2, agent)
+    await h.console.plane.set_draft_actions(
+        TENANT, ADMIN2, agent, 1, ["create_item"], base_sha256=record.base_sha256
+    )
     h.llm.queue(
         uses("create_item", "w1", title="New laptop", details="Mine is old."),
         says("I would file a request."),

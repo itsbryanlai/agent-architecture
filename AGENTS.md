@@ -28,6 +28,9 @@ An option that fails either criterion is named as such, with the cost of meeting
 - Writes never run without approval from the requester, unless an admin turned
   approval off for that low-risk action; what was approved, or what the policy
   allowed, is exactly what runs; every external write is idempotent.
+  One exception: a system the tenant connected itself offers no way to look for what a
+  change did. Such a change is sent at most once for its approval, never retried, and
+  when its outcome can't be known the thread says so.
 - Every workflow ID, row and log line carries the tenant ID. IDs are built only in
   `src/agentos/ids.py`.
 - Temporal workflow code stays deterministic: `workflow.now()`,

@@ -14,6 +14,8 @@ import pytest
 from agentos.agent_store import DRAFT, PENDING, PUBLISHED
 from agentos.config import parse_agents_config
 from agentos.connectors.google_iam import DriveItem, FakeGoogleAccounts
+from agentos.custom_connectors import InMemoryCustomConnectorStore
+from agentos.custom_tools import CustomCatalog
 from agentos.drive_connections import InMemoryDriveConnectionStore
 from agentos.google_connections import InMemoryCalendarConnectionStore
 from agentos.grant_picks import PickedObject
@@ -37,6 +39,7 @@ from tests.helpers.console_harness import (
     using,
     words_in,
 )
+from tests.helpers.custom_systems import a_system, a_tool
 from tests.helpers.drive import drive_account_email
 from tests.helpers.keys import RefreshableKeyStore
 from tests.helpers.own_assistant import (
@@ -542,6 +545,27 @@ async def test_no_tool_can_turn_on_or_change_who_may(h, mine, connected):
     assert not fields & {"user", "user_id", "person", "member", "tenant", "owner", "creator"}
 
 
+async def test_an_action_of_a_connected_system_is_set_only_where_it_is_on(h, mine):
+    """Fails if the person's assistant can't give an agent a tool their own organisation turned
+    on, isn't told its name, or can give it one of another's."""
+    store = InMemoryCustomConnectorStore()
+    h.plane.catalog = CustomCatalog(store)
+    ours, theirs = a_system(TENANT), a_system("globex", "Boards", "2")
+    for system in (ours, theirs):
+        await store.save(system)
+        await store.save_tool(a_tool(system))
+
+    async def give(action: str) -> tuple[bool, str]:
+        base = await mine.base("it-helper")
+        return await mine.use("set_actions", agent="it-helper", base=base, actions=[action])
+
+    assert not (await give(a_tool(theirs).action))[0]
+    assert a_tool(ours).action in (await mine.use("see_setup", agent="it-helper"))[1]
+    assert (await give(a_tool(ours).action))[0]
+    draft = await h.agents.get_version(TENANT, "it-helper", 1)
+    assert draft.agent().actions == {a_tool(ours).action}
+
+
 async def follow(c, text: str) -> SimpleNamespace:
     """The page behind the link in a tool's answer, and the part of it the link names."""
     [link] = re.findall(rf"{CONSOLE_URL}\S+", text)
@@ -754,6 +778,21 @@ async def test_an_assistant_is_told_that_it_adds_no_calendar_and_where_a_person_
     assert f"Google Calendar: {'connected' if connected else 'not connected'}." in told
     assert "adds the calendar on the agent's page" in told
     assert ("Calendars: <item>Team</item>" in told) is connected
+
+
+async def test_an_assistant_is_told_that_it_adds_no_form_and_where_a_person_does():
+    """Fails if an assistant can promise a form it can't add, or hides the ones there are."""
+    h = own_console(google=FakeGoogleAccounts())
+    await h.seed_members()
+    await let_assistants_in(h, KEYS, FakeSlack())
+    definition = helper_block()
+    definition["grants"]["forms"] = [{"id": "form-survey-0001", "name": "Survey"}]
+    await h.plane.add_agent(TENANT, OWNER, "it-helper", definition)
+
+    _, told = await (await Assistant(h).connect(OWNER)).use("see_setup", agent="it-helper")
+
+    assert "Google Forms whose answers it reads: <item>Survey</item>." in told
+    assert "You cannot add a Google Form." in told
 
 
 async def test_names_people_wrote_are_marked_as_data(h):

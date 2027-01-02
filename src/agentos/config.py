@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from agentos.connectors.manifest import selectable_action_names
+from agentos.connectors.manifest import TOOLS, selectable_action_names
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -561,6 +561,8 @@ class Grants:
 # watch, so these bound how long a row a live task reads must be kept (see ``agentos.retention``).
 MAX_APPROVAL_EXPIRES_HOURS = 168
 MAX_WATCH_DAYS = 60
+# The key of ``ApprovalPolicy.approvers`` that covers every change without its own entry.
+EVERY_CHANGE = "*"
 
 
 @dataclass
@@ -578,6 +580,13 @@ class FollowUpPolicy:
 class ApprovalPolicy:
     expires_after_hours: int = 72
     reminder_after_hours: int = 24
+    # Who must approve a change after the requester did: an action, or ``EVERY_CHANGE`` for
+    # all of them, to a Slack user or user group ID. An action's own entry wins.
+    approvers: dict[str, str] = field(default_factory=dict)
+
+    def approver(self, action: str) -> str:
+        """The Slack user or user group that must approve ``action`` too, or empty."""
+        return self.approvers.get(action) or self.approvers.get(EVERY_CHANGE, "")
 
 
 DEFAULT_MAX_WRITES_PER_TURN = 2
@@ -586,6 +595,12 @@ MAX_WRITES_PER_TURN_RANGE = (1, 10)
 # Slack IDs: C for a public channel, G for a private one, S for a user group.
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9_]{2,}")
 _USER_GROUP_ID = re.compile(r"S[A-Z0-9_]{2,}")
+_USER_ID = re.compile(r"[UW][A-Z0-9_]{2,}")
+
+
+def is_user_group(slack_id: str) -> bool:
+    """Whether a Slack ID names a user group, not a person."""
+    return _USER_GROUP_ID.fullmatch(slack_id) is not None
 
 
 @dataclass
@@ -1082,6 +1097,43 @@ def _parse_policy(
     return cls(**values)
 
 
+def _parse_approval(where: str, raw: Any, strict: bool) -> ApprovalPolicy:
+    block = dict(_mapping(where, raw, frozenset(_APPROVAL_RANGES) | {"approvers"}))
+    approvers = _parse_approvers(where, block.pop("approvers", None), strict)
+    policy = _parse_policy(where, block, _APPROVAL_RANGES, ApprovalPolicy)
+    return dataclasses.replace(policy, approvers=approvers)
+
+
+def approvable_actions() -> frozenset[str]:
+    """The actions a second person can be asked to approve: every change an agent can make."""
+    return frozenset(name for name in selectable_action_names() if TOOLS[name].is_write)
+
+
+def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
+    """The ``approvers`` map. Not strict, an action no manifest knows any more is dropped: no
+    agent can run it."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 'approvers' must map an action to a Slack user or group ID")
+    known = approvable_actions() | {EVERY_CHANGE}
+    approvers = {}
+    for action, slack_id in raw.items():
+        if action not in known:
+            if not strict:
+                continue
+            raise ConfigError(
+                f"{where}: {action!r} is not a change somebody can approve "
+                f"(choose from: {', '.join(sorted(known))})"
+            )
+        if not isinstance(slack_id, str) or not (
+            _USER_ID.fullmatch(slack_id) or is_user_group(slack_id)
+        ):
+            raise ConfigError(f"{where}: {slack_id!r} is not a Slack user ID or user group ID")
+        approvers[action] = slack_id
+    return approvers
+
+
 def parse_agent(
     agent_id: str, raw: dict[str, Any], version: int | None = None, *, strict: bool = True
 ) -> AgentVersion:
@@ -1130,9 +1182,7 @@ def parse_agent(
             FollowUpPolicy,
             bool_keys=_FOLLOW_UP_BOOLS,
         ),
-        approval=_parse_policy(
-            f"{where} approval", raw.get("approval"), _APPROVAL_RANGES, ApprovalPolicy
-        ),
+        approval=_parse_approval(f"{where} approval", raw.get("approval"), strict),
         description=(description or "").strip(),
         specialists=_parse_specialists(where, raw.get("specialists")),
         audience=_parse_audience(where, raw.get("audience")),
@@ -1185,7 +1235,7 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
             }
         },
         "follow_up": dataclasses.asdict(agent.follow_up),
-        "approval": dataclasses.asdict(agent.approval),
+        "approval": _approval_definition(agent.approval),
         "specialists": list(agent.specialists),
         **optional,
     }
@@ -1223,6 +1273,15 @@ def _drive_grant_entry(grant: DriveGrant) -> dict[str, Any]:
         if grant.marker:
             entry["marker"] = grant.marker
     return entry
+
+
+def _approval_definition(approval: ApprovalPolicy) -> dict[str, Any]:
+    """``approvers`` is left out when nobody is named, so such a definition keeps its hash and
+    loads in a release that doesn't know the field."""
+    block = dataclasses.asdict(approval)
+    if not approval.approvers:
+        del block["approvers"]
+    return block
 
 
 def _audience_definition(audience: Audience) -> dict[str, Any]:

@@ -47,7 +47,13 @@ from agentos.access_diff import (
     read_as,
     same_name,
 )
-from agentos.actions_view import action_hints, action_sections, list_action_rows
+from agentos.actions_view import (
+    action_hints,
+    action_sections,
+    approver_choices,
+    approver_rows,
+    list_action_rows,
+)
 from agentos.activity_view import (
     CONNECTOR_NAMES,
     Namer,
@@ -147,7 +153,7 @@ from agentos.request_lists import (
 from agentos.sessions import SESSION_LIFETIME, session_hash
 from agentos.setup_chat import CardItem
 from agentos.setup_tools import SetupTools
-from agentos.slack_directory import search_key
+from agentos.slack_directory import GROUP, PERSON, SlackMatch, search_key
 from agentos.slack_install import (
     INSTALL_CALLBACK_PATH,
     INSTALL_COOKIE,
@@ -270,6 +276,7 @@ NOTICES = {
     "drive-picked": "Google Drive grants added to the draft.",
     "drive-removed": "Google Drive grant removed from the draft.",
     "actions-saved": "Actions saved.",
+    "approver-saved": "Saved. It applies once this change is on.",
     "assistant-disconnected": "Disconnected. It can't read or change anything any more.",
     "webhook-confirmed": "Webhook token confirmed. Signed events are accepted.",
     "webhook-cleared": "Webhook token cleared. A new handshake is accepted.",
@@ -350,6 +357,7 @@ _env.filters["reveal"] = _reveal
 _env.filters["action_words"] = action_words
 _env.filters["notion_id"] = normalize_id
 _env.filters["listed"] = listed
+_env.filters["capitalize_first"] = lambda text: text[:1].upper() + text[1:]
 _env.filters["agent_label"] = lambda agent_id: BUILT_IN_NAMES.get(agent_id, agent_id)
 # A one-time token for a form that must not repeat, such as a new draft.
 _env.globals["new_token"] = lambda: uuid.uuid4().hex
@@ -841,6 +849,7 @@ class WebUI:
         self.route("GET", version, self.version)
         self.route("POST", version + "/edit", self.edit_draft)
         self.route("POST", version + "/actions", self.set_actions)
+        self.route("POST", version + "/approvers", self.set_approver)
         self.route("POST", version + "/check-grants", self.check_grants)
         self.route("POST", version + "/pick/start", self.pick_start)
         self.route("GET", version + "/pick", self.pick_page)
@@ -1447,12 +1456,13 @@ class WebUI:
         cases = await ctx.plane.test_cases(ctx.tenant_id, ctx.principal, agent_id, shown.version)
         listing = Listing.of(request, ctx, versions, lambda v: f"version {v.version}")
         await ctx.names.resolve(
-            users=[owner]
+            users=[owner, *definition.approval.approvers.values()]
             + [
                 u
                 for v in [*listing.rows, *([change] if change else [])]
                 for u in (v.created_by, v.submitted_by, v.approved_by)
             ],
+            groups=definition.approval.approvers.values(),
             channels=[v.pause.channel for v in paused] + [*audience.effective.channels],
         )
         content_full = can_edit and await ctx.plane.content_left_out(
@@ -1487,6 +1497,7 @@ class WebUI:
             shown=shown,
             audience=audience,
             action_sections=action_sections(definition),
+            approver_rows=approver_rows(definition),
             cases=cases,
             listing=listing,
             versions_open=bool(_asked(request, ctx, "page")),
@@ -1725,8 +1736,23 @@ class WebUI:
             else []
         )
         run = run_review.run if run_review else None
+        agent = record.agent()
+        diff = review.diff if review else None
+        approvers = [
+            *agent.approval.approvers.values(),
+            *(who for c in (diff.changes if diff else []) for who in c.people),
+        ]
+        find_approver = _asked(request, ctx, "approver_name")
+        found_approvers: list[SlackMatch] = []
+        if find_approver and ctx.is_admin and record.status == DRAFT:
+            for kind in (GROUP, PERSON):
+                matches = await ctx.plane.find_in_slack(
+                    ctx.tenant_id, ctx.principal, kind, find_approver
+                )
+                found_approvers += matches.results
         await ctx.names.resolve(
-            users=[record.created_by, record.submitted_by, record.approved_by]
+            groups=approvers,
+            users=[record.created_by, record.submitted_by, record.approved_by, *approvers]
             + ([newer.created_by] if newer else [])
             + ([run.started_by] if run else [])
             + [pick.picked_by for pick in (review.picks.values() if review else [])],
@@ -1741,7 +1767,6 @@ class WebUI:
         unused_lists = []
         if picker is not None and editor:
             unused_lists = await ctx.plane.lists_to_set_up(ctx.tenant_id, ctx.principal, record)
-        agent = record.agent()
         # A grant that reads like another one, in this version or in the one it would replace.
         twins = same_name(agent) | (review.diff.same_name if review and review.diff else {})
         named = await self.case_names_of(ctx, agent)
@@ -1785,6 +1810,10 @@ class WebUI:
             },
             action_sections=sections,
             ticked=ticked,
+            approver_rows=approver_rows(agent),
+            approver_choices=approver_choices(agent),
+            find_approver=find_approver,
+            found_approvers=found_approvers,
             agent=record.agent(),
             owner=await self.owner_of(ctx, agent_id),
             page_base=record.base_sha256,
@@ -1901,6 +1930,33 @@ class WebUI:
 
             return await self.failure(request, ctx, err, rerender=again)
         return _redirect(self.version_url(ctx, agent_id, version, "actions-saved"))
+
+    async def set_approver(self, request: Request, ctx: Ctx, agent_id: str, version: int):
+        """Name who else must approve one kind of change, or nobody with ``remove``."""
+        try:
+            record = await ctx.plane.get_version(ctx.tenant_id, ctx.principal, agent_id, version)
+            if record is None:
+                raise AgentNotFound(f"agent '{agent_id}' has no version {version}")
+            approvers = dict(record.agent().approval.approvers)
+            action, approver = ctx.get("action"), ctx.get("approver")
+            if ctx.get("remove"):
+                approvers.pop(action, None)
+            elif approver:
+                approvers[action] = approver
+            else:
+                raise ConfigError("Choose a person or a group who must approve.")
+            await ctx.plane.set_draft_approvers(
+                ctx.tenant_id,
+                ctx.user_id,
+                agent_id,
+                version,
+                approvers,
+                request_id=_form_request_id(ctx),
+                base_sha256=await self.form_base(ctx, agent_id),
+            )
+        except REFUSALS as err:
+            return await self.failure(request, ctx, err)
+        return _redirect(self.version_url(ctx, agent_id, version, "approver-saved"))
 
     # --- test sets --------------------------------------------------------------------
 

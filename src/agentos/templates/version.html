@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
 {% from "macros.html" import button, channel, error_box, head_count, hidden, notice_box, pager, paused_channels, person, post_button, search_field, state %}
-{% from "_agent.html" import may_do, where_it_answers %}
+{% from "_agent.html" import may_do, where_it_answers, who_else %}
 {% from "_tests.html" import did, outcome, run_parts with context %}
 {% block title %}{{ agent.name | reveal | striptags }}, version {{ record.version }}{% endblock %}
 {% block body %}
@@ -16,7 +16,7 @@
 {% set where = {"q": listing.query, "page": listing.page} if listing.query or listing.page > 1 else {} %}
 {# Beside a grant whose name another one shares: only the ID tells them apart. #}
 {% macro twin_line(noun, id) %}{% if noun %}<p class="small">Another {{ noun }} has the same name. The ID of this one is <code>{{ id }}</code></p>{% endif %}{% endmacro %}
-{% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% else %}{{ (c.plain or c.what) | reveal }}{% endif %}{% endmacro %}
+{% macro change_what(c) %}{% if c.channel %}{{ c.what.removesuffix(c.channel) }}{{ channel(c.channel, ctx.names) }}{% elif c.people %}{{ ctx.names.said(c.what, c.people) | capitalize_first | reveal }}{% else %}{{ (c.plain or c.what) | reveal }}{% endif %}{% endmacro %}
 
 {# What a test question should make the agent do, and with what: one choice, so only what fits
    can be chosen. A choice the draft lost meanwhile stands as that, and is refused again. #}
@@ -161,6 +161,36 @@
   {% else %}{{ may_do(action_sections) }}{% endif %}
   {% if ticked is not none %}<p class="warn gap">What you ticked, not saved: {{ ticked | join(", ") or "nothing" }}</p>{% endif %}
   {% for h in action_hints %}<p class="warn gap" data-hint="{{ h.key }}">{{ h.text }}</p>{% endfor %}
+</section>
+
+<section class="card part" id="approvers"><h2>Who else must approve</h2>
+  {% if editing and ctx.is_admin %}
+  <p class="muted">The person who asks approves each change first. Then this person, or one person of the group, approves it too. They see the whole request, even if they can't use this agent.</p>
+  <ul class="rows gap">
+  {% for r in approver_rows %}
+  <li class="line"><span class="grow">{{ r.label }}: {{ ctx.names.approver(r.approver) | reveal }}</span>{{ post_button(version_url ~ "/approvers", ctx.csrf, "Remove", {"action": r.action, "remove": "yes", "request_id": new_token(), "base_sha256": page_base} | merge(along), "quiet", r.label) }}</li>
+  {% else %}<li class="muted">Nobody else.</li>{% endfor %}
+  </ul>
+  <form method="get" action="{{ version_url }}#approvers" role="search" class="gap">
+    {% for name, value in along.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <div class="field"><label for="approver-name">Name of a person or group in Slack</label>
+    <div class="join"><input type="search" id="approver-name" name="approver_name" value="{{ find_approver }}" autocomplete="off" required><button type="submit" class="btn">Find</button></div></div>
+  </form>
+  {% for p in found_approvers if p.is_guest %}<p class="muted gap">{{ p.name | reveal }} is a guest, and a guest can't approve.</p>{% endfor %}
+  {% set can_approve = found_approvers | rejectattr("is_guest") | list %}
+  {% if can_approve %}
+  <form method="post" action="{{ version_url }}/approvers" class="gap">
+    {{ hidden(ctx.csrf, {"request_id": new_token(), "base_sha256": page_base} | merge(along)) }}
+    <fieldset><legend class="sr">People and groups found</legend>
+      {% for p in can_approve %}<label class="opt"><input type="radio" name="approver" value="{{ p.id }}" required><span title="{{ p.id }}">{{ p.name | reveal }}{% if p.id.startswith("S") %} <span class="muted">group</span>{% endif %}</span></label>{% endfor %}
+    </fieldset>
+    <div class="field"><label for="approver-action">Must approve</label><select id="approver-action" name="action">{% for a in approver_choices %}<option value="{{ a.action }}">{{ a.label }}</option>{% endfor %}</select></div>
+    <div class="actions gap">{{ button("Save who must approve") }}</div>
+  </form>
+  {% elif find_approver and not found_approvers %}<p class="muted gap">No one by that name. New people and groups in Slack show up here within a day.</p>{% endif %}
+  {% else %}{{ who_else(approver_rows, ctx.names) }}
+  {% if approver_rows %}<p class="small muted gap">They approve after the person who asks, and see the whole request, even if they can't use this agent.</p>{% endif %}
+  {% if editing %}<p class="small muted gap">Only an admin can change this.</p>{% endif %}{% endif %}
 </section>
 
 <section class="card part" id="audience"><h2>Where it answers</h2>

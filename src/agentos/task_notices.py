@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from agentos.config import is_user_group
 from agentos.slack_format import escape_slack
 
 # Notice kinds. The ones with a stored item (a filed item the watch follows) read it from the
@@ -66,6 +67,11 @@ NUDGE_DM_NOT_CONFIRMED = "nudge_dm_not_confirmed"
 NUDGE_SELF = "nudge_self"
 NUDGE_PREPARE_FAILED = "nudge_prepare_failed"
 
+# A second person must approve: whom the request waits for, and how that ended without a write.
+WAITING_FOR_APPROVER = "waiting_for_approver"
+DECLINED_BY_APPROVER = "declined_by_approver"
+EXPIRED_AT_APPROVER = "expired_at_approver"
+
 # Once a write had started, a later line cannot say what happened to it.
 MAY_BE_WRITTEN = "an earlier attempt may already have been written"
 _NO_CHANGE_CLAIMS = re.compile(
@@ -102,9 +108,23 @@ def notice_text(
     days: int = 0,
     write_started: bool = False,
     count: int = 0,
+    approver: str = "",
 ) -> str:
-    """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped."""
+    """The thread line for ``kind``. ``subject`` is the draft's or item's title, unescaped.
+    ``approver`` is the Slack ID of who must approve, or of who declined."""
     name = escape_slack(subject)
+    check_first = f" Please check first: {MAY_BE_WRITTEN}." if write_started else ""
+    if kind == WAITING_FOR_APPROVER:
+        # A group is not mentioned here: that would page all of it, and each has a card.
+        who = "someone in the approver group" if is_user_group(approver) else f"<@{approver}>"
+        return f"You submitted '{name}'. Now {who} must approve it."
+    if kind == DECLINED_BY_APPROVER:
+        why = f": {escape_slack(reason)}" if reason else "."
+        return f"<@{approver}> declined '{name}'{why}{check_first}"
+    if kind == EXPIRED_AT_APPROVER:
+        return (
+            f"The request '{name}' expired: the second approval didn't come in time.{check_first}"
+        )
     if kind == CARRY_ON_FAILED:
         line = (
             f"I couldn't carry on with '{name}': "

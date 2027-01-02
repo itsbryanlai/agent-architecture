@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% set section, look = "agents", "narrow" %}
 {% from "macros.html" import post_button, budget_alerts, error_box, kind_split, pager, paused_channels, person, state, why_all_stopped %}
-{% from "_agent.html" import may_do, where_it_answers %}
+{% from "_agent.html" import may_do, where_it_answers, who_else %}
 {% block title %}{{ agent.name | reveal | striptags }}{% endblock %}
 {% block body %}
 {# While a change waits for approval it can't be edited, so nothing here offers to. #}
@@ -38,6 +38,7 @@
     <ul class="short">{% for name, source, id in held[:5] %}<li>{{ name | reveal }} <span class="small muted">{{ source }}{% if id %}, ID <code>{{ id }}</code>{% endif %}</span></li>{% else %}<li class="muted">Nothing yet.</li>{% endfor %}</ul>
     {% if held | length > 5 %}<p class="small"><a href="{{ shown_url }}#access">See all {{ held | length }}</a></p>{% endif %}</li>
   <li><div class="line"><h3>What it may do</h3>{{ change_part("actions", "what it may do") }}</div>{{ may_do(action_sections) }}</li>
+  <li><div class="line"><h3>Who else must approve</h3>{% if ctx.is_admin %}{{ change_part("approvers", "who else must approve") }}{% endif %}</div>{{ who_else(approver_rows, ctx.names) }}</li>
   <li><div class="line"><h3>Where it answers</h3>{{ change_part("definition", "where it answers") }}</div>{{ where_it_answers(audience.effective, ctx.names) }}</li>
   <li><h3>Who looks after it</h3><p>{% if owner == "import:yaml" %}Set up outside the console; the admins look after it.{% else %}{{ person(owner, ctx.names) }} and the admins{% endif %}</p></li>
 </ul>

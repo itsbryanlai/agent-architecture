@@ -1101,6 +1101,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   updated_at        timestamptz NOT NULL DEFAULT now(),
   channel           text        NOT NULL,
   thread_ts         text        NOT NULL,
+  approver_id       text        NOT NULL DEFAULT '',   -- who must approve next, if anyone
   PRIMARY KEY (tenant_id, task_id),
   CONSTRAINT tasks_agent_id_pattern CHECK (agent_id ~ '^[a-z][a-z0-9-]{1,39}$')
 );
@@ -1647,6 +1648,29 @@ ALTER TABLE tenants ADD COLUMN IF NOT EXISTS weekly_findings boolean NOT NULL DE
 
 INSERT INTO audit_kinds (kind) VALUES ('finding_close') ON CONFLICT DO NOTHING;
 
+-- Why a second person declined a change. Same as migration 055.
+CREATE TABLE IF NOT EXISTS approval_reasons (
+  tenant_id       text        NOT NULL,
+  task_id         text        NOT NULL,
+  approver_nonce  text        NOT NULL,   -- the offer the approver answered
+  decided_by      text        NOT NULL,
+  reason          text        NOT NULL,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, task_id, approver_nonce)
+);
+
+CREATE INDEX IF NOT EXISTS approval_reasons_created ON approval_reasons (tenant_id, created_at);
+
+REVOKE ALL ON approval_reasons FROM agentos_app;
+GRANT SELECT, INSERT, DELETE ON approval_reasons TO agentos_app;
+
+ALTER TABLE approval_reasons ENABLE ROW LEVEL SECURITY;
+ALTER TABLE approval_reasons FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS tenant_isolation ON approval_reasons;
+CREATE POLICY tenant_isolation ON approval_reasons
+  USING (tenant_id = current_setting('app.tenant_id', true))
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+
 -- Which migrations this database has had. Same as migration 000. A new install has them all.
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version     text        PRIMARY KEY,   -- the number in the migration's file name
@@ -1658,5 +1682,5 @@ GRANT SELECT ON schema_migrations TO agentos_app;
 
 INSERT INTO schema_migrations (version) VALUES
   ('000'), ('001'), ('002'), ('003'), ('004'), ('005'), ('006'), ('007'), ('008'),
-  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054')
+  ('009'), ('010'), ('011'), ('012'), ('013'), ('014'), ('015'), ('016'), ('017'), ('018'), ('019'), ('020'), ('021'), ('022'), ('023'), ('024'), ('025'), ('026'), ('027'), ('028'), ('029'), ('030'), ('031'), ('032'), ('033'), ('034'), ('035'), ('036'), ('037'), ('038'), ('039'), ('040'), ('041'), ('042'), ('043'), ('044'), ('045'), ('046'), ('047'), ('048'), ('049'), ('050'), ('051'), ('052'), ('053'), ('054'), ('055')
 ON CONFLICT DO NOTHING;

@@ -2,7 +2,7 @@
 
 How to set up, configure and run the system. What the system does is in [architecture.md](architecture.md); the first-run summary is in the [README](../README.md); what is built is in [status.md](status.md).
 
-Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Weekly message about what to fix](#weekly-message-about-what-to-fix) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
+Contents: [Setup](#setup) · [Notion webhook](#notion-webhook-optional) · [Front door and channels](#front-door-and-channels) · [Several tenants](#several-tenants) · [Tenants in the database](#tenants-in-the-database) · [Encrypted workflow data](#encrypted-workflow-data) · [Payload keys on a host without files](#payload-keys-on-a-host-without-files) · [Model provider](#model-provider) · [Usage and cost](#usage-and-cost) · [Open installs](#open-installs) · [Monthly budgets](#monthly-budgets) · [Kill switches](#kill-switches) · [Database and migrations](#database-and-migrations) · [Connections and concurrency](#connections-and-concurrency) · [Retention](#retention) · [Slack directory](#slack-directory) · [Weekly message about what to fix](#weekly-message-about-what-to-fix) · [Creator access](#creator-access) · [Run](#run) · [Tests](#tests) · [Knowledge](#knowledge-indexing-and-search) · [Agents in the database](#agents-in-the-database) · [Members and roles](#members-and-roles) · [Audit log](#audit-log) · [Control-plane API](#control-plane-api) · [Agent audiences](#agent-audiences) · [Who else must approve](#who-else-must-approve) · [Web console](#web-console) · [Slack tunnel](#slack-tunnel-and-live-checks)
 
 Prerequisites: [uv](https://docs.astral.sh/uv/) (it installs Python 3.12 for you), Docker with Docker Compose, a tunnel tool (`cloudflared` or `ngrok`), a Slack workspace where you can create apps, a Notion workspace where you can create integrations, and an Anthropic API key (or Qwen, see Model provider).
 
@@ -1314,9 +1314,9 @@ uv run python -m agentos.retention set --tenant acme --messages-days 180 --tool-
 
 | Setting | Default | What goes |
 |---|---|---|
-| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), and a thread's stored specialist idle for longer than this |
+| `messages_days` | 365 | A conversation's messages, once its newest message is older than this (a thread is never cut in the middle), a thread's stored specialist idle for longer than this, and why an approver declined a request, older than this |
 | `tool_outputs_days` | 90 | Tool output text, tool inputs and stored model replies older than this, in a conversation with no newer message; the drafts of a task whose newest revision is older than this; and answer feedback (votes and their reasons) older than this |
-| `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit forms) delivered longer ago than this |
+| `idempotency_days` | 90 | Idempotency records older than this, and inbound Slack events (and saved Edit and Decline forms) delivered longer ago than this |
 | `sessions_days` | 1 | Console sessions, this many days after they expired (they are also purged at sign-in) |
 
 The first three are never shorter than the longest a task can live: an agent definition may
@@ -2285,7 +2285,8 @@ no row, so it is invisible to `my_tasks` until it ends and a new task records it
 The row holds the item's title and link, its last known status, the listed state
 (awaiting approval, filed, watching, done, failed, cancelled, untracked: the watch
 ended without the item being done, so its status may be out of date), when the task last
-reported, and the thread it lives in — short metadata, never conversation text.
+reported, the thread it lives in, and who must still approve it (listed as
+"waiting for Dana's approval") — short metadata, never conversation text.
 
 The tool is offered only to an agent with a write grant (a Notion database or a Drive
 scope) and a write action chosen (D-52), and both are checked again when the call runs:
@@ -2343,6 +2344,38 @@ no condition on who filed anything: the Doc grant, the shape checks, the
 pending-suggestion refusal and the revision lock still apply, and the Doc's owner still
 accepts or rejects it. The thread says it was suggested without an approval card, as the
 admin set; the audit outcome is `policy`. The marker is `suggest-approval-policy`.
+
+## Who else must approve
+
+An admin can name a person or a Slack user group who must approve an agent's changes after the
+person who asked, for every change or for one kind. It is part of the agent's definition
+(`approval.approvers`), set on a draft under **Who else must approve**, reviewed and published like
+the rest. A creator sees it and can't change it, by the page, an import or their own assistant.
+
+- After the requester submits, that person, or each member of the group, gets a card in their
+  direct messages with **Approve** and **Decline**. The first answer settles it. Decline asks for a
+  reason, which the requester reads in the thread. The write runs only after both said yes, also
+  for an action whose approval is turned off.
+- An approver is an active, full member of the workspace: never a guest, a bot, somebody from
+  another workspace or the requester. That is asked of Slack at each click and again before the
+  write. A change that nobody else could approve is refused in the thread, without a card. A group
+  may have at most 50 members besides the requester.
+- Both approvals share one window, `expires_after_hours`. The requester's part ends 24 hours
+  before it does, or halfway through a window shorter than 48 hours. The approver gets one
+  reminder halfway through what is left.
+- Naming another approver while a request waits closes the old cards and asks the new person;
+  naming nobody lets the requester's yes count. After three changes the request ends.
+- When Slack can't be asked, a click waits and is tried again until the window ends. After a lost
+  connection both approve again.
+- The reason is kept in `approval_reasons` and purged with `messages_days`. Tasks recorded before
+  the `second-approver` patch marker never ask a second person; if one must approve now, their
+  write is refused and the requester is told to ask again.
+- It needs migration `055` (a new install gets it from `scripts/init_db.sql`).
+
+**Going back to an earlier release.** The release before this one refuses to load an agent whose
+definition names an approver, and with it that tenant's agents. So nothing is written without the
+second approval, but the agents don't answer. Remove the approvers from every agent, and publish,
+before going back.
 
 ## Nudge the assignee
 

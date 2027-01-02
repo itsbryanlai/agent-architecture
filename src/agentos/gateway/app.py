@@ -97,9 +97,11 @@ from agentos.feedback import (
 )
 from agentos.gateway.notion_signature import verify_notion_signature
 from agentos.models import (
+    DECLINE_REASON_MAX,
     DOC_EDIT_TEXT_MAX,
     EDITABLE_FIELDS,
     ApprovalDecision,
+    ApproverDecision,
     AudienceEvent,
     AuditEvent,
     DraftView,
@@ -126,6 +128,11 @@ log = logging.getLogger("agentos.gateway")
 
 LEADING_MENTION = re.compile(r"^\s*<@[A-Z0-9]+>\s*")
 APPROVAL_ACTIONS = {"task_approve": True, "task_cancel": False}
+# The second person's buttons. They are never signalled as ``decision``, which is the requester's.
+APPROVER_APPROVE = "approver_approve"
+APPROVER_DECLINE = "approver_decline"
+DECLINE_CALLBACK = "approver_decline"
+NOT_WAITING_FOR_APPROVER = "This request no longer waits for your answer, so nothing was sent. Your card says how it ended."
 # The Slack events that end a tenant: the app was uninstalled, or its bot token was
 # revoked. Both disable the tenant and delete its Slack credential; Notion is kept.
 UNINSTALL_EVENTS = {"app_uninstalled", "tokens_revoked"}
@@ -437,6 +444,8 @@ def create_app(
                 async with asyncio.timeout(CLICK_TIMEOUT_SECONDS):
                     if (payload.get("view") or {}).get("callback_id") == FEEDBACK_CALLBACK:
                         return await _feedback_reason_submitted(d, tenant, payload)
+                    if (payload.get("view") or {}).get("callback_id") == DECLINE_CALLBACK:
+                        return await _decline_submitted(d, tenant, payload)
                     return await _edit_submitted(d, tenant, payload)
             except Exception as err:  # noqa: BLE001 - the form stays open with a message
                 log.warning(
@@ -479,6 +488,9 @@ async def _handle_actions(d: GatewayDeps, tenant: str, payload: dict, clicker: s
             continue
         if action.get("action_id") == NUDGE_ACTION:
             await _nudge_clicked(d, tenant, action, clicker)
+            continue
+        if action.get("action_id") in (APPROVER_APPROVE, APPROVER_DECLINE):
+            await _approver_clicked(d, tenant, payload, action, clicker)
             continue
         vote = FEEDBACK_ACTIONS.get(action.get("action_id"))
         if vote is not None:
@@ -924,6 +936,112 @@ async def _nudge_clicked(d: GatewayDeps, tenant: str, action: dict, clicker: str
         log.warning("tenant_id=%s ignored nudge click for another tenant", tenant)
         return
     await _signal(d, tenant, task_id, "nudge", NudgeRequest(nonce, clicker))
+
+
+async def _approver_clicked(
+    d: GatewayDeps, tenant: str, payload: dict, action: dict, clicker: str
+) -> None:
+    """Pass on an approver's Approve, or open the form that asks why for a Decline.
+
+    Neither asks who clicked: the task asks Slack whether this person may decide."""
+    try:
+        value = json.loads(action.get("value") or "{}")
+        task_id, nonce = value["task_id"], value["nonce"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored approver click with a bad value", tenant)
+        return
+    if not task_id.startswith(f"{tenant}:"):
+        log.warning("tenant_id=%s ignored approver click for another tenant", tenant)
+        return
+    if action.get("action_id") == APPROVER_DECLINE:
+        if d.slack_for is None:
+            raise RuntimeError("the gateway has no Slack client to open the form with")
+        slack = await d.slack_for(tenant)
+        await slack.open_view(payload.get("trigger_id", ""), _decline_view(task_id, nonce))
+        return
+    if await _writes_off(d, tenant):
+        await _tell_writes_off(d, tenant, payload)
+        return
+    await _signal(
+        d, tenant, task_id, "approver_decision", ApproverDecision(nonce, clicker, approved=True)
+    )
+
+
+def _decline_view(task_id: str, nonce: str) -> dict:
+    """The form that asks an approver why. Its row's ID is fixed as it opens, so a form sent
+    twice is one reason. The submitter is the signed one, not metadata."""
+    return {
+        "type": "modal",
+        "callback_id": DECLINE_CALLBACK,
+        "private_metadata": json.dumps(
+            {
+                "task_id": task_id,
+                "nonce": nonce,
+                "reason_id": ids.decline_event_id(uuid.uuid4().hex),
+            }
+        ),
+        "title": {"type": "plain_text", "text": "Decline"},
+        "submit": {"type": "plain_text", "text": "Decline"},
+        "close": {"type": "plain_text", "text": "Cancel"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": "reason",
+                "label": {"type": "plain_text", "text": "Why?"},
+                "hint": {
+                    "type": "plain_text",
+                    "text": "Shown in the conversation where this was asked.",
+                },
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "value",
+                    "multiline": True,
+                    "max_length": DECLINE_REASON_MAX,
+                },
+            }
+        ],
+    }
+
+
+async def _decline_submitted(d: GatewayDeps, tenant: str, payload: dict) -> Response:
+    """Keep the reason in Postgres and tell the task which row holds it, never the words.
+
+    A signal that fails leaves the form open, and sending it again uses the same row."""
+    view = payload.get("view") or {}
+    try:
+        meta = json.loads(view.get("private_metadata") or "{}")
+        task_id, nonce, reason_id = meta["task_id"], meta["nonce"], meta["reason_id"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("tenant_id=%s ignored decline form with bad metadata", tenant)
+        return Response(status_code=200)
+    if not task_id.startswith(f"{tenant}:"):
+        log.warning("tenant_id=%s ignored decline form for another tenant", tenant)
+        return Response(status_code=200)
+    values = (view.get("state") or {}).get("values") or {}
+    raw = ((values.get("reason") or {}).get("value") or {}).get("value")
+    reason = raw.strip() if isinstance(raw, str) else ""
+    if not reason:
+        return _form_errors({"reason": "This can't be empty."})
+    if len(reason) > DECLINE_REASON_MAX:
+        return _form_errors({"reason": f"Keep it to {DECLINE_REASON_MAX} characters or fewer."})
+    draft = await _query_draft(d, tenant, task_id)
+    if draft is None or draft.approver_nonce != nonce:
+        # Closing the form would read as declined, while the change may still be made.
+        return _form_errors({"reason": NOT_WAITING_FOR_APPROVER})
+    if d.content is None:
+        raise RuntimeError("the gateway has no content store to keep a reason in")
+    clicker = (payload.get("user") or {}).get("id", "")
+    # Stored as delivered: the relay delivers messages only.
+    await d.content.put_inbound(
+        tenant,
+        reason_id,
+        {"kind": "decline", "task_id": task_id, "user_id": clicker, "text": reason},
+        delivered=True,
+    )
+    await _signal(
+        d, tenant, task_id, "approver_decision", ApproverDecision(nonce, clicker, False, reason_id)
+    )
+    return Response(status_code=200)
 
 
 async def _open_edit_form(

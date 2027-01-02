@@ -16,6 +16,10 @@
 </dl>
 {% if not eff.explicit %}<p class="small muted gap">Nobody chose who can use it, so the usual applies: every full member by direct message, the channels fixed to this agent in Settings, no guests.</p>{% endif %}
 {% endmacro %}
+{% macro who_else(rows, names) %}
+{% if rows %}<dl class="facts plainfacts">{% for r in rows %}<dt>{{ r.label }}</dt><dd>{{ names.approver(r.approver) | capitalize_first | reveal }}</dd>{% endfor %}</dl>
+{% else %}<p>Nobody. The person who asks approves each change.</p>{% endif %}
+{% endmacro %}
 {% macro may_do(sections) %}
 {% set some = sections | selectattr("rows") | list %}
 <dl class="facts plainfacts">

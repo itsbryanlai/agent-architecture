@@ -17,7 +17,8 @@ count of every matching row in the window:
 - refused: ``tool_call`` rows with outcome ``error`` (a tool that failed or was
   refused by a switch or the agent's health), and ``audience_refused`` rows with
   tool ``health`` (the agent's grant check failed).
-- approvals_closed: ``approval_closed`` rows (tool ``declined`` or ``expired``).
+- approvals_closed: ``approval_closed`` rows (tool ``declined`` or ``expired``, and
+  ``declined_by_approver`` or ``expired_at_approver`` for the second approval).
 - writes_failed: ``write`` rows with outcome ``error``.
 - votes: the 👎 rows of ``answer_feedback`` with their reasons, and the 👍/👎 totals
   of the window's stored votes.
@@ -129,12 +130,18 @@ class AgentFeedbackStore(Protocol):
         ...
 
 
+_CLOSED = {
+    "declined_by_approver": "declined by the approver",
+    "expired_at_approver": "expired, waiting for the approver",
+}
+
+
 def _detail(section: str, kind: str, tool: str | None) -> str:
     if section == "unanswered":
         return "no answer" if kind == "answer" else "no matching documents"
     if section == "refused" and kind == "audience_refused":
         return "grant check failed"
-    return tool or ""
+    return _CLOSED.get(tool or "", tool or "")
 
 
 def _stores_question(kind: str, tool: str | None, agent_version: int | None) -> bool:

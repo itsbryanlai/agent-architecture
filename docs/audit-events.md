@@ -36,6 +36,15 @@ retries without a request ID (noted per kind).
 
 ## Conversation and tools
 
+Work an agent does by itself has no requester: `requester_user_id` is empty in its `answer` and
+`tool_call` rows, and in the `approval`, `write` and `approval_closed` rows of a change it proposed.
+In all of them `conversation_id` is the run's key (`<tenant>:trigger:...`), which leads to
+its row in `trigger_runs` and so to who set it up.
+
+An agent that another agent asked has no requester either. Its `conversation_id` begins with
+`<tenant>:asked:`, and the target of its `tool_call` rows is the agent that asked. The rows in
+`usage_events` with the same `conversation_id` name the conversation or run it was asked in.
+
 Written by the worker's activities, as the agent: identity is always `agent:<agent id>`, requester
 is the Slack user who asked, agent and version are the ones the turn is pinned to.
 
@@ -44,6 +53,7 @@ is the Slack user who asked, agent and version are the ones the turn is pinned t
 | `answer` | The model's final reply has been shown in Slack (a Sources line included). The fixed stop texts the model call returns as the turn's reply (agent switched off, budget reached, spend unknown) and the no-answer text record as `answer` too. Hand-off announcements, step-limit, failure and empty-message notices are `notice`, not answers; audience refusals are `audience_refused`. | - | - | - | out: hash of the text shown; in: - | Not written if the reply was not shown; the activity retries | `<conversation>:audit:answer:<placeholder ts>` |
 | `notice` | A final text that is not a model answer was shown: the hand-off announcement, the step-limit notice, the failure notice or the empty-message prompt. A failure notice posted before an agent could be loaded records version 0. | why: `step_limit`, `hand_off`, `failure`, `empty_message` | - | - | out: hash of the text shown; in: - | Not written if the text was not shown; the activity retries | `<conversation>:audit:notice:<reason>:<placeholder ts or reply idempotency key>` |
 | `tool_call` | A read tool ran (`search_knowledge`, a Notion read, a tool of a system the tenant connected itself) and its output was stored. | tool name | - | - | in: hash of the tool input; out: hash of the output text | Written with `error` when the tool failed, when the agent may not use it, or when the agent or the connector was switched off (the model got the off message); nothing is read then | `<conversation>:audit:tool:<tool use id>`. A read made for a question put to the agent from the console (Try, D-61) names the person who asked, the version tried and no conversation, and its key starts with the setup turn's workflow ID |
+| `tool_call`, tool `ask_agent` | An agent asked another one, and its answer was stored or there was none. | `ask_agent` | asked agent's ID | - | in: hash of the tool input; out: hash of what the agent that asked was given | Written with `error` when there was no answer | `<conversation>:audit:tool:<tool use id>` |
 | `hand_off` | A front door hands the thread to a specialist, before the announcement is shown. Agent and version are the front door's. | - | specialist's agent ID | - | - | A hand-off the specialist's audience refuses is `audience_refused`, not this | `<tenant>:audit:hand-off:<event id>` |
 
 ## Feedback
@@ -80,6 +90,8 @@ A nudge (D-41) records one `approval` with tool `nudge` and one `write` per effe
 `nudge_dm` row. A DM Slack refuses for good (a gone channel or user, an inactive account) records
 `write` with `error` and is not retried; a DM that failed after the comment with a transient error
 records no row (the thread line says so).
+A change an agent proposed by itself has one `approval` row, the approver's, written when the write
+starts. Nothing is recorded as its card goes out, and a `write` with `ok` always names an approver.
 `approval_closed` is the exception: it is written when no approved write is carried out (a decline
 or an expiry), with its own tool, target and approver as its row states.
 
@@ -138,6 +150,18 @@ what is not listed any more records nothing.
 
 The counts themselves are read from the rows above and the stored questions each time, and the
 weekly message writes no row here.
+
+## Work an agent does by itself
+
+Written by the control plane in the same transaction as the change. Whoever set the work up may do
+both while they may edit the agent, and so may an admin. Requester and identity: the person, as
+`user:<Slack ID>`. The row names the agent, its published version and that version's hash. Pausing
+what is paused, and resuming what is not, records nothing. A pause by the runtime (three failures, a
+place or an owner that is gone) writes no row: it is on the agent's page and its people are told.
+
+| Kind | tool | target | Event key |
+|---|---|---|---|
+| `work_pause`, `work_resume` | - | the ID of the work in the definition, `tr-...` | Control key: a retry with the same request ID records once and changes nothing |
 
 ## Members
 
@@ -362,6 +386,9 @@ Written with the publish or the pick, by the control plane. Identity `user:<Slac
   agent was switched off between approval and write: `approval`, then `write` with `error`.
 - The same with a second approver: `approval` by the requester, `approval` by the approver, then
   `write`. When the approver declines: the requester's `approval`, then `approval_closed`
+  (`declined_by_approver`).
+- A change an agent proposed by itself: `answer`, then `approval` and `write` with an empty requester
+  and the run's key in `conversation_id`. Declined: `answer`, then `approval_closed`
   (`declined_by_approver`).
 - A comment on the requester's own item with the admin's approval policy off: `write` with `policy`
   and no `approval` row; an admin's switch change earlier: `policy_change` (target `none`).

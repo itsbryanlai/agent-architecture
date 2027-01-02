@@ -106,6 +106,22 @@ async def test_history_appends_once_per_step_and_loads_in_order(history, tenant:
     assert await history.load(tenant, "other") == []
 
 
+async def test_a_thread_is_given_a_beginning_only_while_it_has_none(history, tenant: str):
+    """Fails if a thread that has begun is given another beginning, or half of one."""
+    begin = [
+        ("ask", "user", [{"type": "text", "text": "do it"}]),
+        ("answer", "assistant", [{"type": "text", "text": "done"}]),
+    ]
+    await history.append(tenant, "begun", "s1", "user", [{"type": "text", "text": "hi"}])
+    assert await history.begin_with(tenant, "begun", begin) is False
+    assert len(await history.load(tenant, "begun")) == 1
+    assert await history.begin_with(tenant, "new", begin) is True
+    assert await history.begin_with(tenant, "new", begin) is False
+    await history.append(tenant, "new", "s2", "user", [{"type": "text", "text": "and?"}])
+    said = [m["content"][0]["text"] for m in await history.load(tenant, "new")]
+    assert said == ["do it", "done", "and?"]
+
+
 async def test_idempotency_record_keeps_the_first_value(idempotency, tenant: str):
     """Fails if a second write replaces the value an earlier attempt stored."""
     assert await idempotency.get(tenant, "k") is None

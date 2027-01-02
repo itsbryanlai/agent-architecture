@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
@@ -84,6 +85,21 @@ def thread_posts(h, needle: str):
 
 def nothing_written(h):
     assert h.notion.count("create_page") == 0 and h.notion.all_pages(DB_ID) == []
+
+
+async def test_a_change_nobody_asked_for_never_starts(harness):
+    """Fails if a change with no requester waits for an approval nobody can give, or is made."""
+    spec = create_spec()
+    spec.ctx.requester_user_id = ""
+    with pytest.raises(WorkflowFailureError):
+        await harness.client.execute_workflow(
+            TaskWorkflow.run,
+            spec,
+            id=ids.task_id(TENANT, str(uuid.uuid4())),
+            task_queue=TASK_QUEUE,
+        )
+    assert harness.slack.posts() == []
+    nothing_written(harness)
 
 
 # --- agent off ----------------------------------------------------------------------------

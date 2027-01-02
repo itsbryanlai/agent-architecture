@@ -2,7 +2,16 @@ from decimal import Decimal
 
 import pytest
 
-from agentos.config import DEFAULT_TEMPORAL_ADDRESS, AlertChannel, ConfigError, load_settings
+from agentos.config import (
+    DEFAULT_TEMPORAL_ADDRESS,
+    AlertChannel,
+    ConfigError,
+    Settings,
+    event_triggers_on,
+    load_settings,
+    partners_on,
+    triggers_on,
+)
 from agentos.connectors.google_iam import GoogleError, accounts_from_settings
 
 
@@ -94,6 +103,48 @@ def test_the_setup_limits_are_read_and_a_bad_amount_is_refused(monkeypatch, raw,
     else:
         settings = load_settings()
         assert (settings.setup_org_limit_usd, settings.setup_person_limit_usd) == (expected,) * 2
+
+
+def test_the_trigger_settings_are_read(monkeypatch):
+    """Fails if a limit of the work agents do by themselves is not read, or is read into
+    another one, or a switch that is neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_TRIGGERS", "1")
+    monkeypatch.setenv("AGENTOS_TRIGGER_RUNS_A_DAY", "3")
+    monkeypatch.setenv("AGENTOS_TRIGGER_LIMIT_USD", "0.5")
+    monkeypatch.setenv("AGENTOS_TRIGGER_ORG_LIMIT_USD", "7")
+    settings = load_settings()
+    assert triggers_on(settings) and not triggers_on(Settings())
+    assert settings.trigger_runs_a_day == 3
+    assert (settings.trigger_limit_usd, settings.trigger_org_limit_usd) == (Decimal("0.5"), 7)
+    with pytest.raises(ConfigError, match="AGENTOS_TRIGGERS"):
+        triggers_on(Settings(triggers="yes"))
+
+
+@pytest.mark.parametrize(
+    ("works", "events", "expected"),
+    [("1", "1", True), ("1", "", False), ("0", "1", False), ("1", "yes", "refused")],
+)
+def test_work_by_event_has_a_switch_of_its_own(monkeypatch, works, events, expected):
+    """Fails if work that starts by an event is on without both switches, or a switch that is
+    neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_TRIGGERS", works)
+    monkeypatch.setenv("AGENTOS_EVENT_TRIGGERS", events)
+    if expected == "refused":
+        with pytest.raises(ConfigError, match="AGENTOS_EVENT_TRIGGERS"):
+            event_triggers_on(load_settings())
+    else:
+        assert event_triggers_on(load_settings()) is expected
+
+
+@pytest.mark.parametrize(("typed", "expected"), [("1", True), ("", False), ("yes", "refused")])
+def test_asking_other_agents_has_a_switch(monkeypatch, typed, expected):
+    """Fails if the switch is not read, or one that is neither on nor off starts a process."""
+    monkeypatch.setenv("AGENTOS_PARTNERS", typed)
+    if expected == "refused":
+        with pytest.raises(ConfigError, match="AGENTOS_PARTNERS"):
+            partners_on(load_settings())
+    else:
+        assert partners_on(load_settings()) is expected
 
 
 @pytest.mark.parametrize(

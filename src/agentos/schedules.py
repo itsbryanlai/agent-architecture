@@ -15,6 +15,10 @@ schedule call: the pass compares a fingerprint of its wanted scopes. A disabled
 (uninstalled) tenant's schedules are left as they are — its runs already end cleanly
 (D-39) — and a reinstall re-ensures. The ``--schedule`` commands
 of the index, retention and creator-access modules remain as a manual repair.
+
+The schedules of the work agents do by themselves (``trigger_schedules``) are kept by the same
+pass but apart from the nightly ones, so neither holds the other back. A pass lists the existing
+schedules at most once, whatever it has to do.
 """
 
 from __future__ import annotations
@@ -29,7 +33,7 @@ from agentos.agent_store import AgentStore
 from agentos.config import AgentsConfig
 from agentos.creator_access import apply_schedule as apply_creator_access_schedule
 from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
-from agentos.index_knowledge import apply_drive_schedules
+from agentos.index_knowledge import apply_drive_schedules, schedule_ids
 from agentos.index_knowledge import apply_schedules as apply_index_schedules
 from agentos.knowledge.reading import ScopeReading
 from agentos.knowledge.wanted import Wanted, wanted_scopes
@@ -38,6 +42,7 @@ from agentos.slack_directory import SlackDirectoryStore
 from agentos.slack_directory import apply_schedule as apply_slack_directory_schedule
 from agentos.system_check import apply_schedule as apply_system_check_schedule
 from agentos.tenants import TenantRegistry
+from agentos.trigger_schedules import Listing, TriggerSchedules
 from agentos.weekly_findings import apply_schedule as apply_findings_schedule
 
 log = logging.getLogger("agentos.schedules")
@@ -60,6 +65,7 @@ async def ensure_tenant_schedules(
     wanted: Wanted,
     directory: SlackDirectoryStore | None = None,
     systems: bool = False,
+    existing: list[str] | None = None,
 ) -> None:
     """Apply one tenant's nightly schedules: retention, creator-access, findings, index per
     scope, the look at the tenant's own systems where ``systems`` can be connected, and the
@@ -74,11 +80,23 @@ async def ensure_tenant_schedules(
     await apply_findings_schedule(client, agents.tenant_id)
     if systems:
         await apply_system_check_schedule(client, agents.tenant_id)
-    await apply_index_schedules(client, agents, wanted=wanted)
-    await apply_drive_schedules(client, agents, wanted)
+    await apply_index_schedules(client, agents, wanted=wanted, existing=existing)
+    await apply_drive_schedules(client, agents, wanted, existing)
     # Last, so a failure above that is retried on every pass does not start a run each time.
     if directory is not None:
         await apply_slack_directory_schedule(client, agents.tenant_id, directory)
+
+
+def _listed_once(client: Client) -> Listing:
+    listed: list[str] | None = None
+
+    async def listing() -> list[str]:
+        nonlocal listed
+        if listed is None:
+            listed = await schedule_ids(client)
+        return listed
+
+    return listing
 
 
 async def refresh_schedules_once(
@@ -90,6 +108,7 @@ async def refresh_schedules_once(
     reading: ScopeReading | None = None,
     directory: SlackDirectoryStore | None = None,
     systems: bool = False,
+    triggers: TriggerSchedules | None = None,
 ) -> None:
     """One pass over the served tenants: ensure what is new or changed, skip the rest.
 
@@ -105,6 +124,9 @@ async def refresh_schedules_once(
     picks = InMemoryGrantPickStore() if picks is None else picks
     now = reading.clock() if reading is not None else datetime.now(UTC)
     served = registry.tenants()
+    listing = _listed_once(client)
+    if triggers is not None:
+        await triggers.refresh(client, registry, agents, listing)
     to_read: list[tuple[AgentsConfig, Wanted]] = []
     for tenant_id in list(ensured):
         if tenant_id not in served:
@@ -121,11 +143,12 @@ async def refresh_schedules_once(
         try:
             fingerprint = scope_fingerprint(wanted)
             if ensured.get(tenant_id) != fingerprint:
+                there = await listing()
                 if tenant_id in ensured:
-                    await apply_index_schedules(client, config, wanted=wanted)
-                    await apply_drive_schedules(client, config, wanted)
+                    await apply_index_schedules(client, config, wanted=wanted, existing=there)
+                    await apply_drive_schedules(client, config, wanted, there)
                 else:
-                    await ensure_tenant_schedules(client, config, wanted, directory, systems)
+                    await ensure_tenant_schedules(client, config, wanted, directory, systems, there)
                 ensured[tenant_id] = fingerprint
                 log.info("tenant_id=%s nightly schedules ensured", tenant_id)
         except Exception as err:  # noqa: BLE001 - one tenant never stops the pass
@@ -152,13 +175,14 @@ async def run_schedule_refresh(
     reading: ScopeReading | None = None,
     directory: SlackDirectoryStore | None = None,
     systems: bool = False,
+    triggers: TriggerSchedules | None = None,
 ) -> None:
     """Ensure schedules forever on the directory cadence. A failed pass is logged, not fatal."""
     while True:
         await asyncio.sleep(interval_seconds)
         try:
             await refresh_schedules_once(
-                client, registry, agents, ensured, picks, reading, directory, systems
+                client, registry, agents, ensured, picks, reading, directory, systems, triggers
             )
         except Exception as err:  # noqa: BLE001 - the loop must outlive one failed pass
             log.error("schedule refresh failed: %s", type(err).__name__)

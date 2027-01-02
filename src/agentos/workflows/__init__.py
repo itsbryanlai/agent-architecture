@@ -28,6 +28,9 @@ def is_tenant_disabled(err: ActivityError) -> bool:
 # Activity timeouts: every activity call passes one of these explicitly.
 ACTIVITY_TIMEOUT = timedelta(seconds=30)
 LLM_TIMEOUT = timedelta(seconds=90)
+# How a reply that the model's token limit cut off ends, and what its tool calls get.
+MAX_TOKENS_STOP = "max_tokens"
+CUT_OFF = "Your reply was cut off. Try again with less."
 # A read in a system the tenant connected itself: two rounds of waiting for a token, renewing
 # it and reading the tools, then the one call, each part bounded.
 CUSTOM_READ_TIMEOUT = timedelta(seconds=150)

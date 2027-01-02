@@ -261,6 +261,8 @@ class UsageEvent:
     cost: Decimal | None = None
     conversation_id: str | None = None
     at: datetime | None = None
+    # The conversation or run whose agent asked this one: that work's limits count the call too.
+    root_conversation_id: str | None = None
 
 
 @dataclass
@@ -437,9 +439,9 @@ class PostgresUsageStore:
                   INSERT INTO usage_events (
                     tenant_id, usage_key, kind, agent_id, agent_version, model,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cost_usd, conversation_id, at
+                    cost_usd, conversation_id, root_conversation_id, at
                   )
-                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, now()))
+                  VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, now()))
                   ON CONFLICT (tenant_id, usage_key) DO NOTHING
                   RETURNING tenant_id, kind, agent_id, cost_usd, at
                 )
@@ -466,6 +468,7 @@ class PostgresUsageStore:
                     event.cache_write_tokens,
                     event.cost,
                     event.conversation_id,
+                    event.root_conversation_id,
                     event.at,
                 ),
             )
@@ -672,6 +675,7 @@ class UsageRecorder:
         key: str,
         usage: Usage,
         fallback_model: str,
+        root_conversation_id: str | None = None,
     ) -> Recorded:
         at = self.clock()
         model = usage.model or fallback_model
@@ -690,6 +694,7 @@ class UsageRecorder:
                 cost=self.prices.cost(model, at, usage),
                 conversation_id=conversation_id,
                 at=at,
+                root_conversation_id=root_conversation_id,
             )
         )
 

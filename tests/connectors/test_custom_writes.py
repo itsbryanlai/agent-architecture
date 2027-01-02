@@ -299,7 +299,10 @@ async def test_a_lost_sign_in_found_before_sending_is_offered_again(harness, goo
         w.site.instead = {"tools/list": signed_out}
         await w.approve(handle, nonce)
         await eventually(
-            lambda: harness.slack.updates()[-1]["text"].endswith("once it is connected."),
+            lambda: (
+                harness.slack.updates()
+                and harness.slack.updates()[-1]["text"].endswith("once it is connected.")
+            ),
             timeout=20,
         )
         assert w.calls() == 0

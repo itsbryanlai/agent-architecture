@@ -80,6 +80,12 @@ LASTING_REFUSALS = frozenset(
 )
 
 
+async def admin_ids(members: MemberStore, tenant_id: str, config: AgentsConfig) -> list[str]:
+    """The tenant's admins who can be messaged, from its settings and the console."""
+    added = [m.user_id for m in await members.list_members(tenant_id) if m.role == ADMIN]
+    return [a for a in dict.fromkeys([*config.admins, *added]) if _is_user_id(a)]
+
+
 @dataclass
 class ComposedWeek:
     """The people still to be told about a week. ``week`` is empty when nobody is."""
@@ -149,7 +155,7 @@ class WeeklyFindingsActivities:
         people = await self._findings.waiting(tenant_id, week)
         if people is None:
             counted = await self._count(tenant_id, config, now)
-            admins = await self._admins(tenant_id, config)
+            admins = await admin_ids(self._members, tenant_id, config)
             people = await self._findings.compose(
                 tenant_id,
                 week,
@@ -191,11 +197,6 @@ class WeeklyFindingsActivities:
                 "no agent's findings could be counted", type="FindingsNotCounted"
             )
         return counted
-
-    async def _admins(self, tenant_id: str, config: AgentsConfig) -> list[str]:
-        members = await self._members.list_members(tenant_id)
-        admins = [*config.admins, *(m.user_id for m in members if m.role == ADMIN)]
-        return [a for a in dict.fromkeys(admins) if _is_user_id(a)]
 
     async def _may_open(
         self, tenant_id: str, config: AgentsConfig, agent: AgentSummary, person: str

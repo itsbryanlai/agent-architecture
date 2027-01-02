@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from agentos import ids
 from agentos.agent_feedback import (
     NO_ANSWER_SHA256,
     NO_MATCH_SHA256,
@@ -678,6 +679,7 @@ FROM audit_events e
 {QUESTION_JOIN}
 WHERE e.tenant_id = %(t)s AND e.agent_id = %(a)s AND e.at >= %(since)s
   AND e.conversation_id IS NOT NULL
+  AND NOT starts_with(e.conversation_id, %(asked)s)
   AND ((e.kind = 'tool_call' AND e.tool = 'search_knowledge' AND e.output_sha256 = %(no_match)s)
        OR (e.kind = 'answer' AND e.output_sha256 = %(no_answer)s))
 """
@@ -712,6 +714,7 @@ _CARDS_SQL = """
 SELECT at, agent_version, kind, tool, target, task_id
 FROM audit_events
 WHERE tenant_id = %(t)s AND agent_id = %(a)s AND at >= %(since)s AND task_id IS NOT NULL
+  AND requester_user_id <> ''
   AND (kind = 'approval' OR (kind = 'approval_closed' AND tool = ANY(%(closed)s)))
 ORDER BY at, seq
 """
@@ -771,6 +774,7 @@ class PostgresFindingsStore:
             "since": since,
             "no_match": NO_MATCH_SHA256,
             "no_answer": NO_ANSWER_SHA256,
+            "asked": ids.asked_prefix(tenant_id),
             "limit": QUESTIONS_READ + 1,
             "closed": list(CARD_CLOSED),
         }
@@ -1013,7 +1017,13 @@ class InMemoryFindingsStore:
                 e.at, e.agent_version, e.kind, e.tool, e.event_key, conversation_id, seq, question
             )
 
-        every = [e for e in self._audit.events if e.tenant_id == tenant_id and e.at >= since]
+        every = [
+            e
+            for e in self._audit.events
+            if e.tenant_id == tenant_id
+            and e.at >= since
+            and not ids.is_asked(tenant_id, e.conversation_id or "")
+        ]
         events = sorted((e for e in every if e.agent_id == agent_id), key=lambda e: (e.at, e.seq))
         searches = [
             e
@@ -1038,6 +1048,7 @@ class InMemoryFindingsStore:
             _CardEvent(e.at, e.agent_version, e.kind, e.tool, e.target, e.task_id)
             for e in events
             if e.task_id
+            and e.requester_user_id  # what an agent proposed by itself is nobody's request
             and (e.kind == "approval" or (e.kind == "approval_closed" and e.tool in CARD_CLOSED))
         ]
         drafts: dict[str, list[tuple[datetime, dict]]] = defaultdict(list)

@@ -4,7 +4,7 @@ Status: draft · Last updated 2026-11-21 · What is built today: [status.md](sta
 
 ## One-line pitch
 
-Agents that do real work inside your company: they file tickets, submit requests, and follow up over days. They live in Slack, and each one can only reach the access its creator granted it.
+Agents that do real work inside your company: they file tickets, submit requests, and follow up over days. They live in Slack, and each one can only reach the access its creator granted it and the tools of connected systems an admin allowed it, and ask only the agents an admin approved.
 
 ## What we are building
 
@@ -46,8 +46,8 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 ## Product principles
 
 - **Meet people in Slack.** Never send an employee to a portal to finish something.
-- **Agents have their own access, and someone answers for it.** The creator grants access (never more than they have themselves: enforced for Notion by the picker once it is configured; the nightly re-check, suspension and notification are built, D-40) and decides who can reach the agent. The admin approves.
-- **Ask before changing anything.** Write actions need approval by default. Only admins can relax that, and only for each action separately.
+- **Agents have their own access, and someone answers for it.** The creator grants access (never more than they have themselves: enforced for Notion by the picker once it is configured; the nightly re-check, suspension and notification are built, D-40) and decides who can reach the agent. The admin approves. Where an agent may ask another agent, it also uses answers from access its own creator may not have; an admin approves which agents it may ask.
+- **Ask before changing anything.** Write actions need approval by default. Only admins can relax that, and only for each action separately. A change an agent proposes in work it started by itself always needs the approval of somebody an admin named, and once another agent answered, every change in that turn or run needs approval.
 - **Always show sources and identity.** Every answer is cited. Every action says whose account it used.
 - **Every agent has an owner.** Like a Slack channel, an agent has a named owner who answers for it.
 - **Durable by default.** An approval or follow-up survives restarts, deploys, and outages.
@@ -59,7 +59,9 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 - Read connectors: Notion and Google Drive (knowledge), Google Calendar (free times and events), the text of the slides of a deck, and the answers of the Google Forms an agent was given (all read live).
 - Systems a customer connects itself (MCP servers): an admin chooses which of a system's tools agents may be given; a read runs at once, a change always asks. Built, and off until the deployment turns it on.
 - Google Drive connects with one admin click (the organisation's own built-in Google address, shared files with it), or, for a Workspace customer who needs a real user, as the agent's own Google account: the customer creates the user, their Workspace admin allows our app, and an admin signs in once as that user on Settings (D-53). Google Calendar connects the same two ways, each with its own click or sign-in.
-- **Write actions in Notion, Google Drive and Google Calendar, with approval (an admin may turn it off for a comment on the requester's own item and for a suggested edit to a section, unless a second person or a Slack group must approve; suggested edits anywhere in a Doc always ask):** add an item to a Notion database (such as a request tracker) or comment on one, followed by durable follow-up until its status reaches done; and in Google Drive, comment on a file, append a row to a granted Sheet, create a Doc or a Slides deck from a template, change one text on a slide, replace a marked section of a granted Doc, suggest an edit to one for its owner to accept or reject, or suggest edits anywhere in a Google Doc the agent reads (D-62). In Google Calendar, create and move events, and invite guests where Calendar is connected as the agent's own Google account. In a system the customer connected itself, the changing tools an admin allowed, always with approval and sent at most once.
+- **Write actions in Notion, Google Drive and Google Calendar, with approval (an admin may turn it off for a comment on the requester's own item and for a suggested edit to a section, unless a second person or a Slack group must approve; suggested edits anywhere in a Doc always ask, and so does every change after another agent answered in the same turn or run and every change in work an agent started by itself):** add an item to a Notion database (such as a request tracker) or comment on one, followed by durable follow-up until its status reaches done; and in Google Drive, comment on a file, append a row to a granted Sheet, create a Doc or a Slides deck from a template, change one text on a slide, replace a marked section of a granted Doc, suggest an edit to one for its owner to accept or reject, or suggest edits anywhere in a Google Doc the agent reads (D-62). In Google Calendar, create and move events, and invite guests where Calendar is connected as the agent's own Google account. In a system the customer connected itself, the changing tools an admin allowed, always with approval and sent at most once.
+- Work an agent does by itself, on a schedule or when something happens (a new or changed item in a Notion list, a form answer, a new file in a Drive folder): it posts one message, or nothing, and may propose a change only where an admin named who approves it. Built, and off until the deployment turns it on.
+- Agents that ask another agent while they work: the asked agent looks things up with its own access and changes nothing. Built, and off until the deployment turns it on.
 - Admin console: connectors, creator roles, approval policy, audit log, usage and cost.
 - Multi-tenant SaaS.
 
@@ -67,7 +69,6 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 - Confluence and Jira (not planned).
 - Microsoft Teams, Telegram, web chat.
 - Self-serve agent creation for every employee.
-- Agents that run on schedules or external events without a user starting them.
 - Customer-hosted (self-hosted) deployment.
 
 ## Roadmap
@@ -76,6 +77,6 @@ There are three product shapes in this space. **v1 is shape 2 with a shape-1 fro
 |---|---|---|
 | v1 | Prove agents can do work | See v1 scope above |
 | v2 | More actions, more systems | More write connectors, Google services first (Calendar, Slides and Forms, built), then MCP-based custom connectors (built, off by default), each opt-in per agent (D-52); approvals by other people (manager approves an employee's request; built: an admin names a person or a Slack group per agent or action); multi-step actions that are undone if a later step fails (sagas); MCP-based custom connectors added by tenant admins (priority: Google services and MCP); **connector health**: failures sorted by cause, writes paused automatically on a broken connector, failure reports to the admin |
-| v3 | Proactive agents | Scheduled agents ("every Monday, summarize open P1s"); agents triggered by events (a new row in a Sheet, a new file in a folder); agents that hand work to each other; **connector self-repair**: a sandboxed coding agent proposes fixes for connector failures, and a human approves before deploy |
+| v3 | Proactive agents | Scheduled agents ("every Monday, summarize open P1s"; built, off by default); agents triggered by events (a new or changed Notion item, a form answer, a new file in a Drive folder: built, off by default; a new row in a Sheet is not); agents that hand work to each other (built, off by default: one agent asks another, which only looks things up); **connector self-repair**: a sandboxed coding agent proposes fixes for connector failures, and a human approves before deploy |
 | v4 | Broader assistant | Front door grows into a full company assistant (shape 1) across all connected sources |
 | Later | Reach and deployment | Microsoft Teams, web portal, Telegram if a market needs it; self-serve agent creation with guardrails; dedicated or customer-hosted cells for regulated tenants; automatic deployment of connector fixes for low-risk changes once the track record supports it |

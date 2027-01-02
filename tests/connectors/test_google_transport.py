@@ -40,6 +40,7 @@ from agentos.connectors.google_iam import (
     DocEdit,
     DriveFile,
     DriveSection,
+    FolderFile,
     GoogleError,
     HeaderAt,
     RealGoogleAccounts,
@@ -592,6 +593,38 @@ async def test_list_children_pages_through_and_returns_metadata(deployment_key):
     assert len(lists) == 2
     assert "folder-1" in lists[0].path_url and "trashed" in lists[0].path_url
     assert lists[0].headers["Authorization"] == "Bearer tenant-token"
+
+
+async def test_a_folder_s_files_are_listed_whole_with_when_each_was_made_and_our_mark(
+    deployment_key,
+):
+    """Fails if the look for new files stops at the first page, asks for what is in the bin, or
+    doesn't ask when a file was made and which marks we put on it."""
+
+    def handler(request):
+        minted = _mint(request)
+        if minted is not None:
+            return minted
+        file = {"mimeType": MIME_DOC, "createdTime": "2026-12-21T01:02:03.456Z"}
+        if "pageToken=p2" in request.path_url:
+            marked = file | {"id": "f2", "appProperties": {"agentos_write": "abc"}}
+            return reply(request, 200, {"files": [marked]})
+        return reply(request, 200, {"files": [file | {"id": "f1"}], "nextPageToken": "p2"})
+
+    client, sent = client_with(handler, deployment_key)
+    made = datetime(2026, 12, 21, 1, 2, 3, 456000, tzinfo=UTC)
+    assert await client.list_folder_files(EMAIL, "folder-1") == [
+        FolderFile("f1", MIME_DOC, made),
+        FolderFile("f2", MIME_DOC, made, frozenset({"agentos_write"})),
+    ]
+    lists = [r for r in sent if r.path_url.startswith("/drive/v3/files")]
+    assert len(lists) == 2
+    for request in lists:
+        asked = parse_qs(urlsplit(request.path_url).query)
+        assert asked["q"] == ["'folder-1' in parents and trashed=false"]
+        assert asked["fields"] == ["nextPageToken,files(id,mimeType,createdTime,appProperties)"]
+        assert asked["includeItemsFromAllDrives"] == asked["supportsAllDrives"] == ["true"]
+        assert request.headers["Authorization"] == "Bearer tenant-token"
 
 
 @pytest.mark.parametrize(("status", "gone"), [(200, False), (404, True), (403, True)])
@@ -3187,11 +3220,60 @@ async def test_reading_answers_stops_at_the_most_asked_for_and_says_so(deploymen
     assert (len(answers), complete, len(calls())) == (4, False, 2)
 
 
+async def test_a_look_at_a_form_reads_ids_and_times_through_every_page(deployment_key):
+    """Fails if answers after the first page are missed, Google is asked for what people wrote, or
+    an answer that was sent again shows the time it was first sent."""
+    sent_again = {
+        "responseId": "r1",
+        "createTime": "2026-12-01T08:00:00Z",
+        "lastSubmittedTime": "2026-12-01T09:00:00.123456Z",
+    }
+    pages = [
+        {"responses": [sent_again], "nextPageToken": "p2"},
+        {"nextPageToken": "p3"},
+        {"responses": [{"responseId": "r2", "createTime": "2026-12-02T08:00:00Z"}]},
+    ]
+    client, calls = api_client([(200, p) for p in pages], deployment_key)
+    since = datetime(2026, 12, 1, 0, 0, 30, 999, tzinfo=UTC)
+
+    found = await client.list_answer_times(EMAIL, "form1", since)
+
+    assert found == {
+        "r1": datetime(2026, 12, 1, 9, 0, 0, 123456, tzinfo=UTC),
+        "r2": datetime(2026, 12, 2, 8, tzinfo=UTC),
+    }
+    asked = [parse_qs(urlsplit(c.url).query) for c in calls()]
+    assert [q.get("pageToken") for q in asked] == [None, ["p2"], ["p3"]]
+    for query in asked:
+        assert query["filter"] == ["timestamp >= 2026-12-01T00:00:30Z"]
+        assert query["fields"] == [
+            "responses(responseId,createTime,lastSubmittedTime),nextPageToken"
+        ]
+
+
+async def test_one_answer_is_read_by_its_id(deployment_key):
+    """Fails if a run reads another answer than its own, or loses what was answered."""
+    body = {
+        "responseId": "r/1",
+        "createTime": "2026-12-01T08:00:00Z",
+        "answers": {"q1": {"textAnswers": {"answers": [{"value": "IT"}]}}},
+    }
+    client, calls = api_client([(200, body)], deployment_key)
+
+    answer = await client.read_form_answer(EMAIL, "form1", "r/1")
+
+    assert (answer.id, answer.values) == ("r/1", {"q1": ("IT",)})
+    [call] = calls()
+    assert (call.method, urlsplit(call.url).path) == ("GET", "/v1/forms/form1/responses/r%2F1")
+
+
 NEW_CALLS = {
     "read_deck": ("deck1",),
     "replace_slide_text": ("deck1", "rev-1", "p1", "old", "new"),
     "read_form": ("form1",),
     "list_form_answers": ("form1", None, 50),
+    "list_answer_times": ("form1", datetime(2026, 12, 1, tzinfo=UTC)),
+    "read_form_answer": ("form1", "r1"),
 }
 
 

@@ -445,9 +445,13 @@ class FakeNotionAPI:
     Filters and page creation take property IDs and resolve them through the
     schema set with ``set_schema``; an ID the schema does not know is an error,
     as it is in Notion. Only the filter forms the connector uses are understood.
+    ``clock`` says when a page is made or changed; as in Notion, a page shows the whole minute.
     """
 
-    def __init__(self, users: list[dict] | None = None):
+    def __init__(
+        self, users: list[dict] | None = None, clock: Callable[[], datetime] | None = None
+    ):
+        self.clock = clock or (lambda: datetime.now(UTC))
         self.databases: dict[str, dict[str, dict]] = {}
         self.schemas: dict[str, dict[str, dict]] = {}
         self.users: list[dict] = list(users or [])
@@ -578,7 +582,7 @@ class FakeNotionAPI:
             for name, prop in schema.items()
         }
 
-    def add_page(self, database_id: str, properties: dict) -> dict:
+    def add_page(self, database_id: str, properties: dict, made_by: str = "a-person") -> dict:
         """Store a page. Property keys may be IDs or current names."""
         db_key = normalize_id(database_id)
         page_id = str(uuid.uuid4())
@@ -591,10 +595,28 @@ class FakeNotionAPI:
                 "data_source_id": f"ds-{db_key}",
                 "database_id": database_id,
             },
+            "created_time": self.clock().strftime("%Y-%m-%dT%H:%M:00.000Z"),
+            "created_by": {"object": "user", "id": made_by},
             "properties": self._to_response_properties(db_key, properties),
+        }
+        page |= {
+            "last_edited_time": page["created_time"],
+            "last_edited_by": {"object": "user", "id": made_by},
         }
         self.databases.setdefault(db_key, {})[page_id] = page
         return copy.deepcopy(page)
+
+    def edit_item(self, page_id: str, by: str = "a-person", title: str | None = None) -> None:
+        """Somebody changes an item of a list."""
+        for key, pages in self.databases.items():
+            for page in pages.values():
+                if normalize_id(page["id"]) != normalize_id(page_id):
+                    continue
+                page["last_edited_time"] = self.clock().strftime("%Y-%m-%dT%H:%M:00.000Z")
+                page["last_edited_by"] = {"object": "user", "id": by}
+                if title is not None:
+                    name = {"title": [{"text": {"content": title}}]}
+                    page["properties"] |= self._to_response_properties(key, {"Name": name})
 
     def add_free_page(
         self, page_id: str, title: str = "Page", parent: dict | None = None, in_trash: bool = False
@@ -728,7 +750,8 @@ class FakeNotionAPI:
             error, self._fail_next_query = self._fail_next_query, None
             raise error
         db_key = normalize_id(database_id)
-        name = self._name_for_id(db_key, filter["property"]) if filter else None
+        by_property = bool(filter) and "timestamp" not in filter
+        name = self._name_for_id(db_key, filter["property"]) if by_property else None
         pages = self.databases.get(db_key, {}).values()
         found = [
             copy.deepcopy(p)
@@ -749,7 +772,7 @@ class FakeNotionAPI:
         for child in children:
             for item in child[child["type"]]["rich_text"]:
                 _check_text_length(item["text"]["content"])
-        page = self.add_page(database_id, properties)
+        page = self.add_page(database_id, properties, made_by=self.bot_id)
         self.bodies[normalize_id(page["id"])] = copy.deepcopy(children)
         if self._visibility_delay:
             self._hidden[page["id"]] = self._visibility_delay
@@ -1077,6 +1100,9 @@ def _plain(rich: list[dict]) -> str:
 def _matches(page: dict, prop_name: str | None, filter: dict | None) -> bool:
     if not filter:
         return True
+    if timestamp := filter.get("timestamp"):
+        since = datetime.fromisoformat(filter[timestamp]["on_or_after"])
+        return datetime.fromisoformat(page[timestamp]) >= since
     prop = page["properties"].get(prop_name, {})
     if "title" in filter:
         return filter["title"]["contains"].lower() in _plain(prop.get("title", [])).lower()
@@ -1386,6 +1412,19 @@ class NotionUserCache:
 UNKNOWN_PAGE_TEXT = "I couldn't open that Notion page."
 
 
+@dataclass(frozen=True)
+class ListItem:
+    item_id: str
+    at: datetime  # when it was made or last changed; Notion shows whole minutes
+    by: str
+
+
+@dataclass(frozen=True)
+class ListItems:
+    own_id: str  # the integration's own user, which is who did what an agent did
+    items: list[ListItem]
+
+
 class NotionConnector:
     errors = notion_errors
 
@@ -1411,6 +1450,10 @@ class NotionConnector:
     @property
     def name(self) -> str:
         return self.manifest.connector
+
+    @property
+    def api(self) -> NotionAPI:
+        return self._api
 
     @property
     def grants(self) -> list[NotionDatabaseGrant]:
@@ -1551,6 +1594,61 @@ class NotionConnector:
         grant, page = await self._granted_raw_page(page_id)
         return grant, self._to_item(grant, page)
 
+    async def _list_since(
+        self, database_id: str, timestamp: str, since: datetime
+    ) -> tuple[NotionDatabaseGrant, str, list[dict]]:
+        """A granted list, who we are in Notion now, and the pages whose ``timestamp`` is at or
+        after ``since``."""
+        grant = self.grant_for(database_id)
+        own_id = await self._api.bot_user_id()
+        pages = await self._api.query_database(
+            grant.id,
+            {
+                "timestamp": timestamp,
+                timestamp: {"on_or_after": since.astimezone(UTC).isoformat()},
+            },
+        )
+        return grant, normalize_id(own_id), pages
+
+    async def changed_items(self, database_id: str, since: datetime) -> ListItems:
+        """What was last changed in a granted list at or after ``since``, and by whom. Only the
+        author says whether a change is ours: the request ID stays when a person changes an
+        agent's item. An item nobody changed since the minute it was made is not there."""
+        _, own_id, pages = await self._list_since(database_id, "last_edited_time", since)
+        return ListItems(
+            own_id,
+            [
+                ListItem(
+                    normalize_id(page["id"]),
+                    datetime.fromisoformat(page["last_edited_time"]),
+                    normalize_id((page.get("last_edited_by") or {}).get("id") or ""),
+                )
+                for page in pages
+                if page["last_edited_time"] != page["created_time"]
+            ],
+        )
+
+    async def new_items(self, database_id: str, since: datetime) -> ListItems:
+        """What was made in a granted list at or after ``since``, and by whom."""
+        grant, own_id, pages = await self._list_since(database_id, "created_time", since)
+        people: set[str] | None = None
+        items = []
+        for page in pages:
+            by = normalize_id((page.get("created_by") or {}).get("id") or "")
+            if by != own_id and self._request_id(grant, page):
+                # An agent made it through a former connection, or a person copied such an item.
+                if people is None:
+                    users = await self._api.list_users()
+                    people = {normalize_id(u["id"]) for u in users if "person" in u}
+                by = by if by in people else own_id
+            made_at = datetime.fromisoformat(page["created_time"])
+            items.append(ListItem(normalize_id(page["id"]), made_at, by))
+        return ListItems(own_id, items)
+
+    async def granted_page(self, page_id: str) -> dict:
+        """The page object of an item in a granted list; ``UnknownItem`` for any other page."""
+        return (await self._granted_raw_page(page_id))[1]
+
     async def _granted_raw_page(self, page_id: str) -> tuple[NotionDatabaseGrant, dict]:
         try:
             page = await self._api.retrieve_page(page_id)
@@ -1673,6 +1771,14 @@ class NotionConnector:
 
     async def _notion_user_id(self, email: str | None) -> str | None:
         return await self.users.user_id(self._api, email)
+
+    @staticmethod
+    def _request_id(grant: NotionDatabaseGrant, page: dict) -> str:
+        """The key ``create_item`` leaves on what an agent makes; empty on anything else."""
+        for prop in (page.get("properties") or {}).values():
+            if isinstance(prop, dict) and prop.get("id") == grant.request_id_prop_id:
+                return _plain(prop.get("rich_text") or [])
+        return ""
 
     @staticmethod
     def _to_item(grant: NotionDatabaseGrant, page: dict) -> NotionItem:

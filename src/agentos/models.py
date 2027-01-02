@@ -97,11 +97,24 @@ class ExternalUpdate:
 
 
 @dataclass
+class AskedBy:
+    """The work an agent was asked in: the agent that asked, the key of its conversation or run,
+    and the trigger when nobody asked that agent either."""
+
+    agent_id: str
+    root_key: str
+    trigger_id: str = ""
+
+
+@dataclass
 class TurnContext:
     """Who is asking, where, and which agent version answers.
 
     The requester's identity is set by the runtime from the Slack event. It is
-    never taken from LLM output.
+    never taken from LLM output. Where ``trigger_id`` is set the agent works by itself:
+    nobody asked, and ``requester_user_id`` is empty. It is empty too where ``asked_by`` is set:
+    then another agent asked, and this one only reads and asks nobody. ``has_asked`` names the
+    agents that answered this one earlier in the turn.
     """
 
     tenant_id: str
@@ -111,11 +124,16 @@ class TurnContext:
     channel: str
     thread_ts: str
     channel_kind: str
+    trigger_id: str = ""
+    asked_by: AskedBy | None = None
+    has_asked: list[str] = field(default_factory=list)
 
 
 # ``ToolCall.kind`` of a tool that only reads. A write's kind is the task that carries it out,
 # one of the keys of ``EDITABLE_FIELDS``.
 READ_KIND = "read"
+# The kind of the call that asks another agent.
+ASK_KIND = "ask"
 
 
 @dataclass
@@ -200,8 +218,8 @@ class ToolCallRef:
 
     The input is stored by tool-use ID (``tool_inputs``) and read by the activity that runs
     the call. ``input_sha256`` lets the workflow tell two identical calls apart without
-    reading either; ``target`` is the specialist a ``hand_off`` names, when it is a
-    well-formed agent ID, else empty.
+    reading either; ``target`` is the agent a ``hand_off`` or an ``ask_agent`` names, when it
+    is a well-formed agent ID, else empty.
     """
 
     id: str
@@ -227,6 +245,18 @@ class StepResult:
     stop_reason: str
     tool_calls: list[ToolCallRef] = field(default_factory=list)
     has_text: bool = False
+
+
+@dataclass
+class AskStarted:
+    """An ask that may begin: whose steps run, under which key. Without ``ctx`` none may, and
+    ``error`` says so to the model."""
+
+    ctx: TurnContext | None = None
+    key: str = ""
+    name: str = ""
+    max_steps: int = 0
+    error: str = ""
 
 
 APPROVAL_CARD = "card"
@@ -378,6 +408,10 @@ class TaskSpec:
     # The connector the write goes through, from the tool the draft was made for. Empty on a
     # task recorded before it: ``RECORDED_TOOLS`` says it then.
     connector: str = ""
+    # Set when an agent proposed this by itself: who set the work up, from the run's row. Then
+    # there is no requester and somebody an admin named must approve. ``run_key`` is the run.
+    set_up_by: str = ""
+    run_key: str = ""
 
 
 @dataclass
@@ -654,6 +688,8 @@ FEEDBACK_AUDIT_KINDS = ("feedback",)
 TEST_AUDIT_KINDS = ("test_case", "test_run")
 # A person closing what the Feedback page says goes wrong in an agent's use.
 FINDING_AUDIT_KINDS = ("finding_close",)
+# A person pausing or resuming work an agent does by itself.
+WORK_AUDIT_KINDS = ("work_pause", "work_resume")
 AUDIT_KINDS = (
     ("answer", "notice", "tool_call", "hand_off", "approval", "approval_closed", "write")
     + AGENT_AUDIT_KINDS
@@ -674,6 +710,7 @@ AUDIT_KINDS = (
     + FEEDBACK_AUDIT_KINDS
     + TEST_AUDIT_KINDS
     + FINDING_AUDIT_KINDS
+    + WORK_AUDIT_KINDS
 )
 # 'policy' marks a write that ran under an admin's no-approval policy (D-43): it
 # succeeded, and no approval row precedes it.

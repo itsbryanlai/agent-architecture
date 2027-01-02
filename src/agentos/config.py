@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -32,6 +33,14 @@ from agentos.connectors.google_calendar import CALENDAR_ID
 from agentos.connectors.google_forms import FORM_ID
 from agentos.connectors.google_slides import SLIDES
 from agentos.connectors.manifest import TOOLS, is_custom_action, selectable_action_names
+from agentos.triggers import (
+    KINDS,
+    BadTrigger,
+    Trigger,
+    TriggerWhen,
+    parse_triggers,
+    trigger_entry,
+)
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_QWEN_MODEL = "qwen3.7-plus"
@@ -97,6 +106,9 @@ SETUP_TASK_QUEUE = "agentos-setup"
 SETUP_SLOTS = 8
 # What setup by conversation may cost a month, per organisation and per person, in US dollars.
 DEFAULT_SETUP_ORG_LIMIT_USD = Decimal(5)
+DEFAULT_TRIGGER_RUNS_A_DAY = 24
+DEFAULT_TRIGGER_LIMIT_USD = Decimal(2)
+DEFAULT_TRIGGER_ORG_LIMIT_USD = Decimal(10)
 DEFAULT_SETUP_PERSON_LIMIT_USD = Decimal(2)
 
 # Which model provider the worker uses. Anthropic is the default; Qwen is a
@@ -227,6 +239,16 @@ class Settings:
     own_assistant_callbacks: str | None = None
     # Systems a tenant connects itself (``custom_systems``), as typed.
     custom_connectors: str | None = None
+    # Work agents do by themselves (``triggers_on``), as typed, and its limits: runs of one
+    # trigger a UTC day, and what one trigger and all of a tenant's may cost a UTC month.
+    triggers: str | None = None
+    # Whether such work may also start when something happens (``event_triggers_on``), as typed.
+    event_triggers: str | None = None
+    # Whether an agent may be let ask other agents (``partners_on``), as typed.
+    partners: str | None = None
+    trigger_runs_a_day: int = DEFAULT_TRIGGER_RUNS_A_DAY
+    trigger_limit_usd: Decimal = DEFAULT_TRIGGER_LIMIT_USD
+    trigger_org_limit_usd: Decimal = DEFAULT_TRIGGER_ORG_LIMIT_USD
     # Database connections per process (min and max of the pool) and how many activities the
     # worker runs at once. An activity holds a connection only while it runs a query, and a
     # model call makes about six, so a pool smaller than the activity count makes activities
@@ -401,12 +423,54 @@ def load_settings() -> Settings:
         own_assistant=env.get("AGENTOS_OWN_ASSISTANT") or None,
         own_assistant_callbacks=env.get("AGENTOS_OWN_ASSISTANT_CALLBACKS") or None,
         custom_connectors=env.get("AGENTOS_CUSTOM_CONNECTORS") or None,
+        triggers=env.get("AGENTOS_TRIGGERS") or None,
+        event_triggers=env.get("AGENTOS_EVENT_TRIGGERS") or None,
+        partners=env.get("AGENTOS_PARTNERS") or None,
+        trigger_runs_a_day=_parse_positive_int(
+            env, "AGENTOS_TRIGGER_RUNS_A_DAY", DEFAULT_TRIGGER_RUNS_A_DAY
+        ),
+        trigger_limit_usd=_parse_dollars(
+            env, "AGENTOS_TRIGGER_LIMIT_USD", DEFAULT_TRIGGER_LIMIT_USD
+        ),
+        trigger_org_limit_usd=_parse_dollars(
+            env, "AGENTOS_TRIGGER_ORG_LIMIT_USD", DEFAULT_TRIGGER_ORG_LIMIT_USD
+        ),
         db_pool_min=_parse_positive_int(env, "AGENTOS_DB_POOL_MIN", DEFAULT_DB_POOL_MIN),
         db_pool_max=_parse_positive_int(env, "AGENTOS_DB_POOL_MAX", DEFAULT_DB_POOL_MAX),
         max_concurrent_activities=_parse_positive_int(
             env, "AGENTOS_MAX_CONCURRENT_ACTIVITIES", DEFAULT_MAX_CONCURRENT_ACTIVITIES
         ),
     )
+
+
+def triggers_on(settings: Settings) -> bool:
+    """Whether agents may do work by themselves on this deployment."""
+    return _switched_on("AGENTOS_TRIGGERS", settings.triggers)
+
+
+def event_triggers_on(settings: Settings) -> bool:
+    """Whether work agents do by themselves may start when something happens. The release before
+    can't read a definition with such work, so this has a switch of its own."""
+    on = _switched_on("AGENTOS_EVENT_TRIGGERS", settings.event_triggers)
+    return triggers_on(settings) and on
+
+
+def partners_on(settings: Settings) -> bool:
+    """Whether agents may ask other agents on this deployment. The release before can't read a
+    definition that names one."""
+    return _switched_on("AGENTOS_PARTNERS", settings.partners)
+
+
+def works_here(settings: Settings, trigger: Trigger) -> bool:
+    """Whether work of this trigger's kind is turned on in this deployment."""
+    return triggers_on(settings) if trigger.when is None else event_triggers_on(settings)
+
+
+def _switched_on(name: str, typed: str | None) -> bool:
+    switch = (typed or "").strip()
+    if switch not in ("", "0", "1"):
+        raise ConfigError(f"{name} must be 1 or unset; got {switch!r}")
+    return switch == "1"
 
 
 def read_secret(env_name: str) -> str | None:
@@ -587,6 +651,26 @@ class Grants:
     forms: list[FormGrant] = field(default_factory=list)
 
 
+def watchable(grants: Grants) -> list[tuple[TriggerWhen, str]]:
+    """Everything that may start work of an agent with these grants, each with what people call
+    the list, form or folder. A granted file or shared drive is no folder."""
+    granted = {
+        "list": grants.notion_databases,
+        "form": grants.forms,
+        "folder": [g for g in grants.drive if g.kind == "folder"],
+    }
+    return [
+        (TriggerWhen(kind, event.stored_id(g.id)), g.name)
+        for kind, event in KINDS.items()
+        for g in granted[event.source]
+    ]
+
+
+def watched_name(grants: Grants, when: TriggerWhen) -> str | None:
+    """What people call what ``when`` watches; None when it is not granted."""
+    return next((name for known, name in watchable(grants) if known == when), None)
+
+
 # The most an agent definition may ask for. A task lives at most one approval window plus one
 # watch, so these bound how long a row a live task reads must be kept (see ``agentos.retention``).
 MAX_APPROVAL_EXPIRES_HOURS = 168
@@ -680,6 +764,24 @@ class AgentVersion:
     # which offers every action its grants allow. Published versions never change, so such
     # a version keeps this. ``effective_actions`` is the one reading of it.
     actions: frozenset[str] | None = None
+    # What the agent does by itself. Left out of the stored definition when empty.
+    triggers: tuple[Trigger, ...] = ()
+    # Agents this one may ask, using what they answer (``agentos.partners`` says when it may).
+    # Not ``specialists``, who are given the whole thread. Left out of the stored definition
+    # when empty.
+    partners: tuple[str, ...] = ()
+
+    def starts_words(
+        self, trigger: Trigger, escape: Callable[[str], str], city: bool = False
+    ) -> str:
+        """When work of this version runs. The name of what it watches is what people called
+        it, so ``escape`` makes it safe for where the words go."""
+        if trigger.when is None:
+            return trigger.words("", city)
+        name = watched_name(self.grants, trigger.when)
+        if name is None:
+            name = f"a {trigger.when.event.source}"
+        return trigger.words(escape(" ".join(name.split())), city)
 
 
 # What a version with no ``actions`` list may use: the eight actions that existed when actions
@@ -808,8 +910,12 @@ _AGENT_KEYS = frozenset(
         "audience",
         "team",
         "actions",
+        "triggers",
+        "partners",
     }
 )
+# The most agents one agent may ask.
+MAX_PARTNERS = 5
 _GRANT_KEYS = frozenset({"notion", "drive", "calendar", "forms"})
 _NOTION_KEYS = frozenset({"databases", "pages"})
 _DATABASE_KEYS = frozenset({"id", "name", "properties", "property_ids"})
@@ -1218,6 +1324,25 @@ def _parse_approvers(where: str, raw: Any, strict: bool) -> dict[str, str]:
     return approvers
 
 
+def _parse_triggers(where: str, raw: Any, strict: bool, grants: Grants) -> tuple[Trigger, ...]:
+    try:
+        triggers = parse_triggers(raw, strict=strict)
+    except BadTrigger as err:
+        raise ConfigError(f"{where} triggers: {err}") from err
+    for trigger in triggers:
+        if not _USER_ID.fullmatch(trigger.owner):
+            raise ConfigError(f"{where}: {trigger.owner!r} is not a Slack user ID")
+        if trigger.post_to and not CHANNEL_ID.fullmatch(trigger.post_to):
+            raise ConfigError(f"{where}: {trigger.post_to!r} is not a Slack channel ID")
+        if strict and trigger.when and watched_name(grants, trigger.when) is None:
+            source = trigger.when.event.source
+            raise ConfigError(
+                f"{where}: work that starts {trigger.words(f'a {source}')} needs that {source}. "
+                f"Give the agent the {source}, or take that work out."
+            )
+    return triggers
+
+
 def parse_agent(
     agent_id: str, raw: dict[str, Any], version: int | None = None, *, strict: bool = True
 ) -> AgentVersion:
@@ -1247,7 +1372,13 @@ def parse_agent(
         _parse_page_grant(agent_id, pg, i)
         for i, pg in enumerate(_list_of(f"{where} grants.notion.pages", notion.get("pages")))
     ]
-    drive = _parse_drive_grants(agent_id, grants_raw.get("drive"))
+    grants = Grants(
+        notion_databases=databases,
+        notion_pages=pages,
+        drive=_parse_drive_grants(agent_id, grants_raw.get("drive")),
+        calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
+        forms=_parse_form_grants(agent_id, grants_raw.get("forms")),
+    )
     description = raw.get("description")
     if description is not None and not isinstance(description, str):
         raise ConfigError(f"{where}: 'description' must be text")
@@ -1258,13 +1389,7 @@ def parse_agent(
         name=_text(where, "name", _require(raw, "name", where)),
         system_prompt=_text(where, "system_prompt", _require(raw, "system_prompt", where)),
         max_steps=_whole(where, "max_steps", _require(raw, "max_steps", where), *MAX_STEPS_RANGE),
-        grants=Grants(
-            notion_databases=databases,
-            notion_pages=pages,
-            drive=drive,
-            calendars=_parse_calendar_grants(agent_id, grants_raw.get("calendar")),
-            forms=_parse_form_grants(agent_id, grants_raw.get("forms")),
-        ),
+        grants=grants,
         follow_up=_parse_policy(
             f"{where} follow_up",
             raw.get("follow_up"),
@@ -1279,6 +1404,8 @@ def parse_agent(
         team=_parse_team(where, raw.get("team")),
         max_writes_per_turn=_parse_max_writes(where, raw.get("max_writes_per_turn")),
         actions=_parse_actions(where, raw.get("actions"), strict),
+        triggers=_parse_triggers(where, raw.get("triggers"), strict, grants),
+        partners=_parse_partners(where, agent_id, raw.get("partners")),
     )
 
 
@@ -1333,6 +1460,10 @@ def agent_definition(agent: AgentVersion) -> dict[str, Any]:
         definition["audience"] = _audience_definition(agent.audience)
     if agent.actions is not None:
         definition["actions"] = sorted(agent.actions)
+    if agent.triggers:
+        definition["triggers"] = [trigger_entry(t) for t in agent.triggers]
+    if agent.partners:
+        definition["partners"] = list(agent.partners)
     if agent.grants.drive:
         definition["grants"]["drive"] = {
             f"{kind}s": [_drive_grant_entry(g) for g in agent.grants.drive if g.kind == kind]
@@ -1535,6 +1666,21 @@ def _parse_specialists(where: str, raw: Any) -> list[str]:
     return list(raw)
 
 
+def _parse_partners(where: str, agent_id: str, raw: Any) -> tuple[str, ...]:
+    """The agents this one may ask. Whether each exists is not read from the definition, so an
+    agent that is gone never stops another one from loading."""
+    partners = _list_of(f"{where} partners", raw)
+    for partner in partners:
+        check_agent_id(partner)
+    if len(set(partners)) != len(partners):
+        raise ConfigError(f"{where}: 'partners' lists an agent more than once")
+    if agent_id in partners:
+        raise ConfigError("An agent can't ask itself.")
+    if len(partners) > MAX_PARTNERS:
+        raise ConfigError(f"An agent may ask at most {MAX_PARTNERS} others.")
+    return tuple(partners)
+
+
 def check_front_doors(agents: dict[str, AgentVersion]) -> None:
     """Check a set of agents: specialists exist, are not front doors, and are listed once.
 
@@ -1594,6 +1740,13 @@ def parse_agents_config(raw: dict[str, Any]) -> AgentsConfig:
     agents_raw = _require(raw, "agents", "agents config")
     if not isinstance(agents_raw, dict):
         raise ConfigError("agents config: 'agents' must map each agent ID to its definition")
+    for aid, a in agents_raw.items():
+        if isinstance(a, dict) and a.get("triggers"):
+            # The file is published with no review, and a trigger needs an admin's; so does a
+            # partner.
+            raise ConfigError(f"agent '{aid}': add 'triggers' in the console, not in this file")
+        if isinstance(a, dict) and a.get("partners"):
+            raise ConfigError(f"agent '{aid}': add 'partners' in the console, not in this file")
     agents = {aid: parse_agent(aid, a or {}) for aid, a in agents_raw.items()}
     default_agent = str(_require(raw, "default_agent", "agents config"))
     if default_agent not in agents:

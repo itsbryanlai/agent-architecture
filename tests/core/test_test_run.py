@@ -62,6 +62,7 @@ from tests.conftest import (
     title_prop,
 )
 from tests.helpers.agents import helper_block
+from tests.helpers.asks import ask, may_ask
 from tests.helpers.drive import (
     DRIVE_DOC,
     DRIVE_FOLDER,
@@ -147,6 +148,21 @@ async def test_a_write_case_stops_at_the_drafted_action_with_no_card_task_or_wri
     assert rh.slack.updates() == []
     assert [name for name, _ in rh.notion.calls if name in ("create_page", "create_comment")] == []
     assert await rh.acts.tasks.list_for_requester(TENANT, ALICE) == []
+    assert len(rh.llm.calls) == 2
+
+
+async def test_a_test_question_asks_no_other_agent(rh):
+    """Fails if a test pays for another agent's steps, or the draft isn't told that it was a test."""
+    await may_ask(rh.acts, rh.agents)
+    await make_draft(rh)
+    rh.llm.queue(tool_turn(ask()), refusal())
+
+    run = await run_cases(rh, [case("may I have a monitor?", REFUSE)])
+
+    assert [r.outcome for r in run.results] == [PASS]
+    said = "Test run: the other agent was not asked. Answer without it."
+    (result,) = rh.llm.calls[1]["messages"][-1]["content"]
+    assert result["content"] == said
     assert len(rh.llm.calls) == 2
 
 

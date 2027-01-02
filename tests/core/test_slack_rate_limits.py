@@ -98,6 +98,13 @@ def no_waiting(monkeypatch):
     return waits
 
 
+async def test_a_person_s_time_zone_is_read_from_slack(serve):
+    """Fails if the time zone Slack sends for a person is dropped."""
+    _, url = await serve([(200, None, {"ok": True, "user": {"id": "U1", "tz": "Asia/Singapore"}})])
+    user = await RealSlackPoster("xoxb-test", TENANT, base_url=url).user_info("U1")
+    assert user.time_zone == "Asia/Singapore"
+
+
 RATE_LIMITED = (429, "7", {"ok": False, "error": "ratelimited"})
 
 

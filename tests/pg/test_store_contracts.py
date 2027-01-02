@@ -740,6 +740,48 @@ async def test_tasks_list_open_first_then_newest_and_at_most_ten(tasks, tenant: 
     ]
 
 
+async def test_the_changes_of_a_trigger_that_wait_are_its_own_open_and_recent(
+    tasks, tenant: str, other_tenant: str
+):
+    """Fails if the limit on waiting changes counts one that is over, long gone, of another
+    trigger or tenant, or that a person asked for."""
+
+    def row(task_id: str, hours: int = 0, of: str = tenant, **fields) -> TaskRecord:
+        at = NOW + timedelta(hours=hours)
+        own = {"requester_user_id": "", "state": "awaiting_approval", "updated_at": at}
+        return task_record(of, task_id, **(own | fields))
+
+    first, second = row("p:task:tr_1:a", 1), row("p:task:tr_1:b", 2, state="filed")
+    others = [
+        row("p:task:tr_1:over", state="done"),
+        row("p:task:tr_1:old", -1),
+        row("p:task:trx1:c"),
+        row("p:task:tr_1:asked", requester_user_id="u1"),
+        row("p:task:tr_1:theirs", of=other_tenant),
+    ]
+    for record in (second, first, *others):
+        await tasks.record(record)
+
+    assert await tasks.waiting_proposals(tenant, "p:task:tr_1:", NOW) == [first, second]
+
+
+async def test_a_thread_lists_what_was_proposed_in_it(tasks, tenant: str, other_tenant: str):
+    """Fails if a thread shows a change proposed elsewhere or a person's request, or leaves out
+    how one that is over ended."""
+    waits = task_record(tenant, "waits", requester_user_id="", state="awaiting_approval")
+    over = task_record(tenant, "over", requester_user_id="", state="done")
+    others = [
+        task_record(tenant, "asked"),
+        task_record(tenant, "elsewhere", requester_user_id="", thread_ts="2.2"),
+        task_record(tenant, "channel", requester_user_id="", channel="C2"),
+        task_record(other_tenant, "theirs", requester_user_id=""),
+    ]
+    for record in (over, waits, *others):
+        await tasks.record(record)
+
+    assert await tasks.proposals_in_thread(tenant, "C1", "1.1") == [waits, over]
+
+
 async def test_an_untracked_task_is_stored_and_listed_between_open_and_finished(tasks, tenant: str):
     """Fails if the database refuses the untracked state, or lists a finished task above it."""
     for task_id, state, hours in (("open", "watching", 0), ("lost", "untracked", 1)):

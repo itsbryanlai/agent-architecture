@@ -47,6 +47,7 @@ with workflow.unsafe.imports_passed_through():
     from agentos import ids
     from agentos.activities import HAND_OFF_TOOL, TEST_RUN_CLOSED, AgentActivities
     from agentos.models import (
+        ASK_KIND,
         EDITABLE_FIELDS,
         READ_KIND,
         Citation,
@@ -93,6 +94,7 @@ TELL_LIMIT = timedelta(minutes=2)
 # Fixed runtime texts the case's history keeps in place of a tool's effect.
 TEST_WRITE_DRAFTED = "Test run: the write was drafted and not run."
 TEST_HAND_OFF = "Test run: the hand-off was recorded; the specialist does not answer."
+TEST_NOT_ASKED = "Test run: the other agent was not asked. Answer without it."
 TEST_NOT_RUN = "Test run: not run; the case stopped at the drafted action."
 
 
@@ -366,6 +368,8 @@ class TestRunWorkflow:
             return ToolResult(call.id, TEST_HAND_OFF)
         if call.kind in EDITABLE_FIELDS:
             return ToolResult(call.id, TEST_WRITE_DRAFTED)
+        if call.kind == ASK_KIND:
+            return ToolResult(call.id, TEST_NOT_ASKED)
         if call.kind == READ_KIND:
             result: ToolResult = await workflow.execute_activity_method(
                 AgentActivities.run_test_read_tool,

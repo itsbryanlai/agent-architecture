@@ -48,7 +48,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -56,7 +56,13 @@ from itertools import pairwise
 
 from agentos.config import DRIVE_ID, DriveGrant, FormGrant, Grants
 from agentos.connectors import drive_errors
-from agentos.connectors.base import MAX_WALK_DEPTH, ConnectorError, GrantDenied, UnknownItem
+from agentos.connectors.base import (
+    ITEM,
+    MAX_WALK_DEPTH,
+    ConnectorError,
+    GrantDenied,
+    UnknownItem,
+)
 from agentos.connectors.google_forms import FormAnswer, FormAnswers, GoogleForm, form_id
 from agentos.connectors.google_iam import (
     GOOGLE_OBJECT_CHAR,
@@ -73,6 +79,7 @@ from agentos.connectors.google_iam import (
     DriveComment,
     DriveFile,
     DriveSection,
+    FolderFile,
     GoogleAccounts,
     GoogleError,
     HeaderAt,
@@ -101,6 +108,7 @@ from agentos.untrusted import escape_attribute, escape_untrusted
 _LINK_ID = re.compile(r"/(?:file|document|spreadsheets|presentation)/d/([A-Za-z0-9_-]+)")
 _QUERY_ID = re.compile(r"[?&]id=([A-Za-z0-9_-]+)")
 
+NOT_CONNECTED_TEXT = "Google Drive is not connected."
 # The one answer for a reference that names no granted, live file — never whether it exists.
 _UNKNOWN_FILE = "I couldn't find a Google Drive file in that link or ID."
 
@@ -1513,6 +1521,9 @@ class DriveReader:
     async def get_file(self, file_id: str) -> DriveFile:
         return await self._google.get_file(self._email, file_id)
 
+    async def list_folder_files(self, folder_id: str) -> list[FolderFile]:
+        return await self._google.list_folder_files(self._email, folder_id)
+
     async def export_file(self, file_id: str, mime_type: str) -> list[DriveSection]:
         return await self._google.export_file(self._email, file_id, mime_type)
 
@@ -1593,6 +1604,12 @@ class DriveReader:
     ) -> tuple[list[FormAnswer], bool]:
         return await self._google.list_form_answers(self._email, form, since, most)
 
+    async def list_answer_times(self, form: str, since: datetime) -> dict[str, datetime]:
+        return await self._google.list_answer_times(self._email, form, since)
+
+    async def read_form_answer(self, form: str, answer: str) -> FormAnswer:
+        return await self._google.read_form_answer(self._email, form, answer)
+
     async def read_deck(self, file_id: str) -> DeckRead:
         return await self._google.read_deck(self._email, file_id)
 
@@ -1636,19 +1653,33 @@ def _since(value: object) -> datetime | None:
     raise ConnectorError(FORM_SINCE_TEXT)
 
 
-def _answer_text(answer: FormAnswer, questions: dict[str, str]) -> str:
-    email = f' email="{escape_attribute(mark_hidden(answer.email))}"' if answer.email else ""
-    # In the form's order; an answer to a question that was taken out comes last.
+def _said(answer: FormAnswer, questions: dict[str, str]) -> Iterator[tuple[str, str]]:
+    """Each question and what was answered, in the form's order; an answer to a question that
+    was taken out comes last. Not escaped."""
     order = {question: n for n, question in enumerate(questions)}
-    lines = [f'<response sent="{answer.sent_at:%Y-%m-%d %H:%M} UTC"{email}>']
     for question in sorted(answer.values, key=lambda q: order.get(q, len(order))):
         asked = questions.get(question, "(a question the form no longer has)") or "(no title)"
         said = "; ".join(answer.values[question])
         if len(said) > _FORM_VALUE_MAX:
             said = f"{said[:_FORM_VALUE_MAX]} (cut here)"
-        shown = escape_untrusted(mark_hidden(said))
-        lines.append(f"{escape_attribute(mark_hidden(asked))}: {shown}")
+        yield " ".join(mark_hidden(asked).split()), mark_hidden(said)
+
+
+def _answer_text(answer: FormAnswer, questions: dict[str, str]) -> str:
+    email = f' email="{escape_attribute(mark_hidden(answer.email))}"' if answer.email else ""
+    lines = [f'<response sent="{answer.sent_at:%Y-%m-%d %H:%M} UTC"{email}>']
+    lines += [
+        f"{escape_attribute(asked)}: {escape_untrusted(said)}"
+        for asked, said in _said(answer, questions)
+    ]
     return "\n".join([*lines, "</response>"])
+
+
+def plain_answer(answer: FormAnswer, questions: dict[str, str]) -> str:
+    """One answer with its questions, for a caller that escapes it."""
+    by = f" by {mark_hidden(answer.email)}" if answer.email else ""
+    sent = f"Sent {answer.sent_at:%Y-%m-%d %H:%M} UTC{by}"
+    return "\n".join([sent, *(f"{asked}: {said}" for asked, said in _said(answer, questions))])
 
 
 def format_form_answers(found: FormAnswers, limit: int) -> str:
@@ -1721,6 +1752,7 @@ class DriveConnector:
         self._grants = {g.id: g for g in grants}
         # Apart from the rest, so nothing that looks a file up by its grants finds a form.
         self._forms = {g.id: g for g in forms}
+        self._questions: dict[str, dict[str, str]] = {}  # of the forms ``answer`` read
         self.manifest = manifest or load_manifest(MANIFEST_DIR / "drive.yaml")
 
     @property
@@ -1831,6 +1863,65 @@ class DriveConnector:
             raise
         found = sorted(found, key=lambda a: a.sent_at, reverse=True)
         return FormAnswers(read, tuple(found), complete)
+
+    def _reader_of_form(self, form: str) -> DriveReader:
+        if form not in self._forms:
+            raise GrantDenied(FORM_NOT_GRANTED_TEXT)
+        if self._reader is None:
+            raise ConnectorError(FORM_GONE_TEXT)
+        return self._reader
+
+    async def answer_times(self, form: str, since: datetime) -> dict[str, datetime]:
+        """Every answer of a granted form that was sent, or sent again, at or after ``since``:
+        its ID and when."""
+        return await self._reader_of_form(form).list_answer_times(form, since)
+
+    async def answer(self, form: str, answer_id: str) -> str:
+        """One answer of a granted form as it is now, with the form's questions, not escaped."""
+        reader = self._reader_of_form(form)
+        try:
+            if form not in self._questions:
+                self._questions[form] = (await reader.read_form(form)).questions
+            answer = await reader.read_form_answer(form, answer_id)
+        except GoogleError as err:
+            if drive_errors.is_gone(err):
+                raise UnknownItem(FORM_GONE_TEXT) from err
+            raise
+        return plain_answer(answer, self._questions[form])
+
+    async def folder_files(self, folder_id: str) -> list[FolderFile]:
+        """The files directly in a granted folder now: no sub-folder, nothing inside one, and
+        nothing in the bin."""
+        grant = self._grants.get(folder_id)
+        if grant is None or grant.kind != "folder":
+            raise GrantDenied("This agent has not been granted that Drive folder.")
+        if self._reader is None:
+            raise ConnectorError(NOT_CONNECTED_TEXT)
+        # Drive lists a folder the account can't see as empty, with no error.
+        if (await self._live_file(folder_id)).mime_type != MIME_FOLDER:
+            raise UnknownItem(_UNKNOWN_FILE)
+        files = await self._reader.list_folder_files(folder_id)
+        return [f for f in files if f.mime_type != MIME_FOLDER]
+
+    async def granted_file_text(self, file_id: str) -> tuple[DriveFile, str | None]:
+        """A granted file and, for a Doc or a deck, its text now; None when that can't be read.
+        Raises when the connection is lost or Google says to try again. The text is Drive's
+        export: the reads made for an edit refuse a file that is shared for viewing only."""
+        if self._reader is None:
+            raise ConnectorError(NOT_CONNECTED_TEXT)
+        file = await self._granted_file(file_id)
+        grant = self._grants.get(file.id)
+        if grant is not None and grant.kind == "template":
+            raise UnknownItem(_UNKNOWN_FILE)
+        if file.mime_type not in (MIME_DOC, MIME_SLIDES):
+            return file, None
+        try:
+            sections = await self._reader.export_file(file.id, file.mime_type)
+        except GoogleError as err:
+            if drive_errors.classify(err) != ITEM:
+                raise
+            return file, None
+        return file, "\n".join(s.text for s in sections).removeprefix("\ufeff")
 
     def grant_for(self, target_id: str) -> DriveGrant:
         grant = self._grants.get(target_id or "")

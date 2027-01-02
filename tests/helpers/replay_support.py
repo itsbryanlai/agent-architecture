@@ -3026,6 +3026,23 @@ async def test_run_tenant_disabled(r: Rig) -> list[Recorded]:
     return [await current(r, "", run_id)]
 
 
+async def indexing(r: Rig) -> list[Recorded]:
+    """One nightly Notion walk of three pages, continued as new mid-walk."""
+    scope = ids.knowledge_scope(ROOT_A)
+    with suggest_continue_as_new_after(HOP_EVENTS):
+        handle = await r.client.start_workflow(
+            IndexingWorkflow.run,
+            args=[TENANT, scope, ROOT_A.replace("-", "")],
+            id=ids.index_workflow_id(TENANT, scope),
+            task_queue=TASK_QUEUE,
+        )
+        summary = await handle.result()
+    assert (summary.pages, summary.changed, summary.failed, summary.deferred) == (3, 3, 0, 0)
+    chain = await hop_chain(r.client, handle.id, handle.result_run_id)
+    assert len(chain) >= 2, "the Notion walk never continued as new"
+    return [Recorded(f"run{i + 1}", h, HOP_EVENTS) for i, h in enumerate(chain)]
+
+
 async def drive_indexing(r: Rig) -> list[Recorded]:
     """One nightly Drive walk, continued as new mid-walk: a granted folder's Doc, Sheet and
     Slides are indexed, a non-exportable type is counted, and the walk's outcome is recorded
@@ -3135,6 +3152,10 @@ SCENARIOS["test_run_told"] = test_run_told
 SCENARIOS["test_run_ended_itself"] = test_run_ended_itself
 # The Drive walk carries references only: one shape, no message or task payload rides in it.
 SCENARIOS["drive_indexing"] = drive_indexing
+SCENARIOS["indexing"] = indexing
+# The same walks since they say what they left out when they end.
+SCENARIOS["drive_indexing_counted"] = drive_indexing
+SCENARIOS["indexing_counted"] = indexing
 # A second person's approval is new: one shape (the stored draft), no legacy inline history.
 SCENARIOS["approver_none"] = approver_none
 SCENARIOS["approver_removed"] = approver_removed
@@ -3258,6 +3279,7 @@ async def replay(path: Path, key_dir: Path, interceptors: Sequence[Interceptor] 
             CreatorAccessWorkflow,
             TestRunWorkflow,
             DriveIndexingWorkflow,
+            IndexingWorkflow,
             SlackDirectoryWorkflow,
             FindingsWorkflow,
             SystemCheckWorkflow,

@@ -209,6 +209,7 @@ from agentos.knowledge.search import (
     left_out_line,
     left_out_note,
     left_out_sources,
+    readable_roots,
     searched_footer,
     searched_pages,
     sources_footer,
@@ -409,8 +410,10 @@ VERSION_CACHE_SIZE = 256
 VISIBILITY_TRIES = 4
 VISIBILITY_INTERVAL = 2.5
 # A post that may have been sent is looked up in the channel's history from this long before
-# the lookup; a thread post is looked up in the thread, whatever its age.
+# the lookup; a thread post is looked up from its first attempt on, whatever its age.
 POST_LOOKUP_WINDOW_SECONDS = 3600.0
+# How far Slack's clock may be behind ours: such a look-up starts this long before the attempt.
+CLOCK_SLACK_SECONDS = 60.0
 # A post's lease outlasts the activity timeout, so a live attempt always holds it, but ends
 # soon enough that the retries after a crashed worker (the activity timeout, then backoff) get it.
 POST_LEASE_SECONDS = ACTIVITY_TIMEOUT.total_seconds() + 5
@@ -1520,9 +1523,9 @@ class AgentActivities:
         (``_write_once``): one lease per post, so overlapping attempts never both post, and
         the ts stored as the result. Every post carries a marker in its message metadata (a
         hash of the tenant and the key, never content). An attempt that follows one that got
-        as far as sending first looks the post up by that marker, in the thread's replies or
-        in the channel's recent history, and uses its ts if Slack has it. Only when nothing
-        is found does it post.
+        as far as sending first looks the post up by that marker, in the thread's replies since
+        the first attempt or in the channel's recent history, and uses its ts if Slack has it.
+        Only when nothing is found does it post.
 
         The lookup needs the history scopes. When Slack refuses it (a missing scope, or a
         channel the bot has not joined) the post is made again and a possible duplicate is
@@ -1540,13 +1543,26 @@ class AgentActivities:
         sent_before = await self.idem.get(tenant_id, f"{idem_key}:pending") is not None
         slack = self._runtime(tenant_id).slack
         marker = ids.slack_post_marker(tenant_id, idem_key)
-        oldest = (
-            since.timestamp() if since else self.clock().timestamp() - POST_LOOKUP_WINDOW_SECONDS
-        )
+        claims: list[WriteClaim] = []
+
+        def claimed(claim: WriteClaim) -> None:
+            claims.append(claim)
+            if on_claim is not None:
+                on_claim(claim)
+
+        def oldest() -> float:
+            if since is not None:
+                return since.timestamp()
+            if not thread_ts:
+                return self.clock().timestamp() - POST_LOOKUP_WINDOW_SECONDS
+            first_at = claims[0].first_at
+            if sent_before or first_at is None:
+                return float(thread_ts)  # nobody knows when it was tried: the whole thread
+            return first_at.timestamp() - CLOCK_SLACK_SECONDS
 
         async def find() -> str | None:
             try:
-                return await slack.find_post(channel, thread_ts or None, marker, oldest)
+                return await slack.find_post(channel, thread_ts or None, marker, oldest())
             except SlackHistoryUnavailable as refused:
                 self._note_history_refused(tenant_id, refused)
                 log.warning(
@@ -1570,7 +1586,7 @@ class AgentActivities:
             lease_seconds=POST_LEASE_SECONDS,
             issued=sent_before,
             look_first=False,
-            on_claim=on_claim,
+            on_claim=claimed,
             refused=_slack_refused,
         )
         stored = await self.idem.put_if_absent(tenant_id, idem_key, {"channel": channel, "ts": ts})
@@ -1584,10 +1600,13 @@ class AgentActivities:
         text: str,
         since: datetime,
         before_send: Callable[[], Awaitable[None]],
+        thread_ts: str | None = None,
+        blocks: list[dict] | None = None,
     ) -> str:
-        """``_post_once`` for a message nobody asked for. ``before_send`` runs right before each
-        send and raises to stop it. Where an earlier attempt may have sent it and Slack does not
-        show its history, nothing is sent again: raises ``SlackHistoryUnavailable``."""
+        """``_post_once`` for a message that must never come twice. ``since`` is a time before
+        the first attempt. ``before_send`` runs right before each send and raises to stop it.
+        Where an earlier attempt may have sent it and Slack does not show its history, nothing
+        is sent again: raises ``SlackHistoryUnavailable``."""
         slack = self._runtime(tenant_id).slack
         marker = ids.slack_post_marker(tenant_id, idem_key)
         claims: list[WriteClaim] = []
@@ -1598,7 +1617,7 @@ class AgentActivities:
             looks += 1
             if claims[0].issued:
                 try:
-                    found = await slack.find_post(channel, None, marker, since.timestamp())
+                    found = await slack.find_post(channel, thread_ts, marker, since.timestamp())
                 except SlackHistoryUnavailable as refused:
                     self._note_history_refused(tenant_id, refused)
                     raise
@@ -1611,7 +1630,13 @@ class AgentActivities:
             tenant_id,
             ids.slack_post_write_key(idem_key),
             find=find,
-            write=lambda: slack.post_message(channel, text, metadata=post_metadata(marker)),
+            write=lambda: slack.post_message(
+                channel,
+                text,
+                thread_ts=thread_ts,
+                blocks=blocks,
+                metadata=post_metadata(marker),
+            ),
             to_ref=lambda ts: ts,
             from_ref=lambda ref: ref,
             lease_seconds=POST_LEASE_SECONDS,
@@ -2994,19 +3019,13 @@ class AgentActivities:
         stored as the tool output; only the citation numbers and page IDs go back to the
         workflow.
         """
-        notion_roots = {ids.knowledge_scope(g.id): g.id for g in agent.grants.notion_pages}
-        drive_roots = {ids.drive_scope(g.id): g.id for g in agent.grants.drive}
         state = await read_state(self.switches, ctx.tenant_id)
-        roots: dict[str, str] = {}
-        if not state.connector_off(NOTION):
-            roots.update(notion_roots)
-        if not state.connector_off(DRIVE):
-            roots.update(drive_roots)
+        roots = readable_roots(agent, state)
         if not roots or self.knowledge is None or self.embedder is None:
             self._log_search(ctx, len(roots), 0, 0, [])
-            if notion_roots and state.connector_off(NOTION):
+            if agent.grants.notion_pages and state.connector_off(NOTION):
                 return connector_off_text(ctx.tenant_id, NOTION), True, []
-            if drive_roots and state.connector_off(DRIVE):
+            if agent.grants.drive and state.connector_off(DRIVE):
                 return connector_off_text(ctx.tenant_id, DRIVE), True, []
             return "This agent has no documents to search.", True, []
         query = call.input.get("query")

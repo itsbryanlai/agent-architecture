@@ -24,13 +24,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from psycopg_pool import AsyncConnectionPool
 
-from agentos.knowledge.notion_text import CHUNK_CHARS
+from agentos.knowledge.notion_text import CHUNK_CHARS, join_chunks
 from agentos.stores import tenant_transaction
 
 URL_MAX = 2048
@@ -65,6 +65,10 @@ class PageSync:
     for the root itself). ``parent_ref`` is the ID of the parent Notion reported, which may
     be a block or a database: a search compares it with Notion's answer to notice a move.
     ``row_page_ids`` are the rows of the page's child databases at the last read.
+    ``too_deep`` says that text may lie deeper in the page than it is read, ``bare_headings``
+    are its headings with no text under them, which are in no chunk. Both are kept for Notion
+    pages; None is not known. ``gaps_edited_time`` is the ``last_edited_time`` they were read
+    at: a store gives them back only while the page's is the same.
     """
 
     embed_model: str = ""
@@ -74,6 +78,30 @@ class PageSync:
     child_page_ids: list[str] = field(default_factory=list)
     child_database_ids: list[str] = field(default_factory=list)
     row_page_ids: list[str] = field(default_factory=list)
+    too_deep: bool | None = None
+    bare_headings: list[str] | None = None
+    gaps_edited_time: str | None = None
+
+
+@dataclass
+class ScannedPage:
+    """One stored page with all its text (``KnowledgeStore.scan_text``).
+
+    ``text`` holds its headings and body, not its title, and no heading of ``bare_headings``.
+    At each position in ``word_edges`` a word may begin or end though no space shows it (see
+    ``join_chunks``). ``bare_headings`` and ``too_deep`` are ``PageSync``'s.
+    """
+
+    scope: str
+    page_id: str
+    title: str
+    url: str
+    parent_ref: str
+    ancestors: list[str]
+    text: str
+    word_edges: list[int]
+    bare_headings: list[str] | None
+    too_deep: bool | None
 
 
 @dataclass
@@ -179,6 +207,18 @@ class KnowledgeStore(Protocol):
         """
         ...
 
+    async def scan_text(
+        self, tenant_id: str, scopes: list[str], after: tuple[str, str] | None, limit: int
+    ) -> list[ScannedPage]:
+        """The next ``limit`` pages of the tenant's given scopes with all their text, whatever
+        model embedded them, a page with no text too. No scopes: no pages.
+
+        The order is by scope and page ID and stays the same: ``after`` is the (scope, page ID)
+        of the last page of the call before, None for the first. A page under two of the scopes
+        comes once for each.
+        """
+        ...
+
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]
     ) -> dict[str, tuple[str, str]]:
@@ -207,7 +247,8 @@ def _vector_literal(vector: list[float]) -> str:
 
 _SYNC_COLUMNS = (
     "embed_model, last_edited_time, parent_ref, ancestors, child_page_ids,"
-    " child_database_ids, row_page_ids"
+    " child_database_ids, row_page_ids, too_deep, bare_headings,"
+    " gaps_edited_time"
 )
 
 
@@ -220,6 +261,9 @@ def _sync_params(sync: PageSync) -> tuple:
         list(sync.child_page_ids),
         list(sync.child_database_ids),
         list(sync.row_page_ids),
+        sync.too_deep,
+        sync.bare_headings,
+        sync.gaps_edited_time,
     )
 
 
@@ -272,6 +316,34 @@ async def _check_room(
     raise StorageFull(f"tenant '{tenant_id}' has reached its content limit")
 
 
+def _read_back(sync: PageSync) -> PageSync:
+    """A stored row's sync as it may be believed: ``too_deep`` and ``bare_headings`` are not
+    known when they are of another edit. A release that does not keep them stores a page's new
+    edit and leaves them as they were."""
+    if sync.gaps_edited_time == sync.last_edited_time:
+        return sync
+    return replace(sync, too_deep=None, bare_headings=None, gaps_edited_time=None)
+
+
+def _scanned(
+    scope: str, page_id: str, title: str, url: str, chunks: list[str], stored: PageSync
+) -> ScannedPage:
+    text, edges = join_chunks(title, chunks)
+    sync = _read_back(stored)
+    return ScannedPage(
+        scope=scope,
+        page_id=page_id,
+        title=title,
+        url=url,
+        parent_ref=sync.parent_ref,
+        ancestors=sync.ancestors,
+        text=text,
+        word_edges=edges,
+        bare_headings=sync.bare_headings,
+        too_deep=sync.too_deep,
+    )
+
+
 class PostgresKnowledgeStore:
     def __init__(self, pool: AsyncConnectionPool):
         self._pool = pool
@@ -300,7 +372,7 @@ class PostgresKnowledgeStore:
         if row is None:
             return None
         content_hash, indexed_at, *rest = row
-        return PageState(content_hash, indexed_at, PageSync(*rest))
+        return PageState(content_hash, indexed_at, _read_back(PageSync(*rest)))
 
     async def replace_page(
         self,
@@ -322,7 +394,7 @@ class PostgresKnowledgeStore:
                     INSERT INTO knowledge_pages
                       (tenant_id, scope, page_id, title, url, content_hash, indexed_at,
                        {_SYNC_COLUMNS})
-                    VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (tenant_id, scope, page_id) DO UPDATE
                       SET title = EXCLUDED.title, url = EXCLUDED.url,
                           content_hash = EXCLUDED.content_hash, indexed_at = now(),
@@ -331,7 +403,10 @@ class PostgresKnowledgeStore:
                           parent_ref = EXCLUDED.parent_ref, ancestors = EXCLUDED.ancestors,
                           child_page_ids = EXCLUDED.child_page_ids,
                           child_database_ids = EXCLUDED.child_database_ids,
-                          row_page_ids = EXCLUDED.row_page_ids
+                          row_page_ids = EXCLUDED.row_page_ids,
+                          too_deep = EXCLUDED.too_deep,
+                          bare_headings = EXCLUDED.bare_headings,
+                          gaps_edited_time = EXCLUDED.gaps_edited_time
                     """,
                 (tenant_id, scope, page_id, title, url, content_hash, *_sync_params(sync)),
             )
@@ -368,7 +443,8 @@ class PostgresKnowledgeStore:
                 UPDATE knowledge_pages
                 SET content_hash = %s, indexed_at = now(), embed_model = %s,
                     last_edited_time = %s, parent_ref = %s, ancestors = %s,
-                    child_page_ids = %s, child_database_ids = %s, row_page_ids = %s
+                    child_page_ids = %s, child_database_ids = %s, row_page_ids = %s,
+                    too_deep = %s, bare_headings = %s, gaps_edited_time = %s
                 WHERE tenant_id = %s AND scope = %s AND page_id = %s
                 """,
                 (content_hash, *_sync_params(sync), tenant_id, scope, page_id),
@@ -451,6 +527,38 @@ class PostgresKnowledgeStore:
             )
             rows = await cur.fetchall()
         return [ChunkHit(*row) for row in rows]
+
+    async def scan_text(
+        self, tenant_id: str, scopes: list[str], after: tuple[str, str] | None, limit: int
+    ) -> list[ScannedPage]:
+        if not scopes:
+            return []
+        async with tenant_transaction(self._pool, tenant_id) as conn:
+            cur = await conn.execute(
+                f"""
+                SELECT p.scope, p.page_id, p.title, p.url,
+                       ARRAY(SELECT c.text FROM knowledge_chunks c
+                             WHERE c.tenant_id = p.tenant_id AND c.scope = p.scope
+                               AND c.page_id = p.page_id
+                             ORDER BY c.chunk_no),
+                       {_SYNC_COLUMNS}
+                FROM knowledge_pages p
+                WHERE p.tenant_id = %(tenant)s AND p.scope = ANY(%(scopes)s)
+                  AND (%(scope)s::text IS NULL
+                       OR (p.scope, p.page_id) > (%(scope)s::text, %(page)s::text))
+                ORDER BY p.scope, p.page_id
+                LIMIT %(limit)s
+                """,
+                {
+                    "tenant": tenant_id,
+                    "scopes": list(scopes),
+                    "scope": after[0] if after else None,
+                    "page": after[1] if after else None,
+                    "limit": limit,
+                },
+            )
+            rows = await cur.fetchall()
+        return [_scanned(*row[:5], PageSync(*row[5:])) for row in rows]
 
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]
@@ -560,7 +668,7 @@ class InMemoryKnowledgeStore:
         if key not in self.pages:
             return None
         indexed_at, sync = self.states[key]
-        return PageState(self.pages[key][2], indexed_at, _copy_sync(sync))
+        return PageState(self.pages[key][2], indexed_at, _read_back(_copy_sync(sync)))
 
     async def replace_page(
         self,
@@ -661,6 +769,23 @@ class InMemoryKnowledgeStore:
         hits.sort(key=lambda h: h.distance)
         return hits[:limit]
 
+    async def scan_text(
+        self, tenant_id: str, scopes: list[str], after: tuple[str, str] | None, limit: int
+    ) -> list[ScannedPage]:
+        found = sorted(
+            (scope, page_id)
+            for tenant, scope, page_id in self.pages
+            if tenant == tenant_id and scope in scopes
+        )
+        scanned = []
+        for scope, page_id in [at for at in found if after is None or at > after][:limit]:
+            key = (tenant_id, scope, page_id)
+            title, url, _ = self.pages[key]
+            sync = _copy_sync(self.states[key][1])
+            chunks = [text for text, _ in self.chunks[key]]
+            scanned.append(_scanned(scope, page_id, title, url, chunks, sync))
+        return scanned
+
     async def page_meta(
         self, tenant_id: str, scopes: list[str], page_ids: list[str]
     ) -> dict[str, tuple[str, str]]:
@@ -707,6 +832,9 @@ def _copy_sync(sync: PageSync) -> PageSync:
         list(sync.child_page_ids),
         list(sync.child_database_ids),
         list(sync.row_page_ids),
+        sync.too_deep,
+        None if sync.bare_headings is None else list(sync.bare_headings),
+        sync.gaps_edited_time,
     )
 
 

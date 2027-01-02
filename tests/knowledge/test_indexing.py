@@ -10,7 +10,13 @@ from agentos.agent_store import seeded_agent_store
 from agentos.config import TASK_QUEUE, Settings, TenantsConfig, parse_agents_config
 from agentos.connectors.notion import FakeNotionAPI
 from agentos.index_knowledge import apply_drive_schedules, granted_roots, start_indexing
-from agentos.knowledge.notion_text import CHUNK_CHARS, TextBlock, chunk, page_text
+from agentos.knowledge.notion_text import (
+    CHUNK_CHARS,
+    TextBlock,
+    chunk,
+    join_chunks,
+    page_text,
+)
 from agentos.knowledge.store import InMemoryKnowledgeStore
 from agentos.usage import UsageEvent
 from agentos.workflows.indexing import IndexingWorkflow
@@ -218,6 +224,66 @@ async def test_index_command_starts_one_workflow_per_scope(kharness):
     assert [workflow_id for workflow_id, _ in started] == [ids.index_workflow_id(TENANT, SCOPE_A)]
     summary = await started[0][1].result()
     assert summary.pages == 3
+
+
+LONG_WORD = "w" * (CHUNK_CHARS + 5)
+SENTENCE = "Trips over 500 dollars need a yes from the lead. " * 40
+
+
+@pytest.mark.parametrize(
+    ("title", "blocks", "text", "edges"),
+    [
+        ("T", [("text", "one"), ("text", "two")], "one\ntwo", []),
+        ("T", [("text", "x" * 900), ("text", "y" * 900)], "x" * 900 + "\n" + "y" * 900, []),
+        ("T", [("text", LONG_WORD)], LONG_WORD, [CHUNK_CHARS]),
+        (
+            "T",
+            [("heading", "Trips"), ("text", LONG_WORD), ("text", "end")],
+            f"Trips\n{LONG_WORD}\nend",
+            [len("Trips\n") + CHUNK_CHARS],
+        ),
+        (
+            "T",
+            [("text", "x" * CHUNK_CHARS), ("heading", "Trips"), ("text", "end")],
+            "x" * CHUNK_CHARS + "\nTrips\nend",
+            [],
+        ),
+        (
+            "Rules\nof 2026",
+            [("heading", "Trips"), ("text", "ask first")],
+            "Trips\nask first",
+            [],
+        ),
+        (
+            "T",
+            [("heading", "Trips\nabroad"), ("text", LONG_WORD)],
+            f"Trips\nabroad\n{LONG_WORD}",
+            [len("Trips\nabroad\n") + CHUNK_CHARS],
+        ),
+        ("T", [("heading", LONG_WORD)], LONG_WORD, [CHUNK_CHARS]),
+    ],
+    ids=[
+        "one piece",
+        "a border between blocks",
+        "a word cut in two",
+        "a cut word under a heading",
+        "a full body before a heading",
+        "a title with a line break",
+        "a heading with a line break",
+        "a heading cut in two",
+    ],
+)
+def test_a_page_s_pieces_join_to_the_text_they_were_cut_from(title, blocks, text, edges):
+    """Fails if joining a page's pieces cuts a word, glues two lines together, repeats a heading
+    or a title, or does not say where a word may have been cut."""
+    pieces = chunk(title, [TextBlock(kind, body) for kind, body in blocks])
+    assert join_chunks(title, pieces) == (text, edges)
+
+
+def test_a_sentence_cut_over_two_pieces_can_be_found_whole():
+    """Fails if a sentence that runs over the border of two pieces is broken in the joined text."""
+    text, _ = join_chunks("T", chunk("T", [TextBlock("text", SENTENCE.strip())]))
+    assert text.count("Trips over 500 dollars need a yes from the lead.") == 40
 
 
 async def over_the_tenant_budget(h):

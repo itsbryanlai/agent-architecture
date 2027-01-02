@@ -72,7 +72,7 @@ from agentos.knowledge.indexing import (
     parse_run_start,
 )
 from agentos.knowledge.notion_text import TextBlock, chunk
-from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore, RunOutcome
 from agentos.knowledge.store import KnowledgeStore, PageSync, StorageFull
 from agentos.knowledge.wanted import wanted_scopes
 from agentos.slack_format import escape_slack
@@ -394,17 +394,30 @@ class DriveIndexActivities:
         confirm_gone: bool = False,
         walk_complete: bool = True,
         error_code: str | None = None,
+        failed: int | None = None,
+        deferred: int | None = None,
+        too_large: bool = False,
+        unread_files: int | None = None,
     ) -> int:
         """Delete stored files of the scope the walk did not see, and record the walk's
         outcome on the Drive connection. Only a complete walk prunes: a failed folder or a
         truncated listing leaves every stored row untouched. A root that is gone or
         unreadable is pruned only after repeated runs (Notion's guard), never on one run's
         evidence. ``error_code`` is the first failed node's short class, recorded with the
-        connection's ``error`` status; a walk with no failures records ``connected``."""
+        connection's ``error`` status; a walk with no failures records ``connected``.
+        ``failed``, ``deferred``, ``too_large`` and ``unread_files`` are what the walk left
+        out, kept for the scope (``KnowledgeReadStore.run_ended``). None: a walk that began
+        before they were given here."""
         await self._require_drive(tenant_id, scope)
         runtime, grant = await self._require_granted(tenant_id, scope)
         before = parse_run_start(run_started)
         seen = set(seen_file_ids)
+
+        async def ended() -> None:
+            if failed is not None and deferred is not None:
+                outcome = RunOutcome(failed, deferred, too_large, root_gone, unread_files)
+                await self.reads.run_ended(tenant_id, scope, self.clock(), outcome)
+
         if root_gone:
             health = await self.store.record_scope_gone(tenant_id, scope, run_started or "")
             if health.notified_at is None and await self._notify_owner(
@@ -422,6 +435,7 @@ class DriveIndexActivities:
             if await self._published_grants(tenant_id, scope):
                 await self._record_check(tenant_id, ERROR, error_code or "not_found")
             if not confirm_gone and health.consecutive_gone < GONE_RUNS_BEFORE_PRUNE:
+                await ended()
                 return 0
             seen = set()
         else:
@@ -439,6 +453,7 @@ class DriveIndexActivities:
                 log.warning(
                     "drive walk incomplete tenant_id=%s scope=%s pruned=0", tenant_id, scope
                 )
+                await ended()
                 return 0
         stored = await self.store.page_hashes(tenant_id, scope)
         gone = [page_id for page_id in stored if page_id not in seen]
@@ -451,7 +466,8 @@ class DriveIndexActivities:
         if not root_gone and (stored or error_code is None):
             # A scope whose first read failed or missed files has now been read, by a later run.
             clean = error_code is None
-            await self.reads.recovered(tenant_id, scope, self.clock(), clean)
+            await self.reads.recovered(tenant_id, scope, clean)
+        await ended()
         return deleted
 
     async def _published_grants(self, tenant_id: str, scope: str) -> list[AgentVersion]:

@@ -49,6 +49,13 @@ class InboundRow:
     next_attempt_at: datetime
 
 
+async def inbound_ts(content: ContentStore, tenant_id: str, event_id: str) -> str | None:
+    """The Slack ts of the message an event brought, also once its text was taken. None for an
+    event that is not stored, or was stored before the ts was kept."""
+    row = await content.get_inbound(tenant_id, event_id)
+    return None if row is None else row.get("ts")
+
+
 class ContentStore(Protocol):
     async def put_inbound(
         self, tenant_id: str, event_id: str, payload: dict, delivered: bool = False

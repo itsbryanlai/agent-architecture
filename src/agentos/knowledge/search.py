@@ -22,13 +22,15 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
+from agentos import ids
+from agentos.config import AgentVersion
 from agentos.connectors.base import MAX_WALK_DEPTH
 from agentos.connectors.notion import NotionAPI, is_unreachable, normalize_id
 from agentos.knowledge.notion_text import parent_ref
 from agentos.knowledge.store import ChunkHit
 from agentos.models import Citation
 from agentos.slack_format import escape_slack
-from agentos.switches import DRIVE, NOTION
+from agentos.switches import DRIVE, NOTION, SwitchState
 from agentos.untrusted import escape_attribute, escape_untrusted
 
 SEARCH_CANDIDATES = 16
@@ -60,6 +62,17 @@ ITEM_RULES = (
     "In a reply, never name your tools or functions, and never show the ID of a document, page "
     "or section: use its title. Links are fine."
 )
+
+
+def readable_roots(agent: AgentVersion, switches: SwitchState) -> dict[str, str]:
+    """Scope to granted root, for every stored document this agent may read now: its own
+    Notion page and Drive grants, but for a connector an admin turned off."""
+    roots: dict[str, str] = {}
+    if not switches.connector_off(NOTION):
+        roots.update({ids.knowledge_scope(g.id): g.id for g in agent.grants.notion_pages})
+    if not switches.connector_off(DRIVE):
+        roots.update({ids.drive_scope(g.id): g.id for g in agent.grants.drive})
+    return roots
 
 
 class PageChecker:

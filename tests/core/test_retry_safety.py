@@ -3,6 +3,7 @@
 import asyncio
 import itertools
 import logging
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from temporalio.exceptions import ApplicationError
@@ -14,6 +15,7 @@ from agentos.connectors.notion import FakeNotionAPI
 from agentos.llm import ScriptedLLMClient
 from agentos.models import LLMResponse, ToolCall, TurnContext
 from agentos.slack_client import FakeSlack, SlackHistoryUnavailable, post_metadata
+from agentos.stores import InMemoryExternalWriteStore
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.workflows.conversation import TURN_FAILED, ConversationWorkflow
 from tests.conftest import TENANT, eventually
@@ -252,6 +254,65 @@ async def test_a_post_whose_lookup_is_refused_is_posted_again_and_logged_without
     assert len(duplicates) == 1 and TENANT in duplicates[0] and "k1" in duplicates[0]
     assert len([line for line in lines if "channels:history" in line]) == 1
     assert "secret message text" not in caplog.text
+
+
+async def test_a_thread_post_retried_hours_later_is_found_and_not_posted_again(agents):
+    """Fails if a retry looks only at the last part of a thread and so posts a second time."""
+    now = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+    slack = FakeSlack(clock=lambda: now.timestamp())
+    slack.fail_after_post()
+    acts = activities_with(agents, slack)
+    acts.clock = lambda: now
+    acts.writes = InMemoryExternalWriteStore(lambda: now)
+    with pytest.raises(TimeoutError):
+        await post(acts)
+
+    now += timedelta(hours=5)
+    ts = await post(acts)
+
+    assert [p["ts"] for p in slack.posts()] == [ts]
+
+
+SECTION = [{"type": "section", "text": {"type": "mrkdwn", "text": "three places"}}]
+
+
+async def post_with_a_check(acts, before_send) -> str:
+    since = datetime.now(UTC) - timedelta(minutes=1)
+    return await acts.post_checked(
+        TENANT, "k1", CHANNEL, "three places", since, before_send, thread_ts=THREAD, blocks=SECTION
+    )
+
+
+async def may_go() -> None: ...
+
+
+async def test_a_checked_thread_post_whose_answer_was_lost_is_found_in_the_thread(agents):
+    """Fails if a checked post leaves the thread, loses its blocks, or is made twice when the
+    answer to the first never came."""
+    slack = LostResponseSlack()
+    acts = activities_with(agents, slack)
+    with pytest.raises(ConnectionError):
+        await post_with_a_check(acts, may_go)
+
+    ts = await post_with_a_check(acts, may_go)
+
+    [posted] = slack.posts()
+    assert (posted["ts"], posted["thread_ts"], posted["blocks"]) == (ts, THREAD, SECTION)
+
+
+async def test_a_checked_thread_post_is_not_repeated_where_slack_hides_the_thread(agents):
+    """Fails if a checked post that may be there already is made again though Slack does not
+    show the thread."""
+    slack = LostResponseSlack()
+    slack.refuse_history(SlackHistoryUnavailable("not_in_channel"))
+    acts = activities_with(agents, slack)
+    with pytest.raises(ConnectionError):
+        await post_with_a_check(acts, may_go)
+
+    with pytest.raises(SlackHistoryUnavailable):
+        await post_with_a_check(acts, may_go)
+
+    assert len(slack.posts()) == 1
 
 
 async def test_an_old_pending_marker_without_a_ts_is_looked_up_before_posting(agents):

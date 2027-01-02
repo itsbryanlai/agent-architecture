@@ -18,8 +18,11 @@ Rules kept here:
 * A scope whose root page is gone is never pruned on that evidence alone: see
   ``prune_scope``.
 * A page whose ``last_edited_time`` has not changed since it was stored is not read again;
-  its stored sub-page IDs are used to go on down the tree. Database rows and the pages of
-  child databases are found by querying the database, which a page edit does not reflect.
+  its stored sub-page IDs are used to go on down the tree. A page stored before it was kept
+  what the index leaves out of it (``PageSync.too_deep``, ``bare_headings``) is read once more
+  for that alone: nothing else stored of it changes, and nothing is embedded. Database rows
+  and the pages of child databases are found by querying the database, which a page edit does
+  not reflect.
 * While an admin has Notion turned off for the tenant (see ``agentos.switches``) nothing
   is read from Notion: a page event is dropped (the nightly run catches up), and a page
   or prune step of a full run fails for good, so the run ends without pruning anything.
@@ -60,12 +63,13 @@ from agentos.grant_picks import GrantPickStore, InMemoryGrantPickStore
 from agentos.knowledge.embedder import Embedder, embed_page
 from agentos.knowledge.notion_text import (
     PageUnavailable,
+    bare_headings,
     chunk,
     fetch_page,
     parent_ref,
     read_page,
 )
-from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore
+from agentos.knowledge.reads import InMemoryKnowledgeReadStore, KnowledgeReadStore, RunOutcome
 from agentos.knowledge.search import PageChecker
 from agentos.knowledge.store import KnowledgeStore, PageState, PageSync, StorageFull
 from agentos.knowledge.wanted import wanted_scopes
@@ -469,6 +473,7 @@ class IndexActivities:
                 state.sync.child_page_ids,
                 state.sync.child_database_ids,
                 rows,
+                *await self._left_out(api, tenant_id, scope, page_id, page, state.sync),
             )
             if sync != state.sync:
                 await self.store.touch_page(tenant_id, scope, page_id, state.content_hash, sync)
@@ -485,6 +490,9 @@ class IndexActivities:
             content.child_page_ids,
             content.child_database_ids,
             rows,
+            content.too_deep,
+            bare_headings(content.blocks),
+            edited,
         )
         chunks = chunk(content.title, content.blocks)
         digest = content_hash(model, content.title, chunks)
@@ -522,6 +530,38 @@ class IndexActivities:
         )
         return SyncResult(children, changed=True, chunks=len(chunks))
 
+    async def _left_out(
+        self,
+        api: NotionAPI,
+        tenant_id: str,
+        scope: str,
+        page_id: str,
+        page: dict,
+        stored: PageSync,
+    ) -> tuple[bool | None, list[str] | None, str | None]:
+        """``too_deep``, ``bare_headings`` and ``gaps_edited_time`` of an unchanged page: as stored, or read from the
+        page when they are not known yet.
+
+        The page is up to date without them, so a read that fails is no failed page and stops
+        nothing: they stay unknown, and the next run tries again. An activity that is retried,
+        after a time-out for one, does not try at all.
+        """
+        known = (stored.too_deep, stored.bare_headings, stored.gaps_edited_time)
+        if None not in known or (activity.in_activity() and activity.info().attempt > 1):
+            return known
+        try:
+            content = await read_page(api, page_id, page)
+        except Exception as err:  # noqa: BLE001 - see above
+            log.info(
+                "page gaps not known tenant_id=%s scope=%s page_id=%s error_type=%s",
+                tenant_id,
+                scope,
+                page_id,
+                type(err).__name__,
+            )
+            return known
+        return content.too_deep, bare_headings(content.blocks), page.get("last_edited_time", "")
+
     @activity.defn(name="prune_scope")
     async def prune_scope(
         self,
@@ -531,6 +571,9 @@ class IndexActivities:
         run_started: str | None = None,
         root_gone: bool = False,
         confirm_gone: bool = False,
+        failed: int | None = None,
+        deferred: int | None = None,
+        too_large: bool = False,
     ) -> int:
         """Delete stored pages of the scope that the run did not see.
 
@@ -543,11 +586,20 @@ class IndexActivities:
         unhealthy, the agent's owner is told once, and the scope's pages are deleted only when
         ``GONE_RUNS_BEFORE_PRUNE`` runs in a row found the root gone, or when an admin ran the
         index command with ``confirm_gone``. A run that finds the root again clears the record.
+
+        ``failed``, ``deferred`` and ``too_large`` are what the run left out, kept for the scope
+        (``KnowledgeReadStore.run_ended``). None: a run that began before they were counted.
         """
         await self._require_notion(tenant_id, scope)
         runtime, root = await self._require_granted(tenant_id, scope)
         before = parse_run_start(run_started)
         seen = set(seen_page_ids)
+
+        async def ended() -> None:
+            if failed is not None and deferred is not None:
+                outcome = RunOutcome(failed, deferred, too_large, root_gone)
+                await self.reads.run_ended(tenant_id, scope, self.clock(), outcome)
+
         if root_gone:
             health = await self.store.record_scope_gone(tenant_id, scope, run_started or "")
             if health.notified_at is None and await self._notify_owner(
@@ -561,6 +613,7 @@ class IndexActivities:
                 health.consecutive_gone,
             )
             if not confirm_gone and health.consecutive_gone < GONE_RUNS_BEFORE_PRUNE:
+                await ended()
                 return 0
             seen = set()
         else:
@@ -575,7 +628,8 @@ class IndexActivities:
         log.info("scope pruned tenant_id=%s scope=%s pages=%d", tenant_id, scope, deleted)
         if not root_gone and stored:
             # A scope whose first read failed or missed pages has now been read, by a later run.
-            await self.reads.recovered(tenant_id, scope, self.clock())
+            await self.reads.recovered(tenant_id, scope)
+        await ended()
         return deleted
 
     async def _notify_owner(

@@ -2,9 +2,11 @@
 unchanged pages, embedding models and the relevance cut-off."""
 
 import copy
+import dataclasses
 import logging
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from temporalio.testing import ActivityEnvironment
 
 from agentos import ids
@@ -13,11 +15,12 @@ from agentos.config import TASK_QUEUE
 from agentos.connectors.notion import normalize_id
 from agentos.knowledge.embedder import FakeEmbedder
 from agentos.knowledge.indexing import GONE_RUNS_BEFORE_PRUNE, IndexActivities
+from agentos.knowledge.reads import DONE, KnowledgeRead
 from agentos.knowledge.search import MAX_CHUNKS_PER_PAGE, NO_MATCH
 from agentos.knowledge.store import InMemoryKnowledgeStore, PageSync, PostgresKnowledgeStore
 from agentos.tenants import TenantRegistry, runtime_for
 from agentos.worker import warn_pages_without_model
-from agentos.workflows.indexing import IndexingWorkflow
+from agentos.workflows.indexing import MAX_PAGES_PER_SCOPE, IndexingWorkflow
 from tests.conftest import (
     PAGE_A1,
     PAGE_A2,
@@ -29,6 +32,7 @@ from tests.conftest import (
 )
 from tests.conftest import text_block as tb
 from tests.helpers.knowledge import search
+from tests.helpers.replay_support import suggest_continue_as_new_after
 
 SCOPE_A = ids.knowledge_scope(ROOT_A)
 ROOT = normalize_id(ROOT_A)
@@ -347,6 +351,141 @@ async def test_unchanged_pages_are_not_read_again_and_edited_pages_are(kharness)
 
     assert h.notion.count("list_child_blocks") == first + 1
     assert (summary.changed, summary.pages) == (1, 3)
+
+
+async def forget_what_was_left_out(h) -> None:
+    """Make every stored page one from before the index kept what it leaves out."""
+    for tenant_id, scope, page_id in h.knowledge.pages:
+        state = await h.knowledge.page_state(tenant_id, scope, page_id)
+        sync = dataclasses.replace(state.sync, too_deep=None, bare_headings=None)
+        await h.knowledge.touch_page(tenant_id, scope, page_id, state.content_hash, sync)
+
+
+async def left_out(h) -> dict[str, tuple[bool | None, list[str] | None]]:
+    pages = await h.knowledge.scan_text(TENANT, [SCOPE_A], None, 10)
+    return {page.page_id: (page.too_deep, page.bare_headings) for page in pages}
+
+
+def leave_out_of_a2(h) -> None:
+    """Give a page a heading with nothing under it, and text deeper than is read."""
+    deep = tb("paragraph", "level 6")
+    for level in range(5, 0, -1):
+        deep = tb("paragraph", f"level {level}", children=[deep])
+    h.notion.set_blocks(PAGE_A2, [tb("heading_1", "Visas"), tb("heading_1", "Trips"), deep])
+    # A page edited in the minute it is read in is read again anyway.
+    h.notion.free_pages[normalize_id(PAGE_A2)]["last_edited_time"] = "2026-01-01T00:00:00.000Z"
+
+
+async def test_a_page_stored_before_is_read_once_more_for_what_the_index_leaves_out(kharness):
+    """Fails if a page not known to be whole stays so, is embedded again for that, or is read
+    again every night."""
+    h = kharness
+    leave_out_of_a2(h)
+    await run_index(h, 1)
+    known = await left_out(h)
+    assert known == {
+        ROOT: (False, []),
+        normalize_id(PAGE_A1): (False, []),
+        normalize_id(PAGE_A2): (True, ["Visas"]),
+    }
+    await forget_what_was_left_out(h)
+    reads, embedded = h.notion.count("list_child_blocks"), h.embedder.texts_embedded
+
+    summary = await run_index(h, 2)
+    after = h.notion.count("list_child_blocks")
+    assert await left_out(h) == known
+    assert (summary.changed, summary.failed, summary.deferred) == (0, 0, 0)
+    assert after > reads
+
+    await run_index(h, 3)
+    assert h.notion.count("list_child_blocks") == after
+    assert h.embedder.texts_embedded == embedded
+
+
+async def test_a_page_that_cannot_be_read_once_more_is_no_failed_page(kharness):
+    """Fails if a run fails a page, or drops it or the pages under it, because the extra read
+    of an unchanged page was refused."""
+    h = kharness
+    await run_index(h, 1)
+    await forget_what_was_left_out(h)
+    stored = dict(h.knowledge.chunks)
+    refuse(h.notion, "list_child_blocks", {normalize_id(PAGE_A1): 400})
+
+    summary = await run_index(h, 2)
+
+    assert (summary.pages, summary.failed, summary.pruned) == (3, 0, 0)
+    assert h.knowledge.chunks == stored
+    assert (await left_out(h))[normalize_id(PAGE_A1)] == (None, None)
+
+
+# --- What a run left out ---------------------------------------------------------------------
+
+
+def nothing(h) -> None: ...
+
+
+def one_page_refused(h) -> None:
+    refuse(h.notion, "retrieve_page", {normalize_id(PAGE_A2): 400})
+
+
+def no_room_left(h) -> None:
+    h.knowledge.limits[TENANT] = 2
+
+
+@pytest.mark.parametrize(
+    ("trouble", "failed", "some_deferred", "finished"),
+    [
+        (nothing, 0, False, True),
+        (one_page_refused, 1, False, False),
+        (no_room_left, 0, True, False),
+    ],
+    ids=["read all", "a page failed", "pages deferred"],
+)
+async def test_a_run_says_on_the_source_what_it_left_out(
+    kharness, trouble, failed, some_deferred, finished
+):
+    """Fails if a source does not say that pages were not read, or counts as read to the end
+    when some were not."""
+    h = kharness
+    await h.reads.put(KnowledgeRead(TENANT, SCOPE_A, "notion", DONE, datetime.now(UTC)))
+    trouble(h)
+
+    await run_index(h, 1)
+
+    row = (await h.reads.all(TENANT))[SCOPE_A]
+    assert (row.failed, row.deferred > 0) == (failed, some_deferred)
+    assert (row.finished_at is not None) == finished
+    assert row.too_large_at is None
+
+
+async def test_a_source_with_too_many_pages_says_so_also_after_continue_as_new(kharness):
+    """Fails if a run that met more pages than it may read loses that when it goes on as new."""
+    h = kharness
+    await h.reads.put(KnowledgeRead(TENANT, SCOPE_A, "notion", DONE, datetime.now(UTC)))
+    # Room for one of the pages under the root and none for the other. The run suggests to go
+    # on as new after the first batch, which is when the second page is met.
+    tree = {
+        "title": "Wiki",
+        "blocks": [],
+        "children": [{"id": PAGE_A1, "title": "One"}, {"id": PAGE_A2, "title": "Two"}],
+    }
+    h.notion.add_page_tree(ROOT_A, tree)
+    met = [ROOT, *(f"{n:032x}" for n in range(MAX_PAGES_PER_SCOPE - 2))]
+
+    with suggest_continue_as_new_after(5):
+        handle = await h.client.start_workflow(
+            IndexingWorkflow.run,
+            args=[TENANT, SCOPE_A, ROOT, met, [ROOT]],
+            id=f"{ids.index_workflow_id(TENANT, SCOPE_A)}:large",
+            task_queue=TASK_QUEUE,
+        )
+        first_run = handle.result_run_id
+        summary = await handle.result()
+    last = await h.client.get_workflow_handle(handle.id).describe()
+
+    assert last.run_id != first_run
+    assert summary.pages == MAX_PAGES_PER_SCOPE
+    assert (await h.reads.all(TENANT))[SCOPE_A].too_large_at is not None
 
 
 # --- Embedding model and relevance -----------------------------------------------------------

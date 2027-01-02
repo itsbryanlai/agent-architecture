@@ -54,6 +54,8 @@ class PageContent:
     last_edited_time: str = ""
     # The ID of the parent Notion reported (a page, a block or a database), normalized.
     parent_ref: str = ""
+    # Some block at ``MAX_BLOCK_DEPTH`` has blocks under it, which were not read.
+    too_deep: bool = False
 
 
 def _plain(rich: list[dict] | None) -> str:
@@ -187,8 +189,12 @@ async def _read_children(
             out.blocks.append(text)
         if enough is not None and sum(len(b.text) for b in out.blocks) >= enough:
             return
-        if block.get("has_children") and depth < MAX_BLOCK_DEPTH:
+        if not block.get("has_children"):
+            continue
+        if depth < MAX_BLOCK_DEPTH:
             await _read_children(api, block["id"], depth + 1, out, enough)
+        else:
+            out.too_deep = True
 
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
@@ -253,3 +259,51 @@ def chunk(title: str, blocks: list[TextBlock]) -> list[str]:
             size += added
     flush()
     return chunks
+
+
+def bare_headings(blocks: list[TextBlock]) -> list[str]:
+    """The headings with no text under them, which ``chunk`` puts in no piece."""
+    bare: list[str] = []
+    for block, following in zip(blocks, [*blocks[1:], None]):
+        if block.kind != "heading" or (following is not None and following.kind != "heading"):
+            continue
+        # The rest of a longer heading is text under its first part.
+        if len(_split_long(block.text, CHUNK_CHARS)) == 1:
+            bare.append(block.text)
+    return bare
+
+
+def join_chunks(title: str, chunks: list[str]) -> tuple[str, list[int]]:
+    """The text ``chunk`` cut up, in one piece, and where in it a word may have been cut.
+
+    ``title`` is the stored one, which every chunk begins with; it is left out of the text. A
+    heading stands on a line of its own, once for the chunks under it. ``chunk`` cuts inside a
+    word only where a body is full (``CHUNK_CHARS``), so what follows a full body is joined to
+    it with nothing between, and the position is returned, because the cut may as well have been
+    at a space or a line end. Every other border is a line break.
+    """
+    text = ""
+    edges: list[int] = []
+    heading: str | None = None
+    before = ""  # the body of the chunk before, as it is stored
+    for piece in chunks:
+        line, _, body = piece.removeprefix(title).partition("\n")
+        repeated = ""
+        if line != heading:
+            shown = line.removeprefix(" › ")
+            text += "\n" + shown if text and shown else shown
+            cut = len(shown) == CHUNK_CHARS
+        else:
+            # A heading that holds a line break leaves the rest of it at the start of each
+            # body, which is then longer than a full one by that much.
+            extra = len(before) - CHUNK_CHARS
+            if extra > 0 and before[extra - 1] == "\n" and body.startswith(before[:extra]):
+                repeated = before[:extra]
+            cut = len(before) - len(repeated) == CHUNK_CHARS
+        if cut:
+            edges.append(len(text))
+        elif text:
+            text += "\n"
+        text += body.removeprefix(repeated)
+        heading, before = line, body
+    return text, edges

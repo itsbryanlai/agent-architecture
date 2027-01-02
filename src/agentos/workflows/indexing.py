@@ -21,7 +21,8 @@ One workflow runs per (tenant, scope). Rules it keeps:
 * A root page that is gone does not prune: the prune step records the scope as unhealthy and
   tells the owner, and deletes only after repeated runs or an admin's confirmation.
 * The run's start time (``workflow.now()``) is passed to the prune step, which never deletes
-  a page stored after it: a page event can index a page while the run is going.
+  a page stored after it: a page event can index a page while the run is going. So is what
+  the run left out: failed and deferred pages, and whether the page cap was reached.
 * Workflow code is deterministic: no I/O, no clocks, no randomness.
 """
 
@@ -66,10 +67,12 @@ class IndexingWorkflow:
         parents: dict[str, str] | None = None,
         failed: int = 0,
         confirm_gone: bool = False,
+        too_large: bool = False,
     ) -> IndexSummary:
-        # Runs that began before these two changes replay the older commands.
+        # Runs that began before these changes replay the older commands.
         batched = workflow.patched("index-sync-batch")
         guarded = workflow.patched("index-prune-guard")
+        counted = workflow.patched("index-run-outcome")
         if started is None:
             started = workflow.now().isoformat()
         # A fresh start begins at the root; a continue-as-new carries the walk.
@@ -109,7 +112,7 @@ class IndexingWorkflow:
                     scope,
                     MAX_PAGES_PER_SCOPE,
                 )
-                capped = False
+                capped, too_large = False, True
 
             if queue and workflow.info().is_continue_as_new_suggested():
                 workflow.continue_as_new(
@@ -126,6 +129,7 @@ class IndexingWorkflow:
                         parents,
                         failed,
                         confirm_gone,
+                        too_large,
                     ]
                 )
 
@@ -135,6 +139,8 @@ class IndexingWorkflow:
         prune_args = [tenant_id, scope, kept]
         if guarded:
             prune_args += [started, root_gone, confirm_gone]
+        if counted:
+            prune_args += [failed, deferred, too_large]
         pruned: int = await workflow.execute_activity_method(
             IndexActivities.prune_scope,
             args=prune_args,

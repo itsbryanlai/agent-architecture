@@ -285,6 +285,14 @@ class DriveListing:
 
 
 @dataclass(frozen=True)
+class DrivePerson:
+    """Somebody Drive names on a file."""
+
+    email: str | None  # None when Google does not show it
+    is_us: bool = False  # the account this system reads with
+
+
+@dataclass(frozen=True)
 class DriveFile:
     """One Drive file or folder's metadata: references and small values, never content.
 
@@ -295,6 +303,8 @@ class DriveFile:
     re-check walks them up to the granted root. ``drive_id`` is the shared drive the file
     sits in (``files.get`` only), empty for a file in My Drive; the template write's checks
     refuse a destination folder whose ``drive_id`` is empty or not the recorded one (D-49).
+    ``owners`` (none for a file in a shared drive) and ``last_editor`` are who looks after it,
+    ``files.get`` only.
     """
 
     id: str
@@ -305,6 +315,8 @@ class DriveFile:
     trashed: bool = False
     parents: tuple[str, ...] = ()
     drive_id: str = ""
+    owners: tuple[DrivePerson, ...] = ()
+    last_editor: DrivePerson | None = None
 
 
 @dataclass(frozen=True)
@@ -1736,7 +1748,8 @@ class RealGoogleAccounts:
             try:
                 headers = {"Authorization": f"Bearer {token}"}
                 params = {
-                    "fields": "id,name,mimeType,version,webViewLink,trashed,parents,driveId",
+                    "fields": "id,name,mimeType,version,webViewLink,trashed,parents,driveId,"
+                    "owners(emailAddress,me),lastModifyingUser(emailAddress,me)",
                     "supportsAllDrives": "true",
                 }
                 response = self._send(
@@ -3487,7 +3500,15 @@ def _drive_file(file: dict) -> DriveFile:
         trashed=bool(file.get("trashed", False)),
         parents=tuple(file.get("parents") or ()),
         drive_id=file.get("driveId", ""),
+        owners=tuple(_drive_person(p) for p in file.get("owners") or ()),
+        last_editor=_drive_person(file["lastModifyingUser"])
+        if file.get("lastModifyingUser")
+        else None,
     )
+
+
+def _drive_person(user: dict) -> DrivePerson:
+    return DrivePerson(user.get("emailAddress") or None, bool(user.get("me")))
 
 
 class FakeGoogleAccounts:
@@ -3953,6 +3974,13 @@ class FakeGoogleAccounts:
         self.drive_content[file_id] = list(sections)
         self.drive_children.setdefault(parent, []).append(file_id)
 
+    def set_drive_people(
+        self, file_id: str, owners: list[DrivePerson], last_editor: DrivePerson | None
+    ) -> None:
+        self.drive_files[file_id] = replace(
+            self.drive_files[file_id], owners=tuple(owners), last_editor=last_editor
+        )
+
     def set_drive_version(self, file_id: str, version: str) -> None:
         self.drive_files[file_id] = replace(self.drive_files[file_id], version=version)
 
@@ -4107,7 +4135,7 @@ class FakeGoogleAccounts:
         if folder_id in self.drive_refused:
             raise GoogleError("permission_denied", DRIVE_REFUSED_TEXT, status=403)
         return [
-            self.drive_files[c]
+            replace(self.drive_files[c], owners=(), last_editor=None)
             for c in self.drive_children.get(folder_id, [])
             if c in self.drive_files and not self.drive_files[c].trashed
         ]

@@ -25,6 +25,8 @@ from agentos.slack_client import (
     RealSlackPoster,
     SlackHistoryUnavailable,
     SlackLookupError,
+    ThreadMessage,
+    ThreadPage,
     post_metadata,
 )
 from agentos.slack_directory import (
@@ -338,7 +340,8 @@ async def test_post_waits_out_one_rate_limit(serve, no_waiting):
 
 @pytest.mark.parametrize("thread_ts", ["1.1", None], ids=["thread post", "top-level post"])
 async def test_a_post_is_marked_and_looked_up_with_metadata_over_the_wire(serve, thread_ts):
-    """Fails if the client stops sending the marker with a post, or reads history without asking for metadata."""
+    """Fails if the client stops sending the marker with a post, or reads history without
+    asking for metadata or from the start of the thread or channel."""
     marker = post_metadata("m1")
     found = {"ts": "5.5", "metadata": marker}
     server, url = await serve(
@@ -355,7 +358,67 @@ async def test_a_post_is_marked_and_looked_up_with_metadata_over_the_wire(serve,
     assert server.sent[0]["metadata"] == marker
     assert server.requests[1] == ("conversations.replies" if thread_ts else "conversations.history")
     assert str(server.sent[1]["include_all_metadata"]).lower() in ("1", "true")
+    assert server.sent[1]["oldest"] == "1700000000.000000"
     assert ts == "5.5"
+
+
+THREAD_ANSWER = {
+    "ok": True,
+    "messages": [
+        {"ts": "1.1", "user": "U1", "text": "We decided <@U2> goes"},
+        {"ts": "1.2", "user": "U9", "text": "ok", "bot_id": "B1", "metadata": post_metadata("m1")},
+        {"ts": "1.3", "text": "build passed", "subtype": "bot_message", "bot_id": "B2"},
+    ],
+}
+
+
+@pytest.mark.parametrize("next_cursor", ["c2", ""], ids=["more to come", "last page"])
+async def test_a_page_of_a_thread_is_read_up_to_the_given_message(serve, next_cursor):
+    """Fails if a page is not asked for from the cursor up to and with the given message, a
+    message loses who wrote it, or the last page does not say that it is the last."""
+    metadata = {"response_metadata": {"next_cursor": next_cursor}}
+    server, url = await serve([(200, None, THREAD_ANSWER | metadata)])
+    poster = RealSlackPoster("xoxb-test", TENANT, base_url=url)
+
+    page = await poster.thread_page("C1", "1.1", "1.3", cursor="c1")
+
+    assert page == ThreadPage(
+        (
+            ThreadMessage("1.1", "U1", "We decided <@U2> goes"),
+            ThreadMessage("1.2", "U9", "ok", is_bot=True, is_own=True),
+            ThreadMessage("1.3", "", "build passed", "bot_message", is_bot=True),
+        ),
+        next_cursor or None,
+    )
+    [asked] = server.sent
+    assert (asked["channel"], asked["ts"], asked["latest"]) == ("C1", "1.1", "1.3")
+    assert asked["cursor"] == "c1"
+    assert str(asked["inclusive"]).lower() in ("1", "true")
+    assert str(asked["include_all_metadata"]).lower() in ("1", "true")
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "wait"), [("7", 7.0), (None, 60.0)], ids=["named", "not named"]
+)
+async def test_a_rate_limited_page_of_a_thread_says_how_long_to_wait(
+    serve, no_waiting, retry_after, wait
+):
+    """Fails if a page read waits out a rate limit itself, asks again, or raises."""
+    server, url = await serve([(429, retry_after, {"ok": False, "error": "ratelimited"})])
+    poster = RealSlackPoster("xoxb-test", TENANT, base_url=url)
+
+    assert await poster.thread_page("C1", "1.1", "1.3") == ThreadPage(retry_after=wait)
+    assert (len(server.requests), no_waiting) == (1, [])
+
+
+async def test_a_page_of_a_thread_slack_does_not_show_is_refused(serve):
+    """Fails if a thread in a channel the app is not in reads as an empty one."""
+    _, url = await serve([(200, None, {"ok": False, "error": "not_in_channel"})])
+    poster = RealSlackPoster("xoxb-test", TENANT, base_url=url)
+
+    with pytest.raises(SlackHistoryUnavailable) as refused:
+        await poster.thread_page("C1", "1.1", "1.3")
+    assert refused.value.code == "not_in_channel"
 
 
 async def test_a_history_read_refused_for_a_missing_scope_names_the_scope(serve):
